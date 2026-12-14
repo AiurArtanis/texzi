@@ -2,21 +2,7 @@ use super::{Projection, SourceEdit, parse_options, text_map::TextMap};
 use markdown::mdast;
 use nsh_base::rich_editor::{formats::DocFormat, model::Node, transform::ReplaceStep};
 
-fn literal_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control())
-}
-
-fn strip_eol(text: &str) -> Option<&str> {
-    text.strip_prefix("\r\n")
-        .or_else(|| text.strip_prefix('\n'))
-}
-
-fn isolated_paragraph(before: &str, after: &str) -> bool {
-    let starts_block = before.is_empty() || before.ends_with("\n\n") || before.ends_with("\n\r\n");
-    starts_block
-        && (after.is_empty()
-            || strip_eol(after).is_some_and(|tail| tail.is_empty() || strip_eol(tail).is_some()))
-}
+use texzi_markdown::{incremental::ParagraphEdit, mapping::shifted_range};
 
 /// Reparse only an isolated, literal top-level paragraph. Excluding ASCII
 /// Markdown punctuation also rules out definitions, references and autolinks
@@ -26,25 +12,21 @@ pub(super) fn project(
     next: &Node,
     step: &ReplaceStep,
 ) -> Option<(SourceEdit, Projection)> {
-    if step.from != step.to
-        || step.slice.content.child_count() != 1
+    if step.structure
+        || step.slice.open_start != 0
+        || step.slice.open_end != 0
         || next.child_count() != current.blocks.len()
         || !current.doc.same_markup(next)
     {
         return None;
     }
-    let leaf = step.slice.content.child(0);
-    let text = leaf.text()?;
-    if !leaf.marks().is_empty()
-        || text.is_empty()
-        || (text != " "
-            && !text
-                .chars()
-                .all(|ch| literal_char(ch) && !ch.is_whitespace()))
-    {
-        return None;
-    }
-
+    let text = match step.slice.content.child_count() {
+        0 => "",
+        1 if step.slice.content.child(0).marks().is_empty() => {
+            step.slice.content.child(0).text()?
+        }
+        _ => return None,
+    };
     let mut base = 0;
     let (index, offset, block) = current
         .blocks
@@ -59,39 +41,16 @@ pub(super) fn project(
         return None;
     }
     let span = &block.source;
-    let raw = current.source.get(span.clone())?;
-    if !isolated_paragraph(&current.source[..span.start], &current.source[span.end..])
-        || !raw.split('\n').all(|line| {
-            line.strip_suffix('\r')
-                .unwrap_or(line)
-                .chars()
-                .all(|ch| ch == ' ' || literal_char(ch))
-        })
-    {
+    let end = offset.checked_add(step.to.checked_sub(step.from)?)?;
+    if end >= block.node.node_size() {
         return None;
     }
-    let positions = block.text_map.source_positions(offset);
-    let [at] = positions.as_slice() else {
-        return None;
-    };
-    let local = at.checked_sub(span.start)?;
-    if !raw.is_char_boundary(local) {
-        return None;
-    }
-    // Keep whitespace at line, markup and non-ASCII boundaries on the
-    // full path. Both neighbours must belong to this mapped paragraph.
-    if text == " " {
-        let (before, after) = raw.as_bytes().split_at(local);
-        if !before.last().is_some_and(u8::is_ascii_alphanumeric)
-            || !after.first().is_some_and(u8::is_ascii_alphanumeric)
-        {
-            return None;
-        }
-    }
-    let mut paragraph = raw.to_owned();
-    paragraph.insert_str(local, text);
+    let at = block.unique_text_source(offset)?;
+    let to = block.unique_text_source(end)?;
+    let plan = ParagraphEdit::plan(&current.source, span.clone(), at..to, text).ok()?;
+    let paragraph = plan.paragraph();
     let ast = super::import_format()
-        .parse_mdast(&paragraph, &parse_options())
+        .parse_mdast(paragraph, &parse_options())
         .ok()?;
     let [plain @ mdast::Node::Paragraph(_)] = ast.children()?.as_slice() else {
         return None;
@@ -101,7 +60,7 @@ pub(super) fn project(
         return None;
     }
     let imported = super::import_format()
-        .parse(next.ty().schema(), &paragraph)
+        .parse(next.ty().schema(), paragraph)
         .ok()?;
     if imported.child_count() != 1
         || imported.child(0) != next.child(index)
@@ -114,27 +73,37 @@ pub(super) fn project(
         return None;
     }
     let node = next.child(index);
-    let mut map = TextMap::build(node, plain, &paragraph, false, 0..paragraph.len(), false);
-    if map.rich_position(local + text.len()) != Some(offset + text.encode_utf16().count()) {
+    let mut map = TextMap::build(node, plain, paragraph, false, 0..paragraph.len(), false);
+    if map.rich_position(plan.caret()) != Some(offset + text.encode_utf16().count()) {
         return None;
     }
     map.shift_source(span.start);
     let mut blocks = current.blocks.clone();
     blocks[index].node = node.clone();
-    blocks[index].source.end += text.len();
+    let new_end = at.checked_add(text.len())?;
+    blocks[index].source.end = span.start + paragraph.len();
     blocks[index].text_map = map;
     for later in &mut blocks[index + 1..] {
-        later.source.start += text.len();
-        later.source.end += text.len();
-        later.text_map.shift_source(text.len());
+        later.source = shifted_range(&later.source, to, new_end)?;
+        later.text_map.shift_source_between(to, new_end)?;
     }
-    let mut source = current.source.clone();
-    source.insert_str(*at, text);
+    let literal_footnotes = current
+        .literal_footnotes
+        .iter()
+        .map(|&start| {
+            if start >= to {
+                start.checked_sub(to)?.checked_add(new_end)
+            } else {
+                (start < at).then_some(start)
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let source = plan.materialize();
     if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
         log::info!("RICH_PROJECTION action=local_insert bytes={}", text.len());
     }
     Some((
-        (*at..*at, text.into()),
+        (at..to, text.into()),
         Projection {
             source,
             doc: next.clone(),
@@ -143,17 +112,7 @@ pub(super) fn project(
             empty_items: Default::default(),
             resources: Default::default(),
             authored_resources: Default::default(),
-            literal_footnotes: current
-                .literal_footnotes
-                .iter()
-                .map(|&start| {
-                    if start >= *at {
-                        start + text.len()
-                    } else {
-                        start
-                    }
-                })
-                .collect(),
+            literal_footnotes,
             generated_spaces: Default::default(),
         },
     ))
@@ -305,6 +264,87 @@ mod tests {
                             .iter()
                             .map(|unit| (&unit.rich, &unit.source)))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_replacements_and_deletions_match_fresh_projection_at_every_boundary() {
+        let schema = super::super::manager().schema().clone();
+        for eol in ["\n", "\r\n"] {
+            let mut raw = "repeat\n\nAabcdefghijZ\n\nrepeat\n\n[[Page|字🙂]] ![alt](p.png)\n\n[Go][ref]\n\n- first\n- \n\n[ref]: ./x 'title'\n".replace('\n', eol);
+            let mut current = Projection::parse(&schema, raw.clone()).unwrap();
+            let mut seed = 0x1490_7001_u32;
+            for turn in 0..72 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let word = &raw[current.blocks[1].source.clone()];
+                let points: Vec<_> = word.char_indices().map(|p| p.0).collect();
+                let i = 1 + seed as usize % (points.len() - 2);
+                let (number, insert) = match turn % 4 {
+                    0 => (1, "中"),
+                    1 => (0, "α"),
+                    2 => (1, ""),
+                    _ => (1, "字"),
+                };
+                let at = current.blocks[1].source.start;
+                let range = at + points[i]..at + points[i + number];
+                let from = current.rich_position(range.start).unwrap();
+                let to = current.rich_position(range.end).unwrap();
+                let state = EditorState::create(
+                    EditorStateConfig::new(schema.clone()).doc(current.doc.clone()),
+                )
+                .unwrap();
+                let mut tr = state.tr();
+                let insert = if &raw[range.clone()] == insert {
+                    "q"
+                } else {
+                    insert
+                };
+                tr.insert_text(insert, Some(from), Some(to));
+                let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+                let (edit, local) =
+                    project(&current, tr.doc(), step).expect("literal interior edit");
+                assert_eq!(edit, (range.clone(), insert.to_owned()));
+                raw.replace_range(range, insert);
+                let full = Projection::parse(&schema, raw.clone()).unwrap();
+                assert_eq!(local.source, raw);
+                assert_eq!(local.doc, full.doc);
+                assert_eq!(local.blocks.len(), full.blocks.len());
+                for (a, b) in local.blocks.iter().zip(&full.blocks) {
+                    assert_eq!((a.opaque, &a.source), (b.opaque, &b.source));
+                    assert_eq!(&a.text_map.units[..], &b.text_map.units[..]);
+                }
+                for pos in 0..=local.doc.content().size() {
+                    assert_eq!(
+                        local.source_position(pos),
+                        full.source_position(pos),
+                        "rich={pos} seed={seed}"
+                    );
+                }
+                for at in 0..=raw.len() {
+                    assert_eq!(
+                        local.rich_position(at),
+                        full.rich_position(at),
+                        "byte={at} seed={seed}"
+                    );
+                }
+                current = local;
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_replacements_use_one_history_entry_and_preserve_the_authored_tail() {
+        for reverse in [false, true] {
+            let case = serde_json::json!({
+                "id":format!("core-literal-replace-{reverse}"),
+                "source":"first\n\nA‹替换›b\n\nTail __keep__ &amp;\n",
+                "final":"first\n\nA字b\n\nTail __keep__ &amp;\n",
+                "bom":true, "reverseSelection":reverse, "requiresEdit":true,
+                "steps":[{"text":"字","ownUndo":true,"path":"doc/paragraph"}],
+            });
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(&case, eol);
             }
         }
     }
