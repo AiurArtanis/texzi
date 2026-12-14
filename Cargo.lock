@@ -2561,6 +2561,7 @@ name = "texzi-markdown"
 version = "0.0.1"
 dependencies = [
  "markdown",
+ "ropey",
 ]
 
 [[package]]
