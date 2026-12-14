@@ -618,7 +618,7 @@ impl RichOwner {
             let previous_cells = self.selected_cells_checkpoint(old.selection());
             let mut binding = self.change_base(&current)?;
             let mut typed_fallback = None;
-            let mut scope = prepared::intent_scope(&p, next.doc(), &applied);
+            let mut scope = prepared::intent_scope(&p, next.doc(), &applied, None);
             'input_format: {
                 let Some(meta) =
                     rule_input.filter(|m| m["text"].as_str().is_some_and(|t| !t.is_empty()))
@@ -658,7 +658,12 @@ impl RichOwner {
                             caret.or_else(|| typed_projection.source_position(pos))
                         })
                         .ok_or("格式位置不能映射")?;
-                        scope = prepared::intent_scope(&p, typed_state.doc(), &typed_applied);
+                        scope = prepared::intent_scope(
+                            &p,
+                            typed_state.doc(),
+                            &typed_applied,
+                            Some(from..to),
+                        );
                         edits = input_edits;
                         projected = typed_projection;
                         break 'input_format;
@@ -666,12 +671,15 @@ impl RichOwner {
                     let (format_edits, mut final_projection) =
                         match typed_projection.rule_edits(next.doc(), &meta, true) {
                             Some(verified) => {
-                                scope = Some(prepared::rule_scope(
-                                    &typed_projection,
-                                    next.doc(),
-                                    &meta,
-                                    typed_state.selection().head(),
-                                ).ok_or("输入规则的原文范围无法确认，原文未变")?);
+                                scope = Some(
+                                    prepared::rule_scope(
+                                        &typed_projection,
+                                        next.doc(),
+                                        &meta,
+                                        typed_state.selection().head(),
+                                    )
+                                    .ok_or("输入规则的原文范围无法确认，原文未变")?,
+                                );
                                 verified
                             }
                             None => {
@@ -714,7 +722,12 @@ impl RichOwner {
                         &current,
                         &p,
                         &typed_projection,
-                        prepared::intent_scope(&p, typed_state.doc(), &typed_applied),
+                        prepared::intent_scope(
+                            &p,
+                            typed_state.doc(),
+                            &typed_applied,
+                            Some(from..to),
+                        ),
                         input_edits,
                         ExternalSelections {
                             primary: 0,

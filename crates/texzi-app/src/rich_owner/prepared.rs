@@ -2,10 +2,14 @@
 //! Structural commands retain their individual projection/provenance contracts.
 use super::{
     ExternalDocument, ExternalSelections, ExternalSnapshot, Projection, RichOwner, Transaction,
+    TransactionOrigin,
 };
 use nsh_base::{
     editor::ExternalUpdate,
-    rich_editor::{model::Node, transform::{AddMarkStep, ReplaceStep}},
+    rich_editor::{
+        model::Node,
+        transform::{AddMarkStep, ReplaceStep},
+    },
 };
 use std::ops::Range;
 use texzi_document::{DocId, InputKind, ViewId};
@@ -24,6 +28,9 @@ pub(super) fn intent_scope(
     p: &Projection,
     target: &Node,
     applied: &[Transaction],
+    // The literal first half of inputRule$ is synthesized by the owner from
+    // the actual input event. It carries no NSH origin of its own.
+    rule_input: Option<Range<usize>>,
 ) -> Option<Vec<Range<usize>>> {
     let [tr] = applied else { return None };
     let [step] = &tr.steps[..] else { return None };
@@ -31,13 +38,27 @@ pub(super) fn intent_scope(
         return None;
     }
     let (start, end, add_mark) = if let Some(step) = step.as_any().downcast_ref::<ReplaceStep>() {
-        if step.structure || step.slice.open_start != 0 || step.slice.open_end != 0
-            || !(0..step.slice.content.child_count()).all(|i| step.slice.content.child(i).is_text()) {
+        if rule_input != Some(step.from..step.to)
+            && !matches!(
+                tr.origin(),
+                Some(TransactionOrigin::Input | TransactionOrigin::Paste)
+            )
+        {
+            return None;
+        }
+        if step.structure
+            || step.slice.open_start != 0
+            || step.slice.open_end != 0
+            || !(0..step.slice.content.child_count()).all(|i| step.slice.content.child(i).is_text())
+        {
             return None;
         }
         (step.from, step.to, false)
     } else if let Some(mark) = step.as_any().downcast_ref::<AddMarkStep>() {
-        if !matches!(mark.mark.ty.name(), "bold" | "italic") || mark.from >= mark.to {
+        if tr.origin() != Some(&TransactionOrigin::User)
+            || !matches!(mark.mark.ty.name(), "bold" | "italic")
+            || mark.from >= mark.to
+        {
             return None;
         }
         (mark.from, mark.to, true)
@@ -74,7 +95,11 @@ pub(super) fn intent_scope(
         let raw = p.source.get(block.source.clone())?;
         let selected = p.source.get(a..h)?;
         if !raw.chars().all(|c| c.is_alphanumeric() || c == ' ')
-            || selected.is_empty() || selected.trim() != selected { return None; }
+            || selected.is_empty()
+            || selected.trim() != selected
+        {
+            return None;
+        }
         return Some(vec![a..a, h..h]);
     }
     Some(vec![a..h])
@@ -216,25 +241,36 @@ mod tests {
     fn a_mark_in_the_second_plain_paragraph_grants_only_its_two_delimiter_positions() {
         let runtime = nsh_core::element::Runtime::default();
         let _entered = runtime.enter();
-        let owner = RichOwner::new(NativeView::fixture("word\n\nword"), signal(String::new())).unwrap();
+        let owner =
+            RichOwner::new(NativeView::fixture("word\n\nword"), signal(String::new())).unwrap();
         let state = owner.session.state();
         let projection = owner.projection.borrow();
         let from = state.doc().child(0).node_size() + 1;
         let to = from + 4;
         for name in ["bold", "italic"] {
             let mut tr = state.tr();
-            tr.add_mark(from, to, state.schema().mark(name, None).unwrap()).unwrap();
+            tr.set_origin(TransactionOrigin::User);
+            tr.add_mark(from, to, state.schema().mark(name, None).unwrap())
+                .unwrap();
             let (next, applied) = state.apply_transaction(tr).unwrap();
-            let scopes = intent_scope(&projection, next.doc(), &applied).unwrap();
+            let scopes = intent_scope(&projection, next.doc(), &applied, None).unwrap();
             assert_eq!(scopes, [6..6, 10..10]);
             let wrong = PreparedChange::prepare(
-                owner.change_base(&owner.native.snapshot().unwrap()).unwrap(), &projection.source,
-                "word\n\n**word**", &scopes, vec![(6..10, "**word**".into())],
+                owner
+                    .change_base(&owner.native.snapshot().unwrap())
+                    .unwrap(),
+                &projection.source,
+                "word\n\n**word**",
+                &scopes,
+                vec![(6..10, "**word**".into())],
             );
-            assert_eq!(wrong.err(), Some(texzi_markdown::change::ChangeError::OutsideIntent));
+            assert_eq!(
+                wrong.err(),
+                Some(texzi_markdown::change::ChangeError::OutsideIntent)
+            );
         }
         let (unchanged, selection_only) = state.apply_transaction(state.tr()).unwrap();
-        assert!(intent_scope(&projection, unchanged.doc(), &selection_only).is_none());
+        assert!(intent_scope(&projection, unchanged.doc(), &selection_only, None).is_none());
     }
 
     #[test]
@@ -247,19 +283,32 @@ mod tests {
         let before = b.native.snapshot().unwrap();
         let foreign = a.change_base(&a.native.snapshot().unwrap()).unwrap();
         let mut tr = right.tr();
+        tr.set_origin(TransactionOrigin::Input);
         tr.insert_text("C", Some(3), Some(4));
         let (next, applied) = right.apply_transaction(tr).unwrap();
         let projection = b.projection.borrow();
-        let scopes = intent_scope(&projection, next.doc(), &applied).unwrap();
+        let scopes = intent_scope(&projection, next.doc(), &applied, None).unwrap();
         let edits = projection.transaction_edits(next.doc(), &applied).unwrap();
         let candidate = Projection::parse(right.schema(), "A&amp;C".into()).unwrap();
         let result = b.commit_projected(
-            foreign, &before, &projection, &candidate, Some(scopes), edits,
-            ExternalSelections { primary: 0, ranges: vec![(7,7)] }, InputKind::Typing,
+            foreign,
+            &before,
+            &projection,
+            &candidate,
+            Some(scopes),
+            edits,
+            ExternalSelections {
+                primary: 0,
+                ranges: vec![(7, 7)],
+            },
+            InputKind::Typing,
         );
         assert!(matches!(result, Err(Failure::Rejected(ref e)) if e.contains("StaleOwner")));
         let after = b.native.snapshot().unwrap();
-        assert_eq!((after.revision, after.view_epoch), (before.revision, before.view_epoch));
+        assert_eq!(
+            (after.revision, after.view_epoch),
+            (before.revision, before.view_epoch)
+        );
         assert_eq!(after.selections, before.selections);
         assert_eq!(after.rope, "A&amp;B");
         assert_eq!(b.native.can_history(), (false, false));
