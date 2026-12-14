@@ -1,5 +1,5 @@
 //! Test-only overlay for an archived baseline and candidate. See the adjacent driver.
-use super::Projection;
+use super::{Projection, list_items::ITEM_SOURCE_INPUT};
 use crate::{editor_owner::NativeView, rich_owner::ModeGate};
 use nsh_base::{
     editor::ExternalDocument,
@@ -35,7 +35,38 @@ pub(super) fn count(update: impl FnOnce(&mut Work)) {
     }
 }
 
+/// Keep the number of list owners explicit. A dense list at every paragraph
+/// would turn the historical whole-source lookup into a very different load.
+fn structured(budget: usize) -> String {
+    assert!(budget >= 100_000);
+    let mut text = String::with_capacity(budget);
+    text.push_str("First alpha012Omega\n\n");
+    for _ in 0..48 {
+        text.push_str("+ 中文 __keep__\n  + nested\n");
+    }
+    text.push('\n');
+    let segment = format!(
+        "{}alpha012Omega\n\n| A | B |\n| --- | --- |\n{}\nA [ref][id] and [^note].\n\n~~~rs\n{}~~~\n\n",
+        "English and 中文 words ".repeat(140),
+        "| &amp; | [Cell][id] |\n".repeat(16),
+        "fn main() { /* 原样 e\u{301} 👩‍💻 */ }\n".repeat(100),
+    );
+    let footer = "[id]: <./source.md> 'title'\n\n[^note]: footnote\n\n";
+    let suffix = "Last alpha012Omega";
+    while text.len() + segment.len() + footer.len() + suffix.len() <= budget {
+        text.push_str(&segment);
+    }
+    text.push_str(footer);
+    text.extend(std::iter::repeat_n('z', budget - text.len() - suffix.len()));
+    text.push_str(suffix);
+    assert_eq!(text.len(), budget);
+    text
+}
+
 fn workload(shape: &str, budget: usize) -> String {
+    if shape == "structured" {
+        return structured(budget);
+    }
     let mut text = String::with_capacity(budget);
     let plain = "English and 中文 words ".repeat(22);
     let rich = concat!(
@@ -108,6 +139,7 @@ fn measure_projection_work() {
             _ => points[points.len() / 2],
         };
         let end = start + drop_bytes;
+        ITEM_SOURCE_INPUT.take();
         let before = gate.selection_view().snapshot().unwrap();
         let (a, h) = gate
             .with_visible_projection(before.revision, |p| {
@@ -129,10 +161,12 @@ fn measure_projection_work() {
         tr.insert_text(add, None, None);
         tr.set_origin(TransactionOrigin::Input);
         super::take_translated_units();
+        let seek_lists = ITEM_SOURCE_INPUT.take();
         CURRENT.set(Some(Work::default()));
         let now = Instant::now();
         session.dispatch(tr).unwrap();
         let elapsed = now.elapsed().as_micros();
+        let edit_lists = ITEM_SOURCE_INPUT.take();
         let mut work = CURRENT.take().unwrap();
         work.materialized_unit_offsets = super::take_translated_units();
         assert_eq!(gate.status.get(), "", "{event}");
@@ -153,15 +187,22 @@ fn measure_projection_work() {
         drop(snap);
         drop(before);
         drop(state);
+        let check_lists = ITEM_SOURCE_INPUT.take();
         let now = Instant::now();
         gate.shell_history(true).unwrap();
         let undo = now.elapsed().as_micros();
+        let undo_lists = ITEM_SOURCE_INPUT.take();
         assert!(view.current_body().unwrap().to_utf8() == old.as_bytes());
         gate.shell_history(false).unwrap();
         assert!(view.current_body().unwrap().to_utf8() == expected.as_bytes());
+        let redo_lists = ITEM_SOURCE_INPUT.take();
+        let lists = serde_json::json!({
+            "seek": seek_lists, "dispatch": edit_lists, "oracle": check_lists,
+            "undo": undo_lists, "redo": redo_lists,
+        });
         eprintln!(
             "PROFILE_EVENT {}",
-            serde_json::json!({"shape":shape,"bytes":bytes,"event":event,"from":start,"to":end,"inserted":add.len(),"old_bytes":old.len(),"new_bytes":expected.len(),"blocks":blocks,"dispatch_us":elapsed,"undo_us":undo,"work":work})
+            serde_json::json!({"shape":shape,"bytes":bytes,"event":event,"from":start,"to":end,"inserted":add.len(),"old_bytes":old.len(),"new_bytes":expected.len(),"blocks":blocks,"dispatch_us":elapsed,"undo_us":undo,"work":work,"list_lookups":lists})
         );
     }
 }

@@ -66,7 +66,7 @@ def one(arm, shape, size, repeat):
     assert len(opened) == 1 and (opened[0][0].decode(), int(opened[0][1])) == (shape, size)
     assert [event["event"] for event in events] == ["insert", "replace", "delete", "asterisk"]
     assert all(event["shape"] == shape and event["bytes"] == size for event in events)
-    return [{k: v for k, v in event.items() if k not in ("work", "dispatch_us", "undo_us")} for event in events]
+    return [{k: v for k, v in event.items() if k not in ("work", "dispatch_us", "undo_us", "list_lookups")} for event in events]
 
 
 old, new, out = (Path(arg).resolve() for arg in sys.argv[1:4])
@@ -77,7 +77,7 @@ out.mkdir(parents=True)
 samples = int(sys.argv[4])
 assert samples >= 1 and len(sys.argv) > 5
 shapes = os.environ.get("TEXZI_MEASURE_SHAPES", "long,prose,mixed").split(",")
-assert shapes and all(shape in ("long", "prose", "mixed") for shape in shapes)
+assert shapes and all(shape in ("long", "prose", "mixed", "structured") for shape in shapes)
 for size in map(int, sys.argv[5:]):
     for shape in shapes:
         for repeat in range(samples):
