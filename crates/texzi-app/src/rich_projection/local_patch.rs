@@ -9,37 +9,8 @@ use nsh_base::rich_editor::{
 };
 use std::{borrow::Cow, ops::Range};
 
-fn escaped(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_punctuation() {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn encoded(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            ' ' => out.push_str("&#32;"),
-            '\t' => out.push_str("&#9;"),
-            _ => {
-                if ch.is_ascii_punctuation() {
-                    out.push('\\');
-                }
-                out.push(ch);
-            }
-        }
-    }
-    out
-}
-
-pub(super) fn inline_spellings(text: &str) -> [String; 3] {
-    [text.to_owned(), escaped(text), encoded(text)]
-}
+pub(super) use texzi_markdown::spelling::inline_spellings;
+use texzi_markdown::spelling::{SPACE_ENTITY, text_spellings};
 
 fn candidates(p: &Projection, pos: usize) -> Vec<usize> {
     let mut base = 0;
@@ -104,34 +75,9 @@ pub(super) fn text_step(
             })
         })
         .flatten();
-    let [literal, escaped, encoded] = inline_spellings(&text);
-    let edges = [false, true].into_iter().filter_map(|escape| {
-        let bounds = heading?;
-        if escape && !text.bytes().any(|b| b.is_ascii_punctuation()) {
-            return None;
-        }
-        super::heading_spaces::edge_spelling(&text, bounds, escape)
-    });
-    // Both candidates have no generated offsets. Keep the heading edge
-    // and encoded candidates distinct, even when their bytes coincide.
-    let distinct_escape = (escaped != literal).then_some((escaped, Vec::new()));
-    let spellings = std::iter::once((literal, Vec::new()))
-        .chain(distinct_escape)
-        .chain(edges)
-        .chain(std::iter::once_with(|| {
-            // The general encoder escapes all literal ASCII punctuation, so
-            // these tokens can only have come from its input spaces.
-            let offsets = if heading.is_some() {
-                encoded
-                    .match_indices(super::heading_spaces::ENTITY)
-                    .map(|(at, _)| at)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (encoded, offsets)
-        }));
-    for (inserted, generated) in spellings {
+    for spelling in text_spellings(&text, heading) {
+        let inserted = spelling.text;
+        let generated = spelling.generated_spaces;
         for &a in &starts {
             for &z in &ends {
                 if a > z || (step.from == step.to && a != z) {
@@ -145,7 +91,7 @@ pub(super) fn text_step(
                 let counts = |n| std::iter::once(n).chain((n != 0).then_some(0));
                 for (before, after) in counts(left).flat_map(|l| counts(right).map(move |r| (l, r)))
                 {
-                    let width = super::heading_spaces::ENTITY.len();
+                    let width = SPACE_ENTITY.len();
                     let range = a - before * width..z + after * width;
                     let replacement = if before == 0 && after == 0 {
                         Cow::Borrowed(inserted.as_str())
@@ -608,11 +554,7 @@ fn text_leaf(block: &Block, next: &Node, verify: &Verify<'_>) -> Option<(Range<u
             if a > z {
                 continue;
             }
-            for text in [
-                replacement.to_owned(),
-                escaped(replacement),
-                encoded(replacement),
-            ] {
+            for text in inline_spellings(replacement) {
                 if let Some(edit) = verified(verify, block, a..z, text) {
                     return Some(edit);
                 }

@@ -8,6 +8,7 @@ pub mod list;
 pub mod mapping;
 pub mod outline;
 pub mod references;
+pub mod spelling;
 pub mod wiki;
 
 use markdown::{ParseOptions, mdast::Node, message::Message};
