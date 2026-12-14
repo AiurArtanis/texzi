@@ -488,6 +488,54 @@ mod tests {
         require(
             listed(&shell) == after,
             "jump must add exactly the other target to the original tabs",
+        )?;
+        queued_navigation_after_refocus(&shell, &left, &second, &existing, start).await
+    }
+
+    async fn queued_navigation_after_refocus(
+        shell: &Rc<Shell>,
+        left: &Rc<Document>,
+        right: &Rc<Document>,
+        target: &Rc<Document>,
+        heading: usize,
+    ) -> Result<(), String> {
+        // Use the now warm heading so the only suspension is the dispatch
+        // queued by bind. No timing assumptions about the analysis worker.
+        target.source.go_to_line_column(3, 2)?;
+        let before = target.source.snapshot()?;
+        let alias = LINKS.find("前往").unwrap() + "前".len();
+        left.source
+            .find_select(left.source.snapshot()?.revision, &[alias..alias])?;
+        left.gate.to_rich();
+        shell.focus_group(1);
+        shell.body_focused(left, false, true);
+        shell.owner.run(|| bind(shell, left, false));
+        let source = left.gate.selection_view().snapshot()?;
+        for switch_groups in [true, false] {
+            left.gate.open_current_link()?;
+            if switch_groups {
+                shell.focus_group(2);
+                require(active(shell, right, true), "second group never took over")?;
+                shell.focus_group(1);
+            } else {
+                // A later body focus also supersedes the request if the
+                // selected pane never changed.
+                shell.body_focused(left, false, true);
+            }
+            let _ = next_frame().await;
+            require(
+                active(shell, left, false)
+                    && left.gate.selection_view().snapshot()?.selections == source.selections
+                    && target.source.snapshot()?.selections == before.selections,
+                "returning to the same pane revived an obsolete Wiki request",
+            )?;
+        }
+        left.gate.open_current_link()?;
+        let _ = next_frame().await;
+        require(
+            active(shell, target, false)
+                && target.source.snapshot()?.selections.ranges == [(heading, heading)],
+            "a fresh Wiki request must still navigate to the live heading",
         )
     }
 
