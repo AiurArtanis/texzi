@@ -56,6 +56,11 @@ fn settle(core: &mut Core<ApproxTextEngine>, nodes: &mut HashMap<String, NodeId>
             if let Some(name) = props.test_id.as_deref()
                 && name.starts_with("texzi.paging.")
             {
+                if let Some(label) = props.accessibility.label.as_ref() {
+                    let prefix = format!("{name}:");
+                    nodes.retain(|key, _| !key.starts_with(&prefix));
+                    nodes.insert(format!("{prefix}{label}"), id);
+                }
                 nodes.insert(name.to_owned(), id);
             }
         }
@@ -153,7 +158,7 @@ fn mounted_page_edit_cancel_stage_save_turn_return_and_ctrl_s_route() {
     press(&mut core, &mut nodes, "next");
     // A settings commit from a second window can arrive at this prompt.
     let editor = nodes["texzi.paging.input"];
-    let original_bar = nodes["texzi.paging.bar"];
+    assert!(nodes.contains_key("texzi.paging.cancel:取消"), "{nodes:?}");
     inspect(&mut core, || {
         MOUNTED.with(|state| {
             let state = state.borrow();
@@ -166,7 +171,18 @@ fn mounted_page_edit_cancel_stage_save_turn_return_and_ctrl_s_route() {
         });
     });
     settle(&mut core, &mut nodes);
-    assert_ne!(nodes["texzi.paging.bar"], original_bar);
+    assert_eq!(
+        inspect(&mut core, crate::i18n::current),
+        crate::i18n::Language::English
+    );
+    assert!(
+        nodes.contains_key("texzi.paging.cancel:Cancel"),
+        "{nodes:?}"
+    );
+    assert!(
+        nodes.contains_key("texzi.paging.save:Save current page"),
+        "{nodes:?}"
+    );
     assert_eq!(nodes["texzi.paging.input"], editor);
     assert_eq!(current(&mut core), (0, "文one".into(), true, true));
     press(&mut core, &mut nodes, "cancel");
