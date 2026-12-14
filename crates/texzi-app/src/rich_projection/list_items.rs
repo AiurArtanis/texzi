@@ -431,6 +431,11 @@ fn collect(
     Some(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ITEM_SOURCE_INPUT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 fn item_sources(
     block: &Block,
     source: &str,
@@ -439,6 +444,11 @@ fn item_sources(
     if block.opaque || !list_name(&block.node) {
         return None;
     }
+    #[cfg(test)]
+    ITEM_SOURCE_INPUT.set({
+        let (calls, bytes) = ITEM_SOURCE_INPUT.get();
+        (calls + 1, bytes + source.len())
+    });
     let mut tree = super::parse_import_gfm(source).ok()?;
     align_list_families(&mut tree, source);
     let ast = tree.children()?.iter().find(|n| {

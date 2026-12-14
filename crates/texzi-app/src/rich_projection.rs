@@ -22,6 +22,8 @@ mod block_handles;
 mod block_styles;
 mod code_actions;
 mod copy_markdown;
+#[cfg(test)]
+mod core_contract_tests;
 pub(crate) mod equations;
 mod fenced_input;
 mod folded_edits;
