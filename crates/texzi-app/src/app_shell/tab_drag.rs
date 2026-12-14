@@ -437,10 +437,7 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
         if selected.get() {
             nsh_core::element::after_render(move || {
                 if selected.try_get() == Some(true) {
-                    here.reveal(nsh_core::RevealOptions {
-                        animated: false,
-                        ..Default::default()
-                    });
+                    here.reveal(nsh_core::RevealOptions::default().animated(false));
                 }
             });
         }
