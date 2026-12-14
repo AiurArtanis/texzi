@@ -372,15 +372,13 @@ fn rectangle_session(
         ..Default::default()
     });
     WRAPPED_RECTANGLE.set(wrap_reverse.is_some());
-    let root = Root::new::<SourceRectangleFixture>(|| ());
     if tab_case == Some(TabCase::Wide) {
         let mut palette = nsh_core::element::Tokens::default();
         palette.set_color("apricot-soft", AdaptiveColor::rgb(0x00ff00, 0x00ff00));
         palette.set_color("apricot", AdaptiveColor::rgb(0xff0000, 0xff0000));
-        core.mount_root(&root.tokens(palette));
-    } else {
-        core.mount_root(&root);
+        core.set_tokens(palette);
     }
+    core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
 
     let document_rows = RefCell::new(BTreeSet::new());
     let mut rows = None;
@@ -547,6 +545,7 @@ fn rectangle_session(
                     .iter()
                     .find(|s| s.start == 1 && s.end == 2)
                     .unwrap();
+                eprintln!("tab-only span={span:?}");
                 assert_eq!(
                     span.style.background.unwrap().color,
                     nsh_core::Color(0x00ff00ff)
@@ -558,7 +557,6 @@ fn rectangle_session(
                 );
                 assert_eq!(span.style.decoration_thickness, Some(px(1.0)));
                 assert!(run.background_at(0).is_none() && run.background_at(2).is_none());
-                eprintln!("tab-only span={span:?}");
             }
             let name = labels
                 .borrow()
