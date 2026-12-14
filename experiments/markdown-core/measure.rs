@@ -5,6 +5,7 @@ use nsh_base::{
     editor::ExternalDocument,
     rich_editor::state::{TextSelection, TransactionOrigin},
 };
+use sha2::{Digest, Sha256};
 use std::{cell::Cell, time::Instant};
 
 #[derive(Default, Clone, Copy, serde::Serialize)]
@@ -63,9 +64,36 @@ fn structured(budget: usize) -> String {
     text
 }
 
-fn workload(shape: &str, budget: usize) -> String {
+pub(crate) fn workload(shape: &str, budget: usize) -> String {
     if shape == "structured" {
         return structured(budget);
+    }
+    if shape == "containers" {
+        let mut text = String::from("- first\n  - alpha012Omega\n  - second\n- next\n\n");
+        let filler = "英文字段 ".repeat(26) + "spacer\n\n";
+        let table = "| A | B |\n| :--- | ---: |\n| alpha012Omega |  |\n\n";
+        let end = "\n\n> alpha012Omega\n> next";
+        while text.len() + filler.len() < budget / 2 {
+            text.push_str(&filler);
+        }
+        text.push_str(table);
+        while text.len() + filler.len() + end.len() < budget {
+            text.push_str(&filler);
+        }
+        text.extend(std::iter::repeat_n('z', budget - text.len() - end.len()));
+        text.push_str(end);
+        return text;
+    }
+    if shape == "fence" {
+        let mut text = String::from("~~~rs\nalpha012Omega ");
+        let line = "let 文本 = 42; // alpha012Omega\n";
+        while text.len() + line.len() + 30 < budget {
+            text.push_str(line);
+        }
+        let end = " alpha012Omega\n~~~";
+        text.extend(std::iter::repeat_n('z', budget - text.len() - end.len()));
+        text.push_str(end);
+        return text;
     }
     let mut text = String::with_capacity(budget);
     let plain = "English and 中文 words ".repeat(22);
@@ -113,7 +141,10 @@ fn measure_projection_work() {
     let runtime = nsh_core::element::Runtime::default();
     let _entered = runtime.enter();
     let mut expected = workload(&shape, bytes);
+    assert_eq!(expected.len(), bytes);
+    let digest = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
     let view = NativeView::fixture(&expected);
+    let charge = || view.inspect(|store, _| store.history_charge());
     let gate = ModeGate::new(view.clone(), view.sibling().unwrap());
     let now = Instant::now();
     gate.to_rich();
@@ -137,6 +168,13 @@ fn measure_projection_work() {
             "insert" => points[0],
             "delete" => *points.last().unwrap(),
             _ => points[points.len() / 2],
+        };
+        // Keep the container edits strictly inside alphabetic text. The
+        // punctuation attempt must still take the ordinary structural path.
+        let start = if shape == "containers" && matches!(event, "insert" | "delete") {
+            start - 2
+        } else {
+            start
         };
         let end = start + drop_bytes;
         ITEM_SOURCE_INPUT.take();
@@ -162,6 +200,7 @@ fn measure_projection_work() {
         tr.set_origin(TransactionOrigin::Input);
         super::take_translated_units();
         let seek_lists = ITEM_SOURCE_INPUT.take();
+        let before_charge = charge();
         CURRENT.set(Some(Work::default()));
         let now = Instant::now();
         session.dispatch(tr).unwrap();
@@ -170,6 +209,7 @@ fn measure_projection_work() {
         let mut work = CURRENT.take().unwrap();
         work.materialized_unit_offsets = super::take_translated_units();
         assert_eq!(gate.status.get(), "", "{event}");
+        let after_charge = charge();
         let old = expected.clone();
         expected.replace_range(start..end, add);
         let snap = gate.selection_view().snapshot().unwrap();
@@ -192,6 +232,7 @@ fn measure_projection_work() {
         gate.shell_history(true).unwrap();
         let undo = now.elapsed().as_micros();
         let undo_lists = ITEM_SOURCE_INPUT.take();
+        let undo_charge = charge();
         assert!(view.current_body().unwrap().to_utf8() == old.as_bytes());
         gate.shell_history(false).unwrap();
         assert!(view.current_body().unwrap().to_utf8() == expected.as_bytes());
@@ -202,7 +243,9 @@ fn measure_projection_work() {
         });
         eprintln!(
             "PROFILE_EVENT {}",
-            serde_json::json!({"shape":shape,"bytes":bytes,"event":event,"from":start,"to":end,"inserted":add.len(),"old_bytes":old.len(),"new_bytes":expected.len(),"blocks":blocks,"dispatch_us":elapsed,"undo_us":undo,"work":work,"list_lookups":lists})
+            serde_json::json!({"shape":shape,"bytes":bytes,"event":event,"from":start,"to":end,"inserted":add.len(),"old_bytes":old.len(),"new_bytes":expected.len(),"blocks":blocks,"dispatch_us":elapsed,"undo_us":undo,"work":work,"list_lookups":lists,
+                "input_sha256":digest(&old),"output_sha256":digest(&expected),
+                "history_charge":[before_charge,after_charge,undo_charge,charge()]})
         );
     }
 }

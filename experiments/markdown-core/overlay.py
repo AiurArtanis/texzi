@@ -93,5 +93,24 @@ else:
 with base.open("ab") as stream:
     stream.write(("#[cfg(test)] fn take_translated_units() -> usize { " + body + " }\n").encode())
 record["after"] = {p.name: sha(p) for p in files}
+# Keep the original Mounted event loop and command/receipt dispatch on both
+# pins. Observe mount traffic before the fixture consumes the batch items.
+thumb = app / "rich_thumb_tests.rs"
+viewport = mod / "viewport.rs"
+with viewport.open("xb") as stream:
+    stream.write((here / "viewport.rs").read_bytes())
+record["viewport_fixture"] = sha(viewport)
+record["before"]["../rich_thumb_tests.rs"] = sha(thumb)
+data = thumb.read_bytes()
+for anchor, extra in (
+    (b"struct Mounted {", b"\n    viewport: viewport::Traffic,"),
+    (b"for item in batch.items {", b"\n                    self.viewport.observe(&item);"),
+):
+    if data.count(anchor) != 1:
+        raise ValueError((thumb, anchor, data.count(anchor)))
+    data = data.replace(anchor, anchor + extra)
+thumb.write_bytes(data + b'\nmod viewport { include!("rich_projection/viewport.rs"); }\n')
+# Both freeze.py and summarize.py check paths relative to rich_projection/.
+record["after"].update({"../rich_thumb_tests.rs": sha(thumb), "viewport.rs": sha(viewport)})
 (dst / "overlay.json").write_text(json.dumps(record, indent=2), encoding="utf8")
 print(pin, record["tree"], record["fixture"], source)
