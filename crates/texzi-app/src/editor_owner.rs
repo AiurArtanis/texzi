@@ -209,6 +209,16 @@ impl NativeView {
         self.update(&store, r)
     }
 
+    pub(crate) fn accept_page_save(&self, saved: &doc::Snapshot) -> Result<(), String> {
+        self.owner
+            .store
+            .borrow_mut()
+            .record_disk_save(saved)
+            .map_err(err)?;
+        self.changed(None);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn from_text(raw: &str) -> Rc<Self> {
         let mut store = doc::Store::new(doc::HistoryBudget::default());

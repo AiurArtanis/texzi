@@ -607,6 +607,23 @@ impl PreparedFile {
         })
     }
 
+    pub(crate) fn for_page(
+        raw: &str,
+        format: doc::files::Format,
+        eol: doc::Eol,
+    ) -> Result<Self, String> {
+        let mut store = doc::Store::new(doc::HistoryBudget {
+            document: 8 * 1024 * 1024,
+            ..Default::default()
+        });
+        let snapshot = store.open_decoded_with_eol(raw, format, eol).map_err(err)?;
+        Ok(Self {
+            store,
+            snapshot,
+            files: FileState::default(),
+        })
+    }
+
     pub(crate) fn attach(self) -> Result<Rc<NativeView>, String> {
         NativeView::from_store(self.store, self.snapshot, self.files)
     }
