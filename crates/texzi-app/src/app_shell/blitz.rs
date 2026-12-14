@@ -90,14 +90,16 @@ impl Invocation {
         !matches!(self, Self::Internal)
     }
 
-    fn caption(&self) -> &str {
+    fn caption(&self) -> String {
         match self {
-            Self::Internal => "内部起草 · 不改动当前文档",
-            Self::Unavailable(_) => "回填目标不可用",
+            Self::Internal => {
+                crate::i18n::text("blitz.internalDraftCurrentDocumentUnchanged").into()
+            }
+            Self::Unavailable(_) => crate::i18n::text("blitz.writebackTargetUnavailable").into(),
             #[cfg(windows)]
             Self::External(target) => target.caption(),
             #[cfg(all(windows, test))]
-            Self::WritebackProbe(_) => "回填目标：测试输入框",
+            Self::WritebackProbe(_) => "回填目标：测试输入框".into(),
         }
     }
 
@@ -155,6 +157,7 @@ pub(super) struct Blitz {
     editor_generation: Signal<u64>,
     registration: Signal<Option<ShortcutRegistration>>,
     opened_once: Cell<bool>,
+    native_title: Cell<&'static str>,
     #[cfg(windows)]
     external_activation_attempted: Cell<bool>,
     host: WindowRef,
@@ -206,6 +209,7 @@ impl Blitz {
             editor_generation: signal(0),
             registration: signal(None),
             opened_once: Cell::new(false),
+            native_title: Cell::new(""),
             #[cfg(windows)]
             external_activation_attempted: Cell::new(false),
             host: current_window(),
@@ -222,21 +226,29 @@ impl Blitz {
     #[cfg(windows)]
     pub(crate) fn shortcut_registration_message(&self) -> (String, &'static str) {
         match self.registration.get() {
-            Some(ShortcutRegistration::Registered) => {
-                ("Texzi 已注册当前快捷键。".into(), "success-fg")
-            }
+            Some(ShortcutRegistration::Registered) => (
+                crate::i18n::text("blitz.texziRegisteredThisShortcut").into(),
+                "success-fg",
+            ),
             Some(ShortcutRegistration::Failed(Some(0x8007_0581))) => (
-                "Windows 拒绝注册当前快捷键，组合已被占用（1409）。".into(),
+                crate::i18n::text("blitz.windowsCouldNotRegisterTheUse1409").into(),
                 "warning-fg",
             ),
             Some(ShortcutRegistration::Failed(Some(code))) => (
-                format!("Windows 拒绝注册当前快捷键（0x{code:08X}）。"),
+                crate::i18n::format(
+                    "blitz.shortcutError",
+                    &[("code", &format_args!("{code:08X}"))],
+                ),
                 "warning-fg",
             ),
-            Some(ShortcutRegistration::Failed(None)) => {
-                ("Texzi 尚未注册当前快捷键。".into(), "warning-fg")
-            }
-            None => ("等待 Texzi 注册当前快捷键。".into(), "muted-readable"),
+            Some(ShortcutRegistration::Failed(None)) => (
+                crate::i18n::text("blitz.thisShortcutIsNotRegisteredYet").into(),
+                "warning-fg",
+            ),
+            None => (
+                crate::i18n::text("blitz.waitingForTexziToRegisterThisShortcut").into(),
+                "muted-readable",
+            ),
         }
     }
 
@@ -385,10 +397,13 @@ impl Blitz {
         let content = self.clone();
         let close = self.clone();
         let ended = Rc::downgrade(self);
+        // Preserve the exact window title across locale changes and worker hops.
+        self.native_title
+            .set(crate::i18n::text("framecontext.blitz"));
         let mut window = window()
             .id(WINDOW_ID)
             .kind(WindowKind::Normal)
-            .title("闪写")
+            .title(self.native_title.get())
             .attributes(attributes)
             .default_size(size(px(560.0), px(420.0)))
             .default_position(WindowPosition::Center)
@@ -555,9 +570,11 @@ impl Blitz {
         match self.feedback.get() {
             Some(Feedback::Copy(result)) => {
                 let message = match result {
-                    ClipboardWrite::Written => "已复制草稿",
-                    ClipboardWrite::Failed => "无法访问剪贴板，草稿仍在",
-                    ClipboardWrite::Requested => "已请求复制草稿",
+                    ClipboardWrite::Written => crate::i18n::text("blitz.draftCopied"),
+                    ClipboardWrite::Failed => {
+                        crate::i18n::text("blitz.clipboardUnavailableDraftRetained")
+                    }
+                    ClipboardWrite::Requested => crate::i18n::text("blitz.copyRequested"),
                 };
                 if edit_status.is_empty() {
                     message.into()
@@ -566,10 +583,14 @@ impl Blitz {
                 }
             }
             _ if !edit_status.is_empty() => edit_status,
-            Some(Feedback::ShortcutUnavailable) => SHORTCUT_UNAVAILABLE.into(),
-            Some(Feedback::CopyPending(_)) => "正在复制草稿…".into(),
-            None if self.external() => "Ctrl+Shift+C 复制 · Ctrl+Enter 回写".into(),
-            None => "Ctrl+Shift+C 复制 · Esc 关闭".into(),
+            Some(Feedback::ShortcutUnavailable) => {
+                crate::i18n::registry_text("blitz.unregistered", SHORTCUT_UNAVAILABLE).into()
+            }
+            Some(Feedback::CopyPending(_)) => crate::i18n::text("blitz.copyingDraft").into(),
+            None if self.external() => {
+                crate::i18n::text("blitz.ctrlShiftCCopyCtrlEnterInsert").into()
+            }
+            None => crate::i18n::text("blitz.ctrlShiftCCopyEscClose").into(),
         }
     }
 
@@ -644,7 +665,7 @@ impl Blitz {
             let Invocation::External(target) = invocation else {
                 return;
             };
-            let Some(origin) = windows::active_blitz() else {
+            let Some(origin) = windows::active_blitz(self.native_title.get()) else {
                 self.warning.set(Some(TARGET_CHANGED));
                 return;
             };
@@ -751,18 +772,9 @@ impl Blitz {
                 let _ = Storage::set_item(LAST_DISPLAY_KEY, display.0.to_string());
             }
         });
-        let close = self.clone();
-        let copy = self.clone();
-        let send = self.clone();
-        let clear = self.clone();
-        let status = self.clone();
+        let header = self.clone();
         let editor_ui = self.clone();
-        let title = self.clone();
         let blocked = self.clone();
-        let busy = self.clone();
-        let empty = self.clone();
-        let external = self.clone();
-        let actions = self.clone();
         let generation = self.editor_generation;
         let rich_mode = self.gate.rich_mode;
         let safety = self.show_safety;
@@ -773,8 +785,101 @@ impl Blitz {
             .test_id("texzi.blitz")
             .size_full()
             .bg(move || color("paper"))
+            .child(crate::i18n::chrome(move || header.header()))
+            .child(when(
+                move || safety_window.external() && safety.get(),
+                || {
+                    text(crate::i18n::text(
+                        "blitz.insertPlacesThisDraftInDraftManually",
+                    ))
+                    .test_id("texzi.blitz.safety")
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_color(move || color("muted-readable"))
+                    .text_size(px(11.0))
+                    .flex_shrink_0()
+                },
+            ))
+            .child(dynamic(move || {
+                let warning = blocked
+                    .draft_warning()
+                    .or_else(|| (blocked.external() && blocked.gate.busy()).then_some(COMPOSING));
+                warning.map(|message| {
+                    text(match message {
+                        TARGET_CHANGED => crate::i18n::text("blitz.targetChanged"),
+                        TARGET_UNAVAILABLE => crate::i18n::text("blitz.targetUnavailable"),
+                        WRITEBACK_UNCONFIRMED => crate::i18n::text("blitz.deliveryUnknown"),
+                        COMPOSING => crate::i18n::text("blitz.composing"),
+                        _ => message,
+                    })
+                    .test_id("texzi.blitz.warning")
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(move || color("warning-fg"))
+                    .flex_shrink_0()
+                })
+            }))
             .child(
                 view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .child(dynamic(move || {
+                        generation.get();
+                        if rich_mode.get() {
+                            let editor = rich_editor();
+                            #[cfg(windows)]
+                            let editor = editor.keyboard_input_id(Some(SharedString::from(
+                                BLITZ_KEYBOARD_INPUT_ID,
+                            )));
+                            editor
+                                .editor(editor_ui.gate.session())
+                                .classes(crate::app::rich_classes_with_inset(
+                                    14.5,
+                                    "px-4 pt-4 pb-4",
+                                    false,
+                                ))
+                                .placeholder(crate::i18n::text("blitz.writeAThought"))
+                                .application_shortcuts(vec!["mod+e".into(), "mod+shift+c".into()])
+                                .auto_focus(true)
+                                .editable({
+                                    let sending = editor_ui.sending;
+                                    move || !sending.get()
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .into_element()
+                        } else {
+                            editor_ui.gate.source_mounted();
+                            let sending = editor_ui.sending;
+                            let editor = editor();
+                            #[cfg(windows)]
+                            let editor = editor.keyboard_input_id(Some(SharedString::from(
+                                BLITZ_KEYBOARD_INPUT_ID,
+                            )));
+                            editor
+                                .language(Some(SharedString::from("markdown")))
+                                .font_size(px(14.5))
+                                .line_height(px(24.0))
+                                .line_numbers(false)
+                                .auto_focus(true)
+                                .read_only(move || sending.get())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .into_element()
+                        }
+                    })),
+            )
+            .child(crate::i18n::chrome(move || self.actions()))
+    }
+
+    fn header(self: &Rc<Self>) -> impl IntoElement + use<> {
+        let close = self.clone();
+        let title = self.clone();
+        view()
                     .window_drag(true)
                     .h(px(38.0))
                     .px(px(10.0))
@@ -785,10 +890,10 @@ impl Blitz {
                     .border_b(px(1.0))
                     .border_color(move || color("seam"))
                     .child(crate::origami_icons::duotone_glyph("blitz-bolt", 17.0))
-                    .child(text("闪写").text_color(move || color("ink-1")).app_class("font-semibold"))
+                    .child(text(crate::i18n::text("framecontext.blitz")).text_color(move || color("ink-1")).app_class("font-semibold"))
                     .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
                         let mode = title.invocation.get();
-                        let caption = mode.as_ref().map_or("", Invocation::caption).to_owned();
+                        let caption = mode.as_ref().map(Invocation::caption).unwrap_or_default();
                         let badge = text(caption.clone())
                             .text_color(move || color("muted-readable"))
                             .text_size(px(11.0))
@@ -798,7 +903,7 @@ impl Blitz {
                             button()
                                 .test_id("texzi.blitz.origin")
                                 .accessibility_label(caption)
-                                .accessibility_hint("查看安全回写说明")
+                                .accessibility_hint(crate::i18n::text("blitz.aboutSafeInsertion"))
                                 .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
                                 .on_press(move |_: &()| safety.update(|expanded| *expanded = !*expanded))
                                 .child(badge)
@@ -820,13 +925,13 @@ impl Blitz {
                             .border(px(1.0))
                             .border_color(move || color("seam-strong"))
                             .rounded(px(8.0))
-                            .child(mode_button(self.clone(), "富文本", true))
-                            .child(mode_button(self.clone(), "纯文本", false)),
+                            .child(mode_button(self.clone(), crate::i18n::text("shell.richText"), true))
+                            .child(mode_button(self.clone(), crate::i18n::text("shell.plainText"), false)),
                     )
                     .child(
                         button()
                             .test_id(CLOSE_CONTROL_ID)
-                            .accessibility_label("关闭闪写")
+                            .accessibility_label(crate::i18n::text("blitz.closeBlitz"))
                             .w(px(27.0))
                             .h(px(27.0))
                             .items_center()
@@ -834,115 +939,74 @@ impl Blitz {
                             .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
                             .on_press(move |_: &()| close.close_draft())
                             .child(text("×").text_size(px(17.0))),
-                    ),
-            )
-            .child(when(
-                move || safety_window.external() && safety.get(),
-                || text("回写只向起草前的输入框插入草稿，不会发送消息。无法确认原光标时，可复制草稿后手动粘贴。")
-                    .test_id("texzi.blitz.safety")
-                    .px(px(12.0))
-                    .py(px(6.0))
+                    )
+    }
+
+    fn actions(self: &Rc<Self>) -> impl IntoElement + use<> {
+        let copy = self.clone();
+        let send = self.clone();
+        let clear = self.clone();
+        let status = self.clone();
+        let busy = self.clone();
+        let empty = self.clone();
+        let external = self.clone();
+        let actions = self.clone();
+        view()
+            .test_id("texzi.blitz.actions")
+            .h(px(40.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .border_t(px(1.0))
+            .border_color(move || color("seam"))
+            .child(
+                text(move || status.footer_status())
+                    .test_id("texzi.blitz.status")
                     .text_color(move || color("muted-readable"))
                     .text_size(px(11.0))
-                    .flex_shrink_0(),
-            ))
-            .child(dynamic(move || {
-                let warning = blocked.draft_warning().or_else(|| {
-                    (blocked.external() && blocked.gate.busy()).then_some(COMPOSING)
-                });
-                warning.map(|message| {
-                    text(message)
-                        .test_id("texzi.blitz.warning")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .text_size(px(11.0))
-                        .text_color(move || color("warning-fg"))
-                        .flex_shrink_0()
-                })
-            }))
-            .child(
-                view().flex_1().min_h(px(0.0)).min_w(px(0.0)).child(dynamic(move || {
-                    generation.get();
-                    if rich_mode.get() {
-                        let editor = rich_editor();
-                        #[cfg(windows)]
-                        let editor =
-                            editor.keyboard_input_id(Some(SharedString::from(BLITZ_KEYBOARD_INPUT_ID)));
-                        editor
-                            .editor(editor_ui.gate.session())
-                            .classes(crate::app::rich_classes_with_inset(14.5, "px-4 pt-4 pb-4", false))
-                            .placeholder("写下想法…")
-                            .application_shortcuts(vec!["mod+e".into(), "mod+shift+c".into()])
-                            .auto_focus(true)
-                            .editable({
-                                let sending = editor_ui.sending;
-                                move || !sending.get()
-                            })
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .into_element()
-                    } else {
-                        editor_ui.gate.source_mounted();
-                        let sending = editor_ui.sending;
-                        let editor = editor();
-                        #[cfg(windows)]
-                        let editor =
-                            editor.keyboard_input_id(Some(SharedString::from(BLITZ_KEYBOARD_INPUT_ID)));
-                        editor
-                            .language(Some(SharedString::from("markdown")))
-                            .font_size(px(14.5))
-                            .line_height(px(24.0))
-                            .line_numbers(false)
-                            .auto_focus(true)
-                            .read_only(move || sending.get())
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .into_element()
-                    }
-                })),
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail)
+                    .flex_1(),
             )
-            .child(
-                view()
-                    .test_id("texzi.blitz.actions")
-                    .h(px(40.0))
-                    .px(px(10.0))
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .border_t(px(1.0))
-                    .border_color(move || color("seam"))
-                    .child(
-                        text(move || status.footer_status())
-                        .test_id("texzi.blitz.status")
-                        .text_color(move || color("muted-readable"))
-                        .text_size(px(11.0))
-                        .min_w(px(0.0))
-                        .number_of_lines(1)
-                        .text_overflow(EllipsizeMode::Tail)
-                        .flex_1(),
+            .child(when(
+                move || !external.external(),
+                move || {
+                    let clear = clear.clone();
+                    let enabled = clear.clone();
+                    action_button(
+                        "texzi.blitz.clear",
+                        crate::i18n::text("blitz.clear"),
+                        move || !enabled.has_clearable_draft() || enabled.gate.busy(),
+                        false,
+                        move || clear.clear(),
                     )
-                    .child(when(move || !external.external(), move || {
-                        let clear = clear.clone();
-                        let enabled = clear.clone();
-                        action_button("texzi.blitz.clear", "清空", move || !enabled.has_clearable_draft() || enabled.gate.busy(), false, move || clear.clear())
-                    }))
-                    .child(action_button(
-                        "texzi.blitz.copy",
-                        "复制",
-                        move || !empty.has_draft() || empty.gate.busy() || empty.sending.get(),
-                        !self.external(),
-                        move || copy.copy(),
-                    ))
-                    .child(when(move || actions.external(), move || {
-                        let send = send.clone();
-                        let availability = send.clone();
-                        let running = busy.sending;
-                        action_button("texzi.blitz.send", "回写", move || running.get() || !availability.can_send(), true, move || send.send())
-                    })),
-            )
+                },
+            ))
+            .child(action_button(
+                "texzi.blitz.copy",
+                crate::i18n::text("blitz.copy"),
+                move || !empty.has_draft() || empty.gate.busy() || empty.sending.get(),
+                !self.external(),
+                move || copy.copy(),
+            ))
+            .child(when(
+                move || actions.external(),
+                move || {
+                    let send = send.clone();
+                    let availability = send.clone();
+                    let running = busy.sending;
+                    action_button(
+                        "texzi.blitz.send",
+                        crate::i18n::text("blitz.insert"),
+                        move || running.get() || !availability.can_send(),
+                        true,
+                        move || send.send(),
+                    )
+                },
+            ))
     }
 }
 

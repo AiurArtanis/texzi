@@ -40,15 +40,20 @@ impl NamedFile {
     }
 
     fn verify_original(&self, expected: Option<SaveFileIdentity>) -> io::Result<()> {
-        let expected =
-            expected.ok_or_else(|| io::Error::other("无法确认原文件身份，请重新打开后重试"))?;
+        let expected = expected.ok_or_else(|| {
+            io::Error::other(crate::i18n::text(
+                "transfer.cannotVerifyFileIdentityReopenTryAgain",
+            ))
+        })?;
         if self.identity
             != (FileIdentity::Wide {
                 volume: expected.volume,
                 file: expected.file,
             })
         {
-            return Err(io::Error::other("原文件已被替换"));
+            return Err(io::Error::other(crate::i18n::text(
+                "transfer.originalFileReplaced",
+            )));
         }
         Ok(())
     }
@@ -56,12 +61,12 @@ impl NamedFile {
     fn open(&self) -> io::Result<(PathBuf, FileSource)> {
         let path = self.path();
         if FileIdentity::read(&path)? != self.identity {
-            return Err(io::Error::other("该文件已被替换"));
+            return Err(io::Error::other(crate::i18n::text("transfer.fileReplaced")));
         }
         let file = FileSource::open(&path)?;
         file.verify_path(&path)?;
         if FileIdentity::read(&path)? != self.identity {
-            return Err(io::Error::other("该文件已被替换"));
+            return Err(io::Error::other(crate::i18n::text("transfer.fileReplaced")));
         }
         Ok((path, file))
     }
@@ -94,19 +99,25 @@ impl Workspace {
         let path = self.path();
         let pin = Self::pin(&path)?;
         if FileIdentity::of(&pin)? != self.identity {
-            return Err(io::Error::other("设置原工作区已被替换"));
+            return Err(io::Error::other(crate::i18n::text(
+                "transfer.originalSettingsWorkspaceReplaced",
+            )));
         }
         Ok((path, pin))
     }
 
     fn pin(path: &Path) -> io::Result<File> {
         if !path.is_absolute() {
-            return Err(io::Error::other("设置原工作区路径无效"));
+            return Err(io::Error::other(crate::i18n::text(
+                "transfer.invalidSettingsWorkspacePath",
+            )));
         }
         let canonical = resolve_workspace_root(path).map_err(io::Error::other)?;
         // The folder preference key uses the exact stored path spelling.
         if canonical.as_os_str() != path.as_os_str() {
-            return Err(io::Error::other("设置原工作区路径已改变"));
+            return Err(io::Error::other(crate::i18n::text(
+                "transfer.settingsWorkspacePathChanged",
+            )));
         }
         // Both participants can read attributes while the directory entry is
         // held against deletion or rename during the handoff.
@@ -117,7 +128,9 @@ impl Workspace {
             .open(path)?;
         let metadata = pin.metadata()?;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("设置原工作区目录已改变"));
+            return Err(io::Error::other(crate::i18n::text(
+                "transfer.settingsWorkspaceFolderChanged",
+            )));
         }
         Ok(pin)
     }
@@ -207,12 +220,15 @@ fn same_local_document(left: &Document, right: &Document) -> bool {
 }
 
 fn failure(shell: &Shell, error: impl std::fmt::Display) {
-    shell.notice.set(format!("原标签已保留 · {error}"));
+    shell.notice.set(crate::i18n::format(
+        "transfer.retained",
+        &[("error", &error)],
+    ));
     shell.notifications.post(
         "tab-handoff-failed",
         notifications::Severity::Warning,
-        "未能将标签移到新窗口",
-        format!("原标签已保留。{error}"),
+        crate::i18n::Message::Resource("transfer.cannotMoveTabToNewWindow"),
+        crate::i18n::Message::template("transfer.failed", &[("error", &error)]),
         None,
     );
 }
@@ -301,16 +317,23 @@ async fn wait_for(
 ) -> io::Result<()> {
     loop {
         if child.try_wait()?.is_some() {
-            return Err(io::Error::other("新窗口没有完成交接"));
+            return Err(io::Error::other(crate::i18n::text(
+                "transfer.newWindowDidNotCompleteTheTransfer",
+            )));
         }
         if !is_unchanged() {
-            return Err(io::Error::other("原标签已更改，请重试"));
+            return Err(io::Error::other(crate::i18n::text(
+                "transfer.originalTabChangedTryAgain",
+            )));
         }
         if condition()? {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "新窗口未及时接收"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                crate::i18n::text("transfer.newWindowTimedOut"),
+            ));
         }
         let _ = next_frame().await;
     }
@@ -318,7 +341,9 @@ async fn wait_for(
 
 async fn prepare_peer(origin: &Document, peer: &Document, payload: &mut Payload) -> io::Result<()> {
     let Payload::Document { file, state } = payload else {
-        return Err(io::Error::other("无法确认共享保存的源标签"));
+        return Err(io::Error::other(crate::i18n::text(
+            "transfer.cannotVerifySourceTabForSharedSave",
+        )));
     };
     if let Some(file) = file {
         let path = file.path();
@@ -326,11 +351,15 @@ async fn prepare_peer(origin: &Document, peer: &Document, payload: &mut Payload)
         return state.bind_shared_save(origin, &path);
     }
     if origin.source.shared_draft_id() != state.shared_draft_id {
-        return Err(io::Error::other("原标签的共享草稿身份已改变，请重试"));
+        return Err(io::Error::other(crate::i18n::text(
+            "transfer.sharedDraftIdentityChangedTryAgain",
+        )));
     }
     let id = origin.source.establish_shared_draft().await?;
     if peer.source.shared_draft_id().as_ref() != Some(&id) {
-        return Err(io::Error::other("无法确认拆分视图的共享草稿身份"));
+        return Err(io::Error::other(crate::i18n::text(
+            "transfer.cannotVerifySharedDraftForSplitView",
+        )));
     }
     state.shared_draft_id = Some(id);
     Ok(())
@@ -354,7 +383,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
     {
         failure(
             shell,
-            "无法确认拆分组中的两个视图属于同一文档，请重新打开后重试。",
+            crate::i18n::text("transfer.cannotConfirmTheseViewsBelongTryAgain"),
         );
         return;
     }
@@ -412,7 +441,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
                     pin,
                 ))
             }
-            _ => Err("请先载入全文并完成当前编辑。".into()),
+            _ => Err(crate::i18n::text("transfer.loadTheFullTextAndEditingFirst").into()),
         }
     };
     let (mut payload, body, mut stamp, workspace_pin) = match capture() {
@@ -434,7 +463,9 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
     if expected_settings.is_some() {
         shell.settings_view.set_transfer_pending(true);
     }
-    shell.notice.set("正在把标签移到新窗口…".into());
+    shell
+        .notice
+        .set(crate::i18n::text("transfer.movingTabToNewWindow").into());
     let shell = shell.clone();
     shell.owner.run(|| {
         let shell = shell.clone();
@@ -472,7 +503,9 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
             let started = async {
                 protection?;
                 if !is_unchanged() {
-                    return Err(io::Error::other("原标签已更改，请重试"));
+                    return Err(io::Error::other(crate::i18n::text(
+                        "transfer.originalTabChangedTryAgain",
+                    )));
                 }
                 if stamp
                     .as_ref()
@@ -481,7 +514,9 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
                 {
                     session_recovery::finish_shared_handoff(&shell).await?;
                     if !is_unchanged() {
-                        return Err(io::Error::other("原标签已更改，请重试"));
+                        return Err(io::Error::other(crate::i18n::text(
+                            "transfer.originalTabChangedTryAgain",
+                        )));
                     }
                 }
                 let launch = blocking(move || {
@@ -565,7 +600,9 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
                 shell.settings_view.set_transfer_pending(false);
             }
             match result {
-                Ok(()) => shell.notice.set("已移到新窗口".into()),
+                Ok(()) => shell
+                    .notice
+                    .set(crate::i18n::text("transfer.movedToNewWindow").into()),
                 Err(error) => failure(&shell, error),
             }
             if shell.settings_active() {
@@ -636,19 +673,19 @@ pub(super) async fn resolve_final(
 
 async fn recover_unresolved(shell: &Shell, doc: Option<&Rc<Document>>) -> Result<(), String> {
     let mut message =
-        "暂时无法确认标签由哪个窗口接收。内容仍受保护，稍后可点关闭窗口重新核验。".to_owned();
+        crate::i18n::text("transfer.tabOwnershipIsUncertainContentCheckAgain").to_owned();
     loop {
         let mut prompt = nsh_base::alert_dialog()
-            .title("标签交接尚未确认")
+            .title(crate::i18n::text("transfer.tabTransferNotConfirmed"))
             .description(message);
         if doc.is_some() {
-            prompt = prompt.action("copy", "另存独立副本…");
+            prompt = prompt.action("copy", crate::i18n::text("transfer.saveACopy"));
         }
         let answer = shell
             .save_dialog(|| {
                 prompt
-                    .action("retry", "重新核验")
-                    .cancel("later", "稍后再试")
+                    .action("retry", crate::i18n::text("transfer.checkAgain"))
+                    .cancel("later", crate::i18n::text("transfer.tryLater"))
                     .close_on_escape(true)
                     .show()
             })
@@ -660,17 +697,21 @@ async fn recover_unresolved(shell: &Shell, doc: Option<&Rc<Document>>) -> Result
                     Ok(Some(path)) => {
                         format!("独立副本已保存到 {}。原标签仍受保护。", display_path(&path))
                     }
-                    Ok(None) => "已取消另存。原标签仍受保护。".into(),
-                    Err(e) => format!("另存失败：{e}。请使用新的文件名。原标签仍受保护。"),
+                    Ok(None) => {
+                        crate::i18n::text("transfer.saveAsCanceledOriginalTabStillProtected").into()
+                    }
+                    Err(e) => crate::i18n::format("transfer.saveFailed", &[("e", &e)]),
                 };
             }
             _ => {
-                shell
-                    .notice
-                    .set("交接未确认，内容只读。点关闭窗口重新核验或取回副本。".into());
+                shell.notice.set(
+                    crate::i18n::text("transfer.transferUnconfirmedReadOnlyUntilACopy").into(),
+                );
                 let (resume, wait) = tokio::sync::oneshot::channel();
                 shell.handoff_resume.replace(Some(resume));
-                return wait.await.map_err(|_| "交接确认已中断".to_owned());
+                return wait.await.map_err(|_| {
+                    crate::i18n::text("transfer.transferConfirmationInterrupted").to_owned()
+                });
             }
         }
     }
@@ -700,14 +741,16 @@ async fn export_protected(shell: &Shell, doc: &Document) -> Result<Option<PathBu
             .await
         {
             Ok(Some(_)) => return Ok(Some(path)),
-            Ok(None) => return Err("草稿已变化".into()),
+            Ok(None) => return Err(crate::i18n::text("transfer.draftChanged").into()),
             Err(SaveError::Encoding) if !utf8 => {
                 if !shell.confirm_save_as_utf8().await? {
                     return Ok(None);
                 }
                 utf8 = true;
             }
-            Err(SaveError::Encoding) => return Err("无法编码草稿".into()),
+            Err(SaveError::Encoding) => {
+                return Err(crate::i18n::text("transfer.cannotEncodeDraft").into());
+            }
             Err(SaveError::Other(message)) => return Err(message),
         }
     }
@@ -719,7 +762,7 @@ fn hold_unresolved(shell: &Shell, error: &str) {
     log::warn!("tab handoff final decision unavailable: {error}");
     shell
         .notice
-        .set("无法确认标签归属，已保留内容并暂停编辑。".into());
+        .set(crate::i18n::text("transfer.tabOwnershipUnknownContentPreservedEditingPaused").into());
 }
 
 pub(super) enum Received {

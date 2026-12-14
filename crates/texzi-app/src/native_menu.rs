@@ -80,10 +80,18 @@ impl MenuGroup {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::File => "文件(&F)",
-            Self::Appearance => "外观(&V)",
-            Self::Mode => "模式(&M)",
+            Self::File => crate::i18n::text("menu.file"),
+            Self::Appearance => crate::i18n::text("menu.appearance"),
+            Self::Mode => crate::i18n::text("menu.mode"),
         }
+    }
+
+    pub(super) fn title(self) -> &'static str {
+        crate::i18n::text(match self {
+            Self::File => "menu.file.title",
+            Self::Appearance => "menu.appearance.title",
+            Self::Mode => "menu.mode.title",
+        })
     }
 
     pub(super) fn position(self) -> f32 {
@@ -207,6 +215,29 @@ pub fn commands() -> Vec<Command> {
             "texzi.settings.open" => command.name = "外观主题设置".into(),
             _ => {}
         }
+        command.name =
+            crate::i18n::registry_text(&format!("command.{}", command.id), &command.name)
+                .to_owned();
+        command.group = match command.group.as_str() {
+            "编辑" => crate::i18n::text("commandGroup.edit").into(),
+            "文件" => crate::i18n::text("commandGroup.file").into(),
+            "查找" => crate::i18n::text("commandGroup.find").into(),
+            "分屏分窗" => crate::i18n::text("commandGroup.groups").into(),
+            "帮助与外观" => crate::i18n::text("commandGroup.help").into(),
+            "界面" => crate::i18n::text("commandGroup.interface").into(),
+            "大文件" => crate::i18n::text("commandGroup.largeFile").into(),
+            "Markdown" => crate::i18n::text("commandGroup.markdown").into(),
+            "多光标" => crate::i18n::text("commandGroup.multicursor").into(),
+            "导航" => crate::i18n::text("commandGroup.navigation").into(),
+            "恢复" => crate::i18n::text("commandGroup.recovery").into(),
+            "富文本" => crate::i18n::text("commandGroup.rich").into(),
+            "选择" => crate::i18n::text("commandGroup.selection").into(),
+            "标签" => crate::i18n::text("commandGroup.tab").into(),
+            "文本处理" => crate::i18n::text("commandGroup.text").into(),
+            "视图" => crate::i18n::text("commandGroup.view").into(),
+            "窗口" => crate::i18n::text("commandGroup.window").into(),
+            _ => command.group.clone(),
+        };
         match command.id.as_str() {
             "texzi.navigation.spotlight"
             | "texzi.folder.open"

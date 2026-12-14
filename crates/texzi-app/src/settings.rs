@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
 pub const PALETTE: &str = "appearance.palette";
 pub const FONT_FAMILY: &str = "editor.fontFamily";
@@ -42,6 +43,7 @@ pub const HUGE_FILE_THRESHOLD: &str = "performance.hugeFileThresholdMiB";
 pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
 
 pub const ENABLED: &[&str] = &[
+    UI_LANGUAGE,
     THEME,
     PALETTE,
     FONT_FAMILY,
@@ -113,6 +115,24 @@ pub fn definition(id: &str) -> &'static Value {
             })
         });
         return &definitions[id];
+    }
+    if id == UI_LANGUAGE {
+        static LANGUAGE_DEFINITION: OnceLock<Value> = OnceLock::new();
+        return LANGUAGE_DEFINITION.get_or_init(|| {
+            json!({
+                "id": UI_LANGUAGE,
+                "category": "常用",
+                "name": "界面语言",
+                "description": "立即更改 Texzi 的界面语言。不会改变文档语言或语法高亮。",
+                "type": "enum",
+                "options": [
+                    {"value": "zh-CN", "label": "简体中文"},
+                    {"value": "en", "label": "English"}
+                ],
+                "default": "zh-CN",
+                "scope": ["user"]
+            })
+        });
     }
     if id == PALETTE {
         static PALETTE_DEFINITION: OnceLock<Value> = OnceLock::new();
@@ -533,6 +553,30 @@ mod tests {
     }
 
     #[test]
+    fn ui_language_persists_across_instances_without_changing_document_settings() {
+        let dir = std::env::temp_dir().join(format!("texzi-locale-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let runtime = nsh_core::element::Runtime::default();
+        let _guard = runtime.enter();
+        let first = Settings::with_path(Some(path.clone()));
+        assert_eq!(first.ui_language(), crate::i18n::Language::Chinese);
+        assert!(first.apply(MARKDOWN_VIEW, None, Some(json!("source"))));
+        assert!(first.apply(UI_LANGUAGE, None, Some(json!("en"))));
+        assert_eq!(read(&path).unwrap()["user"]["appearance.uiLanguage"], "en");
+        let reopened = Settings::with_path(Some(path.clone()));
+        assert_eq!(reopened.ui_language(), crate::i18n::Language::English);
+        assert!(!reopened.apply(UI_LANGUAGE, Some(&dir), Some(json!("zh-CN"))));
+        assert!(!reopened.apply(UI_LANGUAGE, None, Some(json!("en-US"))));
+        assert_eq!(reopened.ui_language(), crate::i18n::Language::English);
+        assert!(reopened.apply(UI_LANGUAGE, None, Some(json!("zh-CN"))));
+        first.refresh();
+        assert_eq!(first.ui_language(), crate::i18n::Language::Chinese);
+        assert_eq!(first.effective(MARKDOWN_VIEW, None).0, json!("source"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rich_editor_trigger_and_reading_width_reload_from_their_supported_scopes() {
         let runtime = nsh_core::element::Runtime::default();
         let _entered = runtime.enter();
@@ -801,9 +845,12 @@ pub struct PendingWrite {
 impl PendingWrite {
     pub fn label(&self) -> String {
         let setting = definition(&self.id);
-        let name = setting["name"].as_str().unwrap();
+        let name = crate::i18n::registry_text(
+            &format!("setting.{}.name", self.id),
+            setting["name"].as_str().unwrap(),
+        );
         let value = self.value.as_ref().map_or_else(
-            || "重置".into(),
+            || crate::i18n::text("common.reset").into(),
             |value| {
                 setting["options"]
                     .as_array()
@@ -813,7 +860,7 @@ impl PendingWrite {
                     .map_or_else(|| value.to_string(), str::to_owned)
             },
         );
-        format!("重试保存 {name} · {value}")
+        crate::i18n::format("settings.retrySave", &[("name", &name), ("value", &value)])
     }
 }
 
@@ -893,6 +940,11 @@ impl Settings {
         self.data.with(|data| effective(data, id, root))
     }
 
+    pub(crate) fn ui_language(&self) -> crate::i18n::Language {
+        self.data
+            .with(|data| crate::i18n::Language::from_setting(data["user"][UI_LANGUAGE].as_str()))
+    }
+
     pub(crate) fn update_preferences(&self) -> UpdatePreferences {
         self.data.with(read_update_preferences)
     }
@@ -955,7 +1007,7 @@ impl Settings {
     pub fn retry(&self, pending: &PendingWrite, root: Option<&Path>) -> bool {
         if pending.root.as_deref() != root {
             self.error
-                .set(Some("请切回此设置原来的范围，再重试。".into()));
+                .set(Some(crate::i18n::text("settings.retryScope").into()));
             return false;
         }
         if !self.pending.get_untracked().contains(pending) {
@@ -966,16 +1018,25 @@ impl Settings {
 
     pub fn apply(&self, id: &str, root: Option<&Path>, value: Option<Value>) -> bool {
         let spec = definition(id);
-        let name = spec["name"].as_str().unwrap();
+        let name = crate::i18n::registry_text(
+            &format!("setting.{id}.name"),
+            spec["name"].as_str().unwrap(),
+        );
         if root.is_some() && !folder_supported(id) {
-            self.error.set(Some(format!("{name}只支持用户范围")));
+            self.error.set(Some(crate::i18n::format(
+                "settings.only",
+                &[("name", &name)],
+            )));
             return false;
         }
         if value.as_ref().is_some_and(|value| !validate(id, value)) {
             let instruction = match spec["type"].as_str() {
-                Some("integer") => format!("请输入 {}–{} 之间的整数", spec["min"], spec["max"]),
-                Some("string") => "请输入字体名称、以逗号分隔的字体列表或 system".into(),
-                _ => "请选择支持的值".into(),
+                Some("integer") => crate::i18n::format(
+                    "settings.integer",
+                    &[("min", &spec["min"]), ("max", &spec["max"])],
+                ),
+                Some("string") => crate::i18n::text("settings.family").into(),
+                _ => crate::i18n::text("settings.choose").into(),
             };
             self.error.set(Some(format!("{name}：{instruction}")));
             return false;
@@ -998,8 +1059,10 @@ impl Settings {
                 true
             }
             Err(error) => {
-                self.error
-                    .set(Some(format!("设置未保存：{error}。请重试。")));
+                self.error.set(Some(crate::i18n::format(
+                    "settings.writeFailed",
+                    &[("error", &error)],
+                )));
                 false
             }
         }

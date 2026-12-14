@@ -145,8 +145,8 @@ impl Kind {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Outline => "文档大纲",
-            Self::Minimap => "代码缩略图",
+            Self::Outline => crate::i18n::text("outline.documentOutline"),
+            Self::Minimap => crate::i18n::text("outline.codeMinimap"),
         }
     }
 }
@@ -529,18 +529,23 @@ fn minimap_surface(
                 .items_center()
                 .justify_between()
                 .child(
-                    icon_button(CLOSE_ICON, "收起编辑器辅助区", 24.0, 12.0)
-                        .element_ref(&dismiss)
-                        .on_press(move |_: &()| {
-                            if close.activate() {
-                                if pane.narrow(&close.shell, kind) {
-                                    pane.drawer.set(false);
-                                } else {
-                                    pane.collapsed.set(true);
-                                }
-                                close.focus_editor();
+                    icon_button(
+                        CLOSE_ICON,
+                        crate::i18n::text("outline.collapseEditorSidebar"),
+                        24.0,
+                        12.0,
+                    )
+                    .element_ref(&dismiss)
+                    .on_press(move |_: &()| {
+                        if close.activate() {
+                            if pane.narrow(&close.shell, kind) {
+                                pane.drawer.set(false);
+                            } else {
+                                pane.collapsed.set(true);
                             }
-                        }),
+                            close.focus_editor();
+                        }
+                    }),
                 ),
         )
         .child(minimap::render(
@@ -779,7 +784,7 @@ fn outline_card(
                         .gap(px(5.0))
                         .child(shell_glyph(OUTLINE_ICON, 14.0))
                         .child(
-                            text("大纲")
+                            text(crate::i18n::text("outline.outline"))
                                 .number_of_lines(1)
                                 .text_overflow(EllipsizeMode::Tail)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -787,19 +792,24 @@ fn outline_card(
                         ),
                 )
                 .child(
-                    icon_button(CLOSE_ICON, "收起编辑器辅助区", 24.0, 12.0)
-                        .element_ref(&dismiss)
-                        .on_press(move |_: &()| {
-                            if close.activate() {
-                                if narrow.get_untracked() {
-                                    pane.outline_hovered.set(false);
-                                    pane.drawer.set(false);
-                                } else {
-                                    pane.collapsed.set(true);
-                                }
-                                close.focus_editor();
+                    icon_button(
+                        CLOSE_ICON,
+                        crate::i18n::text("outline.collapseEditorSidebar"),
+                        24.0,
+                        12.0,
+                    )
+                    .element_ref(&dismiss)
+                    .on_press(move |_: &()| {
+                        if close.activate() {
+                            if narrow.get_untracked() {
+                                pane.outline_hovered.set(false);
+                                pane.drawer.set(false);
+                            } else {
+                                pane.collapsed.set(true);
                             }
-                        }),
+                            close.focus_editor();
+                        }
+                    }),
                 ),
         )
         .child(document_outline(
@@ -839,7 +849,7 @@ fn outline_resize_handle(pane: PaneState, side: Memo<Option<Side>>) -> impl Into
         .w(px(6.0))
         .cursor(Cursor::ColResize)
         .role(AccessibilityRole::Adjustable)
-        .label("调整大纲宽度")
+        .label(crate::i18n::text("outline.resizeOutline"))
         .accessibility_value(move || {
             Some(nsh_core::AccessibilityValue {
                 min: Some(OUTLINE_MIN_WIDTH),
@@ -1033,11 +1043,18 @@ fn document_outline(
             px((pane.outline_limit() - OUTLINE_HEADER - 2.0 * shell_border().0).max(0.0))
         })
         .child(dynamic(move || match outline.get() {
-            Outline::Loading => description("正在生成大纲…").into_element(),
-            Outline::Limited => description("此文档超出大纲分析范围。").into_element(),
-            Outline::Unavailable => description("暂时无法生成大纲。").into_element(),
+            Outline::Loading => {
+                description(crate::i18n::text("outline.buildingOutline")).into_element()
+            }
+            Outline::Limited => {
+                description(crate::i18n::text("outline.documentTooLargeForAnAnOutline"))
+                    .into_element()
+            }
+            Outline::Unavailable => {
+                description(crate::i18n::text("outline.outlineUnavailable")).into_element()
+            }
             Outline::Ready(_, entries, _) if entries.is_empty() => {
-                description("没有可显示的大纲条目。").into_element()
+                description(crate::i18n::text("outline.noHeadingsToDisplay")).into_element()
             }
             Outline::Ready(revision, entries, truncated) => outline_rows(
                 scope.clone(),
@@ -1193,7 +1210,10 @@ fn outline_rows(
         .py(px(4.0))
         .gap(px(2.0))
         .children(rows)
-        .child(when(move || truncated, || description("仅显示前 512 项。")))
+        .child(when(
+            move || truncated,
+            || description(crate::i18n::text("outline.showingTheFirst512Items")),
+        ))
 }
 
 fn active_entry(entries: &[Entry], byte: usize) -> Option<usize> {
@@ -1231,12 +1251,12 @@ fn outline_row(
 ) -> impl IntoElement {
     let level = format!("H{}", entry.level);
     let title = if entry.title.is_empty() {
-        "空标题".into()
+        crate::i18n::text("outline.untitledHeading").into()
     } else {
         entry.title.clone()
     };
     let name = format!("{level} {title}");
-    let toggle_name = format!("折叠或展开 {title}");
+    let toggle_name = crate::i18n::format("outline.toggle", &[("title", &title)]);
     let tooltip = title.clone();
     view()
         .flex_row()
@@ -1365,7 +1385,7 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
             projection.nearest_rich_position(entry.content)
         })
         .flatten()
-        .ok_or_else(|| "大纲条目当前没有可编辑位置。".to_owned())
+        .ok_or_else(|| crate::i18n::text("outline.noEditableTargetForThisHeading").to_owned())
         .and_then(|pos| {
             if motion.is_some() {
                 doc.gate.select_outline_heading(revision, pos)
@@ -1377,7 +1397,7 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
         scope
             .shell
             .notice
-            .set("大纲条目已变化或当前无法定位。".into());
+            .set(crate::i18n::text("outline.headingChangedOrUnavailable").into());
         return;
     }
     doc.auxiliary.outline_hovered.set(false);

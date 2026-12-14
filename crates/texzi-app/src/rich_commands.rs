@@ -89,7 +89,9 @@ fn current(
     writable: bool,
 ) -> Result<(EditorState, Projection), String> {
     if !handles(id) {
-        return Err("此 Markdown 命令尚未接入；当前文档未变".into());
+        return Err(
+            crate::i18n::text("richCommand.markdownCommandUnavailableDocumentUnchanged").into(),
+        );
     }
     current_context(gate, source, writable)
 }
@@ -102,24 +104,30 @@ fn current_context(
     let snapshot = source.snapshot()?;
     let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
     if state.doc() != &projection.doc {
-        return Err("正文版本已变化，请重新执行命令".into());
+        return Err(crate::i18n::text("richCommand.textChangedRunTheCommandAgain").into());
     }
     Ok((state, projection))
 }
 
 fn current_state(gate: &ModeGate, writable: bool) -> Result<EditorState, String> {
     if gate.busy() {
-        return Err("请先完成或取消中文组合，再执行 Markdown 命令".into());
+        return Err(crate::i18n::text(
+            "richCommand.finishOrCancelCompositionBeforeMarkdownCommand",
+        )
+        .into());
     }
     if !gate.rich_mode.get() {
-        return Err("此命令只适用于所见即所得正文，请先切换模式".into());
+        return Err(crate::i18n::text("richCommand.switchToRichTextToThisCommand").into());
     }
     if !writable {
-        return Err("当前文档为只读，不能执行此 Markdown 命令".into());
+        return Err(crate::i18n::text("richCommand.cannotEditAReadOnlyDocument").into());
     }
     let session = gate.session();
     if session.composing() {
-        return Err("请先完成或取消中文组合，再执行 Markdown 命令".into());
+        return Err(crate::i18n::text(
+            "richCommand.finishOrCancelCompositionBeforeMarkdownCommand",
+        )
+        .into());
     }
     Ok(session.state())
 }
@@ -127,19 +135,22 @@ fn current_state(gate: &ModeGate, writable: bool) -> Result<EditorState, String>
 fn table_target(state: &EditorState) -> Result<(usize, usize, usize), String> {
     let selection = state.selection();
     if selection.as_text().is_none() {
-        return Err("请先把文字光标放入一个表格单元格".into());
+        return Err(crate::i18n::text("richCommand.placeTheTextCaretInCellFirst").into());
     }
-    let anchor = cell_around(selection.resolved_anchor()).ok_or("请先把光标放入表格单元格")?;
-    let head = cell_around(selection.resolved_head()).ok_or("请先把光标放入表格单元格")?;
+    let anchor = cell_around(selection.resolved_anchor())
+        .ok_or(crate::i18n::text("richCommand.placeTheCaretInACellFirst"))?;
+    let head = cell_around(selection.resolved_head())
+        .ok_or(crate::i18n::text("richCommand.placeTheCaretInACellFirst"))?;
     if anchor.pos != head.pos {
-        return Err("此表格命令需要同一单元格内的选区".into());
+        return Err(crate::i18n::text("richCommand.selectTextInASingleTableAction").into());
     }
-    let rect = selected_rect(state).ok_or("请先把光标放入表格单元格")?;
+    let rect =
+        selected_rect(state).ok_or(crate::i18n::text("richCommand.placeTheCaretInACellFirst"))?;
     if !rect.map.problems.is_empty()
         || rect.rect.right != rect.rect.left + 1
         || rect.rect.bottom != rect.rect.top + 1
     {
-        return Err("此命令仅支持没有合并单元格的简单表格".into());
+        return Err(crate::i18n::text("richCommand.thisCommandRequiresASimpleMergedCells").into());
     }
     let mut base = 0;
     let block = (0..state.doc().child_count())
@@ -148,7 +159,7 @@ fn table_target(state: &EditorState) -> Result<(usize, usize, usize), String> {
             base += state.doc().child(*i).node_size();
             at + 1 == rect.table_start
         })
-        .ok_or("嵌套表格请编辑源码")?;
+        .ok_or(crate::i18n::text("richCommand.editNestedTablesInSource"))?;
     Ok((block, rect.rect.top, rect.rect.left))
 }
 
@@ -169,32 +180,38 @@ fn check_context(
     if let Some(outdent) = list_indent_direction(id) {
         gate.selection_view().track_selection();
         if !gate.session().is_editable() {
-            return Err("当前文档为只读，不能调整列表缩进".into());
+            return Err(
+                crate::i18n::text("richCommand.cannotChangeListIndentationInOnlyDocument").into(),
+            );
         }
         return crate::rich_owner::list_indentation(state, outdent, None);
     }
     if let Some(down) = move_direction(id)
         && !gate.can_move_quiet_blocks(down)
     {
-        return Err("当前选中的块在该方向没有可交换的同级块".into());
+        return Err(crate::i18n::text("richCommand.noAdjacentBlockInThatSameLevel").into());
     }
     if let Some(name) = mark_name(id) {
-        let mark = state.schema().mark_type(name).ok_or("此格式尚未安装")?;
+        let mark = state
+            .schema()
+            .mark_type(name)
+            .ok_or(crate::i18n::text("richCommand.thisFormatIsUnavailable"))?;
         if !marks::available(state, &mark) {
-            return Err("选区内没有可设置此格式的正文文字".into());
+            return Err(crate::i18n::text("richCommand.noEligibleTextInThisSelection").into());
         }
     } else if id == "texzi.markdown.toggleTask" {
         if !crate::rich_owner::can_toggle_tasks(state) {
-            return Err("请先把光标或选区放在任务项内".into());
+            return Err(crate::i18n::text("richCommand.placeTheCaretOrSelectionTaskFirst").into());
         }
     } else if id == "texzi.markdown.table.alignColumn" {
-        crate::rich_projection::table_alignment::columns(state).ok_or("请先选择表格列")?;
+        crate::rich_projection::table_alignment::columns(state)
+            .ok_or(crate::i18n::text("richCommand.selectATableColumnFirst"))?;
     } else if id.starts_with("texzi.markdown.table.") {
         table_target(state)?;
     } else if id == "texzi.markdown.exitCodeBlock" || id == "texzi.markdown.setCodeLanguage" {
         let target = projection.current_code_target(state)?;
         if id == "texzi.markdown.setCodeLanguage" && !target.fenced {
-            return Err("缩进代码块没有语言标记，请编辑源码".into());
+            return Err(crate::i18n::text("richCommand.indentedCodeHasNoLanguageInSource").into());
         }
     } else if id == "texzi.markdown.insertLink" {
         projection.link_target(state)?;
@@ -258,7 +275,7 @@ pub(crate) fn availability(
 
 fn copy_ready(gate: &ModeGate, source: &NativeView) -> Result<(), String> {
     if !gate.owns_source_view(source) {
-        return Err("正文所属编辑组已变化".into());
+        return Err(crate::i18n::text("richCommand.theTextIsInAnotherEditorGroup").into());
     }
     gate.markdown_copy_ready()
 }
@@ -270,7 +287,7 @@ fn check_move(
 ) -> Result<(), String> {
     current_state(gate, writable)?;
     if !gate.owns_source_view(source) || !gate.can_move_quiet_blocks(down) {
-        return Err("当前选中的块在该方向没有可交换的同级块".into());
+        return Err(crate::i18n::text("richCommand.noAdjacentBlockInThatSameLevel").into());
     }
     Ok(())
 }
@@ -283,12 +300,12 @@ pub(crate) fn availability_all<'a>(
     writable: bool,
     ids: &[&'a str],
 ) -> BTreeMap<&'a str, Result<(), String>> {
-    const STALE: &str = "正文版本已变化，请重新执行命令";
+    let stale = crate::i18n::text("richCommand.textChangedRunTheCommandAgain");
     let results = current_state(gate, writable).and_then(|state| {
-        let snapshot = source.body_snapshot().ok_or(STALE)?;
+        let snapshot = source.body_snapshot().ok_or(stale)?;
         gate.with_visible_projection(snapshot.revision.0, |projection| {
             if state.doc() != &projection.doc {
-                return Err(STALE.to_owned());
+                return Err(stale.to_owned());
             }
             Ok(ids
                 .iter()
@@ -302,7 +319,7 @@ pub(crate) fn availability_all<'a>(
                 })
                 .collect())
         })
-        .ok_or_else(|| STALE.to_owned())?
+        .ok_or_else(|| stale.to_owned())?
     });
     let mut available: BTreeMap<_, _> =
         results.unwrap_or_else(|error| ids.iter().map(|&id| (id, Err(error.clone()))).collect());
@@ -313,15 +330,23 @@ pub(crate) fn availability_all<'a>(
 }
 
 fn parameter<'a>(args: &'a Value, name: &str, choices: &[&str]) -> Result<&'a str, String> {
-    let object = args.as_object().ok_or("命令参数必须是对象")?;
+    let object = args.as_object().ok_or(crate::i18n::text(
+        "richCommand.commandParametersMustBeAnAnObject",
+    ))?;
     if object.len() != 1 || !object.contains_key(name) {
-        return Err(format!("此命令需要明确的 {name} 参数，不能静默选择默认值"));
+        return Err(crate::i18n::format(
+            "richCommand.requires",
+            &[("name", &name)],
+        ));
     }
     let value = object[name]
         .as_str()
-        .ok_or_else(|| format!("{name} 参数必须是文字"))?;
+        .ok_or_else(|| crate::i18n::format("richCommand.string", &[("name", &name)]))?;
     if !choices.contains(&value) {
-        return Err(format!("无效的 {name} 参数：{value}"));
+        return Err(crate::i18n::format(
+            "richCommand.invalid",
+            &[("name", &name), ("value", &value)],
+        ));
     }
     Ok(value)
 }
@@ -340,23 +365,34 @@ fn build(
                 | "texzi.markdown.table.alignColumn"
         )
     {
-        return Err("此命令不接受直接参数，请使用普通入口或现有属性面板".into());
+        return Err(
+            crate::i18n::text("richCommand.thisCommandDoesNotAcceptPropertiesPanel").into(),
+        );
     }
     if let Some(outdent) = list_indent_direction(id) {
         let mut made = None;
         crate::rich_owner::list_indentation(state, outdent, Some(&mut |tr| made = Some(tr)))?;
-        return Ok(Ok(made.ok_or("列表缩进命令未生成事务")?));
+        return Ok(Ok(made.ok_or(crate::i18n::text(
+            "richCommand.noListIndentationChangeWasApplied",
+        ))?));
     }
     if let Some(name) = mark_name(id) {
         if !state.selection().empty() {
             return marks::transaction(state, name).map(Ok);
         }
-        let mark = state.schema().mark_type(name).ok_or("此格式尚未安装")?;
+        let mark = state
+            .schema()
+            .mark_type(name)
+            .ok_or(crate::i18n::text("richCommand.thisFormatIsUnavailable"))?;
         let mut made = None;
         if !toggle_mark(mark, None, true)(state, Some(&mut |tr| made = Some(tr))) {
-            return Err("当前选区不能切换此格式".into());
+            return Err(
+                crate::i18n::text("richCommand.cannotToggleThisFormatInCurrentSelection").into(),
+            );
         }
-        return Ok(Ok(made.ok_or("格式命令未生成事务")?));
+        return Ok(Ok(made.ok_or(crate::i18n::text(
+            "richCommand.noFormattingChangeWasApplied",
+        ))?));
     }
     if id == "texzi.markdown.spaceCjk" {
         return spacing::transaction(state, projection).map(Ok);
@@ -364,7 +400,9 @@ fn build(
     if id == "texzi.markdown.toggleTask" {
         return crate::rich_owner::toggle_quiet_tasks(state)
             .map(Ok)
-            .ok_or_else(|| "当前选区没有可切换的任务".into());
+            .ok_or_else(|| {
+                crate::i18n::text("richCommand.noTaskToToggleInCurrentSelection").into()
+            });
     }
     if id == "texzi.markdown.exitCodeBlock" {
         return Ok(Ok(projection.code_exit_transaction(state)?));
@@ -397,7 +435,7 @@ fn build(
             };
             match (id.ends_with("insertRow"), before) {
                 (true, true) if row == 0 => {
-                    return Err("不能在表头之前插入正文行，请选择表头之后".into());
+                    return Err(crate::i18n::text("richCommand.selectARowAfterTheBodyRow").into());
                 }
                 (true, true) => TableAction::RowBefore,
                 (true, false) => TableAction::RowAfter,
@@ -407,7 +445,7 @@ fn build(
         }
         "texzi.markdown.table.deleteRow" => TableAction::DeleteRow,
         "texzi.markdown.table.deleteColumn" => TableAction::DeleteColumn,
-        _ => return Err("此 Markdown 命令尚未接入".into()),
+        _ => return Err(crate::i18n::text("richCommand.thisMarkdownCommandIsUnavailable").into()),
     };
     let mut tr = action_transaction(state, block, row, column, action)?;
     // The command registry promises focus in the newly inserted row/column.
@@ -420,7 +458,8 @@ fn build(
         _ => None,
     };
     if let Some((row, column)) = inserted {
-        let at = cell_position(tr.doc(), block, row, column).ok_or("新单元格位置不能映射")?;
+        let at = cell_position(tr.doc(), block, row, column)
+            .ok_or(crate::i18n::text("richCommand.cannotMapTheNewCellPosition"))?;
         tr.set_selection(TextSelection::create(tr.doc(), at, None));
     }
     Ok(Ok(tr))
@@ -431,7 +470,7 @@ fn preflight(projection: &Projection, tr: &Transaction) -> Result<Projection, St
     let (edits, verified) =
         projection.transaction_edits_with_projection(tr.doc(), std::slice::from_ref(tr))?;
     if edits.is_empty() && &projection.doc != tr.doc() {
-        return Err("此命令不能局部映射到原文，原文未变".into());
+        return Err(crate::i18n::text("richCommand.cannotMapThisChangeToOriginalUnchanged").into());
     }
     let next = if let Some(verified) = verified {
         verified
@@ -443,13 +482,19 @@ fn preflight(projection: &Projection, tr: &Transaction) -> Result<Projection, St
         Projection::parse(tr.schema(), raw)?
     };
     if &next.doc != tr.doc() {
-        return Err("此命令不能保真往返，原文未变".into());
+        return Err(crate::i18n::text(
+            "richCommand.cannotPreserveTheOriginalSourceOriginalUnchanged",
+        )
+        .into());
     }
     let selection = tr.selection();
     if crate::rich_owner::source_selection(&next, &selection, |pos| next.source_position(pos))
         .is_none()
     {
-        return Err("命令结果的选区不能映射到源码，原文未变".into());
+        return Err(crate::i18n::text(
+            "richCommand.cannotMapTheResultingSelectionOriginalUnchanged",
+        )
+        .into());
     }
     Ok(next)
 }
@@ -509,13 +554,19 @@ fn execute(
         || accepted.selection().to_json() != expected_selection
         || expected_marks.is_some_and(|marks| accepted.stored_marks() != marks.as_deref())
     {
-        return Err("正文未确认预期的命令结果，请检查当前选区与状态".into());
+        return Err(crate::i18n::text("richCommand.theEditorCouldNotConfirmAndStatus").into());
     }
     let committed = source.snapshot()?;
-    if body_changed && committed.revision != revision.checked_add(1).ok_or("文档版本计数已耗尽")?
+    if body_changed
+        && committed.revision
+            != revision.checked_add(1).ok_or(crate::i18n::text(
+                "richCommand.documentRevisionLimitReached",
+            ))?
         || !body_changed && committed.revision != revision
     {
-        return Err("命令的共享文档版本回执与预期不符".into());
+        return Err(
+            crate::i18n::text("richCommand.sharedDocumentRevisionDoesNotExpectedResult").into(),
+        );
     }
     Ok(Outcome::Applied { body_changed })
 }
@@ -537,7 +588,10 @@ pub(crate) fn run_with(
     writable: bool,
 ) -> Result<Outcome, String> {
     if args.as_object().is_none_or(|object| object.is_empty()) {
-        return Err("请提供明确的命令参数，当前文档未变".into());
+        return Err(crate::i18n::text(
+            "richCommand.provideExplicitCommandParametersDocumentUnchanged",
+        )
+        .into());
     }
     execute(gate, source, id, Some(args), writable)
 }

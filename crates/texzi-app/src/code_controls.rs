@@ -41,10 +41,10 @@ impl CodeControls {
     }
     fn ready(&self) -> Result<(u64, Projection), String> {
         if self.gate.busy() {
-            return Err("请先完成或取消中文组合，再操作代码块".into());
+            return Err(crate::i18n::text("code.finishOrCancelCompositionBeforeCodeBlock").into());
         }
         if !self.gate.rich_mode.get() {
-            return Err("请先切换到正文模式".into());
+            return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
         let snapshot = self.source.snapshot()?;
         let state = self.gate.session().state();
@@ -70,7 +70,7 @@ impl CodeControls {
         let state = self.gate.session().state();
         let target = projection.current_code_target(&state)?;
         if !target.fenced {
-            return Err("缩进代码块没有语言标记，请保留原形式并在源码编辑".into());
+            return Err(crate::i18n::text("code.indentedCodeHasNoLanguageTheIndentation").into());
         }
         self.language.set(target.language.unwrap_or_default());
         self.info.set(target.info.unwrap_or_default());
@@ -91,9 +91,11 @@ impl CodeControls {
         let (revision, projection) = self.ready()?;
         let state = self.gate.session().state();
         let draft_guard = self.draft.borrow();
-        let draft = draft_guard.as_ref().ok_or("请先打开代码语言面板")?;
+        let draft = draft_guard
+            .as_ref()
+            .ok_or(crate::i18n::text("code.openCodeLanguageFirst"))?;
         if revision != draft.revision || state.doc() != &draft.doc {
-            return Err("代码语言面板已过期，请重新打开".into());
+            return Err(crate::i18n::text("code.reopenCodeLanguageToRefreshIt").into());
         }
         let language = self.language.get();
         let tr = projection.code_language_transaction(
@@ -131,9 +133,9 @@ impl CodeControls {
             .iter()
             .any(|plugin| plugin.handle_key_down(&state, &key, &mut |tr| made = Some(tr)))
         {
-            return Err("代码缩进快捷键尚未启用".into());
+            return Err(crate::i18n::text("code.codeIndentationShortcutsAreNotEnabled").into());
         }
-        let mut tr = made.ok_or("代码缩进命令没有生成事务")?;
+        let mut tr = made.ok_or(crate::i18n::text("code.noIndentationChangeWasApplied"))?;
         tr.set_origin(TransactionOrigin::User);
         self.publish(tr)
     }
@@ -161,7 +163,7 @@ pub fn dialog(controls: Rc<CodeControls>, focus: Rc<dyn Fn()>) -> impl IntoEleme
         let status = modal.gate.status;
         Some(
             nsh_base::dialog()
-                .label("代码语言")
+                .label(crate::i18n::text("shell.codeLanguage"))
                 .on_cancel(move |_: &()| {
                     dismiss.cancel();
                     dismiss_focus();
@@ -173,11 +175,11 @@ pub fn dialog(controls: Rc<CodeControls>, focus: Rc<dyn Fn()>) -> impl IntoEleme
                         .gap(px(8.0))
                         .bg(crate::app_shell::background)
                         .text_color(crate::app_shell::foreground)
-                        .child(text("代码语言"))
+                        .child(text(crate::i18n::text("shell.codeLanguage")))
                         .child(
                             form_input()
                                 .value(move || language.get())
-                                .placeholder("例如 rust、python；可留空")
+                                .placeholder(crate::i18n::text("code.eGRustPythonOptional"))
                                 .on_change(move |value: &str| language.set(value.into())),
                         )
                         .child(text(move || {
@@ -185,7 +187,7 @@ pub fn dialog(controls: Rc<CodeControls>, focus: Rc<dyn Fn()>) -> impl IntoEleme
                             if value.is_empty() {
                                 String::new()
                             } else {
-                                format!("附加围栏信息保持原样：{value}")
+                                crate::i18n::format("code.fence", &[("value", &value)])
                             }
                         }))
                         .child(text(move || status.get()))
@@ -195,7 +197,7 @@ pub fn dialog(controls: Rc<CodeControls>, focus: Rc<dyn Fn()>) -> impl IntoEleme
                                 .gap(px(8.0))
                                 .child(
                                     center_action(nsh_base::button())
-                                        .child(text("取消"))
+                                        .child(text(crate::i18n::text("common.cancel")))
                                         .on_press(move |_: &()| {
                                             cancel.cancel();
                                             cancel_focus();
@@ -203,7 +205,7 @@ pub fn dialog(controls: Rc<CodeControls>, focus: Rc<dyn Fn()>) -> impl IntoEleme
                                 )
                                 .child(
                                     center_action(nsh_base::button())
-                                        .child(text("应用"))
+                                        .child(text(crate::i18n::text("code.apply")))
                                         .on_press(move |_: &()| {
                                             let result = apply.apply_language();
                                             let done = result.is_ok();

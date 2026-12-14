@@ -185,8 +185,11 @@ fn draft_title(document: &Document) -> String {
 }
 
 fn directory_entries(root: &Path, directory: &Path) -> Result<(Vec<Entry>, bool), &'static str> {
-    let canonical = scoped_path(root, directory).ok_or("目录已移动或不在当前工作区")?;
-    let items = fs::read_dir(canonical).map_err(|_| "无法读取此文件夹")?;
+    let canonical = scoped_path(root, directory).ok_or(crate::i18n::text(
+        "breadcrumbs.folderMovedOrOutsideThisWorkspace",
+    ))?;
+    let items =
+        fs::read_dir(canonical).map_err(|_| crate::i18n::text("breadcrumbs.cannotReadFolder"))?;
     let mut iter = items.take(MENU_SCAN_LIMIT + 1);
     let mut found = Vec::new();
     for raw in iter.by_ref().take(MENU_SCAN_LIMIT).flatten() {
@@ -225,11 +228,13 @@ fn note(label: &'static str) -> impl IntoElement {
 fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> View {
     let rows = view().w_full().p(px(5.0));
     let Some(root) = scope.current_root(&shell) else {
-        return rows.child(note("浏览范围已变化"));
+        return rows.child(note(crate::i18n::text("breadcrumbs.browsingScopeChanged")));
     };
     match directory_entries(&root, &directory) {
         Err(error) => rows.child(note(error)),
-        Ok((entries, false)) if entries.is_empty() => rows.child(note("没有文件或子目录")),
+        Ok((entries, false)) if entries.is_empty() => {
+            rows.child(note(crate::i18n::text("breadcrumbs.noFilesOrSubfolders")))
+        }
         Ok((entries, clipped)) => rows
             .children(entries.into_iter().map(|item| {
                 if item.directory {
@@ -250,7 +255,10 @@ fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> V
                             };
                             let Some(path) = scoped_path(&root, &item.path).filter(|p| p.is_file())
                             else {
-                                open.notice.set("文件已移动或不在当前浏览范围".into());
+                                open.notice.set(
+                                    crate::i18n::text("breadcrumbs.fileMovedOrOutsideThisScope")
+                                        .into(),
+                                );
                                 return;
                             };
                             open.open(&path);
@@ -259,7 +267,11 @@ fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> V
                         .into_element()
                 }
             }))
-            .child(clipped.then(|| note("项目过多，可用 Ctrl+K 继续搜索"))),
+            .child(clipped.then(|| {
+                note(crate::i18n::text(
+                    "breadcrumbs.tooManyItemsContinueSearchingCtrlK",
+                ))
+            })),
     }
 }
 
@@ -332,7 +344,7 @@ fn crumb(shell: Rc<Shell>, scope: BrowseScope, segment: Segment, leaf: bool) -> 
         .popup_decoration(|_| local_glass_surface(px(12.0)))
         .trigger(crumb_button(
             segment.label.clone(),
-            format!("浏览：{}", segment.label),
+            crate::i18n::format("breadcrumbs.browse", &[("segment", &segment.label)]),
             leaf,
         ))
         .child(dynamic(move || {
@@ -347,7 +359,14 @@ fn collapsed(shell: Rc<Shell>, scope: BrowseScope, middle: Vec<Segment>) -> AnyE
         .margin(px(5.0))
         .popup_class("w-[208px] rounded-xl")
         .popup_decoration(|_| local_glass_surface(px(12.0)))
-        .trigger(crumb_button("…".into(), "显示中间目录".into(), false).flex_shrink_0())
+        .trigger(
+            crumb_button(
+                "…".into(),
+                crate::i18n::text("breadcrumbs.showIntermediateFolders").into(),
+                false,
+            )
+            .flex_shrink_0(),
+        )
         .child(dynamic(move || {
             view()
                 .p(px(5.0))
@@ -365,8 +384,16 @@ enum Badge {
 
 fn path_badge(badge: Badge) -> impl IntoElement {
     let (label, background, foreground) = match badge {
-        Badge::External => ("外部", "apricot-soft", "warning-fg"),
-        Badge::Draft => ("草稿", "selected-bg", "iris"),
+        Badge::External => (
+            crate::i18n::text("breadcrumbs.external"),
+            "apricot-soft",
+            "warning-fg",
+        ),
+        Badge::Draft => (
+            crate::i18n::text("breadcrumbs.draft"),
+            "selected-bg",
+            "iris",
+        ),
     };
     view()
         .h(px(18.0))

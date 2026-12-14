@@ -170,22 +170,22 @@ impl State {
     }
     fn scope_summary(&self, doc: &Document) -> String {
         let scope = if self.scoped.get() {
-            "选区"
+            crate::i18n::text("find.selection")
         } else if doc.displayed_rich() {
-            "正文"
+            crate::i18n::text("find.visible")
         } else {
-            "源码"
+            crate::i18n::text("find.source")
         };
         let pattern = match (self.regex.get(), self.word.get()) {
-            (true, true) => "正则表达式 · 整词",
-            (true, false) => "正则表达式",
-            (false, true) => "普通文字 · 整词",
-            (false, false) => "普通文字",
+            (true, true) => crate::i18n::text("find.regexWord"),
+            (true, false) => crate::i18n::text("find.regex"),
+            (false, true) => crate::i18n::text("find.plainWord"),
+            (false, false) => crate::i18n::text("find.plain"),
         };
         let casing = if self.case.get() {
-            "区分大小写"
+            crate::i18n::text("find.case")
         } else {
-            "不区分大小写"
+            crate::i18n::text("find.ignoreCase")
         };
         format!("{scope} · {pattern} · {casing}")
     }
@@ -276,7 +276,12 @@ pub(super) fn active(s: &Shell, doc: &Rc<Document>) -> bool {
 }
 pub(super) fn status_scope(s: &Shell) -> Option<String> {
     let doc = s.current()?;
-    active(s, &doc).then(|| format!("查找范围：{}", s.find_panel.scope_summary(&doc)))
+    active(s, &doc).then(|| {
+        crate::i18n::format(
+            "find.status",
+            &[("scope", &s.find_panel.scope_summary(&doc))],
+        )
+    })
 }
 fn target(s: &Shell) -> Option<Rc<Document>> {
     let panel = s.panel.get();
@@ -291,7 +296,9 @@ fn target(s: &Shell) -> Option<Rc<Document>> {
 }
 fn source_mode(s: &Rc<Shell>, doc: &Rc<Document>) -> bool {
     if doc.gate.busy() || s.find_panel.editing() {
-        s.find_panel.status.set("请先完成或取消中文组合".into());
+        s.find_panel
+            .status
+            .set(crate::i18n::text("find.ime").into());
         return false;
     }
     if !doc.displayed_rich() {
@@ -319,7 +326,7 @@ fn source_mode(s: &Rc<Shell>, doc: &Rc<Document>) -> bool {
         s.find_panel.status.set(doc.gate.status.get());
         return false;
     }
-    s.notice.set("已切换到纯文本查找".into());
+    s.notice.set(crate::i18n::text("find.mode").into());
     if let Ok((snapshot, epoch)) = doc.source.search_snapshot() {
         let revision = snapshot.revision;
         let anchor = viewport_anchor.map(|byte| view::position(snapshot.body.source(), byte));
@@ -356,8 +363,7 @@ fn source_mode(s: &Rc<Shell>, doc: &Rc<Document>) -> bool {
 pub(super) fn open(s: &Rc<Shell>, replace: bool) {
     let Some(doc) = s.current() else { return };
     if !doc.editable_body_ready() {
-        s.notice
-            .set("只读分页未加载全文，当前无法执行文内查找".into());
+        s.notice.set(crate::i18n::text("find.readOnly").into());
         return;
     }
     let st = &s.find_panel;
@@ -454,7 +460,7 @@ pub(super) fn install(s: &Rc<Shell>) {
                     } else {
                         s.panel.set("find".into());
                     }
-                    s.notice.set("查找范围已切换为正文".into());
+                    s.notice.set(crate::i18n::text("find.textScope").into());
                 }
                 set_version(&s, &bound);
                 refresh(&s, Intent::Count, false);
@@ -507,7 +513,8 @@ pub(super) fn change(s: &Rc<Shell>, which: Toggle) {
             return;
         }
         let Some(scope) = st.capture.latest() else {
-            st.status.set("请先在此编辑组的正文中选择文字".into());
+            st.status
+                .set(crate::i18n::text("find.selectionNeeded").into());
             return;
         };
         st.scope.replace(Some(scope));
@@ -564,12 +571,12 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
         };
         let rich = doc.displayed_rich();
         let Some(selection) = doc.gate.recovery_selection() else {
-            st.status.set("正文尚未就绪".into());
+            st.status.set(crate::i18n::text("find.notReady").into());
             return;
         };
         let (root, anchor) = if rich {
             let Some((node, range)) = doc.gate.find_rich_root() else {
-                st.status.set("正文尚未就绪".into());
+                st.status.set(crate::i18n::text("find.notReady").into());
                 return;
             };
             (
@@ -733,7 +740,9 @@ fn poll(weak: std::rc::Weak<Shell>, doc: Rc<Document>, generation: u64, rx: Rece
                 }
                 Err(TryRecvError::Disconnected) => {
                     s.find_panel.busy.set(false);
-                    s.find_panel.status.set("查找任务提前结束".into());
+                    s.find_panel
+                        .status
+                        .set(crate::i18n::text("find.ended").into());
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -775,7 +784,8 @@ fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
                 // The rendered projection and the Markdown source have different
                 // matches. Only this source scan can authorize the requested edit.
                 if !may_select || st.replacement.with(|value| value != template) {
-                    st.status.set("选区或替换内容已变化，替换已取消".into());
+                    st.status
+                        .set(crate::i18n::text("find.selectionChanged").into());
                 } else if !doc.displayed_rich() && index.results.total != 0 {
                     replace(s, *all);
                 }
@@ -787,13 +797,16 @@ fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
                         if let Err(e) = select(s, doc, ranges) {
                             st.status.set(e);
                         } else {
-                            s.notice.set(format!("已选中全部 {} 处", ranges.len()));
+                            s.notice.set(crate::i18n::format(
+                                "find.selected",
+                                &[("count", &ranges.len())],
+                            ));
                             s.close_panel();
                         }
                     }
-                    Some(Err(limit)) => st.status.set(format!(
-                        "共 {} 处，超过 {} 个选区上限",
-                        index.results.total, limit.limit
+                    Some(Err(limit)) => st.status.set(crate::i18n::format(
+                        "find.limit",
+                        &[("count", &index.results.total), ("limit", &limit.limit)],
                     )),
                     _ => {}
                 }
@@ -813,15 +826,15 @@ fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
         }
         Event::Prepared(count, plan, epoch, marker, single) => {
             if s.modal.get() || st.editing() || doc.gate.busy() {
-                st.status.set("编辑状态已变化，替换已取消".into());
+                st.status.set(crate::i18n::text("find.editChanged").into());
                 return;
             }
             match doc.source.submit_find_replace_at(epoch, plan, marker) {
                 Ok((changed, next)) => {
                     let msg = if changed {
-                        format!("已替换 {count} 处，可一次撤销")
+                        crate::i18n::format("find.replaced", &[("count", &count)])
                     } else {
-                        format!("匹配 {count} 处，正文未变化")
+                        crate::i18n::format("find.matched", &[("count", &count)])
                     };
                     s.notice.set(msg.clone());
                     st.status.set(msg);
@@ -869,13 +882,26 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
     let wrap = if wrapped { " · 已回绕" } else { "" };
     let total = index.results.total;
     let message = if sidebar::showing(s) {
+        let wrap = if wrapped {
+            crate::i18n::text("find.wrapped")
+        } else {
+            ""
+        };
         match total {
-            0 => "未找到匹配内容".into(),
-            n if n > texzi_search::MAX_PREVIEWS as u64 => format!(
-                "找到 {n} 处匹配（当前第 {pos} 处） · 列出前 {} 处{wrap}",
-                texzi_search::MAX_PREVIEWS
+            0 => crate::i18n::text("find.none").into(),
+            n if n > texzi_search::MAX_PREVIEWS as u64 => crate::i18n::format(
+                "find.previewLimit",
+                &[
+                    ("n", &n),
+                    ("pos", &pos),
+                    ("limit", &texzi_search::MAX_PREVIEWS),
+                    ("wrap", &wrap),
+                ],
             ),
-            _ => format!("找到 {total} 处匹配（当前第 {pos} 处）{wrap}"),
+            _ => crate::i18n::format(
+                "find.matches",
+                &[("total", &total), ("pos", &pos), ("wrap", &wrap)],
+            ),
         }
     } else {
         format!("{scope} · {pos}/{total}{wrap}")
@@ -890,7 +916,8 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
             && !doc.gate.busy()
             && !frontmatter_card::reveal(doc, &hit.target, hit.within)
         {
-            st.status.set("属性显示状态已变化，请重新查找".into());
+            st.status
+                .set(crate::i18n::text("find.propertyChanged").into());
         }
         return;
     }
@@ -906,9 +933,14 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
 }
 fn select(s: &Rc<Shell>, doc: &Rc<Document>, ranges: &[Range<usize>]) -> Result<(), String> {
     if doc.gate.busy() || s.find_panel.editing() || s.modal.get() {
-        return Err("请先完成或取消当前操作".into());
+        return Err(crate::i18n::text("find.finish").into());
     }
-    let rev = s.find_panel.version.get().ok_or("正文尚未就绪")?.0;
+    let rev = s
+        .find_panel
+        .version
+        .get()
+        .ok_or(crate::i18n::text("find.notReady"))?
+        .0;
     let st = &s.find_panel;
     if !st.outside_panel.get() {
         st.observe_selection(doc)?;
@@ -1021,14 +1053,15 @@ pub(super) fn replace(s: &Rc<Shell>, all: bool) {
         return;
     }
     let Some(index) = st.index.borrow().clone() else {
-        st.status.set("等待查找完成后可替换".into());
+        st.status.set(crate::i18n::text("find.pending").into());
         return;
     };
     let only = if all {
         None
     } else {
         let Some(hit) = st.current.borrow().clone() else {
-            st.status.set("没有可替换的匹配".into());
+            st.status
+                .set(crate::i18n::text("find.noReplacement").into());
             return;
         };
         Some(hit.range)

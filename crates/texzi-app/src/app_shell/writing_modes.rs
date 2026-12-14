@@ -18,9 +18,9 @@ impl Mode {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Typewriter => "打字机模式",
-            Self::Spotlight => "聚光灯模式",
-            Self::Zen => "禅模式",
+            Self::Typewriter => crate::i18n::text("writingmodes.typewriterMode"),
+            Self::Spotlight => crate::i18n::text("writingmodes.spotlightMode"),
+            Self::Zen => crate::i18n::text("framecontext.zenMode"),
         }
     }
 
@@ -48,7 +48,7 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
         .gap(px(6.0))
         .rounded(px(8.0))
         .child(
-            text("写作模式")
+            text(crate::i18n::text("writingmodes.writingModes"))
                 .text_size(px(font_size("label")))
                 .font_weight(FontWeight::SEMIBOLD),
         )
@@ -60,9 +60,9 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
             let icon_state = selected.clone();
             let name = mode.label();
             let detail = match mode {
-                Mode::Typewriter => "保持当前行居中",
-                Mode::Spotlight => "突出当前段落",
-                Mode::Zen => "全屏写作 · F11",
+                Mode::Typewriter => crate::i18n::text("writingmodes.keepTheCurrentLineCentered"),
+                Mode::Spotlight => crate::i18n::text("writingmodes.highlightTheCurrentParagraph"),
+                Mode::Zen => crate::i18n::text("writingmodes.fullScreenWritingF11"),
             };
             nsh_base::button()
                 .accessibility_label(name)

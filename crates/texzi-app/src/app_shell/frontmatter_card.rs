@@ -219,7 +219,7 @@ fn card(
         .min_w(px(0.0))
         .mt(move || px(if zen.get() { 0.0 } else { 28.0 }))
         .role(AccessibilityRole::Region)
-        .label("笔记属性")
+        .label(crate::i18n::text("properties.noteProperties"))
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
         .child(crate::origami::frontmatter_glass_surface(
             px(RADIUS),
@@ -257,14 +257,17 @@ fn card(
                         .app_class(CONTROL_STATES)
                         .accessibility_label(move || {
                             let action = if state.collapsed.get() {
-                                "展开"
+                                crate::i18n::text("properties.expand")
                             } else {
-                                "折叠"
+                                crate::i18n::text("properties.collapse")
                             };
                             Some(SharedString::from(if raw_only {
-                                format!("{action}笔记属性 · 仅原文预览")
+                                crate::i18n::format("properties.rawLabel", &[("action", &action)])
                             } else {
-                                format!("{action}笔记属性 · {count} 项")
+                                crate::i18n::format(
+                                    "properties.label",
+                                    &[("action", &action), ("count", &count)],
+                                )
                             }))
                         })
                         .on_press(move |_: &()| {
@@ -278,12 +281,15 @@ fn card(
                             text(move || if state.collapsed.get() { "▸" } else { "▾" })
                                 .text_color(|| color("iris")),
                         )
-                        .child(text("笔记属性").font_weight(FontWeight::SEMIBOLD))
+                        .child(
+                            text(crate::i18n::text("properties.noteProperties"))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
                         .child(
                             text(if raw_only {
-                                "仅原文预览".into()
+                                crate::i18n::text("properties.sourcePreviewOnly").into()
                             } else {
-                                format!("{count} 项")
+                                crate::i18n::format("properties.items", &[("count", &count)])
                             })
                             .text_size(px(font_size("meta")))
                             .text_color(|| color("muted-readable")),
@@ -308,16 +314,20 @@ fn card(
                                     action()
                                         .accessibility_label(move || {
                                             Some(SharedString::from(if state.single_column.get() {
-                                                "切换笔记属性为双栏"
+                                                crate::i18n::text(
+                                                    "properties.switchPropertiesToTwoColumns",
+                                                )
                                             } else {
-                                                "切换笔记属性为单列"
+                                                crate::i18n::text(
+                                                    "properties.switchPropertiesToOneColumn",
+                                                )
                                             }))
                                         })
                                         .child(text(move || {
                                             if state.single_column.get() {
-                                                "双栏"
+                                                crate::i18n::text("properties.twoColumns")
                                             } else {
-                                                "单列"
+                                                crate::i18n::text("properties.oneColumn")
                                             }
                                         }))
                                         .on_press(move |_: &()| {
@@ -350,9 +360,9 @@ fn card(
                                     })
                                     .label(move || {
                                         if state.show_yaml.get() {
-                                            "返回笔记属性"
+                                            crate::i18n::text("properties.backToProperties")
                                         } else {
-                                            "显示只读 YAML 原文"
+                                            crate::i18n::text("properties.viewReadOnlyYaml")
                                         }
                                     })
                                     .child(super::shell_glyph("yaml-frontmatter", 14.0))
@@ -466,7 +476,7 @@ fn raw_preview(raw: String, state: State) -> impl IntoElement {
         },
     )
     .element_ref(&list)
-    .label("只读 YAML 原文")
+    .label(crate::i18n::text("properties.readOnlyYaml"))
     .h(px(
         (count as f32 * RAW_LINE_HEIGHT + 2.0).min(RAW_VIEW_HEIGHT)
     ))

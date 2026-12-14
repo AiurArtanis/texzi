@@ -134,48 +134,73 @@ impl Context {
         if self.request.insert_only {
             return insert;
         }
-        let turn_into = std::iter::once(self.item("正文", Paragraph))
-            .chain((1..=6).map(|level| self.item(&format!("标题 {level}"), Heading(level))))
+        let turn_into = std::iter::once(self.item(crate::i18n::text("block.paragraph"), Paragraph))
+            .chain((1..=6).map(|level| {
+                self.item(
+                    &crate::i18n::format("block.heading", &[("level", &level)]),
+                    Heading(level),
+                )
+            }))
             .chain([
-                self.item("有序列表", Ordered),
-                self.item("无序列表", Bullet),
-                self.item("任务列表", Todo),
-                self.item("引用", Quote),
-                self.item("代码块", Code),
+                self.item(crate::i18n::text("block.numberedList"), Ordered),
+                self.item(crate::i18n::text("block.bulletedList"), Bullet),
+                self.item(crate::i18n::text("block.taskList"), Todo),
+                self.item(crate::i18n::text("block.quote"), Quote),
+                self.item(crate::i18n::text("block.codeBlock"), Code),
             ]);
         vec![
-            MenuItem::submenu("转换为", turn_into),
-            MenuItem::submenu("在下方添加", insert),
-            self.item("缩进", Indent),
-            self.item("反缩进", Outdent),
+            MenuItem::submenu(crate::i18n::text("block.turnInto"), turn_into),
+            MenuItem::submenu(crate::i18n::text("block.insertBelow"), insert),
+            self.item(crate::i18n::text("shell.indent"), Indent),
+            self.item(crate::i18n::text("shell.outdent"), Outdent),
             MenuItem::separator(),
-            self.item("剪切", Cut),
-            self.item("复制", Copy),
-            self.item("删除", Delete),
+            self.item(crate::i18n::text("block.cut"), Cut),
+            self.item(crate::i18n::text("blitz.copy"), Copy),
+            self.item(crate::i18n::text("block.delete"), Delete),
         ]
     }
 
     fn insert_items(self: &Rc<Self>) -> Vec<MenuItem> {
         use RichBlockAction::AddBelow;
         (!self.request.insert_only)
-            .then(|| self.item("正文", AddBelow(SlashKind::Text)))
+            .then(|| {
+                self.item(
+                    crate::i18n::text("block.paragraph"),
+                    AddBelow(SlashKind::Text),
+                )
+            })
             .into_iter()
             .chain((1..=6).map(|level| {
                 self.item(
-                    &format!("标题 {level}"),
+                    &crate::i18n::format("block.heading", &[("level", &level)]),
                     AddBelow(SlashKind::Heading(level)),
                 )
             }))
             .chain([
-                self.item("有序列表", AddBelow(SlashKind::Ordered)),
-                self.item("无序列表", AddBelow(SlashKind::Bullet)),
-                self.item("任务列表", AddBelow(SlashKind::Todo)),
-                self.item("引用", AddBelow(SlashKind::Quote)),
-                self.item("代码块", AddBelow(SlashKind::Code)),
-                self.item("分隔线", AddBelow(SlashKind::Divider)),
-                self.item("表格", AddBelow(SlashKind::Table)),
-                self.item("图片", AddBelow(SlashKind::Image)),
-                self.item("链接", AddBelow(SlashKind::Link)),
+                self.item(
+                    crate::i18n::text("block.numberedList"),
+                    AddBelow(SlashKind::Ordered),
+                ),
+                self.item(
+                    crate::i18n::text("block.bulletedList"),
+                    AddBelow(SlashKind::Bullet),
+                ),
+                self.item(
+                    crate::i18n::text("block.taskList"),
+                    AddBelow(SlashKind::Todo),
+                ),
+                self.item(crate::i18n::text("block.quote"), AddBelow(SlashKind::Quote)),
+                self.item(
+                    crate::i18n::text("block.codeBlock"),
+                    AddBelow(SlashKind::Code),
+                ),
+                self.item(
+                    crate::i18n::text("block.divider"),
+                    AddBelow(SlashKind::Divider),
+                ),
+                self.item(crate::i18n::text("block.table"), AddBelow(SlashKind::Table)),
+                self.item(crate::i18n::text("block.image"), AddBelow(SlashKind::Image)),
+                self.item(crate::i18n::text("block.link"), AddBelow(SlashKind::Link)),
             ])
             .collect()
     }

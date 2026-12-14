@@ -62,7 +62,10 @@ pub(super) fn modern_tab_strip(strip: ElementRef, tabs: impl IntoElement) -> imp
                 .scroll(nsh_base::ScrollbarTarget::Ref(strip))
                 .axis(nsh_core::geometry::Axis::Horizontal)
                 .mode(nsh_base::ScrollbarMode::Always)
-                .accessibility_label(TAB_SCROLLBAR_LABEL)
+                .accessibility_label(crate::i18n::registry_text(
+                    "tabactions.scrollOpenTabsHorizontally",
+                    TAB_SCROLLBAR_LABEL,
+                ))
                 .absolute()
                 .left_0()
                 .right_0()
@@ -455,9 +458,9 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
             let shell = lock.clone();
             item(
                 if lock_state.tab_actions.locked(target) {
-                    "解锁标签页"
+                    crate::i18n::text("tabactions.unlockTab")
                 } else {
-                    "锁定标签页"
+                    crate::i18n::text("tabactions.lockTab")
                 },
                 || false,
                 move || {
@@ -468,14 +471,14 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
             )
         }))
         .child(item(
-            "左右拆分",
+            crate::i18n::text("tabactions.splitRight"),
             move || !split_available(&doc, target),
             move || {
                 split_right.request_tab_split(target, tab_drag::Edge::Right);
             },
         ))
         .child(item(
-            "上下拆分",
+            crate::i18n::text("tabactions.splitDown"),
             move || !split_available(&lower, target),
             move || {
                 split_down.request_tab_split(target, tab_drag::Edge::Bottom);
@@ -488,7 +491,7 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
                 .bg(divider),
         )
         .child(item(
-            "关闭标签页",
+            crate::i18n::text("tabactions.closeTab"),
             move || closable.tab_actions.locked(target),
             move || request_close(&close, target),
         ))
@@ -504,18 +507,18 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
                         .items_center()
                         .justify_between()
                         .rounded(px(6.0))
-                        .label("关闭")
+                        .label(crate::i18n::text("common.close"))
                         .app_class(CONTROL_STATES)
-                        .child(text("关闭").text_size(px(12.0)))
+                        .child(text(crate::i18n::text("common.close")).text_size(px(12.0)))
                         .child(shell_glyph(CHEVRON_RIGHT, 10.0)),
                 )
                 .child(item(
-                    "关闭其他标签页",
+                    crate::i18n::text("tabactions.closeOtherTabs"),
                     || false,
                     move || bulk_close(&others, Some(target)),
                 ))
                 .child(item(
-                    "关闭全部标签页",
+                    crate::i18n::text("tabactions.closeAllTabs"),
                     || false,
                     move || bulk_close(&shell, None),
                 )),
@@ -564,7 +567,7 @@ pub(super) fn lock_badge() -> View {
         .items_center()
         .justify_center()
         .role(AccessibilityRole::Text)
-        .label("标签已锁定")
+        .label(crate::i18n::text("tabactions.tabLocked"))
         .text_color(secondary_foreground)
         .child(shell_glyph("lock-readonly", 12.0))
 }

@@ -247,19 +247,19 @@ impl Drop for State {
 
 pub(super) fn command_block_reason(shell: &Shell) -> Option<String> {
     if shell.settings_active() {
-        return Some("请先切换到可编辑文档".into());
+        return Some(crate::i18n::text("transform.switchToAnEditableDocumentFirst").into());
     }
     let Some(doc) = shell.current() else {
-        return Some("请先打开一个可编辑文档".into());
+        return Some(crate::i18n::text("transform.openAnEditableDocumentFirst").into());
     };
     if !doc.editable_body_ready() {
-        return Some("分页或只读文档无法进行批量文本处理".into());
+        return Some(crate::i18n::text("transform.textToolsArenTAvailableOnlyFiles").into());
     }
     if doc.pending_mode.get().is_some() {
-        return Some("请等待编辑模式切换完成".into());
+        return Some(crate::i18n::text("transform.waitForTheEditorToSwitchModes").into());
     }
     if doc.gate.busy() {
-        return Some("请先完成或取消中文组合".into());
+        return Some(crate::i18n::text("transform.finishOrCancelTextCompositionFirst").into());
     }
     None
 }
@@ -479,7 +479,9 @@ fn begin(shell: &Rc<Shell>, target: &Rc<Target>, limit: usize) {
     shell.owner.run(|| {
         spawn(async move {
             let result = blocking(move || {
-                let _guard = serial.lock().map_err(|_| "文本预览线程已退出".to_owned())?;
+                let _guard = serial.lock().map_err(|_| {
+                    crate::i18n::text("transform.theTextPreviewWorkerStopped").to_owned()
+                })?;
                 text_transforms::preview(snapshot, scope, operation, limit, worker_cancel)
                     .map_err(|error| error.to_string())
             })
@@ -535,11 +537,14 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
         return STALE.into();
     };
     if !form.selected_only {
-        return format!("整个文档（共 {} 行）", snapshot.body.logical_line_count());
+        return crate::i18n::format(
+            "transform.whole",
+            &[("count", &snapshot.body.logical_line_count())],
+        );
     }
     let scope = stamp.scope(true);
     let Ok(ranges) = text_transforms::resolved_ranges(&snapshot, &scope, &form.operation()) else {
-        return "仅选区 · 请先在正文选择文字".into();
+        return crate::i18n::text("transform.selectionOnlySelectTextInEditorFirst").into();
     };
     let mut lines = 0;
     let mut last_counted = 0;
@@ -549,7 +554,7 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
             snapshot.body.line_column(range.start),
             snapshot.body.line_column(range.end),
         ) else {
-            return "仅选区".into();
+            return crate::i18n::text("transform.selectionOnly").into();
         };
         let last = last - usize::from(column == 1 && last > first);
         lines += (last + 1).saturating_sub(first.max(last_counted + 1));
@@ -557,9 +562,18 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
         first_last = (first, last);
     }
     match ranges.len() {
-        1 if first_last.0 == first_last.1 => format!("已选 1 行（第 {} 行）", first_last.0),
-        1 => format!("已选 {lines} 行（第 {}–{} 行）", first_last.0, first_last.1),
-        count => format!("已选 {lines} 行（{count} 段）"),
+        1 if first_last.0 == first_last.1 => {
+            crate::i18n::format("transform.one", &[("first", &first_last.0)])
+        }
+        1 => crate::i18n::format(
+            "transform.many",
+            &[
+                ("lines", &lines),
+                ("first", &first_last.0),
+                ("last", &first_last.1),
+            ],
+        ),
+        count => crate::i18n::format("transform.ranges", &[("lines", &lines), ("count", &count)]),
     }
 }
 
@@ -614,7 +628,7 @@ fn apply(shell: &Rc<Shell>, target: &Rc<Target>) {
                     if changed {
                         UNDO_NOTICE
                     } else {
-                        "该操作没有产生文本改动"
+                        crate::i18n::text("transform.noTextWasChanged")
                     }
                     .into(),
                 );

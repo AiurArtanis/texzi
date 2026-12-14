@@ -14,7 +14,7 @@ impl Action {
     fn blocked(self, shell: &Shell) -> Option<String> {
         match self {
             Self::Command("texzi.folder.close") if shell.root.with(Option::is_none) => {
-                Some("没有打开的工作区".into())
+                Some(crate::i18n::text("framecontext.noWorkspaceOpen").into())
             }
             Self::Command(command) => shell.blocked(command),
             _ => None,
@@ -68,46 +68,61 @@ const fn entry(
 
 const SECTIONS: &[&[Entry]] = &[
     &[
-        entry("新建文件", "Ctrl+N", "file-plus", Command("texzi.file.new")),
         entry(
-            "打开文件…",
+            "framecontext.newFile",
+            "Ctrl+N",
+            "file-plus",
+            Command("texzi.file.new"),
+        ),
+        entry(
+            "framecontext.openFile",
             "Ctrl+O",
             "markdown-doc",
             Command("texzi.file.open"),
         ),
         entry(
-            "打开文件夹…",
+            "framecontext.openFolder",
             "Ctrl+Shift+O",
             "folder-open",
             Command("texzi.folder.open"),
         ),
     ],
     &[
-        entry("闪写", "", "blitz-bolt", Blitz),
+        entry("framecontext.blitz", "", "blitz-bolt", Blitz),
         entry(
-            SPOTLIGHT_LABEL,
+            "spotlight.title",
             "Ctrl+K",
             "command",
             Command("texzi.navigation.spotlight"),
         ),
         entry(
-            "向右拆分编辑组",
+            "framecontext.splitEditorRight",
             "Ctrl+\\",
             "split-view",
             Command("texzi.group.splitRight"),
         ),
     ],
     &[
-        entry("现代布局", "", "layout-modern", Layout("modern")),
-        entry("书架布局", "", "layout-bookshelf", Layout("bookshelf")),
         entry(
-            "展开／收起侧边栏",
+            "framecontext.modernLayout",
+            "",
+            "layout-modern",
+            Layout("modern"),
+        ),
+        entry(
+            "framecontext.bookshelfLayout",
+            "",
+            "layout-bookshelf",
+            Layout("bookshelf"),
+        ),
+        entry(
+            "framecontext.toggleSidebar",
             "Ctrl+[",
             "sidebar-toggle",
             Command("texzi.sidebar.toggle"),
         ),
         entry(
-            "禅模式",
+            "framecontext.zenMode",
             "F11",
             "zen-focus",
             Command("texzi.view.toggleZen"),
@@ -115,12 +130,17 @@ const SECTIONS: &[&[Entry]] = &[
     ],
     &[
         entry(
-            "外观与设置…",
+            "framecontext.appearanceAndSettings",
             "Ctrl+,",
             "settings",
             Command("texzi.settings.open"),
         ),
-        entry("关闭工作区", "", "close", Command("texzi.folder.close")),
+        entry(
+            "framecontext.closeWorkspace",
+            "",
+            "close",
+            Command("texzi.folder.close"),
+        ),
     ],
 ];
 
@@ -172,6 +192,7 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                     action,
                 } in section.iter().copied()
                 {
+                    let title = crate::i18n::text(title);
                     let shell = shell.clone();
                     let available = shell.clone();
                     let icon_shell = shell.clone();

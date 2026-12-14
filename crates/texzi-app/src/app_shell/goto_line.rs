@@ -117,7 +117,10 @@ pub(super) fn status_button(shell: Rc<Shell>, position: CursorFeedback) -> nsh_b
         .rounded(px(4.0))
         .app_class(CONTROL_STATES)
         .disabled(shell.settings_active())
-        .accessibility_label(format!("{}，快捷键 Ctrl+G", position.accessibility_label()))
+        .accessibility_label(crate::i18n::format(
+            "goto.shortcut",
+            &[("position", &position.accessibility_label())],
+        ))
         .child(text(position.caption(shell.compact_menu())).number_of_lines(1))
         .on_press(move |_: &()| shell.run(COMMAND))
 }
@@ -127,7 +130,9 @@ pub(super) fn open(shell: &Rc<Shell>) {
         return;
     };
     if doc.pending_mode.get().is_some() {
-        shell.notice.set("请等待编辑模式切换完成".into());
+        shell
+            .notice
+            .set(crate::i18n::text("goto.waitForTheModeSwitchToComplete").into());
         return;
     }
     let was_rich = doc.displayed_rich();
@@ -153,7 +158,9 @@ pub(super) fn open(shell: &Rc<Shell>) {
         form.target.set(Some(target));
         shell.panel.set(PANEL.into());
         if was_rich {
-            shell.notice.set("转到行的范围已切换为源码".into());
+            shell
+                .notice
+                .set(crate::i18n::text("goto.goToNowUsesSourceLines").into());
         } else if shell.notice.with(|message| message == STALE_TARGET) {
             shell.notice.set(String::new());
         }
@@ -211,7 +218,9 @@ fn confirm(shell: &Rc<Shell>, target: &Rc<Target>, value: &str) {
     }
 
     shell.close_panel();
-    shell.notice.set("已定位源码行列".into());
+    shell
+        .notice
+        .set(crate::i18n::text("goto.sourcePositionLocated").into());
     let target = target.clone();
     let window = Rc::downgrade(shell);
     shell.owner.run(|| {
@@ -237,7 +246,7 @@ fn line_column(value: &str) -> Result<(usize, usize), String> {
     let parse = |value: &str| value.trim().parse::<usize>().ok().filter(|n| *n > 0);
     match (parse(line), parse(column)) {
         (Some(line), Some(column)) => Ok((line, column)),
-        _ => Err(INVALID_POSITION.into()),
+        _ => Err(crate::i18n::registry_text("goto.invalid", INVALID_POSITION).into()),
     }
 }
 
@@ -294,8 +303,8 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
 
     let input = input()
         .element_ref(&form.input)
-        .label("目标行号或行:列")
-        .placeholder("例如 13 或 13:8")
+        .label(crate::i18n::text("goto.targetLineOrLineColumn"))
+        .placeholder(crate::i18n::text("goto.example13Or138"))
         .h(px(28.0))
         .px(px(4.0))
         .min_w(px(0.0))
@@ -328,7 +337,7 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
         .w_full()
         // A dialog already exposes its role. Explicit grouping folds away the live error text.
         .role(AccessibilityRole::Dialog)
-        .label(CARD_TITLE)
+        .label(crate::i18n::registry_text("goto.title", CARD_TITLE))
         .child(local_glass_surface(px(11.0)))
         .child(
             view()
@@ -368,9 +377,11 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
                                         .bg(|| color("iris"))
                                         .text_color(|| color("on-primary"))
                                         .app_class(CONTROL_STATES)
-                                        .accessibility_label("转到指定行列")
+                                        .accessibility_label(crate::i18n::text(
+                                            "goto.goToLineAndColumn",
+                                        ))
                                         .disabled(move || !active.get() || composing.get())
-                                        .child(text("跳转"))
+                                        .child(text(crate::i18n::text("goto.go")))
                                         .on_press(move |_: &()| {
                                             confirm(&accept, &accept_target, &value.get())
                                         }),

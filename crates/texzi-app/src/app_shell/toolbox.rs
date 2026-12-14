@@ -108,10 +108,10 @@ impl Shell {
 
     fn toolbox_blocked(&self, id: &str) -> Option<String> {
         let Some(doc) = self.current() else {
-            return Some("没有活动文档".into());
+            return Some(crate::i18n::text("shell.noActiveDocument").into());
         };
         if self.modal.get() || self.panel_composing() {
-            return Some("请先完成当前操作".into());
+            return Some(crate::i18n::text("toolbox.completeTheCurrentActionFirst").into());
         }
         if let Some(reason) = self.blocked(id) {
             return Some(reason);
@@ -121,14 +121,14 @@ impl Shell {
             .as_ref()
             .is_some_and(|page| !page.has_visible_preview())
         {
-            return Some("请先打开可阅读的当前页".into());
+            return Some(crate::i18n::text("toolbox.openAReadablePageFirst").into());
         }
         // The source editor deliberately copies or cuts the line at a caret.
         // Rich text's existing clipboard actions require an actual selection.
         if doc.displayed_rich() && matches!(id, "texzi.edit.cut" | "texzi.edit.copy") {
             let _ = doc.gate.selection_view().has_selection();
             if doc.gate.session().state().selection().empty() {
-                return Some("请先在正文选择文字".into());
+                return Some(crate::i18n::text("toolbox.selectTextInTheEditorFirst").into());
             }
         }
         None
@@ -268,7 +268,7 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                 .pb(px(8.0))
                 .gap(px(8.0))
                 .role(AccessibilityRole::Group)
-                .label("文字工具箱")
+                .label(crate::i18n::text("titlemenu.textToolbox"))
                 .on_layout(move |bounds: &Bounds<Points>| {
                     let measured = ToolboxTier::measure(bounds.size.width.0, measurement.get());
                     if measurement.get() != Some(measured) {
@@ -279,17 +279,20 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                 .child(
                     text(move || {
                         caption.current().map_or_else(
-                            || "当前无活动文档".into(),
+                            || crate::i18n::text("toolbox.noActiveDocument").into(),
                             |doc| {
                                 let group = if caption.second_active.get() { 2 } else { 1 };
                                 let view = if !doc.editable_body_ready() {
-                                    "只读"
+                                    crate::i18n::text("toolbox.readOnly")
                                 } else if doc.displayed_rich() {
-                                    "富文本"
+                                    crate::i18n::text("shell.richText")
                                 } else {
-                                    "源码"
+                                    crate::i18n::text("toolbox.source")
                                 };
-                                format!("作用于：组 {group} · {}（{view}）", doc.name())
+                                crate::i18n::format(
+                                    "toolbox.scope",
+                                    &[("group", &group), ("doc", &doc.name()), ("view", &view)],
+                                )
                             },
                         )
                     })
@@ -299,46 +302,67 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                     .bg(|| color("paper-subtle"))
                     .text_size(px(font_size("meta"))),
                 )
-                .children(TOOLBOX_GROUPS.iter().zip(["编辑", "剪贴", "查找"]).map(
-                    |((label, ids), short)| {
-                        let two_columns = ids.len() == 4;
-                        toolbox_group(*label, short, tier).child(
-                            toolbox_grid(tier, two_columns).children(ids.iter().map(|&id| {
-                                let index = row_index;
-                                row_index += 1;
-                                let node = rows[index].1;
-                                node.on_focus_in(move || focused.set(Some(index)));
-                                node.on_focus_out(move || {
-                                    if focused.get_untracked() == Some(index) {
-                                        focused.set(None);
+                .children(
+                    TOOLBOX_GROUPS
+                        .iter()
+                        .zip([
+                            crate::i18n::text("toolbox.edit"),
+                            crate::i18n::text("toolbox.clipboard"),
+                            crate::i18n::text("toolbox.find"),
+                        ])
+                        .map(|((label, ids), short)| {
+                            let two_columns = ids.len() == 4;
+                            toolbox_group(
+                                match *label {
+                                    "撤销与重做" => crate::i18n::text("toolbox.undoRedo"),
+                                    "剪贴板与选区" => {
+                                        crate::i18n::text("toolbox.clipboardSelection")
                                     }
-                                });
-                                let command = registry
-                                    .iter()
-                                    .find(|c| c.id == id)
-                                    .expect("toolbox registry");
-                                let hint = shell.clone();
-                                let run = shell.clone();
-                                let blocked = computed(move || {
-                                    hint.toolbox_blocked(id).map(SharedString::from)
-                                });
-                                let key = displayed_key(command);
-                                let accelerator = toolbox_accelerator(node, key.map(Arc::from));
-                                toolbox_button(
-                                    command.name.clone(),
-                                    command_icon(id),
-                                    key,
-                                    tier,
-                                    blocked,
-                                )
-                                .element_ref(&node)
-                                .on_layout(accelerator)
-                                .disabled(move || blocked.get().is_some())
-                                .on_press(move |_: &()| run.run_toolbox(id))
-                            })),
-                        )
-                    },
-                ))
+                                    "文内查找替换" => {
+                                        crate::i18n::text("toolbox.findReplace")
+                                    }
+                                    _ => *label,
+                                },
+                                short,
+                                tier,
+                            )
+                            .child(
+                                toolbox_grid(tier, two_columns).children(ids.iter().map(|&id| {
+                                    let index = row_index;
+                                    row_index += 1;
+                                    let node = rows[index].1;
+                                    node.on_focus_in(move || focused.set(Some(index)));
+                                    node.on_focus_out(move || {
+                                        if focused.get_untracked() == Some(index) {
+                                            focused.set(None);
+                                        }
+                                    });
+                                    let command = registry
+                                        .iter()
+                                        .find(|c| c.id == id)
+                                        .expect("toolbox registry");
+                                    let hint = shell.clone();
+                                    let run = shell.clone();
+                                    let blocked = computed(move || {
+                                        hint.toolbox_blocked(id).map(SharedString::from)
+                                    });
+                                    let key = displayed_key(command);
+                                    let accelerator = toolbox_accelerator(node, key.map(Arc::from));
+                                    toolbox_button(
+                                        command.name.clone(),
+                                        command_icon(id),
+                                        key,
+                                        tier,
+                                        blocked,
+                                    )
+                                    .element_ref(&node)
+                                    .on_layout(accelerator)
+                                    .disabled(move || blocked.get().is_some())
+                                    .on_press(move |_: &()| run.run_toolbox(id))
+                                })),
+                            )
+                        }),
+                )
                 .child(dynamic(move || {
                     let doc = insert.current();
                     let focus = doc
@@ -354,38 +378,50 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                     let pressed = insert.clone();
                     let blocked = computed(move || {
                         let Some(doc) = writable.as_ref() else {
-                            return Some(SharedString::from("没有活动文档"));
+                            return Some(SharedString::from(crate::i18n::text(
+                                "shell.noActiveDocument",
+                            )));
                         };
                         if !table_editable(&enabled, doc) {
-                            return Some(SharedString::from("当前正文不可编辑"));
+                            return Some(SharedString::from(crate::i18n::text(
+                                "toolbox.theCurrentTextCannotBeBeEdited",
+                            )));
                         }
-                        current_cell(doc)
-                            .is_some()
-                            .then(|| SharedString::from("请先退出当前表格"))
+                        current_cell(doc).is_some().then(|| {
+                            SharedString::from(crate::i18n::text(
+                                "toolbox.exitTheCurrentTableFirst",
+                            ))
+                        })
                     });
-                    toolbox_group("文档插入", "插入", tier)
-                        .element_ref(&focus)
-                        .child(
-                            toolbox_grid(tier, false).child(
-                                toolbox_button("插入 3×3 表格", "table-grid", None, tier, blocked)
-                                    .disabled(move || blocked.get().is_some())
-                                    .on_press(move |_: &()| {
-                                        let Some(doc) = &doc else { return };
-                                        if pressed
-                                            .current()
-                                            .is_some_and(|shown| Rc::ptr_eq(&shown, doc))
-                                            && table_editable(&pressed, doc)
-                                            && current_cell(doc).is_none()
-                                        {
-                                            report_table(
-                                                &pressed,
-                                                doc,
-                                                doc.gate.insert_toolbox_table(),
-                                            );
-                                        }
-                                    }),
-                            ),
-                        )
+                    toolbox_group(
+                        crate::i18n::text("toolbox.insertIntoDocument"),
+                        crate::i18n::text("toolbox.insert"),
+                        tier,
+                    )
+                    .element_ref(&focus)
+                    .child(
+                        toolbox_grid(tier, false).child(
+                            toolbox_button(
+                                crate::i18n::text("toolbox.insert33Table"),
+                                "table-grid",
+                                None,
+                                tier,
+                                blocked,
+                            )
+                            .disabled(move || blocked.get().is_some())
+                            .on_press(move |_: &()| {
+                                let Some(doc) = &doc else { return };
+                                if pressed
+                                    .current()
+                                    .is_some_and(|shown| Rc::ptr_eq(&shown, doc))
+                                    && table_editable(&pressed, doc)
+                                    && current_cell(doc).is_none()
+                                {
+                                    report_table(&pressed, doc, doc.gate.insert_toolbox_table());
+                                }
+                            }),
+                        ),
+                    )
                 }))
                 .child(dynamic(move || {
                     let doc = table.current()?;
@@ -613,26 +649,46 @@ fn toolbox_button(
 }
 
 const TABLE_ROWS: [(&str, &str, TableAction); 3] = [
-    ("前插一行", "row-insert-above", TableAction::RowBefore),
-    ("后插一行", "row-insert-below", TableAction::RowAfter),
-    ("删除当前行", "row-delete", TableAction::DeleteRow),
+    (
+        "table.rowBefore",
+        "row-insert-above",
+        TableAction::RowBefore,
+    ),
+    ("table.rowAfter", "row-insert-below", TableAction::RowAfter),
+    ("table.deleteRow", "row-delete", TableAction::DeleteRow),
 ];
 const TABLE_COLUMNS: [(&str, &str, TableAction); 3] = [
-    ("前插一列", "col-insert-left", TableAction::ColumnBefore),
-    ("后插一列", "col-insert-right", TableAction::ColumnAfter),
-    ("删除当前列", "col-delete", TableAction::DeleteColumn),
+    (
+        "table.columnBefore",
+        "col-insert-left",
+        TableAction::ColumnBefore,
+    ),
+    (
+        "table.columnAfter",
+        "col-insert-right",
+        TableAction::ColumnAfter,
+    ),
+    (
+        "table.deleteColumn",
+        "col-delete",
+        TableAction::DeleteColumn,
+    ),
 ];
 
 fn last_dimension(action: TableAction, cell: ActiveTableCell) -> Option<&'static str> {
     match action {
-        TableAction::DeleteRow if cell.rows == 1 && cell.nested => Some("嵌套表格须保留一行。"),
-        TableAction::DeleteColumn if cell.columns == 1 && cell.nested => {
-            Some("嵌套表格须保留一列。")
+        TableAction::DeleteRow if cell.rows == 1 && cell.nested => Some(crate::i18n::text(
+            "toolbox.nestedTablesRequireAtLeastOneRow",
+        )),
+        TableAction::DeleteColumn if cell.columns == 1 && cell.nested => Some(crate::i18n::text(
+            "toolbox.nestedTablesRequireAtLeastOneColumn",
+        )),
+        TableAction::DeleteRow if cell.rows == 1 => {
+            Some(crate::i18n::text("toolbox.oneRowLeftDeleteTheMoreActions"))
         }
-        TableAction::DeleteRow if cell.rows == 1 => Some("只有一行。可在更多操作中删除整个表格。"),
-        TableAction::DeleteColumn if cell.columns == 1 => {
-            Some("只有一列。可在更多操作中删除整个表格。")
-        }
+        TableAction::DeleteColumn if cell.columns == 1 => Some(crate::i18n::text(
+            "toolbox.oneColumnLeftDeleteTheMoreActions",
+        )),
         _ => None,
     }
 }
@@ -654,7 +710,7 @@ fn applicable_table_controls(
                     projection.table_dimensions_supported(active.anchor.table, active.row)
                 })
         })
-        .unwrap_or_else(|| Err("表格正文暂未同步。".into()));
+        .unwrap_or_else(|| Err(crate::i18n::text("toolbox.tableContentsAreStillSyncing").into()));
     let action_shell = shell.clone();
     let action_doc = doc.clone();
     let ready = move || {
@@ -677,8 +733,9 @@ fn applicable_table_controls(
                         | TableAction::DeleteColumn
                 ) || active.row == 0
                     && matches!(action, TableAction::RowBefore | TableAction::DeleteRow);
-                (needs_all_rows && source == Ok(false))
-                    .then(|| "表格有省略单元格，无法保真完成此操作。".to_owned())
+                (needs_all_rows && source == Ok(false)).then(|| {
+                    crate::i18n::text("toolbox.thisActionMightLoseOmittedCells").to_owned()
+                })
             });
         let blocked = hint.is_some();
         let enabled = ready.clone();
@@ -693,17 +750,16 @@ fn applicable_table_controls(
                     (writable.displayed_rich()
                         && (!writable.editable_body_ready()
                             || !writable.gate.session().is_editable()))
-                    .then(|| "当前正文为只读。".to_owned())
+                    .then(|| crate::i18n::text("toolbox.thisDocumentIsReadOnly").to_owned())
                 })
                 .or_else(|| {
-                    writable
-                        .gate
-                        .busy()
-                        .then(|| "请先完成或取消中文组合".to_owned())
+                    writable.gate.busy().then(|| {
+                        crate::i18n::text("draftclose.finishOrCancelCompositionFirst").to_owned()
+                    })
                 })
                 .map(SharedString::from)
         });
-        toolbox_button(name, icon, None, tier, reason)
+        toolbox_button(crate::i18n::text(name), icon, None, tier, reason)
             .disabled(move || blocked || !enabled())
             .on_press(move |_: &()| {
                 if blocked || !pressed() {
@@ -735,29 +791,43 @@ fn applicable_table_controls(
     let controls = doc.controls.table.clone();
     let focus = doc.auto_save.control_focus(move || controls.is_open());
     toolbox_group(
-        format!("表格操作 [R{} · C{}]", active.row + 1, active.column + 1),
-        format!("表格 [R{}·C{}]", active.row + 1, active.column + 1),
+        crate::i18n::format(
+            "toolbox.tableAt",
+            &[("row", &(active.row + 1)), ("column", &(active.column + 1))],
+        ),
+        crate::i18n::format(
+            "toolbox.shortAt",
+            &[("row", &(active.row + 1)), ("column", &(active.column + 1))],
+        ),
         tier,
     )
     .element_ref(&focus)
-    .child(group("行", TABLE_ROWS))
-    .child(group("列", TABLE_COLUMNS))
+    .child(group(crate::i18n::text("toolbox.rows"), TABLE_ROWS))
+    .child(group(crate::i18n::text("toolbox.columns"), TABLE_COLUMNS))
     .child((!active.nested).then(|| {
         let more_reason = ready.clone();
-        let reason = computed(move || (!more_reason()).then(|| "当前表格不可操作".into()));
+        let reason = computed(move || {
+            (!more_reason()).then(|| crate::i18n::text("toolbox.tableActionsUnavailable").into())
+        });
         toolbox_grid(tier, false).child(
-            toolbox_button("更多表格操作", "context-menu", None, tier, reason)
-                .disabled(move || !ready_for_more())
-                .on_press(move |_: &()| {
-                    if !ready() {
-                        return;
-                    }
-                    if let Err(error) = doc.controls.table.begin_at_active() {
-                        report_table(&shell, &doc, Err(error));
-                    } else if shell.compact_menu() {
-                        shell.toolbox_open.set(false);
-                    }
-                }),
+            toolbox_button(
+                crate::i18n::text("toolbox.moreTableActions"),
+                "context-menu",
+                None,
+                tier,
+                reason,
+            )
+            .disabled(move || !ready_for_more())
+            .on_press(move |_: &()| {
+                if !ready() {
+                    return;
+                }
+                if let Err(error) = doc.controls.table.begin_at_active() {
+                    report_table(&shell, &doc, Err(error));
+                } else if shell.compact_menu() {
+                    shell.toolbox_open.set(false);
+                }
+            }),
         )
     }))
 }

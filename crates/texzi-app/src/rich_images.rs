@@ -56,7 +56,10 @@ fn plan(src: &str, alt: &str, document: Option<&Path>) -> ImagePlan {
         || src.starts_with("//")
         || src.starts_with("\\\\");
     let (resolved, notice) = if src.is_empty() {
-        (None, "图片地址为空，可选择图片后编辑属性。".into())
+        (
+            None,
+            crate::i18n::text("image.missingImageAddressSelectTheItsProperties").into(),
+        )
     } else if remote {
         (
             Some(if src.starts_with("//") {
@@ -64,34 +67,40 @@ fn plan(src: &str, alt: &str, document: Option<&Path>) -> ImagePlan {
             } else {
                 src.into()
             }),
-            "远程图片尚未加载。".into(),
+            crate::i18n::text("image.remoteImageNotLoaded").into(),
         )
     } else if lower.starts_with("file:") || lower.starts_with("data:") {
-        (Some(src.into()), "正在加载图片…".into())
+        (
+            Some(src.into()),
+            crate::i18n::text("image.loadingImage").into(),
+        )
     } else {
         let path = PathBuf::from(decoded_path(src));
         if path.is_absolute() {
             (
                 Some(path.to_string_lossy().into_owned()),
-                "正在加载图片…".into(),
+                crate::i18n::text("image.loadingImage").into(),
             )
         } else if src.contains("://")
             || lower.starts_with("blob:")
             || lower.starts_with("javascript:")
         {
-            (None, "暂不支持此图片地址，可选择图片后编辑属性。".into())
+            (
+                None,
+                crate::i18n::text("image.unsupportedAddressSelectTheImageItsProperties").into(),
+            )
         } else if let Some(parent) = document
             .and_then(Path::parent)
             .filter(|p| !p.as_os_str().is_empty())
         {
             (
                 Some(parent.join(path).to_string_lossy().into_owned()),
-                "正在加载图片…".into(),
+                crate::i18n::text("image.loadingImage").into(),
             )
         } else {
             (
                 None,
-                "未保存文档无法定位相对图片，请先保存文档或修改图片地址。".into(),
+                crate::i18n::text("image.saveTheDocumentOrChangeImagePaths").into(),
             )
         }
     };
@@ -99,7 +108,7 @@ fn plan(src: &str, alt: &str, document: Option<&Path>) -> ImagePlan {
         original: src.into(),
         resolved,
         alt: if alt.trim().is_empty() {
-            "（未填写替代文本）".into()
+            crate::i18n::text("image.noAltText").into()
         } else {
             alt.into()
         },
@@ -117,7 +126,7 @@ fn preview_size(width: f32, height: f32) -> (f32, f32) {
 
 pub fn select_image(session: &EditorSession, pos: usize) -> Result<(), String> {
     if session.composing() {
-        return Err("请先完成或取消中文组合，再选择图片".into());
+        return Err(crate::i18n::text("image.finishOrCancelCompositionBeforeAnImage").into());
     }
     let state = session.state();
     if !state
@@ -125,7 +134,7 @@ pub fn select_image(session: &EditorSession, pos: usize) -> Result<(), String> {
         .node_at(pos)
         .is_some_and(|node| node.ty().name() == "image")
     {
-        return Err("图片位置已变化，请重新选择".into());
+        return Err(crate::i18n::text("image.imagePositionChangedSelectItItAgain").into());
     }
     let mut tr = state.tr();
     tr.set_selection(NodeSelection::create(state.doc(), pos));
@@ -190,19 +199,19 @@ impl NodeView for ImageNodeView {
                 && notice.with(String::is_empty)
         };
         let address = if display.original.is_empty() {
-            "（无地址）"
+            crate::i18n::text("image.noAddress")
         } else {
             &display.original
         };
         let caption = format!("{} · {address}", display.alt);
-        let edit_label = format!("选择图片以编辑属性：{caption}");
+        let edit_label = crate::i18n::format("image.edit", &[("caption", &caption)]);
         let can_load = display.resolved.is_some();
         let get_pos = cx.get_pos();
         let session = cx.session.clone();
         let load_label = if display.remote {
-            "加载远程图片"
+            crate::i18n::text("image.loadRemoteImage")
         } else {
-            "重试加载"
+            crate::i18n::text("image.retry")
         };
         view()
             .w(move || {
@@ -304,7 +313,10 @@ impl NodeView for ImageNodeView {
                                     .on_error(move |error: &str| {
                                         loaded.set(false);
                                         failed.set(true);
-                                        notice.set(format!("图片暂不能显示：{error}"));
+                                        notice.set(crate::i18n::format(
+                                            "image.failed",
+                                            &[("error", &error)],
+                                        ));
                                     })
                                     .into_element(),
                             )
@@ -325,7 +337,10 @@ impl NodeView for ImageNodeView {
                     ))
                     .on_press(move |_: &()| {
                         let result = get_pos()
-                            .ok_or_else(|| "图片位置已变化，请重新选择".to_owned())
+                            .ok_or_else(|| {
+                                crate::i18n::text("image.imagePositionChangedSelectItItAgain")
+                                    .to_owned()
+                            })
                             .and_then(|pos| select_image(&session, pos));
                         if let Err(error) = result {
                             notice.set(error);
@@ -352,7 +367,7 @@ impl NodeView for ImageNodeView {
                         .child(text(load_label))
                         .on_press(move |_: &()| {
                             failed.set(false);
-                            notice.set("正在加载图片…".into());
+                            notice.set(crate::i18n::text("image.loadingImage").into());
                             generation.update(|v| *v += 1);
                             requested.set(true);
                         })
@@ -394,7 +409,7 @@ fn wiki_picture(
         .max_w(relative(1.))
         .focusable(false)
         .role(AccessibilityRole::Button)
-        .label(format!("选择嵌入图片 · {name}"))
+        .label(crate::i18n::format("image.select", &[("name", &name)]))
         .on_press(move |_: &()| {
             if let Some(pos) = get_pos() {
                 let _ = select_image(&session, pos);

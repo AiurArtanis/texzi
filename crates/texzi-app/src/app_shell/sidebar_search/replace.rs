@@ -40,12 +40,19 @@ struct Counts {
 
 impl Counts {
     fn summary(self) -> String {
-        let mut summary = format!(
-            "跳过匹配：已打开 {} · 已变更 {} · 无法替换 {}",
-            self.open, self.changed, self.unavailable
+        let mut summary = crate::i18n::format(
+            "replaceFiles.skipped",
+            &[
+                ("open", &self.open),
+                ("changed", &self.changed),
+                ("unavailable", &self.unavailable),
+            ],
         );
         if self.stale > 0 {
-            summary.push_str(&format!(" · 搜索已过期 {}", self.stale));
+            summary.push_str(&crate::i18n::format(
+                "replaceFiles.stale",
+                &[("stale", &self.stale)],
+            ));
         }
         summary
     }
@@ -79,21 +86,28 @@ struct Recovery {
 impl Recovery {
     fn render(self, action: &str, target: &Path) -> String {
         let state = match self.state {
-            "restored_to_target" => "被置换的文件已恢复",
-            "preserved_backup" => "恢复副本已保留",
-            "location_unconfirmed" => "恢复位置未确认",
+            "restored_to_target" => crate::i18n::text("replaceFiles.displacedFileRestored"),
+            "preserved_backup" => crate::i18n::text("replaceFiles.recoveryCopyRetained"),
+            "location_unconfirmed" => crate::i18n::text("replaceFiles.recoveryLocationUnconfirmed"),
             state => state,
         };
         let location = self
             .path
             .as_deref()
-            .map(|path| format!("，恢复位置 {}", display_path(path)))
+            .map(|path| {
+                crate::i18n::format("replaceFiles.location", &[("path", &display_path(path))])
+            })
             .unwrap_or_default();
-        format!(
-            "{action}「{}」发生磁盘冲突，曾发布 {} 字节。{state}{location}。{}",
-            display_path(target),
-            self.bytes_written,
-            self.detail
+        crate::i18n::format(
+            "replaceFiles.conflict",
+            &[
+                ("action", &action),
+                ("path", &display_path(target)),
+                ("bytes", &self.bytes_written),
+                ("state", &state),
+                ("location", &location),
+                ("detail", &self.detail),
+            ],
         )
     }
 }
@@ -424,7 +438,10 @@ impl Controller {
     }
 
     pub(super) fn check(&self, hit: &SearchHit) -> impl IntoElement + use<> {
-        let label = format!("纳入替换，第 {} 行第 {} 列", hit.line, hit.column);
+        let label = crate::i18n::format(
+            "replaceFiles.include",
+            &[("line", &hit.line), ("column", &hit.column)],
+        );
         let key = HitKey::from(hit);
         let check_key = key.clone();
         let change = self.clone();
@@ -482,12 +499,12 @@ impl Controller {
                 view()
                     .gap(px(4.0))
                     .child(
-                        action("跨文件替换")
+                        action(crate::i18n::text("replaceFiles.replaceInFiles"))
                             .accessibility_label(move || {
                                 Some(SharedString::from(if expanded.get() {
-                                    "收起跨文件替换"
+                                    crate::i18n::text("replaceFiles.collapseReplaceInFiles")
                                 } else {
-                                    "展开跨文件替换"
+                                    crate::i18n::text("replaceFiles.expandReplaceInFiles")
                                 }))
                             })
                             .on_press(move |_: &()| {
@@ -527,8 +544,10 @@ impl Controller {
             .child(
                 input()
                     .value(move || template.get())
-                    .label("跨文件替换为")
-                    .placeholder("替换为（空白则删除匹配）")
+                    .label(crate::i18n::text("replaceFiles.replacementTextForFiles"))
+                    .placeholder(crate::i18n::text(
+                        "replaceFiles.replaceWithLeaveEmptyToDeleteMatches",
+                    ))
                     .h(px(28.0))
                     .px(px(6.0))
                     .app_class(INPUT_FOCUS_WITHIN)
@@ -580,20 +599,30 @@ impl Controller {
                             .and_then(|root| state.workspace_feedback(root).apply);
                         view()
                             .gap(px(4.0))
-                            .child(label(format!("已选 {picked} 处")))
+                            .child(label(crate::i18n::format(
+                                "replaceFiles.picked",
+                                &[("picked", &picked)],
+                            )))
                             .child(receipt.map(label))
                             .child(
-                                action("预览已选替换")
-                                    .disabled(disabled)
-                                    .on_press(move |_: &()| state.preview(&s)),
+                                action(crate::i18n::text(
+                                    "replaceFiles.previewSelectedReplacements",
+                                ))
+                                .disabled(disabled)
+                                .on_press(move |_: &()| state.preview(&s)),
                             )
                     }
                     Stage::Preparing(_) => {
                         let stop = state.clone();
                         view()
                             .gap(px(4.0))
-                            .child(label("正在检查所选文件…".into()))
-                            .child(action("取消").on_press(move |_: &()| stop.reset()))
+                            .child(label(
+                                crate::i18n::text("replaceFiles.checkingSelectedFiles").into(),
+                            ))
+                            .child(
+                                action(crate::i18n::text("common.cancel"))
+                                    .on_press(move |_: &()| stop.reset()),
+                            )
                     }
                     Stage::Confirm {
                         hits,
@@ -604,17 +633,20 @@ impl Controller {
                         let stop = state.clone();
                         view()
                             .gap(px(4.0))
-                            .child(label(format!(
-                                "将替换 {} 个文件中的 {hits} 处匹配。",
-                                files.len()
+                            .child(label(crate::i18n::format(
+                                "replaceFiles.confirm",
+                                &[("count", &files.len()), ("hits", &hits)],
                             )))
                             .child(scroll().max_h(px(70.0)).child(view().gap(px(2.0)).children(
                                 files.into_iter().map(|(path, count)| {
-                                    text(format!("{path} · {count} 处"))
-                                        .text_size(px(font_size("meta")))
-                                        .text_color(secondary_foreground)
-                                        .number_of_lines(1)
-                                        .text_overflow(EllipsizeMode::Head)
+                                    text(crate::i18n::format(
+                                        "replaceFiles.matches",
+                                        &[("path", &path), ("count", &count)],
+                                    ))
+                                    .text_size(px(font_size("meta")))
+                                    .text_color(secondary_foreground)
+                                    .number_of_lines(1)
+                                    .text_overflow(EllipsizeMode::Head)
                                 }),
                             )))
                             .child(label(skipped))
@@ -624,14 +656,18 @@ impl Controller {
                                     .flex_wrap()
                                     .gap(px(4.0))
                                     .child(
-                                        action("确认替换").on_press(move |_: &()| state.apply(&s)),
+                                        action(crate::i18n::text("replaceFiles.confirmReplace"))
+                                            .on_press(move |_: &()| state.apply(&s)),
                                     )
-                                    .child(action("取消").on_press(move |_: &()| stop.reset())),
+                                    .child(
+                                        action(crate::i18n::text("common.cancel"))
+                                            .on_press(move |_: &()| stop.reset()),
+                                    ),
                             )
                     }
-                    Stage::Applying(_) => {
-                        view().gap(px(4.0)).child(label("正在写入所选文件…".into()))
-                    }
+                    Stage::Applying(_) => view().gap(px(4.0)).child(label(
+                        crate::i18n::text("replaceFiles.writingSelectedFiles").into(),
+                    )),
                 }
             }))
             .child(dynamic(move || {
@@ -643,9 +679,12 @@ impl Controller {
                         let shell = undo_shell.clone();
                         let run = undo_list.clone();
                         let busy = run.undo_busy;
-                        let label = format!(
-                            "撤回 {}",
-                            display_path(path.strip_prefix(&root).unwrap_or(&path))
+                        let label = crate::i18n::format(
+                            "replaceFiles.undoFile",
+                            &[(
+                                "path",
+                                &display_path(path.strip_prefix(&root).unwrap_or(&path)),
+                            )],
                         );
                         center_action(nsh_base::button())
                             .h(px(25.0))
@@ -715,7 +754,9 @@ impl Controller {
         let weak = Rc::downgrade(shell);
         let owner = shell.owner.clone();
         self.undo_busy.set(true);
-        self.update_feedback(&root, |feedback| feedback.undo = Some("正在撤回…".into()));
+        self.update_feedback(&root, |feedback| {
+            feedback.undo = Some(crate::i18n::text("replaceFiles.undoing").into())
+        });
         owner.run(|| {
             spawn(async move {
                 let restored = blocking(move || {
@@ -725,7 +766,8 @@ impl Controller {
                 .await;
                 let Ok((file, done)) = restored else {
                     state.update_feedback(&root, |feedback| {
-                        feedback.undo = Some("撤回任务未完成。".into())
+                        feedback.undo =
+                            Some(crate::i18n::text("replaceFiles.undoDidNotFinish").into())
                     });
                     state.sync_undo_paths();
                     drop(reservation);
@@ -737,19 +779,31 @@ impl Controller {
                     Ok(()) => {
                         state.record_publish(&file.path);
                         state.update_feedback(&root, |feedback| {
-                            feedback.undo = Some(format!("已撤回「{name}」的替换。"))
+                            feedback.undo = Some(crate::i18n::format(
+                                "replaceFiles.undone",
+                                &[("name", &name)],
+                            ))
                         });
                         true
                     }
                     Err(MutationError::Skipped(reason)) => {
                         let reason = match reason {
-                            Skip::Open => "请先关闭该文件",
-                            Skip::Changed => "磁盘文件已变更",
-                            Skip::Unavailable => "文件当前不可写",
-                            Skip::Stale => "替换结果已过期",
+                            Skip::Open => crate::i18n::text("replaceFiles.closeThisFileFirst"),
+                            Skip::Changed => {
+                                crate::i18n::text("replaceFiles.theFileOnDiskHasChanged")
+                            }
+                            Skip::Unavailable => {
+                                crate::i18n::text("replaceFiles.theFileIsNotWritable")
+                            }
+                            Skip::Stale => {
+                                crate::i18n::text("replaceFiles.replacementResultsExpired")
+                            }
                         };
                         state.update_feedback(&root, |feedback| {
-                            feedback.undo = Some(format!("无法撤回「{name}」：{reason}。"))
+                            feedback.undo = Some(crate::i18n::format(
+                                "replaceFiles.undoError",
+                                &[("name", &name), ("reason", &reason)],
+                            ))
                         });
                         state.undo.borrow_mut().push(file);
                         false
@@ -757,7 +811,9 @@ impl Controller {
                     Err(MutationError::Recovery(proof)) => {
                         state.record_publish(&file.path);
                         state.update_feedback(&root, |feedback| {
-                            feedback.undo = Some(proof.render("撤回", &file.path));
+                            feedback.undo = Some(
+                                proof.render(crate::i18n::text("replaceFiles.undo"), &file.path),
+                            );
                         });
                         true
                     }
@@ -855,7 +911,8 @@ impl Controller {
                 state.cancel.borrow_mut().take();
                 let Ok(preview) = preview else {
                     state.update_feedback(&search.root, |feedback| {
-                        feedback.apply = Some("预览任务未完成。".into())
+                        feedback.apply =
+                            Some(crate::i18n::text("replaceFiles.previewDidNotFinish").into())
                     });
                     state.stage.set(Stage::Select);
                     return;
@@ -876,7 +933,10 @@ impl Controller {
                 let skipped = preview.skipped.summary();
                 if hits == 0 {
                     state.update_feedback(&search.root, |feedback| {
-                        feedback.apply = Some(format!("没有可替换的匹配。{skipped}"))
+                        feedback.apply = Some(crate::i18n::format(
+                            "replaceFiles.empty",
+                            &[("skipped", &skipped)],
+                        ))
                     });
                     state.stage.set(Stage::Select);
                 } else {
@@ -911,7 +971,9 @@ impl Controller {
                 .map(|file| (file.path.clone(), file.identity.clone())),
         ) else {
             self.update_feedback(&search.root, |feedback| {
-                feedback.apply = Some("文件正在执行另一次替换或撤回。".into())
+                feedback.apply = Some(
+                    crate::i18n::text("replaceFiles.anotherReplacementOrUndoIsThisFile").into(),
+                )
             });
             self.stage.set(Stage::Select);
             return;
@@ -959,18 +1021,23 @@ impl Controller {
                         Err(MutationError::Skipped(reason)) => skipped.record(reason, hits),
                         Err(MutationError::Recovery(proof)) => {
                             state.record_publish(&target);
-                            recovery.push(proof.render("替换", &target));
+                            recovery.push(proof.render(crate::i18n::text("find.replace"), &target));
                         }
                     }
                 }
                 let Some(shell) = weak.upgrade() else { return };
-                let mut receipt = format!(
-                    "已替换 {written} 个文件中的 {matches} 处匹配。{}",
-                    skipped.summary()
+                let mut receipt = crate::i18n::format(
+                    "replaceFiles.success",
+                    &[
+                        ("written", &written),
+                        ("matches", &matches),
+                        ("summary", &skipped.summary()),
+                    ],
                 );
                 if unverified > 0 {
-                    receipt.push_str(&format!(
-                        "。{unverified} 个文件的写入结果已无法复核，未提供撤回。"
+                    receipt.push_str(&crate::i18n::format(
+                        "replaceFiles.uncertain",
+                        &[("unverified", &unverified)],
                     ));
                 }
                 let conflicted = !recovery.is_empty();

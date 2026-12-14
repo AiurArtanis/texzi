@@ -13,9 +13,17 @@ const SPLIT_CONTROL_WIDTH: f32 = 48.0;
 
 fn direction(down: bool) -> (&'static str, &'static str, &'static str) {
     if down {
-        (SPLIT_DOWN, SPLIT_DOWN_ICON, "向下拆分编辑组")
+        (
+            SPLIT_DOWN,
+            SPLIT_DOWN_ICON,
+            crate::i18n::text("workbenchchrome.splitEditorDown"),
+        )
     } else {
-        (SPLIT_RIGHT, SPLIT_ICON, "向右拆分编辑组")
+        (
+            SPLIT_RIGHT,
+            SPLIT_ICON,
+            crate::i18n::text("framecontext.splitEditorRight"),
+        )
     }
 }
 
@@ -111,7 +119,11 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
                         })),
                 )
                 .child(shell_glyph(icon, 16.0))
-                .child(text(if down { "上下堆叠" } else { "左右并列" }))
+                .child(text(if down {
+                    crate::i18n::text("workbenchchrome.stackVertically")
+                } else {
+                    crate::i18n::text("workbenchchrome.sideBySide")
+                }))
                 .on_select(move |_: &()| {
                     if !selected.modal.get() && selected.blocked(command).is_none() {
                         selected.remember_split_axis(down);
@@ -152,7 +164,10 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
                         _ => {}
                     })
                     .tooltip(nsh_base::tooltip().child(text(move || {
-                        format!("{} · Shift+F10 选择拆分方向", direction(preferred.get()).2)
+                        crate::i18n::format(
+                            "split.direction",
+                            &[("label", &direction(preferred.get()).2)],
+                        )
                     }))),
             )
             .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
@@ -184,7 +199,7 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .role(AccessibilityRole::Button)
-                .label("选择拆分方向")
+                .label(crate::i18n::text("workbenchchrome.chooseSplitDirection"))
                 .disabled(disabled)
                 .child(crate::origami_icons::state_glyph(
                     CHEVRON_DOWN_ICON,

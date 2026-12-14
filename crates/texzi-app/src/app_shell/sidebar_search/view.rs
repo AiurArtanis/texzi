@@ -33,11 +33,11 @@ fn option(
             button.accessibility_hint(move || {
                 let (active, available, _) = find_panel::sidebar_scope(&explain);
                 let description = if active {
-                    "取消限定选区"
+                    crate::i18n::text("search.clearSelectionScope")
                 } else if available {
-                    "只查找已选正文"
+                    crate::i18n::text("search.searchSelectedTextOnly")
                 } else {
-                    PICK_SELECTION
+                    crate::i18n::registry_text("search.selectFirst", PICK_SELECTION)
                 };
                 Some(SharedString::from(description))
             })
@@ -147,9 +147,9 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
         .child(
             text(move || {
                 if folder.get() {
-                    "文件夹搜索"
+                    crate::i18n::text("titlemenu.folderSearch")
                 } else {
-                    "当前文件搜索"
+                    crate::i18n::text("shell.searchCurrentFile")
                 }
             })
             .role(AccessibilityRole::Text)
@@ -158,49 +158,67 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
             .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
-            view().flex_row().items_center().gap(px(4.0)).child(view()
-                .role(AccessibilityRole::Button)
-                .label(SEARCH_HELP)
-                .focusable(true)
+            view()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .w(px(24.0))
-                .h(px(24.0))
-                .flex_shrink_0()
-                .rounded(px(6.0))
-                .app_class(CONTROL_STATES)
-                .text_color(secondary_foreground)
-                .on_press(move || help.set(true))
-                .child(text("ⓘ").text_size(px(14.0)).accessible(false))
-                .tooltip(
-                    search_hint(
-                        view()
-                            .gap(px(5.0))
-                            .child(text(move || {
-                                if folder.get() {
-                                    "搜索当前文件夹内受支持的 UTF-8 文本。"
-                                } else {
-                                    "默认搜索整个文档。在正文选择文字后，可按「选区」限定范围。富文本开启正则会切到纯文本。"
-                                }
-                            }))
-                            .child(text(move || format!("匹配：{}。正则使用 PCRE2。", flags.get().description()))),
-                    )
-                    .open(move || Some(help.get()))
-                    .on_open_change(move |event: &nsh_base::TooltipEvent| {
-                        if let nsh_base::TooltipEvent::OpenChange(open, _) = event {
-                            help.set(*open);
-                        }
-                    }),
-                ),
-            ).child(dynamic(move || {
-                let close = close.clone();
-                let label = if folder.get() {
-                    "关闭文件夹搜索"
-                } else {
-                    "关闭当前文件搜索"
-                };
-                icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(move |_: &()| close.close_panel())
-            })),
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .role(AccessibilityRole::Button)
+                        .label(crate::i18n::registry_text("search.help", SEARCH_HELP))
+                        .focusable(true)
+                        .items_center()
+                        .justify_center()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .rounded(px(6.0))
+                        .app_class(CONTROL_STATES)
+                        .text_color(secondary_foreground)
+                        .on_press(move || help.set(true))
+                        .child(text("ⓘ").text_size(px(14.0)).accessible(false))
+                        .tooltip(
+                            search_hint(
+                                view()
+                                    .gap(px(5.0))
+                                    .child(text(move || {
+                                        if folder.get() {
+                                            crate::i18n::text(
+                                                "search.searchSupportedUtf8FilesThisFolder",
+                                            )
+                                        } else {
+                                            crate::i18n::text(
+                                                "search.searchTheWholeDocumentOrPlainText",
+                                            )
+                                        }
+                                    }))
+                                    .child(text(move || {
+                                        crate::i18n::format(
+                                            "search.flags",
+                                            &[("flags", &flags.get().description())],
+                                        )
+                                    })),
+                            )
+                            .open(move || Some(help.get()))
+                            .on_open_change(
+                                move |event: &nsh_base::TooltipEvent| {
+                                    if let nsh_base::TooltipEvent::OpenChange(open, _) = event {
+                                        help.set(*open);
+                                    }
+                                },
+                            ),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let close = close.clone();
+                    let label = if folder.get() {
+                        crate::i18n::text("search.closeFolderSearch")
+                    } else {
+                        crate::i18n::text("search.closeFileSearch")
+                    };
+                    icon_button(CLOSE_ICON, label, 24.0, 12.0)
+                        .on_press(move |_: &()| close.close_panel())
+                })),
         )
 }
 
@@ -216,8 +234,11 @@ fn scope_segments(s: &Rc<Shell>) -> impl IntoElement {
         .bg(recessed_surface)
         .children(
             [
-                (SearchScope::CurrentFile, "当前文件"),
-                (SearchScope::Folder, "文件夹"),
+                (
+                    SearchScope::CurrentFile,
+                    crate::i18n::text("search.currentFile"),
+                ),
+                (SearchScope::Folder, crate::i18n::text("search.folder")),
             ]
             .into_iter()
             .map(|(choice, label)| {
@@ -270,7 +291,12 @@ fn scope_summary(s: &Rc<Shell>) -> impl IntoElement {
     dynamic(move || {
         let (name, full, kind, scoped) =
             if let Some(path) = scope.root.get().filter(|_| folder_scope(&scope)) {
-                (root_name(&path), display_path(&path), "文件夹", false)
+                (
+                    root_name(&path),
+                    display_path(&path),
+                    crate::i18n::text("search.folder"),
+                    false,
+                )
             } else if let Some(doc) = scope.current() {
                 let name = doc.name();
                 let full = doc
@@ -278,17 +304,27 @@ fn scope_summary(s: &Rc<Shell>) -> impl IntoElement {
                     .with(|path| path.as_deref().map(display_path))
                     .unwrap_or_else(|| name.clone());
                 if doc.editable_body_ready() {
-                    (name, full, "全文", find_panel::sidebar_scope(&scope).0)
+                    (
+                        name,
+                        full,
+                        crate::i18n::text("search.entireDocument"),
+                        find_panel::sidebar_scope(&scope).0,
+                    )
                 } else {
-                    (name, full, "只读分页", false)
+                    (name, full, crate::i18n::text("search.readOnlyPages"), false)
                 }
             } else {
-                (String::new(), String::new(), "没有活动文件", false)
+                (
+                    String::new(),
+                    String::new(),
+                    crate::i18n::text("search.noActiveFile"),
+                    false,
+                )
             };
         let scope_label = if scoped {
             find_panel::sidebar_scope_lines(&scope).map_or_else(
-                || "限定选区 · 待选择".into(),
-                |n| format!("限定选区（{n} 行）"),
+                || crate::i18n::text("search.selectionPending").into(),
+                |n| crate::i18n::format("search.selectionLines", &[("n", &n)]),
             )
         } else {
             kind.to_owned()
@@ -381,14 +417,14 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
                 .flex_1()
                 .min_w(px(0.0))
                 .label(if in_folder {
-                    "文件夹搜索文字"
+                    crate::i18n::text("search.folderSearchQuery")
                 } else {
-                    "当前文件搜索文字"
+                    crate::i18n::text("search.fileSearchQuery")
                 })
                 .placeholder(if in_folder {
-                    "搜索文件中的文字"
+                    crate::i18n::text("search.searchWithinFiles")
                 } else {
-                    "搜索当前文件"
+                    crate::i18n::text("search.searchThisFile")
                 })
                 .disabled(move || !available.get())
                 .readonly(move || !available.get())
@@ -416,7 +452,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
             move || {
                 let clear = clear.clone();
                 center_action(nsh_base::button())
-                    .accessibility_label("清空搜索文字")
+                    .accessibility_label(crate::i18n::text("search.clearSearch"))
                     .app_class(CONTROL_STATES)
                     .w(px(24.0))
                     .h(px(24.0))
@@ -458,20 +494,46 @@ fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl In
                 .min_w(px(0.0))
                 .max_w(relative(1.0))
                 .gap(px(4.0))
-                .child(option(s, Toggle::Case, "match-case", "区分大小写"))
-                .child(option(s, Toggle::Word, "whole-word", "整词"))
-                .child(option(s, Toggle::Regex, "regex", "正则表达式"))
+                .child(option(
+                    s,
+                    Toggle::Case,
+                    "match-case",
+                    crate::i18n::text("find.matchCase"),
+                ))
+                .child(option(
+                    s,
+                    Toggle::Word,
+                    "whole-word",
+                    crate::i18n::text("search.wholeWord"),
+                ))
+                .child(option(
+                    s,
+                    Toggle::Regex,
+                    "regex",
+                    crate::i18n::text("find.regularExpression"),
+                ))
                 .child(when(
                     move || !folder.get(),
                     move || {
                         let show = select.clone();
                         view()
                             .flex_shrink_0()
-                            .tooltip(search_hint(text(PICK_SELECTION)).disabled(move || {
-                                let (active, available, _) = find_panel::sidebar_scope(&show);
-                                active || available
-                            }))
-                            .child(option(&select, Toggle::Selection, "选区", "在选区中查找"))
+                            .tooltip(
+                                search_hint(text(crate::i18n::registry_text(
+                                    "search.selectFirst",
+                                    PICK_SELECTION,
+                                )))
+                                .disabled(move || {
+                                    let (active, available, _) = find_panel::sidebar_scope(&show);
+                                    active || available
+                                }),
+                            )
+                            .child(option(
+                                &select,
+                                Toggle::Selection,
+                                crate::i18n::text("search.selection"),
+                                crate::i18n::text("search.findInSelection"),
+                            ))
                     },
                 )),
         )
@@ -479,8 +541,8 @@ fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl In
             move || !busy.get(),
             move || {
                 let run = submit.clone();
-                folder_search_button("搜索", true)
-                    .accessibility_label("搜索")
+                folder_search_button(crate::i18n::text("search.search"), true)
+                    .accessibility_label(crate::i18n::text("search.search"))
                     .disabled(move || {
                         !available.get() || query.with(String::is_empty) || composing.get()
                     })
@@ -491,13 +553,14 @@ fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl In
             move || busy.get(),
             move || {
                 let run = stop.clone();
-                folder_search_button("取消", false)
-                    .accessibility_label("取消搜索")
+                folder_search_button(crate::i18n::text("common.cancel"), false)
+                    .accessibility_label(crate::i18n::text("search.cancelSearch"))
                     .on_press(move |_: &()| {
                         if folder.get() {
                             if let Some(flag) = run.search_cancel.borrow().as_ref() {
                                 flag.store(true, Ordering::Release);
-                                run.search_notice.set("正在取消目录搜索…".into());
+                                run.search_notice
+                                    .set(crate::i18n::text("search.cancelingFolderSearch").into());
                             }
                         } else {
                             find_panel::sidebar_cancel(&run);
@@ -538,17 +601,17 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
             return find_panel::sidebar_scope(&status).2;
         }
         if query.with(String::is_empty) {
-            return QUERY_PROMPT.into();
+            return crate::i18n::registry_text("search.prompt", QUERY_PROMPT).into();
         }
         if !folder.get() {
             return find_panel::sidebar_pending(&status).1;
         }
         if folder_current(&status) {
-            let message = notice.get().summary;
-            if message == "搜索完成 · 命中 0 处" {
-                return "未找到匹配内容".into();
+            let notice = notice.get();
+            if notice.no_matches {
+                return crate::i18n::text("search.noMatches").into();
             }
-            return message;
+            return notice.summary;
         }
         String::new()
     });
@@ -593,7 +656,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
             text("F3 / Shift+F3")
                 .role(AccessibilityRole::Text)
                 .accessible(true)
-                .label("F3 下一处，Shift+F3 上一处")
+                .label(crate::i18n::text("search.f3NextShiftF3Previous"))
                 .text_size(px(font_size("meta")))
                 .text_color(secondary_foreground)
         }))
@@ -621,7 +684,10 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
                                     text(move || notice.with(|n| n.budget.clone()))
                                         .text_size(px(font_size("meta"))),
                                 )
-                                .child(scan_detail_button("文件夹搜索详情", details))
+                                .child(scan_detail_button(
+                                    crate::i18n::text("search.folderSearchDetails"),
+                                    details,
+                                ))
                                 .child(when(details, move || {
                                     text(move || notice.with(|n| n.detail.clone()))
                                         .text_size(px(font_size("meta")))
@@ -725,11 +791,14 @@ fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl I
                                                 .text_size(px(font_size("label"))),
                                         )
                                         .child(
-                                            text(format!("{count} 处"))
-                                                .flex_shrink_0()
-                                                .text_color(secondary_foreground)
-                                                .text_size(px(font_size("meta")))
-                                                .number_of_lines(1),
+                                            text(crate::i18n::format(
+                                                "search.count",
+                                                &[("count", &count)],
+                                            ))
+                                            .flex_shrink_0()
+                                            .text_color(secondary_foreground)
+                                            .text_size(px(font_size("meta")))
+                                            .number_of_lines(1),
                                         ),
                                 )
                                 .child(parent.map(|parent| {
@@ -796,12 +865,14 @@ fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl I
                                         .pr(px(6.0))
                                         .py(px(3.0))
                                         .app_class(CONTROL_STATES)
-                                        .accessibility_label(format!(
-                                            "{} 第 {} 行第 {} 列，{}",
-                                            display_path(relative),
-                                            hit.line,
-                                            hit.column,
-                                            hit.text
+                                        .accessibility_label(crate::i18n::format(
+                                            "folderSearch.hit",
+                                            &[
+                                                ("path", &display_path(relative)),
+                                                ("line", &hit.line),
+                                                ("column", &hit.column),
+                                                ("text", &hit.text),
+                                            ],
                                         ))
                                         .child(
                                             text(hit.line.to_string())

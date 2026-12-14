@@ -275,11 +275,15 @@ pub(super) use file_drop_plan::{Outcome as DropOutcome, Plan as DropPlan};
 
 pub(super) fn drop_blocker(shell: &Shell) -> Option<&'static str> {
     if shell.modal.get() {
-        Some("请先完成或关闭当前对话框，再拖入文件。")
+        Some(crate::i18n::text(
+            "drop.finishOrCloseTheCurrentDroppingFiles",
+        ))
     } else if shell.handoff_pending.get() {
-        Some("请等待当前窗口操作完成，再拖入文件。")
+        Some(crate::i18n::text("drop.waitForTheWindowToDroppingFiles"))
     } else if shell.panel_composing() || shell.current().is_some_and(|doc| doc.gate.busy()) {
-        Some("请先完成或取消中文组合，再拖入文件。")
+        Some(crate::i18n::text(
+            "drop.finishOrCancelTextCompositionDroppingFiles",
+        ))
     } else {
         None
     }
@@ -547,14 +551,17 @@ pub(super) fn drop_feedback(shell: Rc<Shell>) -> impl IntoElement {
                     if offer.allowed {
                         let mut label = offer.hint;
                         if matches!(target, DropTarget::Directory(_)) {
-                            label.push_str("，保持原文件位置");
+                            label.push_str(crate::i18n::text("drop.originalFileLocationPreserved"));
                         }
                         (label, "ink-1")
                     } else {
                         (offer.hint, "error-fg")
                     }
                 } else {
-                    ("正在检查拖入项目…".into(), "ink-2")
+                    (
+                        crate::i18n::text("drop.checkingDroppedItems").into(),
+                        "ink-2",
+                    )
                 }
             }
             DropStatus::Result { label, color } => (label, color),

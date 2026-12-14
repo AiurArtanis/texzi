@@ -34,7 +34,7 @@ impl Plan {
         let mut failures = Vec::new();
         for uri in uris {
             let Some(path) = local_path(uri) else {
-                failures.push(format!("{uri}：仅支持本地文件和文件夹"));
+                failures.push(crate::i18n::format("drop.local", &[("uri", &uri)]));
                 continue;
             };
             let result = path.canonicalize().and_then(|canonical| {
@@ -47,7 +47,10 @@ impl Plan {
                     Err(error) => failures.push(error.to_string()),
                 },
                 Ok((canonical, entry)) if entry.is_file() => files.push((path, canonical)),
-                Ok(_) => failures.push(format!("{}：不是普通文件或文件夹", path.display())),
+                Ok(_) => failures.push(crate::i18n::format(
+                    "drop.unsupported",
+                    &[("path", &path.display())],
+                )),
                 Err(error) => failures.push(format!("{}：{error}", path.display())),
             }
         }
@@ -75,7 +78,7 @@ impl Plan {
             let hint = if self.failures.iter().any(|reason| reason == ONE_FOLDER) {
                 ONE_FOLDER
             } else if self.failures.is_empty() {
-                "拖入来源未提供可打开的本地项目。"
+                crate::i18n::text("drop.noLocalFilesOrFoldersToOpen")
             } else {
                 self.failures[0].as_str()
             };
@@ -85,12 +88,12 @@ impl Plan {
             };
         }
         let mut hint = match (self.files.len(), &self.workspace) {
-            (0, Some(_)) => "释放以打开拖入的工作区".into(),
-            (count, Some(_)) => format!("释放以打开 {count} 个文件并切换到拖入的工作区"),
-            (count, None) => format!("释放以打开 {count} 个文件"),
+            (0, Some(_)) => crate::i18n::text("drop.dropToOpenTheWorkspace").into(),
+            (count, Some(_)) => crate::i18n::format("drop.workspace", &[("count", &count)]),
+            (count, None) => crate::i18n::format("drop.files", &[("count", &count)]),
         };
         if !self.failures.is_empty() {
-            hint.push_str("，部分项目无法打开");
+            hint.push_str(crate::i18n::text("drop.someItemsCannotBeOpened"));
         }
         Offer {
             allowed: true,
@@ -141,15 +144,18 @@ impl Outcome {
 
     pub(super) fn summary(&self) -> (String, &'static str) {
         let opened = match (self.opened_files, self.workspace) {
-            (0, false) => "拖入项目未打开".into(),
-            (0, true) => "已打开拖入的工作区".into(),
-            (files, false) => format!("已打开 {files} 个文件"),
-            (files, true) => format!("已打开 {files} 个文件并切换工作区"),
+            (0, false) => crate::i18n::text("drop.noDroppedItemsOpened").into(),
+            (0, true) => crate::i18n::text("drop.openedTheDroppedWorkspace").into(),
+            (files, false) => crate::i18n::format("drop.opened", &[("files", &files)]),
+            (files, true) => crate::i18n::format("drop.openedWorkspace", &[("files", &files)]),
         };
         if self.failures.is_empty() {
             (opened, "success-fg")
         } else if self.opened_files != 0 || self.workspace {
-            (format!("{opened}，部分项目未打开"), "error-fg")
+            (
+                crate::i18n::format("drop.partial", &[("opened", &opened)]),
+                "error-fg",
+            )
         } else {
             (opened, "error-fg")
         }

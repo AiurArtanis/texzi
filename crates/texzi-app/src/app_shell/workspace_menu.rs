@@ -34,7 +34,9 @@ fn read_history(file: &Path) -> io::Result<(Vec<PathBuf>, Option<Vec<u8>>)> {
     let mut bytes = Vec::new();
     input.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES as usize {
-        return Err(io::Error::other("工作区历史过大"));
+        return Err(io::Error::other(crate::i18n::text(
+            "workspacemenu.workspaceHistoryIsTooLarge",
+        )));
     }
     let mut paths: Vec<PathBuf> = serde_json::from_slice(&bytes)?;
     paths.retain(|path| path.is_absolute());
@@ -60,9 +62,9 @@ pub(super) fn initial_history() -> Vec<PathBuf> {
 }
 
 fn persist_history(file: &Path, path: &Path, add: bool) -> io::Result<()> {
-    let parent = file
-        .parent()
-        .ok_or(io::Error::other("工作区历史目录无效"))?;
+    let parent = file.parent().ok_or(io::Error::other(crate::i18n::text(
+        "workspacemenu.invalidWorkspaceHistoryFolder",
+    )))?;
     fs::create_dir_all(parent)?;
     // Two instances can add/remove entries without discarding each other's history.
     let lock = File::options()
@@ -253,7 +255,7 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                 .window_drag(false)
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
-                .label("工作区菜单")
+                .label(crate::i18n::text("workspacemenu.workspaceMenu"))
                 .child(crate::origami_icons::state_glyph(
                     FOLDER_ICON,
                     18.0,
@@ -270,7 +272,9 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                                             .map(|name| name.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| display_path(path))
                                     })
-                                    .unwrap_or_else(|| "工作区".into())
+                                    .unwrap_or_else(|| {
+                                        crate::i18n::text("workspacemenu.workspace").into()
+                                    })
                             })
                         })
                         .text_size(px(font_size("label")))
@@ -307,14 +311,14 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                 .p(px(6.0))
                 .gap(px(1.0))
                 .child(action(
-                    "打开文件夹",
+                    crate::i18n::text("workspacemenu.openFolder"),
                     Some("folder-open"),
                     false,
                     false,
                     move || open.run("texzi.folder.open"),
                 ))
                 .child(action(
-                    "删除文件夹…",
+                    crate::i18n::text("workspacemenu.deleteFolder"),
                     Some("trash"),
                     ready,
                     !ready,
@@ -322,7 +326,7 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                 ))
                 .child(separator())
                 .child(
-                    text("切换工作区")
+                    text(crate::i18n::text("workspacemenu.switchWorkspace"))
                         .px(px(8.0))
                         .py(px(3.0))
                         .text_color(local_glass_description("muted-readable"))
@@ -339,8 +343,8 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                         .offset(px(4.0))
                         .popup_class("w-[232px] rounded-xl")
                         .trigger(
-                            row("… 所有工作区")
-                                .label("所有工作区")
+                            row(crate::i18n::text("workspacemenu.allWorkspaces"))
+                                .label(crate::i18n::text("workspacemenu.allWorkspacesLabel"))
                                 .child(shell_glyph("chevron-right", 10.0)),
                         )
                         .child(
@@ -349,7 +353,7 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                                 .p(px(6.0))
                                 .gap(px(1.0))
                                 .child(
-                                    text("所有工作区")
+                                    text(crate::i18n::text("workspacemenu.allWorkspacesLabel"))
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .text_color(local_glass_description("muted-readable"))
@@ -363,9 +367,13 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                         )
                 }))
                 .child(separator())
-                .child(action("关闭工作区", None, true, !ready, move || {
-                    close.run("texzi.folder.close")
-                }))
+                .child(action(
+                    crate::i18n::text("framecontext.closeWorkspace"),
+                    None,
+                    true,
+                    !ready,
+                    move || close.run("texzi.folder.close"),
+                ))
         }))
 }
 
@@ -377,7 +385,9 @@ fn ordinary_folder(path: &Path) -> io::Result<File> {
             if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
     );
     if !is_local || path.file_name().is_none() {
-        return Err(io::Error::other("卷根目录或网络文件夹无法移入回收站"));
+        return Err(io::Error::other(crate::i18n::text(
+            "workspacemenu.aDriveRootOrANetwork",
+        )));
     }
     for component in path
         .ancestors()
@@ -385,7 +395,9 @@ fn ordinary_folder(path: &Path) -> io::Result<File> {
     {
         let meta = fs::symlink_metadata(component)?;
         if !meta.is_dir() || meta.file_attributes() & REPARSE != 0 {
-            return Err(io::Error::other("工作区目录已变更或通过重解析点连接"));
+            return Err(io::Error::other(crate::i18n::text(
+                "workspacemenu.theWorkspaceFolderChangedOrUses",
+            )));
         }
     }
     let file = File::options()
@@ -395,7 +407,9 @@ fn ordinary_folder(path: &Path) -> io::Result<File> {
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & REPARSE != 0 {
-        return Err(io::Error::other("原工作区目录已变更"));
+        return Err(io::Error::other(crate::i18n::text(
+            "workspacemenu.theOriginalWorkspaceFolderChanged",
+        )));
     }
     Ok(file)
 }
@@ -454,24 +468,28 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
     if shell.folder_replace.reserves_inside(&root) {
         shell
             .notice
-            .set("该工作区正在执行跨文件替换或撤回，请稍后重试。".into());
+            .set(crate::i18n::text("workspacemenu.waitForCrossFileReplacementOr").into());
         opened.set(true);
         return;
     }
     if open_workspace_document(shell, &root) {
         shell
             .notice
-            .set("请先保存工作区中的修改，再移入回收站。".into());
+            .set(crate::i18n::text("workspacemenu.saveChangesInThisWorkspaceBefore").into());
         opened.set(true);
         return;
     }
     let Ok(original) = ordinary_folder(&root) else {
-        shell.notice.set("当前文件夹无法移入回收站。".into());
+        shell
+            .notice
+            .set(crate::i18n::text("workspacemenu.cannotMoveThisFolderToThe").into());
         opened.set(true);
         return;
     };
     let Some(identity) = file_id(&original) else {
-        shell.notice.set("无法确认原工作区文件夹。".into());
+        shell
+            .notice
+            .set(crate::i18n::text("workspacemenu.cannotVerifyTheOriginalWorkspaceFolder").into());
         opened.set(true);
         return;
     };
@@ -487,7 +505,10 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
         || workspace_recycle_choice(&shell.draft_dialog_host, name, directory),
         move |answer| {
             if let Err(error) = &answer {
-                current.notice.set(format!("无法打开回收站确认：{error}"));
+                current.notice.set(crate::i18n::format(
+                    "workspace.confirmFailed",
+                    &[("error", &error)],
+                ));
             }
             if !answer.is_ok_and(|recycle| recycle) {
                 opened.set(true);
@@ -503,7 +524,9 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
                     || shell.panel_composing()
                     || ordinary_folder(&root).ok().as_ref().and_then(file_id) != Some(identity)
                 {
-                    shell.notice.set("工作区已变化，请重新确认。".into());
+                    shell.notice.set(
+                        crate::i18n::text("workspacemenu.theWorkspaceChangedConfirmAgain").into(),
+                    );
                     if shell.root.get().as_ref() == Some(&root) {
                         opened.set(true);
                     }
@@ -531,10 +554,16 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
                                 paths.retain(|path| !same_path(path, &root));
                             });
                             queue_history(&shell, &root, false);
-                            shell.notice.set("文件夹已移入回收站。".into());
+                            shell.notice.set(
+                                crate::i18n::text("workspacemenu.folderMovedToTheRecycleBin")
+                                    .into(),
+                            );
                         }
                         Err(error) => {
-                            shell.notice.set(format!("无法移入回收站：{error}"));
+                            shell.notice.set(crate::i18n::format(
+                                "workspace.recycleFailed",
+                                &[("error", &error)],
+                            ));
                             opened.set(true);
                         }
                     }
@@ -550,10 +579,15 @@ fn workspace_recycle_choice(
     directory: String,
 ) -> impl Future<Output = Result<bool, String>> + use<> {
     let options = nsh_base::alert_dialog()
-        .title("将文件夹移入回收站？")
-        .description("此操作会同时关闭当前工作区。你可从系统回收站恢复此文件夹及其内容。")
-        .cancel("continue", "取消")
-        .destructive("recycle", "移入回收站")
+        .title(crate::i18n::text("workspacemenu.moveFolderToTheRecycleBin"))
+        .description(crate::i18n::text(
+            "workspacemenu.thisWillAlsoCloseTheWorkspace",
+        ))
+        .cancel("continue", crate::i18n::text("common.cancel"))
+        .destructive(
+            "recycle",
+            crate::i18n::text("workspacemenu.moveToRecycleBin"),
+        )
         .close_on_escape(true)
         .close_on_backdrop_press(true);
     #[cfg(not(test))]

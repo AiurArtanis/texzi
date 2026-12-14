@@ -65,34 +65,63 @@ impl CursorFeedback {
         let selected = self.selected;
         match self.position {
             CursorPosition::LineColumn { line, column } if selected == 0 => {
-                format!("行 {line}，列 {column}")
+                crate::i18n::format("cursor.position", &[("line", &line), ("column", &column)])
             }
-            CursorPosition::LineColumn { line, column } if compact => {
-                format!("{line}:{column} · 选{selected}")
+            CursorPosition::LineColumn { line, column } if compact => crate::i18n::format(
+                "cursor.compact",
+                &[
+                    ("line", &line),
+                    ("column", &column),
+                    ("selected", &selected),
+                ],
+            ),
+            CursorPosition::LineColumn { line, column } => crate::i18n::format(
+                "cursor.selection",
+                &[
+                    ("line", &line),
+                    ("column", &column),
+                    ("selected", &selected),
+                ],
+            ),
+            CursorPosition::Multiple(count) if compact && selected == 0 => {
+                crate::i18n::format("cursor.multiCompact", &[("count", &count)])
             }
-            CursorPosition::LineColumn { line, column } => {
-                format!("行 {line}，列 {column}（已选 {selected}）")
+            CursorPosition::Multiple(count) if compact => crate::i18n::format(
+                "cursor.multiCompactSelected",
+                &[("count", &count), ("selected", &selected)],
+            ),
+            CursorPosition::Multiple(count) if selected == 0 => {
+                crate::i18n::format("cursor.multi", &[("count", &count)])
             }
-            CursorPosition::Multiple(count) if compact && selected == 0 => format!("{count} 光标"),
-            CursorPosition::Multiple(count) if compact => format!("{count} 光标·选{selected}"),
-            CursorPosition::Multiple(count) if selected == 0 => format!("{count} 个光标"),
-            CursorPosition::Multiple(count) => format!("{count} 个光标（已选 {selected}）"),
+            CursorPosition::Multiple(count) => crate::i18n::format(
+                "cursor.multiSelected",
+                &[("count", &count), ("selected", &selected)],
+            ),
         }
     }
 
     pub(crate) fn accessibility_label(self) -> String {
         let selected = self.selected;
         match self.position {
-            CursorPosition::LineColumn { line, column } if selected == 0 => {
-                format!("转到行与列，当前第 {line} 行第 {column} 列")
-            }
-            CursorPosition::LineColumn { line, column } => {
-                format!("转到行与列，当前第 {line} 行第 {column} 列，已选中 {selected} 个字符")
-            }
+            CursorPosition::LineColumn { line, column } if selected == 0 => crate::i18n::format(
+                "cursor.positionLabel",
+                &[("line", &line), ("column", &column)],
+            ),
+            CursorPosition::LineColumn { line, column } => crate::i18n::format(
+                "cursor.selectionLabel",
+                &[
+                    ("line", &line),
+                    ("column", &column),
+                    ("selected", &selected),
+                ],
+            ),
             CursorPosition::Multiple(count) if selected == 0 => {
-                format!("{count} 个光标（无选中字符）")
+                crate::i18n::format("cursor.multiLabel", &[("count", &count)])
             }
-            CursorPosition::Multiple(count) => format!("{count} 个光标，共选中 {selected} 个字符"),
+            CursorPosition::Multiple(count) => crate::i18n::format(
+                "cursor.multiSelectionLabel",
+                &[("count", &count), ("selected", &selected)],
+            ),
         }
     }
 }

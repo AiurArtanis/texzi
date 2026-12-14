@@ -135,7 +135,10 @@ fn divider(state: Rc<Divider>) -> View {
         .app_class("focus-visible:outline-2 focus-visible:outline-ring")
         .accessible(true)
         .role(AccessibilityRole::Adjustable)
-        .label(DIVIDER_LABEL)
+        .label(crate::i18n::registry_text(
+            "shelf.adjustHeight",
+            DIVIDER_LABEL,
+        ))
         .focusable(true)
         .accessibility_value(move || {
             let layout = state.layout();
@@ -300,22 +303,30 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                 .flex_shrink_0()
                 .items_center()
                 .child(
-                    text(move || format!("案头在读 · 打开的文档 ({})", docs.with(Vec::len)))
-                        .px(px(4.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(font_size("meta")))
-                        .number_of_lines(1)
-                        .text_overflow(EllipsizeMode::Tail)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(secondary_foreground),
+                    text(move || {
+                        crate::i18n::format("shelf.open", &[("count", &docs.with(Vec::len))])
+                    })
+                    .px(px(4.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(font_size("meta")))
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(secondary_foreground),
                 )
                 .child(
-                    icon_button(ADD_ICON, "新建标签", 24.0, 14.0)
+                    icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 24.0, 14.0)
                         .on_press(move |_: &()| create.run("texzi.file.new")),
                 )
                 .child(compact.then(|| {
-                    icon_button(CLOSE_ICON, "关闭资源管理器", 24.0, 12.0).on_press(move |_: &()| {
+                    icon_button(
+                        CLOSE_ICON,
+                        crate::i18n::text("shell.closeExplorer"),
+                        24.0,
+                        12.0,
+                    )
+                    .on_press(move |_: &()| {
                         close.close_navigation_drawer();
                         close.restore_editor_focus();
                     })
@@ -353,8 +364,13 @@ fn library(shell: Rc<Shell>) -> View {
             text(move || {
                 root.with(|p| {
                     p.as_ref().and_then(|path| path.file_name()).map_or_else(
-                        || "书库目录".into(),
-                        |name| format!("书库目录 · {}", name.to_string_lossy()),
+                        || crate::i18n::text("shelf.library").into(),
+                        |name| {
+                            crate::i18n::format(
+                                "shelf.libraryTitle",
+                                &[("name", &name.to_string_lossy())],
+                            )
+                        },
                     )
                 })
             })
@@ -495,11 +511,11 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                 .child(
                     text(move || {
                         let mode = if metadata.displayed_rich() {
-                            "富文本".into()
+                            crate::i18n::text("shell.richText").into()
                         } else {
                             metadata.source_language().map_or_else(
-                                || "纯文本".into(),
-                                |kind| format!("{} 纯文本", kind.label),
+                                || crate::i18n::text("shell.plainText").into(),
+                                |kind| crate::i18n::format("shelf.plain", &[("kind", &kind.label)]),
                             )
                         };
                         metadata.path.with(|path| {
@@ -537,7 +553,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                 let close = close.clone();
                 tab_close_button(
                     close.clone(),
-                    "关闭此标签",
+                    crate::i18n::text("shelf.closeTab"),
                     move || selected.get(),
                     move || tab_actions::request_close(&close, target),
                 )

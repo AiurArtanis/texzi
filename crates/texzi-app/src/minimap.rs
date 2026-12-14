@@ -101,7 +101,7 @@ pub(super) fn render(
         .w_full()
         .bg(frame)
         .role(AccessibilityRole::Group)
-        .label("缩略图滚动位置")
+        .label(crate::i18n::text("minimap.minimapScrollPosition"))
         .focusable(true)
         .app_class("focus-visible:outline-2 focus-visible:outline-ring")
         .on_focus(move |_: &()| focused.set(true))

@@ -63,7 +63,7 @@ pub(super) fn toolbar(
             let paint = computed(sticky_toolbar_paint);
             view()
                 .role(AccessibilityRole::Group)
-                .label("编辑工具栏")
+                .label(crate::i18n::text("richtoolbar.editingToolbar"))
                 .test_id("texzi.rich.sticky-toolbar")
                 .bg(move || {
                     if rich.get() {
@@ -312,7 +312,14 @@ fn toolbar_icon_button(
     icon_button_base(29.0)
         .disabled(disabled)
         .app_class("group")
-        .accessibility_label(tool.label)
+        .accessibility_label(match tool.id {
+            "texzi.markdown.bold" => crate::i18n::text("richtoolbar.bold"),
+            "texzi.markdown.italic" => crate::i18n::text("richtoolbar.italic"),
+            "texzi.markdown.strikethrough" => crate::i18n::text("richtoolbar.strikethrough"),
+            "texzi.markdown.inlineCode" => crate::i18n::text("richtoolbar.inlineCode"),
+            "texzi.markdown.insertLink" => crate::i18n::text("richtoolbar.insertOrEditLink"),
+            _ => tool.label,
+        })
         .selected(active.clone())
         .child(
             // The painted face scales without changing the button's hit area.
@@ -477,7 +484,12 @@ pub(super) fn format_availability<'a>(
     {
         return ids
             .iter()
-            .map(|&id| (id, Err("请先完成当前编辑操作。".into())))
+            .map(|&id| {
+                (
+                    id,
+                    Err(crate::i18n::text("richtoolbar.finishTheCurrentEditFirst").into()),
+                )
+            })
             .collect();
     }
     let _ = doc.gate.selection_view().has_selection();

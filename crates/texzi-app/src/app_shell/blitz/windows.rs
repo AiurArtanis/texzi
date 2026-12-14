@@ -154,7 +154,7 @@ pub(super) struct Target {
     process: Arc<OwnedHandle>,
     facts: EditFacts,
     integrity: u32,
-    caption: Arc<str>,
+    source_name: Option<Arc<str>>,
     display: Option<DisplayId>,
 }
 
@@ -212,7 +212,7 @@ impl Target {
             process,
             facts,
             integrity,
-            caption: "回填目标：原输入框".into(),
+            source_name: None,
             display: None,
         })
     }
@@ -232,23 +232,26 @@ impl Target {
             return None;
         }
         if let Some(name) = process_name(&self.process) {
-            self.caption = format!("回填目标：{name}").into();
+            self.source_name = Some(name.into());
         }
         Some(self)
     }
 
-    pub(super) fn caption(&self) -> &str {
-        &self.caption
+    pub(super) fn caption(&self) -> String {
+        self.source_name.as_deref().map_or_else(
+            || crate::i18n::text("blitz.originalField").to_owned(),
+            |name| crate::i18n::format("blitz.target", &[("name", &name)]),
+        )
     }
 
     pub(super) fn display(&self) -> Option<DisplayId> {
         self.display
     }
 
-    pub(super) fn insert(&self, origin: usize, text: &str) -> Result<(), InsertError> {
+    pub(super) fn insert(&self, origin: Origin, text: &str) -> Result<(), InsertError> {
         let edit = self.edit as HWND;
         let not_sent = InsertError::NotDelivered;
-        if !is_blitz(origin as HWND) || !self.has_focus() {
+        if !is_blitz(origin.hwnd as HWND, origin.title) || !self.has_focus() {
             return Err(not_sent);
         }
         let payload = replacement(text, self.facts).ok_or(not_sent)?;
@@ -271,9 +274,10 @@ impl Target {
         Ok(())
     }
 
-    pub(super) fn request_focus(&self, origin: usize) -> bool {
-        let origin = origin as HWND;
-        if !self.verify_identity() || !is_blitz(origin) || foreground() != origin {
+    pub(super) fn request_focus(&self, origin: Origin) -> bool {
+        let title = origin.title;
+        let origin = origin.hwnd as HWND;
+        if !self.verify_identity() || !is_blitz(origin, title) || foreground() != origin {
             return false;
         }
         // This user-initiated request is made only while this draft is in front.
@@ -284,7 +288,7 @@ impl Target {
         self.focus_state(None) == TargetFocus::Ready
     }
 
-    pub(super) fn focus_state(&self, origin: Option<usize>) -> TargetFocus {
+    pub(super) fn focus_state(&self, origin: Option<Origin>) -> TargetFocus {
         if !self.verify_identity() {
             return TargetFocus::Changed;
         }
@@ -292,7 +296,8 @@ impl Target {
         let edit = self.edit as HWND;
         let active = foreground();
         if active != window {
-            return if origin == Some(active as usize) && is_blitz(active) {
+            return if origin.is_some_and(|o| o.hwnd == active as usize && is_blitz(active, o.title))
+            {
                 TargetFocus::Waiting
             } else {
                 TargetFocus::Changed
@@ -349,12 +354,21 @@ fn classify_edit_focus(
     }
 }
 
-pub(super) fn active_blitz() -> Option<usize> {
-    let window = foreground();
-    is_blitz(window).then_some(window as usize)
+#[derive(Clone, Copy)]
+pub(super) struct Origin {
+    hwnd: usize,
+    title: &'static str,
 }
 
-fn is_blitz(window: HWND) -> bool {
+pub(super) fn active_blitz(title: &'static str) -> Option<Origin> {
+    let window = foreground();
+    is_blitz(window, title).then_some(Origin {
+        hwnd: window as usize,
+        title,
+    })
+}
+
+fn is_blitz(window: HWND, expected: &str) -> bool {
     if thread_process(window).is_none_or(|(_, pid)| pid != std::process::id()) {
         return false;
     }
@@ -365,7 +379,7 @@ fn is_blitz(window: HWND) -> bool {
         && title[..count as usize]
             .iter()
             .copied()
-            .eq("闪写".encode_utf16())
+            .eq(expected.encode_utf16())
 }
 
 fn foreground() -> HWND {

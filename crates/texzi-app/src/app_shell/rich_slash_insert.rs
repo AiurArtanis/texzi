@@ -96,7 +96,7 @@ impl Insertion {
                 {
                     doc.gate.insert_slash_table(&target, rows, columns)
                 } else {
-                    Err("行数和列数须为 1 至 9 的整数".into())
+                    Err(crate::i18n::text("insert.enterAWholeNumberFromAndColumns").into())
                 }
             }
             Draft::Image(target) => {
@@ -104,7 +104,7 @@ impl Insertion {
                 let alt = self.alt.get();
                 let title = self.title.get();
                 if address.trim().is_empty() {
-                    Err("请输入图片地址".into())
+                    Err(crate::i18n::text("insert.enterAnImageUrl").into())
                 } else {
                     doc.gate.insert_slash_image(
                         &target,
@@ -168,28 +168,47 @@ pub(super) fn dialog(
         };
         let (label, fields) = match draft {
             Draft::Table(_) => (
-                "插入表格",
+                crate::i18n::text("insert.insertTable"),
                 vec![
-                    field("行数", insertion.rows, &insertion, true, apply.clone()).into_element(),
-                    field("列数", insertion.columns, &insertion, false, apply.clone())
-                        .into_element(),
+                    field(
+                        crate::i18n::text("insert.rows"),
+                        insertion.rows,
+                        &insertion,
+                        true,
+                        apply.clone(),
+                    )
+                    .into_element(),
+                    field(
+                        crate::i18n::text("insert.columns"),
+                        insertion.columns,
+                        &insertion,
+                        false,
+                        apply.clone(),
+                    )
+                    .into_element(),
                 ],
             ),
             Draft::Image(_) => (
-                "插入图片",
+                crate::i18n::text("insert.insertImage"),
                 vec![
                     field(
-                        "图片地址",
+                        crate::i18n::text("insert.imageUrl"),
                         insertion.address,
                         &insertion,
                         true,
                         apply.clone(),
                     )
                     .into_element(),
-                    field("替代文本", insertion.alt, &insertion, false, apply.clone())
-                        .into_element(),
                     field(
-                        "标题（可留空）",
+                        crate::i18n::text("insert.altText"),
+                        insertion.alt,
+                        &insertion,
+                        false,
+                        apply.clone(),
+                    )
+                    .into_element(),
+                    field(
+                        crate::i18n::text("insert.titleOptional"),
                         insertion.title,
                         &insertion,
                         false,
@@ -233,14 +252,14 @@ pub(super) fn dialog(
                                 .gap(px(8.0))
                                 .child(
                                     center_action(nsh_base::button())
-                                        .child(text("取消"))
+                                        .child(text(crate::i18n::text("common.cancel")))
                                         .on_press(finish),
                                 )
                                 .child(
                                     center_action(nsh_base::button())
-                                        .accessibility_label("插入")
+                                        .accessibility_label(crate::i18n::text("toolbox.insert"))
                                         .disabled(move || composing.get())
-                                        .child(text("插入"))
+                                        .child(text(crate::i18n::text("toolbox.insert")))
                                         .on_press(move |_: &()| apply()),
                                 ),
                         ),
