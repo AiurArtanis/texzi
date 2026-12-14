@@ -13,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::{
 
 use super::*;
 
-fn document_row(id: Option<&str>) -> bool {
+pub(super) fn document_row(id: Option<&str>) -> bool {
     #[cfg(feature = "editor")]
     if let Some(number) =
         id.and_then(|id| id.strip_prefix(nsh_base::editor::DOCUMENT_ROW_NATIVE_PREFIX))

@@ -731,6 +731,14 @@ struct Inline {
     width: f32,
 }
 
+impl Inline {
+    fn is_spacer(&self, text: &AttributedText) -> bool {
+        text.attachments
+            .binary_search_by_key(&self.index, |a| a.index)
+            .is_ok_and(|i| text.attachments[i].height == Points(0.0))
+    }
+}
+
 /// A box on a line a caret sits next to: a glyph, or an attachment.
 struct Stop {
     /// Left edge (content coordinates).
@@ -2957,8 +2965,10 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         return;
     };
     let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    let document_tabs =
+        !layout.inline.is_empty() && source_ink::document_row(state.props.native_id.as_deref());
     if drawn.text.has_backgrounds() {
-        layout.background_rects(&drawn.text, |x, y, w, h, r, color| {
+        layout.background_rects(&drawn.text, document_tabs, |x, y, w, h, r, color| {
             let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
                 rect: rect_f(ox + x, oy + y, w, h),
                 radiusX: r,
@@ -3017,6 +3027,31 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         .or_else(|| state.live.as_ref()?.text_color());
     let source = source_ink::Foreground::for_row(&painter, state, drawn, layout);
     painter.paint(&drawn.text, layout, ox, oy, color, source.as_ref());
+    // Exact tab stops in source rows have no glyph run of their own.
+    // Use the same line metrics for their decoration and background.
+    if document_tabs {
+        for tab in &layout.inline {
+            let spans = &drawn.text.spans;
+            let Some(span) = spans.get(span_at(spans, tab.index)) else {
+                continue;
+            };
+            if span.style.hidden || !tab.is_spacer(&drawn.text) {
+                continue;
+            }
+            if let Some(line) = layout.lines_for_range(tab.index, tab.index + 1).first()
+                && let Some(run) = layout.runs[line.runs.clone()].first()
+            {
+                painter.decorate(
+                    &span.style,
+                    &run.font,
+                    ox + tab.x,
+                    tab.width,
+                    painter.snap_y(oy + run.baseline),
+                    color,
+                );
+            }
+        }
+    }
 }
 
 /// Draws a blurred text shadow from a cached glyph recording through
@@ -3761,6 +3796,7 @@ impl WinLayout {
     fn background_rects(
         &self,
         text: &AttributedText,
+        document_tabs: bool,
         mut f: impl FnMut(f32, f32, f32, f32, f32, Color),
     ) {
         let mut pieces = Vec::new();
@@ -3787,12 +3823,19 @@ impl WinLayout {
                 self.inline
                     .iter()
                     .filter(|a| range.contains(&a.index))
-                    .map(|a| nsh_core::LinePiece {
-                        x: Points(a.x),
-                        width: Points(a.width),
-                        background: text.background_at(a.index),
-                        ascent: Points(0.0),
-                        descent: Points(0.0),
+                    .map(|a| {
+                        let (ascent, descent) = if document_tabs && a.is_spacer(text) {
+                            runs[0].font.extents
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        nsh_core::LinePiece {
+                            x: Points(a.x),
+                            width: Points(a.width),
+                            background: text.background_at(a.index),
+                            ascent: Points(ascent),
+                            descent: Points(descent),
+                        }
                     }),
             );
             pieces.sort_by(|a, b| a.x.0.total_cmp(&b.x.0));
@@ -4505,7 +4548,7 @@ mod tests {
             let (size, layout) = layout_of(&engine, &t, width);
             let l = layout.downcast::<WinLayout>().unwrap();
             let mut rects = Vec::new();
-            l.background_rects(&t, |x, y, w, h, r, _| rects.push((x, y, w, h, r)));
+            l.background_rects(&t, false, |x, y, w, h, r, _| rects.push((x, y, w, h, r)));
             (size, rects)
         };
         let (size, rects) = boxes(None);

@@ -4165,6 +4165,112 @@ mod tests {
     /// A multi-rect partial frame on an opaque target (which clips through
     /// `push_clip_geometry`) renders text identically to a whole frame,
     /// avoiding a ClearType-to-grayscale flicker when several areas redraw.
+    #[cfg(feature = "editor")]
+    #[test]
+    fn document_tab_only_match_paints_background_and_underline_on_warp() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, Size, TextBackground, TextEngine};
+        let _release_graphics = ReleaseTestGraphics;
+        let gfx = Gfx::warp_for_test().expect("offline WARP device");
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let plain = ResolvedTextStyle {
+            font_size: Points(24.0),
+            color: Color::BLACK,
+            ..Default::default()
+        };
+        let marked = |node, fill, line| {
+            let mut s = plain;
+            s.background = Some(TextBackground {
+                node,
+                color: fill,
+                radius: Points(0.0),
+                top: Points(0.0),
+                bottom: Points(0.0),
+            });
+            s.decoration.underline = true;
+            s.decoration_color = Some(line);
+            s.decoration_thickness = Some(Points(2.0));
+            s
+        };
+        // A non-current Find result has no outline. Neither adjacent
+        // character shares its background node or decoration.
+        let mut text = AttributedText::default();
+        text.push("W", plain);
+        text.push_attachment(
+            Size::new(Points(23.0), Points(0.0)),
+            marked(5, Color(0x00ff00ff), Color(0xff0000ff)),
+        );
+        text.push("W", marked(6, Color(0x0000ffff), Color(0xff00ffff)));
+        let text = std::sync::Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let measured = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, measured);
+        let size = (180, 80);
+        for document in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            let panel = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(0.0, 0.0, 180.0, 80.0),
+            );
+            panel.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+            let row = view(
+                Some(&panel),
+                4,
+                ViewKind::Text,
+                rect(12.0, 12.0, measured.width.0, measured.height.0),
+            );
+            if document {
+                row.state_mut().props.native_id =
+                    Some(format!("{}1", nsh_base::editor::DOCUMENT_ROW_NATIVE_PREFIX).into());
+            }
+            crate::text::set(
+                &row,
+                &text,
+                &layout,
+                Bounds::new(Point::default(), measured),
+            );
+            let [left, tab, right] =
+                [0, 1, 2].map(|i| crate::text::range_bounds(&row.state(), i, i + 1).unwrap());
+            assert!((tab.size.width.0 - 23.0).abs() < 0.01);
+            assert!((right.origin.x.0 - tab.origin.x.0 - 23.0).abs() < 0.01);
+            let target = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
+            let pixels = read_opaque(&gfx, &target, size);
+            // Count saturated BGRA pixels inside each measured interval.
+            let counts = |bounds: Bounds<Points>| {
+                let x0 = 12.0 + bounds.origin.x.0;
+                let cols =
+                    (x0.ceil() as usize + 2)..((x0 + bounds.size.width.0).floor() as usize - 2);
+                let mut n = [0usize; 4];
+                for scan in pixels.chunks_exact(size.0 as usize * 4) {
+                    for x in cols.clone() {
+                        match &scan[x * 4..x * 4 + 3] {
+                            [0, 255, 0] => n[0] += 1,
+                            [0, 0, 255] => n[1] += 1,
+                            [255, 0, 0] => n[2] += 1,
+                            [255, 0, 255] => n[3] += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                n
+            };
+            let [negative, hit, other] = [left, tab, right].map(counts);
+            eprintln!(
+                "document={document} tab={tab:?} plain={negative:?} hit={hit:?} neighbour={other:?}"
+            );
+            assert_eq!(negative, [0; 4]);
+            assert!(other[2] > 20 && other[3] > 8 && other[..2] == [0, 0]);
+            if document {
+                assert!(hit[0] > 180 && hit[1] >= 18 && hit[2..] == [0, 0]);
+            } else {
+                assert_eq!(hit, [0; 4], "ordinary inline padding stays unpainted");
+            }
+        }
+    }
+
     #[test]
     fn multi_rect_partial_frame_matches_whole_frame_for_text_on_opaque_target() {
         use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
