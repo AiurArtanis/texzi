@@ -1,0 +1,57 @@
+# Maintaining the Markdown core
+
+Texzi keeps the author's Markdown in the document Store. A rich view is an editable interpretation of a particular Store revision. The spelling of `A&amp;B`, `A&#38;B` and `A\&B` matters even when the view shows the same text. Replacing the final letter must leave all preceding bytes intact, including after save, Undo and Redo.
+
+## Ownership
+
+| Responsibility | Entry point | Invariant |
+| --- | --- | --- |
+| File encoding, BOM, line endings, dirty state, history and view epochs | [Document Store](../../crates/texzi-document/src/lib.rs) | The Store is the only component that publishes a document edit. |
+| Immutable reads | [NativeView](../../crates/texzi-app/src/editor_owner.rs) and [AnalysisSnapshot](../../crates/texzi-markdown/src/analysis.rs) | Sibling views obtain one current snapshot from their owning Store. A worker can complete an older snapshot without replacing the current one. |
+| Query dialects | [Facade](../../crates/texzi-markdown/src/lib.rs), [outline](../../crates/texzi-markdown/src/outline.rs), [Wiki](../../crates/texzi-markdown/src/wiki.rs) | Both allow GFM, front matter and display math. Wiki also recognizes inline math. Keep outline truncation and limits observable. |
+| Coordinates and presentation | [Mapping](../../crates/texzi-markdown/src/mapping.rs), [rendered text](../../crates/texzi-markdown/src/rendered.rs) | Logical UTF-8 offsets are measured after decoding. UTF-16 offsets in a mapped block are local to that block. The host supplies structural positions and visible leaves. |
+| Authored syntax | [Spelling](../../crates/texzi-markdown/src/spelling.rs), [lists](../../crates/texzi-markdown/src/list.rs), [definitions](../../crates/texzi-markdown/src/references.rs), [splice](../../crates/texzi-markdown/src/splice.rs) | Preserve original tokens and caller-specific key rules. Membership of a selected range and ownership of a paired HTML tag require separate evidence. |
+| Editing | [NSH adapter](../../crates/texzi-app/src/markdown_adapter.rs), [proposal](../../crates/texzi-markdown/src/change.rs), [submission](../../crates/texzi-app/src/rich_owner/prepared.rs) | Bind proposals to the invoking instance, view, revision and view epoch. Compare the original source, the replacement, and the actual Store receipt. |
+
+The core uses a read-only Rope snapshot and borrowed text. Windows, NSH, Quiet fragment handling, resource access, clipboard, IME, layout and focus remain in the application. The [component compatibility record](component-compatibility.md) documents the retained dependencies and port gates.
+
+## Adding a query
+
+1. Choose the dialect and the owner of the result. The two fixed dialects have separate lazy results. A new configurable dialect will need an explicit configuration identity and invalidation tests before it can reuse either slot.
+2. Distinguish unavailable, over-budget and failure from a valid empty result. Keep display-only interpretations such as folded content and literal footnotes in their corresponding view or projection. Resolve local resources using the current document path.
+3. Simulate sibling edits, Undo and reopening an identical document. A pending Wiki jump also expires when the user leaves its pane and returns or directs focus elsewhere. An older completed query may still be read through its captured handle. It must never publish onto the new document.
+4. Check the resolved dependency graph for every target. The document and search crates do not need a dependency on the editor or this core.
+
+## Adding a write path
+
+1. Preserve the origin, pre-edit selection direction, original source and any appended steps. An explicit command that claims an intent can reject it. Treat that rejection as final.
+2. Derive the allowed source span independently of the proposed edits. A cursor can navigate an ambiguous edge even when that edge cannot authorize a write. Never round a split surrogate, a partial entity or an object interior into an editable range.
+3. Propose sorted edits against the old text. Verify bytes between every pair of edits and after the last edit. For a plain mark operation only its opening and closing boundaries may be writable. A typed equation may also own a preceding dollar token when the input metadata witnesses its spelling and the target tree verifies.
+4. Recheck the source and owner immediately before submission. If a receipt is unexpected, reread the accepted Store state without resubmitting. While composition is active, defer any rebuild that would replace the input object. Automatic formatting may fail after typing succeeded. Preserve the accepted characters, their history and any newer selection.
+5. Reopen saved output in a separate projection. Check the exact file, selection endpoints, Undo/Redo and matching follower views. Include one unsupported or stale case whose body and history stay unchanged.
+
+The generic preparation contract currently covers independently scoped text edits, plain mark insertion, specific rule input and witnessed typed equations. Special commands and structural operations continue to verify their own targets in [the projection adapter](../../crates/texzi-app/src/rich_projection.rs). Extending a scope requires a new acceptance case. A wider parse never grants a wider write.
+
+## Invalidation and cost
+
+[BlockEdit](../../crates/texzi-markdown/src/incremental.rs) accepts isolated literal paragraphs and word-interior edits in a restricted set of complete lists, block quotes and tables. The [adapter](../../crates/texzi-app/src/rich_projection/plain_insert.rs) imports the entire edited block, checks its caret and compares all sibling nodes to the actual requested tree. Unchanged following blocks can retain their [unit buffers](../../crates/texzi-markdown/src/mapping/shared.rs) across an offset shift. Consumers requesting an absolute slice can still cause materialization.
+
+For a container, both unchanged neighbours must be letters in one unmarked text paragraph. The local planner allows only the punctuation associated with that container. It checks the root kind, its entire byte extent, and the requested document. The old cell and list witnesses belong to the old block. Replace them with the edited block and preserve the local coordinates of all unchanged blocks. Empty list anchors are collected at import from the compatible tree. Math, front matter and footnote contexts use a separate GFM pass only if an empty list paragraph needs one. [Container comparisons](../../crates/texzi-app/src/rich_projection/plain_insert/container_tests.rs) warm the empty anchors first, alternate positive and negative shifts, then compare every position with a new projection.
+
+A change touching container structure, syntax, global references or uncertain boundaries uses the established structural or full projection checks. The implementation makes no assumption that every use of a definition follows it in the file. The [global dependency fixture](../../crates/texzi-app/src/rich_projection/dependency_invalidation_tests.rs) checks an earlier paragraph, a table and a later paragraph after a source edit, then indents a list and reverses both operations from different views.
+
+A local edit still checks the other blocks, builds a new edited block and can assemble the whole logical source. A document containing one very large paragraph incurs a full paragraph import. See the [replayable work probe](../../experiments/markdown-core/README.md) for the measured boundaries.
+
+## Checks and rollback
+
+Run the component tests in a Windows development environment with the locked toolchain and dependencies. The pure Rust library and its integration tests can also run independently.
+
+```powershell
+cargo test -p texzi-markdown --locked
+cargo tree -p texzi-markdown --locked --all-features --target all -e normal,build,dev
+cargo test -p texzi-app --bin texzi-app --locked -- core_contract_tests dependency_invalidation_tests rich_owner::prepared::tests rich_thumb_tests::markdown_composition --test-threads=1
+cargo fmt --all -- --check
+cargo test --workspace --locked -- --test-threads=1
+```
+
+If an unselected byte changes, a stale reply publishes or a composition loses its input object, preserve the failing source, transaction and last accepted revision. Revert the affected layer with its dependent adapter changes on a separate branch and replay the failing vector. For a full comparison use the original application with the baseline probes in `9a3ae627`. For a coordinate or paragraph issue isolate the commits adding the local edit class and shared unit buffers before changing the importer. No file-format or history migration is required.
