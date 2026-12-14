@@ -89,6 +89,7 @@ pub struct Block {
     text_map: text_map::TextMap,
     // Once read, clones share source-relative offsets for the same list bytes.
     list_item_offsets: ListItemOffsetCache,
+    table_cells: OnceLock<Arc<[table_rows::EmptyCell]>>,
 }
 impl Block {
     pub(crate) fn unique_text_source(&self, relative: usize) -> Option<usize> {
@@ -963,6 +964,7 @@ impl Projection {
                     frontmatter: Some(header.properties),
                     text_map: text_map::TextMap::default(),
                     list_item_offsets: Default::default(),
+                    table_cells: Default::default(),
                 });
                 continue;
             }
@@ -1077,6 +1079,7 @@ impl Projection {
                 source: block_source,
                 text_map,
                 list_item_offsets: Default::default(),
+                table_cells: Default::default(),
                 node,
                 opaque,
                 frontmatter: None,
@@ -1128,6 +1131,7 @@ impl Projection {
                 frontmatter: None,
                 text_map: text_map::TextMap::default(),
                 list_item_offsets: Default::default(),
+                table_cells: Default::default(),
             });
         }
         let doc = root(schema, blocks.iter().map(|b| b.node.clone()).collect())?;
@@ -1335,6 +1339,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
         frontmatter: None,
         text_map: text_map::TextMap::default(),
         list_item_offsets: Default::default(),
+        table_cells: Default::default(),
     })
 }
 
