@@ -570,7 +570,25 @@ fn rectangle_session(
             21.,
             if scrolling { 145. } else { 25. },
         );
+        let offset = |core: &mut Core<ApproxTextEngine>| {
+            let reference = reference.clone();
+            super::reading_column_tests::inspect(core, move || {
+                reference
+                    .api::<nsh_base::editor::EditorApi>()
+                    .unwrap()
+                    .scroll_offset()
+                    .y
+                    .0
+            })
+        };
         let keys = settle(&mut core).3.unwrap();
+        if scrolling {
+            clock.advance_to(now() + Duration::from_millis(16));
+            let first = settle(&mut core).1;
+            let y = offset(&mut core);
+            eprintln!("old scroll={first:?} editor_y={y}");
+            assert!(y > 0. && first.iter().any(|(_, dy)| dy.0 == y));
+        }
         let old = source.snapshot().unwrap();
         assert!(old.rectangular);
         assert_eq!(old.selections.ranges[0], (0, 2));
@@ -590,24 +608,36 @@ fn rectangle_session(
         assert_eq!(old.selections, switched.selections);
         assert!(switched.rectangular);
         assert_eq!(switched.rope, before.rope);
+        let baseline = offset(&mut core);
+        clock.advance_to(now() + Duration::from_millis(16));
+        let idle = settle(&mut core).1;
+        eprintln!("replacement baseline={baseline} idle={idle:?}");
+        assert!(idle.is_empty());
+        assert_eq!(offset(&mut core), baseline);
         let send = |core: &mut Core<ApproxTextEngine>, name: &str, x: f32, y: f32| {
+            let current = offset(core);
             assert!(core.component_event(
                 next,
                 EventKind::NativeEvent,
                 &EventPayload::Native {
                     name: name.into(),
-                    data: serde_json::json!([x, y, page.x.0 + x, page.y.0 + y]),
+                    data: serde_json::json!([x, y + current, page.x.0 + x, origin.y.0 + y]),
                 }
             ));
         };
         send(&mut core, "texziRectangleBegin", 31., 25.);
-        send(&mut core, "texziRectangleMove", 61., 49.);
-        settle(&mut core);
+        // An interior Move stops autoscroll. In the scrolling arm go
+        // straight to the edge so it cannot mask a stale timer handle.
+        if !scrolling {
+            send(&mut core, "texziRectangleMove", 61., 49.);
+            settle(&mut core);
+        }
         let fresh = source.snapshot().unwrap();
         send(&mut core, "texziRectangleMove", 61., 145.);
         settle(&mut core);
         clock.advance_to(now() + Duration::from_millis(16));
         let scrolls = settle(&mut core).1;
+        let advanced = offset(&mut core);
         send(&mut core, "texziRectangleEnd", 61., 145.);
         settle(&mut core);
         let released = source.snapshot().unwrap();
@@ -621,10 +651,34 @@ fn rectangle_session(
         assert_eq!(released.rope, before.rope);
         assert_eq!(released.selections, source.snapshot().unwrap().selections);
         assert!(stopped.is_empty());
-        assert!(fresh.rectangular);
-        assert_eq!(fresh.selections.ranges, [(14, 17), (25, 28)]);
-        assert_eq!(fresh.selections.primary, 1);
-        assert!(scrolls.iter().any(|(_, y)| y.0 > 0.));
+        if !scrolling {
+            assert!(fresh.rectangular);
+            assert_eq!(fresh.selections.ranges, [(14, 17), (25, 28)]);
+            assert_eq!(fresh.selections.primary, 1);
+        }
+        assert!(advanced > baseline && scrolls.iter().any(|(_, y)| y.0 == advanced));
+        assert_eq!(offset(&mut core), advanced);
+        assert_eq!(released.selections.ranges[0].0 % 11, 3);
+        if !scrolling {
+            // A capture loss on the live node has its own cancellation path.
+            send(&mut core, "texziRectangleBegin", 11., 1.);
+            send(&mut core, "texziRectangleMove", 41., 145.);
+            settle(&mut core);
+            let cancelled = source.snapshot().unwrap();
+            assert_ne!(cancelled.selections, released.selections);
+            assert!(core.component_event(
+                next,
+                EventKind::NativeEvent,
+                &EventPayload::Native {
+                    name: "texziRectangleCancel".into(),
+                    data: serde_json::Value::Null,
+                }
+            ));
+            settle(&mut core);
+            clock.advance_to(now() + Duration::from_millis(16));
+            assert!(settle(&mut core).1.is_empty());
+            assert_eq!(source.snapshot().unwrap().selections, cancelled.selections);
+        }
         return;
     }
     if let Some(case) = tab_case {

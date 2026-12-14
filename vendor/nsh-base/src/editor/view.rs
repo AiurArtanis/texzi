@@ -967,6 +967,10 @@ fn rows_box(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) -> 
             && os() == nsh_core::platform::Os::Windows
             && props.middle_button_rectangle.get_untracked(),
         |rows| {
+            // Changing soft wrap replaces these hit rows. Windows drops a
+            // detached capture without sending End to the surviving editor.
+            let captured = ed.clone();
+            cleanup(move || captured.end_middle_rectangle(None));
             let editor = ed.clone();
             rows.test_id("texzi.source.rectangle-selection").on(
                 EventKind::NativeEvent,
