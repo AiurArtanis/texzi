@@ -15,6 +15,7 @@ pub(crate) use footnotes::activate_test_reference;
 mod paragraph_drop;
 #[cfg(windows)]
 mod pasted_images;
+mod prepared;
 mod quiet_clipboard;
 mod quiet_edit;
 pub(crate) use quiet_edit::list_indentation;
@@ -32,7 +33,7 @@ use crate::{
 };
 pub(crate) use find::RenderedText;
 use nsh_base::{
-    editor::{ExternalDocument, ExternalEditKind, ExternalSelections, ExternalSnapshot},
+    editor::{ExternalDocument, ExternalSelections, ExternalSnapshot},
     rich_editor::{
         commands::BoxCommand,
         extensions::{ExtensionManager, keymap::keymap},
@@ -601,21 +602,23 @@ impl RichOwner {
             })
             .ok_or("选区暂不能保真映射，请切换到纯文本后编辑此范围")?;
             let kind = if applied.iter().any(|t| t.get_meta("composition").is_some()) {
-                ExternalEditKind::ImeCommit
+                texzi_document::InputKind::ImeCommit
             } else if applied
                 .iter()
                 .all(|t| matches!(t.origin(), Some(TransactionOrigin::Input)))
             {
-                ExternalEditKind::Typing
+                texzi_document::InputKind::Typing
             } else {
-                ExternalEditKind::Other
+                texzi_document::InputKind::Structural
             };
             // A text input and its automatic formatting are distinct commands.
             // Publish the typed spelling first so one Undo of the conversion
             // restores it (including the trigger space), using the same Store.
             // Validate both source projections before the first mutation.
             let previous_cells = self.selected_cells_checkpoint(old.selection());
+            let mut binding = self.change_base(&current)?;
             let mut typed_fallback = None;
+            let mut scope = prepared::intent_scope(&p, next.doc(), &applied);
             'input_format: {
                 let Some(meta) =
                     rule_input.filter(|m| m["text"].as_str().is_some_and(|t| !t.is_empty()))
@@ -655,14 +658,24 @@ impl RichOwner {
                             caret.or_else(|| typed_projection.source_position(pos))
                         })
                         .ok_or("格式位置不能映射")?;
+                        scope = prepared::intent_scope(&p, typed_state.doc(), &typed_applied);
                         edits = input_edits;
                         projected = typed_projection;
                         break 'input_format;
                     }
                     let (format_edits, mut final_projection) =
                         match typed_projection.rule_edits(next.doc(), &meta, true) {
-                            Some(verified) => verified,
+                            Some(verified) => {
+                                scope = Some(prepared::rule_scope(
+                                    &typed_projection,
+                                    next.doc(),
+                                    &meta,
+                                    typed_state.selection().head(),
+                                ).ok_or("输入规则的原文范围无法确认，原文未变")?);
+                                verified
+                            }
                             None => {
+                                scope = None;
                                 let (range, text) = typed_projection
                                     .patch(next.doc())?
                                     .ok_or("输入规则没有可提交的格式变化")?;
@@ -696,17 +709,31 @@ impl RichOwner {
                         primary: 0,
                         ranges: vec![(a, h)],
                     };
-                    let accepted = self.native.edit(
-                        current.revision,
-                        current.view_epoch,
+                    let accepted = match self.commit_projected(
+                        binding,
+                        &current,
+                        &p,
+                        &typed_projection,
+                        prepared::intent_scope(&p, typed_state.doc(), &typed_applied),
                         input_edits,
                         ExternalSelections {
                             primary: 0,
                             ranges: vec![(typed_a, typed_h)],
                         },
-                        ExternalEditKind::Typing,
-                    )?;
+                        texzi_document::InputKind::Typing,
+                    ) {
+                        Ok(update) => update,
+                        Err(prepared::Failure::Rejected(error)) => return Err(error),
+                        Err(prepared::Failure::Accepted) => {
+                            drop(p);
+                            return Err(self.recover_accepted(
+                                "文字输入已提交，回执与预期不符；自动格式未执行",
+                            ));
+                        }
+                    };
                     current = accepted.snapshot;
+                    binding.revision = current.revision;
+                    binding.view_epoch = current.view_epoch;
                     self.record_literal_notes(&typed_projection.literal_footnotes);
                     self.native.record_heading_spaces(
                         current.revision,
@@ -728,26 +755,37 @@ impl RichOwner {
             let field = self.field_session(&applied);
             let ordinary = plain_candidate
                 && field.is_none()
-                && matches!(kind, ExternalEditKind::Typing)
+                && matches!(kind, texzi_document::InputKind::Typing)
                 && !session.composing()
                 && !self.native.is_composing();
-            let update_result = if let Some(id) = field {
-                self.native.edit_scoped(
-                    current.revision,
-                    current.view_epoch,
-                    edits,
-                    after,
-                    texzi_document::InputKind::ObjectField(id),
-                )
-            } else {
-                self.native
-                    .edit(current.revision, current.view_epoch, edits, after, kind)
-            };
+            let before = typed_fallback.as_ref().map_or(&*p, |(_, _, typed)| typed);
+            let update_result = self.commit_projected(
+                binding,
+                &current,
+                before,
+                &projected,
+                scope,
+                edits,
+                after,
+                field.map_or(kind, texzi_document::InputKind::ObjectField),
+            );
             let update = match update_result {
                 Ok(update) => update,
-                Err(error) => {
+                Err(prepared::Failure::Accepted) => {
+                    drop(p);
+                    return Err(self.recover_accepted("正文已提交，回执与预期不符"));
+                }
+                Err(prepared::Failure::Rejected(error)) => {
                     if let Some((typed_state, typed_applied, typed_projection)) = typed_fallback {
                         drop(p);
+                        let live = self.native.snapshot()?;
+                        if live.revision != current.revision
+                            || live.view_epoch != current.view_epoch
+                        {
+                            return Err(self.recover_accepted(&format!(
+                                "文字输入已提交，原文或选区随后已变化；自动格式未执行：{error}"
+                            )));
+                        }
                         self.publish_edit(
                             session,
                             &current,
@@ -1975,6 +2013,7 @@ mod mode_selection_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_base::editor::ExternalEditKind;
     use nsh_base::rich_editor::state::TextSelection;
     fn run(f: impl FnOnce()) {
         let runtime = nsh_core::element::Runtime::default();
@@ -3985,6 +4024,70 @@ mod tests {
             "input {text:?}: {}",
             owner.status.get()
         );
+    }
+    #[test]
+    fn an_edit_between_typed_input_and_automatic_format_rebuilds_from_the_latest_store() {
+        run(|| {
+            let source = NativeView::fixture("# 首段\r\n\r\n");
+            let rich = source.sibling().unwrap();
+            let owner = RichOwner::new(rich.clone(), signal(String::new())).unwrap();
+            owner.activate().unwrap();
+            let pos = owner.session.state().doc().child(0).node_size() + 1;
+            select(&owner, pos);
+            type_text(&owner, "#");
+            let external = source.clone();
+            let captured = Rc::new(RefCell::new(None));
+            let seen = captured.clone();
+            *owner.input_rule_checkpoint.borrow_mut() = Some(Box::new(move |_| {
+                let typed = external.snapshot().unwrap();
+                let end = typed.rope.len_bytes();
+                let suffix = "\n\n邻段";
+                let after = end + suffix.len();
+                external
+                    .edit(
+                        typed.revision,
+                        typed.view_epoch,
+                        vec![(end..end, suffix.into())],
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(after, after)],
+                        },
+                        ExternalEditKind::Other,
+                    )
+                    .unwrap();
+                *seen.borrow_mut() = Some((typed.rope, md08_depth(&external)));
+            }));
+            let state = owner.session.state();
+            let caret = state.selection().head();
+            let mut trigger = None;
+            assert!(state.plugins().iter().any(|p| p.handle_text_input(
+                &state,
+                caret,
+                caret,
+                " ",
+                &mut |tr| trigger = Some(tr)
+            )));
+            owner.session.dispatch(trigger.unwrap()).unwrap();
+            assert!(
+                owner.status.get().contains("自动格式未执行"),
+                "{}",
+                owner.status.get()
+            );
+            let (typed, history) = captured.borrow_mut().take().unwrap();
+            let live = rich.snapshot().unwrap();
+            assert_eq!(live.rope.to_string(), format!("{typed}\n\n邻段"));
+            assert_eq!(owner.projection.borrow().source, live.rope.to_string());
+            assert_eq!(owner.revision.get_untracked(), live.revision);
+            assert_eq!(owner.epoch.get(), live.view_epoch);
+            assert_eq!(
+                owner.session.state().doc().child(1).ty().name(),
+                "paragraph"
+            );
+            assert_eq!(owner.session.state().doc().child(2).text_content(), "邻段");
+            assert_eq!(md08_depth(&source), history);
+            owner.history(true);
+            assert_eq!(rich.snapshot().unwrap().rope, typed);
+        });
     }
     #[test]
     fn chinese_heading_and_next_paragraph_hashes_type_per_key_then_convert_and_undo() {

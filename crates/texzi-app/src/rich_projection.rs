@@ -91,6 +91,12 @@ pub struct Block {
     list_item_offsets: ListItemOffsetCache,
 }
 impl Block {
+    pub(crate) fn unique_text_source(&self, relative: usize) -> Option<usize> {
+        let positions = self.text_map.source_positions(relative);
+        let [byte] = positions.as_slice() else { return None };
+        Some(*byte)
+    }
+
     pub(crate) fn list_item_offsets(
         &self,
         source: &str,
