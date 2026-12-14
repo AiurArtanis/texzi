@@ -147,51 +147,14 @@ pub(super) fn intent_scope(
     // equations::verify separately checks the bytes and the entire target.
     if start == end
         && tr.origin() == Some(&TransactionOrigin::Input)
-        && let Some(meta) = tr.get_meta(crate::rich_projection::equations::TYPED)
-        && let Some(value) = meta.get(0)
-        && let Ok(span) = serde_json::from_value::<Range<usize>>(value.clone())
+        && let Some(Ok((span, _))) = crate::rich_projection::equations::typed_source(p, tr)
         && block.source.start <= span.start
         && span.end <= block.source.end
         && span.start <= a
         && h <= span.end
-        && let Some(old) = meta.get(1).and_then(|value| value.as_str())
-        && old.contains('$')
-        && p.source.get(span.clone()) == Some(old)
+        && p.source[span.clone()].contains('$')
     {
         return Some(vec![span]);
     }
     Some(vec![a..h])
-}
-
-/// A real input rule recognizes either a pair of delimiters, or a block
-/// marker ending at the newly typed caret. Its trailing content is not a
-/// rewrite target. Entering a fence can add its closer at the far edge.
-pub(super) fn rule_scope(
-    typed: &Projection,
-    target: &Node,
-    meta: &serde_json::Value,
-    caret: usize,
-) -> Option<Vec<Range<usize>>> {
-    let at = typed.doc.resolve(caret).ok()?;
-    let end = typed.source_position(caret)?;
-    if let Some(delimiters) = meta.get("quietDelimiter") {
-        let edge = |i: usize| {
-            let pos = usize::try_from(delimiters.get(i)?.as_u64()?).ok()?;
-            typed.source_position(pos)
-        };
-        return Some(vec![edge(0)?..edge(1)?, edge(2)?..end]);
-    }
-    let index = at.index(0);
-    let block = typed.blocks.get(index)?;
-    if block.opaque || at.parent().ty().name() != "paragraph" {
-        return None;
-    }
-    let mut scopes = vec![block.source.start..end];
-    if target
-        .maybe_child(index)
-        .is_some_and(|n| n.ty().name() == "codeBlock")
-    {
-        scopes.push(block.source.end..block.source.end);
-    }
-    Some(scopes)
 }

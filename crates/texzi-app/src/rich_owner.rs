@@ -678,13 +678,13 @@ impl RichOwner {
                         match typed_projection.rule_edits(next.doc(), &meta, true) {
                             Some(verified) => {
                                 scope = Some(
-                                    crate::markdown_adapter::rule_scope(
-                                        &typed_projection,
-                                        next.doc(),
-                                        &meta,
-                                        typed_state.selection().head(),
-                                    )
-                                    .ok_or("输入规则的原文范围无法确认，原文未变")?,
+                                    typed_projection
+                                        .rule_scope(
+                                            next.doc(),
+                                            &meta,
+                                            typed_state.selection().head(),
+                                        )
+                                        .ok_or("输入规则的原文范围无法确认，原文未变")?,
                                 );
                                 verified
                             }
