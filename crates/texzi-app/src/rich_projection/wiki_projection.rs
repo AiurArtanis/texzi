@@ -201,18 +201,20 @@ pub(super) fn display(ast: &mdast::Node, source: &str, node: &mut Node, map: &mu
     let mut retained_text = 0;
     let mut i = 0;
     let split = map.inline_start;
-    map.units.retain_mut(|unit| {
-        let text = i < split;
-        i += 1;
-        let j = hidden.partition_point(|(r, _)| r.end <= unit.rich.start);
-        if hidden.get(j).is_some_and(|(r, _)| r.start < unit.rich.end) {
-            return false;
-        }
-        let delta = j.checked_sub(1).map_or(0, |prev| hidden[prev].1);
-        unit.rich.start -= delta;
-        unit.rich.end -= delta;
-        retained_text += usize::from(text);
-        true
+    map.units.edit(|units| {
+        units.retain_mut(|unit| {
+            let text = i < split;
+            i += 1;
+            let j = hidden.partition_point(|(r, _)| r.end <= unit.rich.start);
+            if hidden.get(j).is_some_and(|(r, _)| r.start < unit.rich.end) {
+                return false;
+            }
+            let delta = j.checked_sub(1).map_or(0, |prev| hidden[prev].1);
+            unit.rich.start -= delta;
+            unit.rich.end -= delta;
+            retained_text += usize::from(text);
+            true
+        })
     });
     map.inline_start = retained_text;
 }

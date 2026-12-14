@@ -5,11 +5,11 @@ use nsh_base::rich_editor::model::Node;
 use std::ops::Range;
 
 pub(super) use texzi_markdown::mapping::Unit;
-use texzi_markdown::mapping::{DecodedLeaf, UnitEdges, bind_text};
+use texzi_markdown::mapping::{DecodedLeaf, SharedUnits, bind_text};
 
 #[derive(Clone, Default)]
 pub(super) struct TextMap {
-    pub units: Vec<Unit>,
+    pub units: SharedUnits,
     pub(super) inline_start: usize,
     pub(super) wiki: Vec<super::wiki_projection::VisibleWiki>,
 }
@@ -101,23 +101,14 @@ impl TextMap {
             return Some(());
         }
         let shift = |s: &Range<usize>| texzi_markdown::mapping::shifted_range(s, old, new);
-        // Check every span before changing the first one. The rich coordinates
-        // are block-local, and all wiki target/label offsets are link-local.
-        for span in self
-            .units
-            .iter()
-            .map(|u| &u.source)
-            .chain(self.wiki.iter().map(|hit| &hit.link.source))
-        {
-            shift(span)?;
+        // The unit buffer checks its cached extrema. Wiki target and label
+        // offsets are link-local; only the authored range moves.
+        for hit in &self.wiki {
+            shift(&hit.link.source)?;
         }
-        for span in self
-            .units
-            .iter_mut()
-            .map(|u| &mut u.source)
-            .chain(self.wiki.iter_mut().map(|hit| &mut hit.link.source))
-        {
-            *span = shift(span)?;
+        self.units.shift_source_between(old, new)?;
+        for hit in &mut self.wiki {
+            hit.link.source = shift(&hit.link.source)?;
         }
         Some(())
     }
@@ -234,31 +225,30 @@ impl TextMap {
             }
         }
         Self {
-            units,
+            units: units.into(),
             inline_start,
             wiki: Vec::new(),
         }
     }
 
-    fn edges(&self) -> UnitEdges<'_> {
-        let (text, objects) = self.units.split_at(self.inline_start);
-        UnitEdges::new(text, objects)
-    }
-
     pub fn source_positions(&self, rich: usize) -> Vec<usize> {
-        self.edges().to_source(rich).into_candidates()
+        self.units
+            .to_source(self.inline_start, rich)
+            .into_candidates()
     }
 
-    pub(super) fn unit_at(&self, rich: usize) -> Option<&Unit> {
-        self.edges().unit_at(rich)
+    pub(super) fn unit_at(&self, rich: usize) -> Option<Unit> {
+        self.units.unit_at(self.inline_start, rich)
     }
 
     pub(super) fn rich_span_of_source(&self, source: &Range<usize>) -> Option<Range<usize>> {
-        self.edges().covered_rich_span(source)
+        self.units.covered_rich_span(self.inline_start, source)
     }
 
     pub fn rich_position(&self, source: usize) -> Option<usize> {
-        self.edges().to_rich(source).sole_boundary()
+        self.units
+            .to_rich(self.inline_start, source)
+            .sole_boundary()
     }
 }
 
@@ -352,6 +342,49 @@ mod tests {
             assert_eq!(map.units, units);
             assert_eq!(map.wiki[0].link.source, link);
         }
+    }
+
+    #[test]
+    fn prefix_edits_and_reversals_reuse_the_same_following_block_mapping() {
+        use nsh_base::rich_editor::{
+            state::{EditorState, EditorStateConfig},
+            transform::ReplaceStep,
+        };
+        let schema = manager().schema().clone();
+        let raw = "abcd\n\nB [[Page|label]] ![alt](p.png) 😀";
+        let mut current = Projection::parse(&schema, raw.into()).unwrap();
+        let original_units = current.blocks[1].text_map.units.clone();
+        let mut expected = raw.to_string();
+        for (bytes, inserted) in [(1..1, "X"), (2..2, "🙂"), (2..6, ""), (1..2, "")] {
+            let from = current.rich_position(bytes.start).unwrap();
+            let to = current.rich_position(bytes.end).unwrap();
+            let state = EditorState::create(
+                EditorStateConfig::new(schema.clone()).doc(current.doc.clone()),
+            )
+            .unwrap();
+            let mut tr = state.tr();
+            tr.insert_text(inserted, Some(from), Some(to));
+            let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+            let (patch, updated) =
+                super::super::plain_insert::project(&current, tr.doc(), step).unwrap();
+            assert_eq!(patch, (bytes.clone(), inserted.to_owned()));
+            expected.replace_range(bytes, inserted);
+            let label = expected.find("label").unwrap();
+            assert_eq!(
+                updated.blocks[1].text_map.wiki[0].link.label_source(),
+                label..label + 5
+            );
+            let pos = updated.rich_position(label + 2).unwrap();
+            assert_eq!(updated.source_position(pos), Some(label + 2));
+            assert_eq!(updated.source, expected);
+            current = updated;
+        }
+        assert_eq!(current.source, raw);
+        // Comparing on a zero-net shift reads the unshifted allocation directly.
+        assert_eq!(
+            current.blocks[1].text_map.units.as_ptr(),
+            original_units.as_ptr()
+        );
     }
 
     #[test]

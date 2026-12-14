@@ -3,6 +3,9 @@
 //! These coordinates belong to the snapshot used to construct the leaves.
 use std::ops::Range;
 
+mod shared;
+pub use shared::SharedUnits;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
     pub rich: Range<usize>,
