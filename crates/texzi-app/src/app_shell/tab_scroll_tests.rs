@@ -516,3 +516,5 @@ fn shared_text_panes_keep_independent_carets_and_scroll_in_both_layouts() {
         TEST_SHELL.take();
     }
 }
+
+mod position;
