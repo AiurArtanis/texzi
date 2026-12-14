@@ -142,6 +142,24 @@ pub(super) fn intent_scope(
         }
         return Some(vec![a..a, h..h]);
     }
+    // A typed equation can escape the opening dollars it already owns.
+    // Its producer witnesses that exact old spelling before the ReplaceStep.
+    // equations::verify separately checks the bytes and the entire target.
+    if start == end
+        && tr.origin() == Some(&TransactionOrigin::Input)
+        && let Some(meta) = tr.get_meta(crate::rich_projection::equations::TYPED)
+        && let Some(value) = meta.get(0)
+        && let Ok(span) = serde_json::from_value::<Range<usize>>(value.clone())
+        && block.source.start <= span.start
+        && span.end <= block.source.end
+        && span.start <= a
+        && h <= span.end
+        && let Some(old) = meta.get(1).and_then(|value| value.as_str())
+        && old.contains('$')
+        && p.source.get(span.clone()) == Some(old)
+    {
+        return Some(vec![span]);
+    }
     Some(vec![a..h])
 }
 

@@ -216,6 +216,34 @@ mod tests {
     }
 
     #[test]
+    fn typed_equation_only_expands_the_input_scope_to_the_witnessed_dollars() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let owner = RichOwner::new(
+            NativeView::fixture("A $$ B\n\nTail __keep__"),
+            signal(String::new()),
+        )
+        .unwrap();
+        let state = owner.session.state();
+        let typed = super::super::equations::typed::on_input(&owner, &state, 4, "x").unwrap();
+        let mut plain = state.tr();
+        plain.insert_text("x", Some(4), Some(4));
+        plain.set_origin(TransactionOrigin::Input);
+        for (tr, expected) in [(typed, 2..4), (plain, 3..3)] {
+            let (next, applied) = state.apply_transaction(tr).unwrap();
+            let projection = owner.projection.borrow();
+            let scope = intent_scope(
+                &projection,
+                next.doc(),
+                &applied,
+                InputBasis::Selection(state.selection()),
+            )
+            .unwrap();
+            assert_eq!(scope, [expected]);
+        }
+    }
+
+    #[test]
     fn untagged_cut_is_bound_to_the_actual_previous_selection() {
         use nsh_base::rich_editor::state::TextSelection;
         let runtime = nsh_core::element::Runtime::default();
