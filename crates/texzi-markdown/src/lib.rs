@@ -4,6 +4,7 @@
 pub mod analysis;
 pub mod change;
 pub mod incremental;
+pub mod list;
 pub mod mapping;
 pub mod outline;
 pub mod references;
