@@ -82,8 +82,19 @@ impl RenderedBuilder {
         if text.is_empty() {
             return (width == 0).then_some(self).ok_or(BuildError::InvalidRange);
         }
-        if let Some(last) = self.runs.last_mut().filter(|run| !run.text) {
-            last.rich.end = positions.start.max(last.rich.start);
+        if let Some(last) = self.runs.last_mut() {
+            // A separator's end is provisional until the next leaf arrives.
+            let earliest = if last.text {
+                last.rich.end
+            } else {
+                last.rich.start
+            };
+            if positions.start < earliest {
+                return Err(BuildError::InvalidRange);
+            }
+            if !last.text {
+                last.rich.end = positions.start;
+            }
         }
         let bytes = self.bytes;
         let units = self.units;
@@ -196,6 +207,52 @@ mod tests {
         assert_eq!(v.rich_at(8, false), Some(10));
         assert_eq!((v.byte_at(6, true), v.byte_at(6, false)), (7, 8));
         assert_eq!(v.byte_at(11, true), 9);
+    }
+
+    #[test]
+    fn leaf_order_preserves_atom_gaps_and_reanchors_provisional_separators() {
+        let first = || {
+            RenderedBuilder::default()
+                .leaf("A", 1..2, || false)
+                .unwrap()
+        };
+        for range in [0..1, 1..2] {
+            assert!(matches!(
+                first().leaf("B", range, || false),
+                Err(BuildError::InvalidRange)
+            ));
+        }
+
+        let mut bad_separator = first();
+        bad_separator.separator('\t', 0, 8).unwrap();
+        assert!(matches!(
+            bad_separator.leaf("B", 1..2, || false),
+            Err(BuildError::InvalidRange)
+        ));
+
+        let mut b = first()
+            .leaf("B", 4..5, || false)
+            .unwrap()
+            .leaf("C", 5..6, || false)
+            .unwrap();
+        b.separator('\t', 0, 10).unwrap();
+        let v = b.leaf("D", 8..9, || false).unwrap().finish();
+        assert_eq!(v.rope(), "ABC\tD");
+        assert_eq!(
+            (v.rich_at(1, true), v.rich_at(1, false)),
+            (Some(2), Some(4))
+        );
+        assert_eq!(
+            (v.rich_at(2, true), v.rich_at(2, false)),
+            (Some(5), Some(5))
+        );
+        // A reversed selection keeps its anchor on D and its head after the atom.
+        assert_eq!([v.byte_at(9, true), v.byte_at(4, false)], [5, 1]);
+        assert_eq!(
+            [v.rich_at(5, true), v.rich_at(1, false)],
+            [Some(9), Some(4)]
+        );
+        assert_eq!((v.byte_at(7, true), v.byte_at(7, false)), (3, 4));
     }
 
     #[test]
