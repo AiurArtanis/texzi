@@ -864,3 +864,42 @@ fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
         assert_eq!(w.save(), raw.as_bytes());
     });
 }
+
+#[test]
+fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
+    let long = "例文".repeat(55);
+    let start = format!("\u{feff}## 示例标题\r\n\r\n- Next {long} End\r\n- More\r\n");
+    let edited = start.replacen("\r\n", "\r\n\r\n\r\n\r\n- \r\n", 1);
+    with_doc(&start, |w| {
+        let first = w.position("示例标题") + 4;
+        w.place(first, first);
+        w.key("enter");
+        w.key("enter");
+        for text in ["-", "- "] {
+            w.event(
+                w.left_sink(),
+                EventKind::ChangeText,
+                EventPayload::Text {
+                    text: text.into(),
+                    count: 1,
+                },
+            );
+        }
+        let a = w.position("Next");
+        let b = w.position("End");
+        let session = w.sessions()[0].clone();
+        let top = session.coords_at_pos(a).unwrap();
+        let bottom = session.coords_at_pos(b).unwrap();
+        assert!(bottom.origin.y > top.origin.y);
+        let marks = w.action(|(_, g)| {
+            g[0].source_line_marks()
+                .1
+                .into_iter()
+                .map(|m| (m.position, m.line))
+                .collect::<Vec<_>>()
+        });
+        eprintln!("160 DirectWrite start={top:?} end={bottom:?} blocks={marks:?}");
+        assert_eq!(marks, [(1, 1), (2, 3), (3, 5), (4, 7), (5, 8)]);
+        assert_eq!(w.save(), edited.as_bytes());
+    });
+}

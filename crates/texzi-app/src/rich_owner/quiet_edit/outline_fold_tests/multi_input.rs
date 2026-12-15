@@ -289,3 +289,35 @@ fn valid_single_range_command_cannot_bypass_a_live_batch() {
         assert_eq!(w.save(), b"ab cd\n");
     });
 }
+
+#[test]
+fn peer_insertion_rebases_all_carets_before_applying_the_next_batch() {
+    with_doc("word\n\nab cd\n", |w| {
+        let a = w.position("ab") + 1;
+        let b = w.position("cd") + 1;
+        w.place(a, a);
+        click(w, b, false);
+        assert_eq!(state(w), (0, vec![(7, 7), (10, 10)], (0, 0)));
+        w.action(|(_, g)| {
+            use nsh_base::rich_editor::state::TransactionOrigin;
+            let session = g[1].session();
+            let state = session.state();
+            let mut selection = state.tr();
+            selection.set_selection(TextSelection::create(state.doc(), 3, None));
+            session.dispatch(selection).unwrap();
+            let mut tr = session.state().tr();
+            tr.insert_text("X", None, None);
+            tr.set_origin(TransactionOrigin::Input);
+            session.dispatch(tr).unwrap();
+            assert_eq!(g[1].status.get_untracked(), "");
+        });
+        assert_eq!(state(w), (1, vec![(8, 8), (11, 11)], (1, 0)));
+        assert_eq!(w.sessions()[0].state().selection().ranges().len(), 2);
+        w.type_q();
+        assert_eq!(state(w), (2, vec![(9, 9), (13, 13)], (2, 0)));
+        assert_eq!(w.save(), b"woXrd\n\naQb cQd\n");
+        w.undo();
+        assert_eq!(state(w).1, [(8, 8), (11, 11)]);
+        assert_eq!(w.save(), b"woXrd\n\nab cd\n");
+    });
+}
