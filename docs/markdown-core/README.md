@@ -2,6 +2,16 @@
 
 Texzi keeps the author's Markdown in the document Store. A rich view is an editable interpretation of a particular Store revision. The spelling of `A&amp;B`, `A&#38;B` and `A\&B` matters even when the view shows the same text. Replacing the final letter must leave all preceding bytes intact, including after save, Undo and Redo.
 
+## Editing at several rich text positions
+
+Place the first caret or select text normally. **Alt+click** adds a caret and makes it primary. **Alt+Shift+click** moves that primary range's other end. Repeat to mix carets and selections across paragraphs, headings and list items. **Esc** keeps the primary selection alone. The gestures apply to editable text in one rich pane. Table rectangles and the block-selection gesture retain their original bindings.
+
+A text input replaces every selected range and inserts at every empty caret. Backspace and Delete remove selections or a single adjacent grapheme for each caret. The Store’s selection normalization collapses duplicate positions, joins overlapping selections and keeps adjacent nonempty selections separate. Each action has one history entry. Undo restores the directed ranges. A rich-to-source round trip can preserve the ranges while their source selection and revision still match.
+
+The adapter takes all ranges from the same projection, checks the descending NSH steps, validates the complete Markdown interpretation and submits one set of original byte spans. If any member needs a block join, crosses a structural boundary or has no unambiguous spelling, the edit is rejected as a whole. This path covers text-only paragraphs and headings, including paragraphs within lists. Use a single selection for structural commands, rich paste and embedded objects.
+
+For a focused regression run, filter the Windows workbench tests on `outline_fold_tests::multi_input` with `--test-threads=1 --nocapture`. Set `TEXZI_OUTLINE_RECEIPTS` to a new directory for the opening files and each saved, undone and redone file. These tests use the mounted Windows text layout and Core events. They do not send desktop input.
+
 ## Ownership
 
 | Responsibility | Entry point | Invariant |
