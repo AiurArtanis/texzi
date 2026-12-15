@@ -209,6 +209,9 @@ fn directory_entries(root: &Path, directory: &Path) -> Result<(Vec<Entry>, bool)
     Ok((found, clipped))
 }
 
+const MENU_ROW_HEIGHT: f32 = 28.0;
+const MENU_ROW_INSET: f32 = 7.0;
+
 fn menu_label(label: String) -> impl IntoElement {
     text(label)
         .min_w(px(0.0))
@@ -219,8 +222,11 @@ fn menu_label(label: String) -> impl IntoElement {
 
 fn note(label: impl Into<SharedString>) -> impl IntoElement {
     nsh_base::menu_item()
-        .h(px(28.0))
-        .px(px(6.0))
+        .h(px(MENU_ROW_HEIGHT))
+        .w_full()
+        .px(px(MENU_ROW_INSET))
+        .flex_row()
+        .items_center()
         .disabled(true)
         .child(text(label.into()).text_color(secondary_foreground))
 }
@@ -243,12 +249,14 @@ fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> V
                     let open = shell.clone();
                     let scope = scope.clone();
                     nsh_base::menu_item()
-                        .h(px(27.0))
+                        .h(px(MENU_ROW_HEIGHT))
                         .w_full()
-                        .px(px(7.0))
+                        .px(px(MENU_ROW_INSET))
+                        .flex_row()
+                        .items_center()
                         .app_class(CONTROL_STATES)
                         .accessibility_label(item.name.clone())
-                        .child(menu_label(item.name))
+                        .child(view().flex_1().min_w(px(0.0)).child(menu_label(item.name)))
                         .on_select(move |_: &()| {
                             let Some(root) = scope.current_root(&open) else {
                                 return;
@@ -296,9 +304,9 @@ fn directory_submenu(
         .offset(px(4.0))
         .trigger(
             view()
-                .h(px(27.0))
+                .h(px(MENU_ROW_HEIGHT))
                 .w_full()
-                .px(px(7.0))
+                .px(px(MENU_ROW_INSET))
                 .gap(px(6.0))
                 .flex_row()
                 .items_center()
@@ -649,6 +657,7 @@ mod tests {
         node: Option<NodeId>,
         width: Option<f32>,
         labels: BTreeMap<NodeId, String>,
+        text: BTreeMap<NodeId, String>,
         anchors: BTreeMap<String, NodeId>,
         pointer: BTreeMap<NodeId, PointerEvents>,
         parents: BTreeMap<NodeId, NodeId>,
@@ -661,6 +670,9 @@ mod tests {
                 if let Some(batch) = core.commit() {
                     for item in batch.items {
                         match item {
+                            MountItem::Text { id, text, .. } => {
+                                self.text.insert(id, text.visible_text().to_string());
+                            }
                             MountItem::Insert { parent, child, .. } => {
                                 self.parents.insert(child, parent);
                             }
@@ -692,6 +704,7 @@ mod tests {
                                 self.parents.remove(&id);
                                 self.pointer.remove(&id);
                                 self.labels.remove(&id);
+                                self.text.remove(&id);
                             }
                             _ => {}
                         }
@@ -1183,6 +1196,31 @@ mod tests {
                 assert_eq!(mounted.sees("浏览：中间目录"), !collapse);
                 assert!(mounted.sees("浏览：当前文档.md"));
             }
+            mounted.press(&mut core, "浏览：当前文档.md");
+            mounted.settle(&mut core);
+            let row = mounted.find("当前文档.md").expect("single-file menu row");
+            let label = mounted
+                .text
+                .iter()
+                .find_map(|(&id, name)| {
+                    if name != "当前文档.md" {
+                        return None;
+                    }
+                    let mut ancestor = id;
+                    while let Some(&parent) = mounted.parents.get(&ancestor) {
+                        if parent == row {
+                            return core.measure(id);
+                        }
+                        ancestor = parent;
+                    }
+                    None
+                })
+                .expect("visible filename in the actual menu item");
+            let item = core.measure(row).unwrap();
+            assert_eq!(item.frame.size.height, px(MENU_ROW_HEIGHT));
+            let dy = label.page.y.0 - item.page.y.0;
+            assert!((2.0 * dy + label.frame.size.height.0 - MENU_ROW_HEIGHT).abs() <= 1.0);
+            assert!((label.page.x.0 - item.page.x.0 - MENU_ROW_INSET).abs() <= 1.0);
         }
         fs::remove_file(file).unwrap();
         fs::remove_dir(deep).unwrap();

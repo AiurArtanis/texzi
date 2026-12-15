@@ -16,6 +16,14 @@ mod catalog;
 mod motion;
 
 fn assets(id: &str) -> (&'static str, &'static str) {
+    // Closed sibling of folder-open. The pinned animated catalog only
+    // contains the workspace variant and the add-folder action.
+    if id == "folder" {
+        return (
+            include_str!("../assets/origami-icons/outline/folder.svg"),
+            include_str!("../assets/origami-icons/duotone/folder.svg"),
+        );
+    }
     let index = catalog::ASSETS
         .binary_search_by_key(&id, |(name, _, _)| *name)
         .unwrap_or_else(|_| panic!("unknown Origami icon: {id}"));
@@ -284,6 +292,19 @@ mod tests {
     #[component]
     fn ThemeSwitchFixture() -> impl IntoElement {
         theme_switch_glyph(16.0)
+    }
+
+    #[test]
+    fn closed_folder_is_distinct_from_the_workspace_in_both_icon_modes() {
+        let folder = assets("folder");
+        let workspace = assets("workspace-folder");
+        for (plain, workspace) in [(folder.0, workspace.0), (folder.1, workspace.1)] {
+            nsh_core::svg::drawing(plain).unwrap();
+            let draw = |svg: &str| nsh_core::svg::rasterize(svg.as_bytes(), 24).unwrap().pixels;
+            let plain = draw(plain);
+            assert!(plain.chunks_exact(4).any(|pixel| pixel[3] != 0));
+            assert_ne!(plain, draw(workspace));
+        }
     }
 
     #[test]

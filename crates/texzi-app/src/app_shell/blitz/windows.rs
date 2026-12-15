@@ -1,4 +1,4 @@
-//! Write-back to a captured standard Win32 Edit control. No synthetic keys
+//! Write-back to a captured Unicode Edit or RichEdit control. No synthetic keys
 //! or clipboard writes are used. Other providers can keep the draft for Copy.
 
 use std::{
@@ -10,9 +10,11 @@ use std::{
 };
 
 use nsh_core::desktop::DisplayId;
+use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
     Foundation::{FILETIME, HANDLE, HWND, WAIT_TIMEOUT},
     Security::{
+        Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
     },
@@ -29,7 +31,7 @@ use windows_sys::Win32::{
             GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
             GetWindowTextW, GetWindowThreadProcessId, IsWindowUnicode, IsWindowVisible,
             SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW,
-            SetForegroundWindow, WM_GETTEXTLENGTH, WS_DISABLED,
+            SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH, WS_DISABLED,
         },
     },
 };
@@ -140,8 +142,28 @@ impl ShortcutSource {
         }) && FocusIdentity::read(self.focus.root.hwnd as HWND).as_ref() == Some(&self.focus)
     }
 
+    pub(super) fn known_host(&self) -> Option<&'static str> {
+        // A pinned foreground process tells us which host was seen, not which
+        // field owns its renderer. This information never grants write access.
+        let process = self
+            .processes
+            .iter()
+            .find(|p| p.pid == self.focus.root.pid)?;
+        host_label(&process_name(&process.handle)?)
+    }
+
     pub(super) fn target(&self) -> Option<Target> {
         Target::capture(self, Instant::now() + SHORTCUT_READ_BUDGET)
+    }
+}
+
+fn host_label(stem: &str) -> Option<&'static str> {
+    match stem.to_ascii_lowercase().as_str() {
+        "code" | "code - insiders" => Some("VS Code"),
+        "chatgpt" => Some("ChatGPT"),
+        "wechat" | "weixin" => Some("WeChat"),
+        "notepad" => Some("Notepad"),
+        _ => None,
     }
 }
 
@@ -152,10 +174,58 @@ pub(super) struct Target {
     thread: u32,
     pid: u32,
     process: Arc<OwnedHandle>,
-    facts: EditFacts,
+    kind: EditKind,
+    anchor: EditAnchor,
+    salt: [u8; 32],
     integrity: u32,
     source_name: Option<Arc<str>>,
     display: Option<DisplayId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    Standard,
+    Rich,
+}
+
+impl EditKind {
+    fn from_class(class: &[u16]) -> Option<Self> {
+        let class = String::from_utf16(class).ok()?;
+        if class.eq_ignore_ascii_case("Edit") {
+            return Some(Self::Standard);
+        }
+        // Only named Unicode RichEdit implementations with the Edit message ABI.
+        // A browser render HWND is not an editable control, even with a caret.
+        ["RichEditD2DPT", "RichEdit50W", "RichEdit20W"]
+            .iter()
+            .any(|name| class.eq_ignore_ascii_case(name))
+            .then_some(Self::Rich)
+    }
+
+    fn accepts_caret(self, edit: HWND, caret: HWND) -> bool {
+        // D2D can draw its own caret. We still require keyboard focus on
+        // that exact child and a collapsed EM_GETSEL before every dispatch.
+        caret == edit || (self == Self::Rich && caret.is_null())
+    }
+
+    fn confirms(
+        self,
+        before: EditFacts,
+        payload: &[u16],
+        selection: (usize, usize),
+        length: usize,
+    ) -> bool {
+        // RichEdit 2+ stores a paragraph mark as one CR. Its WM_GETTEXTLENGTH
+        // compatibility result may still include the expanded LF.
+        let units = payload.len();
+        let logical = match self {
+            Self::Standard => units,
+            Self::Rich => units - payload.windows(2).filter(|pair| *pair == [13, 10]).count(),
+        };
+        let caret = before.caret + logical;
+        selection == (caret, caret)
+            && (length == before.length + logical || length == before.length + units)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +238,7 @@ struct EditFacts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InsertError {
+    FocusFailed,
     NotDelivered,
     Unconfirmed,
 }
@@ -186,12 +257,15 @@ impl Target {
         if pid == std::process::id() {
             return None;
         }
-        let edit = source.focus.focus?;
-        if source.focus.caret != Some(edit) {
+        let edit = source.focus.focus?.hwnd as HWND;
+        let kind = verify_window(window, edit, thread, pid)?;
+        let caret = source
+            .focus
+            .caret
+            .map_or(null_mut(), |owner| owner.hwnd as HWND);
+        if !kind.accepts_caret(edit, caret) {
             return None;
         }
-        let edit = edit.hwnd as HWND;
-        verify_window(window, edit, thread, pid)?;
         let process = source
             .processes
             .iter()
@@ -203,14 +277,29 @@ impl Target {
         if integrity_of(&process)? != integrity {
             return None;
         }
-        let facts = edit_facts_before(edit, deadline)?;
+        let mut salt = [0u8; 32];
+        // SAFETY: the buffer is writable, and the system RNG takes a null handle.
+        if unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                salt.as_mut_ptr(),
+                salt.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let anchor = edit_anchor_before(edit, &salt, deadline)?;
         Some(Self {
             window: window as usize,
             edit: edit as usize,
             thread,
             pid,
             process,
-            facts,
+            kind,
+            anchor,
+            salt,
             integrity,
             source_name: None,
             display: None,
@@ -226,7 +315,7 @@ impl Target {
         let edit = self.edit as HWND;
         let deadline = Instant::now() + SHORTCUT_READ_BUDGET;
         if !self.has_focus()
-            || edit_facts_before(edit, deadline) != Some(self.facts)
+            || edit_anchor_before(edit, &self.salt, deadline).as_ref() != Some(&self.anchor)
             || !self.has_focus()
         {
             return None;
@@ -254,20 +343,25 @@ impl Target {
         if !is_blitz(origin.hwnd as HWND, origin.title) || !self.has_focus() {
             return Err(not_sent);
         }
-        let payload = replacement(text, self.facts).ok_or(not_sent)?;
-        if edit_facts(edit) != Some(self.facts) || !self.has_focus() {
-            return Err(not_sent);
-        }
-
-        // EM_REPLACESEL is a system-range message. User32 marshals its
-        // terminated Unicode buffer to the identified Edit process. The
-        // buffer stays live for the entire synchronous bounded dispatch.
-        message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize)
-            .ok_or(InsertError::Unconfirmed)?;
-        let inserted = payload.len() - 1;
-        let expected = self.facts.caret + inserted;
-        if selection(edit) != Some((expected, expected))
-            || message(edit, WM_GETTEXTLENGTH, 0, 0) != Some(self.facts.length + inserted)
+        let payload = replacement(text, self.anchor.facts).ok_or(not_sent)?;
+        let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS.into());
+        self.anchor.dispatch(
+            edit_anchor_before(edit, &self.salt, deadline),
+            || self.has_focus(),
+            // EM_REPLACESEL is a system-range message. User32 marshals its
+            // terminated Unicode buffer to the identified Edit process. The
+            // buffer stays live for the entire synchronous bounded dispatch.
+            || message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize),
+        )?;
+        let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
+        let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;
+        if !self.verify_identity()
+            || !self.kind.confirms(
+                self.anchor.facts,
+                &payload[..payload.len() - 1],
+                caret,
+                length,
+            )
         {
             return Err(InsertError::Unconfirmed);
         }
@@ -309,7 +403,7 @@ impl Target {
         if foreground() != window {
             return TargetFocus::Changed;
         }
-        classify_edit_focus(window, edit, &focus, origin.is_some())
+        classify_edit_focus(self.kind, window, edit, &focus, origin.is_some())
     }
 
     fn verify_identity(&self) -> bool {
@@ -320,12 +414,12 @@ impl Target {
                 self.edit as HWND,
                 self.thread,
                 self.pid,
-            )
-            .is_some()
+            ) == Some(self.kind)
     }
 }
 
 fn classify_edit_focus(
+    kind: EditKind,
     window: HWND,
     edit: HWND,
     focus: &GUITHREADINFO,
@@ -347,7 +441,10 @@ fn classify_edit_focus(
     if !focus.hwndFocus.is_null() && focus.hwndFocus != edit {
         return TargetFocus::Changed;
     }
-    if focus.hwndActive == window && focus.hwndFocus == edit && focus.hwndCaret == edit {
+    if focus.hwndActive == window
+        && focus.hwndFocus == edit
+        && kind.accepts_caret(edit, focus.hwndCaret)
+    {
         TargetFocus::Ready
     } else {
         TargetFocus::Waiting
@@ -412,7 +509,7 @@ fn gui_thread(thread: u32) -> Option<GUITHREADINFO> {
     (unsafe { GetGUIThreadInfo(thread, &mut info) } != 0).then_some(info)
 }
 
-fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<()> {
+fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<EditKind> {
     if thread_process(edit) != Some((thread, pid)) || thread_process(window) != Some((thread, pid))
     {
         return None;
@@ -430,21 +527,82 @@ fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<()> 
     let mut class = [0u16; 16];
     // SAFETY: The buffer provides the reported number of writable code units.
     let count = unsafe { GetClassNameW(edit, class.as_mut_ptr(), class.len() as i32) };
-    (count == 4 && class[..4].iter().copied().eq("Edit".encode_utf16())).then_some(())
+    EditKind::from_class(&class[..count as usize])
 }
 
-fn edit_facts(edit: HWND) -> Option<EditFacts> {
-    edit_facts_with(edit, |msg, wparam, lparam| {
-        message(edit, msg, wparam, lparam)
-    })
+// Bound work in the native shortcut callback. Never fall back to a partial
+// digest for an oversized, stale, inaccessible, or malformed control value.
+const MAX_ANCHOR_UNITS: usize = 32 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+struct EditAnchor {
+    facts: EditFacts,
+    digest: [u8; 32],
 }
 
-fn edit_facts_before(edit: HWND, deadline: Instant) -> Option<EditFacts> {
-    let facts = edit_facts_with(edit, |msg, wparam, lparam| {
+impl EditAnchor {
+    fn dispatch(
+        &self,
+        current: Option<Self>,
+        focused: impl FnOnce() -> bool,
+        write: impl FnOnce() -> Option<usize>,
+    ) -> Result<(), InsertError> {
+        if current.as_ref() != Some(self) || !focused() {
+            return Err(InsertError::NotDelivered);
+        }
+        write().map(|_| ()).ok_or(InsertError::Unconfirmed)
+    }
+}
+
+fn edit_anchor_before(edit: HWND, salt: &[u8; 32], deadline: Instant) -> Option<EditAnchor> {
+    let query = |msg, wparam, lparam| {
         let remaining = message_budget(deadline, Instant::now())?;
         message_with_timeout(edit, msg, wparam, lparam, remaining)
+    };
+    let facts = edit_facts_with(edit, query)?;
+    let anchor = read_anchor(facts, salt, |buffer| {
+        query(WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as isize)
     })?;
-    (Instant::now() <= deadline).then_some(facts)
+    // A window message may have pumped work in the remote process. Check
+    // caret, editability and length again before trusting the read.
+    (edit_facts_with(edit, query)? == facts && Instant::now() <= deadline).then_some(anchor)
+}
+
+fn read_anchor(
+    facts: EditFacts,
+    salt: &[u8; 32],
+    read: impl FnOnce(&mut [u16]) -> Option<usize>,
+) -> Option<EditAnchor> {
+    if facts.length > MAX_ANCHOR_UNITS {
+        return None;
+    }
+    // One spare unit beyond the terminator detects growth between the
+    // length and content reads. An untouched empty buffer is not a reply.
+    let mut buffer = vec![u16::MAX; facts.length + 2];
+    let count = read(&mut buffer);
+    let text = &buffer[..facts.length];
+    let valid = count == Some(facts.length)
+        && buffer[facts.length] == 0
+        && !text.contains(&0)
+        && char::decode_utf16(text.iter().copied()).all(|ch| ch.is_ok());
+    let result = valid.then(|| {
+        let mut hash = Sha256::new();
+        hash.update(salt);
+        // SAFETY: a u16 slice has no padding and Windows uses little endian.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(text.as_ptr().cast::<u8>(), std::mem::size_of_val(text))
+        };
+        hash.update(bytes);
+        EditAnchor {
+            facts,
+            digest: hash.finalize().into(),
+        }
+    });
+    for unit in &mut buffer {
+        // SAFETY: each pointer refers to a live, uniquely borrowed element.
+        unsafe { std::ptr::write_volatile(unit, 0) };
+    }
+    result
 }
 
 fn message_budget(deadline: Instant, now: Instant) -> Option<u32> {
@@ -458,6 +616,13 @@ fn edit_facts_with(
 ) -> Option<EditFacts> {
     // SAFETY: GWL_STYLE reads style bits, never the control value.
     let style = unsafe { GetWindowLongPtrW(edit, GWL_STYLE) } as u32;
+    edit_facts_for_style(style, query)
+}
+
+fn edit_facts_for_style(
+    style: u32,
+    query: impl Fn(u32, usize, isize) -> Option<usize>,
+) -> Option<EditFacts> {
     let forbidden = (ES_PASSWORD | ES_READONLY | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE) as u32;
     if style == 0 || style & (forbidden | WS_DISABLED) != 0 || query(EM_GETPASSWORDCHAR, 0, 0)? != 0
     {
@@ -467,7 +632,7 @@ fn edit_facts_with(
     let capacity = query(EM_GETLIMITTEXT, 0, 0)?;
     let (start, end) = selection_with(&query)?;
     // An existing selection is user data: write-back never replaces it.
-    (start == end && end <= length && length <= capacity).then_some(EditFacts {
+    (capacity > 0 && start == end && end <= length && length <= capacity).then_some(EditFacts {
         caret: start,
         length,
         capacity,
@@ -648,6 +813,167 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_length_tab_switch_or_unreadable_value_never_reaches_the_insert() {
+        let facts = EditFacts {
+            caret: 1,
+            length: 3,
+            capacity: 8192,
+            multiline: true,
+        };
+        let capture = |text: &str, salt: u8| {
+            read_anchor(facts, &[salt; 32], |buffer| {
+                let mut n = 0;
+                for unit in text.encode_utf16() {
+                    buffer[n] = unit;
+                    n += 1;
+                }
+                buffer[n] = 0;
+                Some(n)
+            })
+        };
+        let original = capture("甲😀", 7).unwrap();
+        let writes = std::cell::Cell::new(0);
+        let write = || {
+            writes.set(writes.get() + 1);
+            Some(0)
+        };
+        for stale in [
+            capture("乙😀", 7),
+            capture("甲😀", 8),
+            capture("abcd", 7),
+            capture("ab", 7),
+            read_anchor(facts, &[7; 32], |_| None),
+            read_anchor(facts, &[7; 32], |_| Some(3)),
+            read_anchor(facts, &[7; 32], |buffer| {
+                buffer[..4].copy_from_slice(&[1, 2, 0xd800, 0]);
+                Some(3)
+            }),
+        ] {
+            assert_eq!(
+                original.dispatch(stale, || true, write),
+                Err(InsertError::NotDelivered)
+            );
+        }
+        assert!(
+            read_anchor(
+                EditFacts {
+                    length: MAX_ANCHOR_UNITS + 1,
+                    ..facts
+                },
+                &[7; 32],
+                |_| panic!("must not read an oversized target")
+            )
+            .is_none()
+        );
+        assert!(
+            original
+                .dispatch(capture("甲😀", 7), || false, write)
+                .is_err()
+        );
+        assert_eq!(writes.get(), 0);
+        assert_eq!(
+            original.dispatch(capture("甲😀", 7), || true, write),
+            Ok(())
+        );
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn host_diagnostics_only_disclose_known_app_names() {
+        for (exe, label) in [
+            ("Code", "VS Code"),
+            ("ChatGPT", "ChatGPT"),
+            ("Weixin", "WeChat"),
+            ("Notepad", "Notepad"),
+        ] {
+            assert_eq!(host_label(exe), Some(label));
+        }
+        assert_eq!(host_label("notepad-like"), None);
+    }
+
+    #[test]
+    fn rich_edit_requires_its_own_focused_child_and_a_proven_collapsed_selection() {
+        let kind = |name: &str| EditKind::from_class(&name.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(kind("Edit"), Some(EditKind::Standard));
+        for name in ["RichEditD2DPT", "RICHEDIT50W", "RichEdit20W"] {
+            assert_eq!(kind(name), Some(EditKind::Rich));
+        }
+        for name in [
+            "Chrome_RenderWidgetHostHWND",
+            "RichEdit20A",
+            "RichEdit50WBox",
+            "Static",
+        ] {
+            assert_eq!(kind(name), None);
+        }
+        let window = 1usize as HWND;
+        let edit = 2usize as HWND;
+        let other = 3usize as HWND;
+        for (child, caret, expected) in [
+            (edit, null_mut(), TargetFocus::Ready),
+            (edit, edit, TargetFocus::Ready),
+            (edit, other, TargetFocus::Changed),
+            (other, null_mut(), TargetFocus::Changed),
+        ] {
+            let focus = GUITHREADINFO {
+                hwndActive: window,
+                hwndFocus: child,
+                hwndCaret: caret,
+                ..Default::default()
+            };
+            assert_eq!(
+                classify_edit_focus(EditKind::Rich, window, edit, &focus, true),
+                expected
+            );
+        }
+        let facts = |style: u32, range: Option<(u32, u32)>| {
+            edit_facts_for_style(style, |msg, wparam, lparam| match msg {
+                EM_GETPASSWORDCHAR => Some(0),
+                WM_GETTEXTLENGTH => Some(7),
+                EM_GETLIMITTEXT => Some(40),
+                EM_GETSEL => {
+                    if let Some((start, end)) = range {
+                        // SAFETY: selection_with supplies two writable DWORDs.
+                        unsafe {
+                            *(wparam as *mut u32) = start;
+                            *(lparam as *mut u32) = end;
+                        }
+                    }
+                    Some(0)
+                }
+                _ => None,
+            })
+        };
+        let multiline = ES_MULTILINE as u32;
+        assert_eq!(facts(multiline, Some((3, 3))).unwrap().caret, 3);
+        for invalid in [None, Some((3, 4)), Some((8, 8))] {
+            assert!(facts(multiline, invalid).is_none());
+        }
+        for forbidden in [ES_READONLY as u32, ES_PASSWORD as u32, WS_DISABLED] {
+            assert!(facts(multiline | forbidden, Some((3, 3))).is_none());
+        }
+    }
+
+    #[test]
+    fn rich_edit_confirms_utf16_caret_and_length_without_retrying_partial_writes() {
+        let before = EditFacts {
+            caret: 3,
+            length: 7,
+            capacity: 40,
+            multiline: true,
+        };
+        let payload = replacement("甲\n😀", before).unwrap();
+        let units = &payload[..payload.len() - 1];
+        assert!(EditKind::Rich.confirms(before, units, (7, 7), 11));
+        assert!(EditKind::Rich.confirms(before, units, (7, 7), 12));
+        assert!(!EditKind::Rich.confirms(before, units, (6, 6), 11));
+        assert!(!EditKind::Rich.confirms(before, units, (7, 8), 12));
+        assert!(!EditKind::Rich.confirms(before, units, (7, 7), 10));
+        assert!(EditKind::Standard.confirms(before, units, (8, 8), 12));
+        assert!(!EditKind::Standard.confirms(before, units, (7, 7), 11));
+    }
+
+    #[test]
     fn shortcut_edit_queries_share_one_deadline() {
         let start = Instant::now();
         let deadline = start + SHORTCUT_READ_BUDGET;
@@ -680,32 +1006,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            classify_edit_focus(window, edit, &focus, true),
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
             TargetFocus::Waiting
         );
         focus.hwndFocus = window;
         assert_eq!(
-            classify_edit_focus(window, edit, &focus, true),
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
             TargetFocus::Waiting
         );
         assert_eq!(
-            classify_edit_focus(window, edit, &focus, false),
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, false),
             TargetFocus::Changed
         );
         focus.hwndFocus = edit;
         assert_eq!(
-            classify_edit_focus(window, edit, &focus, true),
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
             TargetFocus::Waiting
         );
         focus.hwndCaret = edit;
         for returning in [true, false] {
             assert_eq!(
-                classify_edit_focus(window, edit, &focus, returning),
+                classify_edit_focus(EditKind::Standard, window, edit, &focus, returning),
                 TargetFocus::Ready
             );
             focus.hwndFocus = other_child;
             assert_eq!(
-                classify_edit_focus(window, edit, &focus, returning),
+                classify_edit_focus(EditKind::Standard, window, edit, &focus, returning),
                 TargetFocus::Changed
             );
             focus.hwndFocus = edit;
@@ -714,7 +1040,7 @@ mod tests {
         focus.hwndCaret = null_mut();
         focus.flags = GUI_INMENUMODE;
         assert_eq!(
-            classify_edit_focus(window, edit, &focus, true),
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
             TargetFocus::Changed
         );
     }

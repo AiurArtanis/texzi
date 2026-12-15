@@ -39,7 +39,7 @@ mod shortcut;
 #[cfg(windows)]
 mod windows;
 
-pub(super) const DEFAULT_SHORTCUT: &str = "meta+b";
+pub(super) const DEFAULT_SHORTCUT: &str = crate::settings::DEFAULT_BLITZ_SHORTCUT;
 const WINDOW_ID: &str = "texzi-blitz";
 const CLOSE_CONTROL_ID: &str = "texzi.blitz.close";
 #[cfg(windows)]
@@ -55,15 +55,18 @@ const RETRY_SHORTCUT_INTERVAL: Duration = Duration::from_secs(3);
 const FOCUS_SETTLE_INTERVAL: Duration = Duration::from_millis(24);
 const FOCUS_SETTLE_STEPS: u8 = 8;
 const TARGET_CHANGED: &str = "原输入焦点已变更，未自动插入；草稿已完整保留，可手动复制。";
+const RESTORE_FAILED: &str = "未能恢复原输入框焦点，草稿已保留，可手动复制。";
+const INSERT_REFUSED: &str = "原输入框已恢复，但未能安全插入，草稿已保留，可手动复制。";
 const TARGET_UNAVAILABLE: &str = "无法确认原光标可安全回写；草稿已完整保留，可手动复制。";
 #[cfg(windows)]
 const WRITEBACK_UNCONFIRMED: &str =
     "回写结果未确认。请检查原输入框，可手动复制草稿。若要另起草稿，请从内部入口清空。";
 const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
-const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，可在设置中更改。";
+const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，请检查占用。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShortcutRegistration {
+    Cleared,
     Registered,
     Failed(Option<u32>),
 }
@@ -79,6 +82,7 @@ enum Feedback {
 enum Invocation {
     Internal,
     Unavailable(Option<DisplayId>),
+    UnverifiedHost(Option<DisplayId>, &'static str),
     #[cfg(windows)]
     External(windows::Target),
     #[cfg(all(windows, test))]
@@ -95,6 +99,9 @@ impl Invocation {
             Self::Internal => {
                 crate::i18n::text("blitz.internalDraftCurrentDocumentUnchanged").into()
             }
+            Self::UnverifiedHost(_, name) => {
+                crate::i18n::format("blitz.unverifiedHost", &[("name", name)])
+            }
             Self::Unavailable(_) => crate::i18n::text("blitz.writebackTargetUnavailable").into(),
             #[cfg(windows)]
             Self::External(target) => target.caption(),
@@ -106,7 +113,7 @@ impl Invocation {
     fn display(&self) -> Option<DisplayId> {
         match self {
             Self::Internal => None,
-            Self::Unavailable(display) => *display,
+            Self::Unavailable(display) | Self::UnverifiedHost(display, _) => *display,
             #[cfg(windows)]
             Self::External(target) => target.display(),
             #[cfg(all(windows, test))]
@@ -120,7 +127,7 @@ impl Invocation {
             Self::External(_) => true,
             #[cfg(test)]
             Self::WritebackProbe(_) => true,
-            Self::Internal | Self::Unavailable(_) => false,
+            Self::Internal | Self::Unavailable(_) | Self::UnverifiedHost(..) => false,
         }
     }
 }
@@ -220,12 +227,17 @@ impl Blitz {
     pub(super) fn shortcut_available(&self) -> Option<bool> {
         self.registration
             .get()
+            .filter(|state| *state != ShortcutRegistration::Cleared)
             .map(|state| state == ShortcutRegistration::Registered)
     }
 
     #[cfg(windows)]
     pub(crate) fn shortcut_registration_message(&self) -> (String, &'static str) {
         match self.registration.get() {
+            Some(ShortcutRegistration::Cleared) => (
+                crate::i18n::text("blitz.shortcutCleared").into(),
+                "muted-readable",
+            ),
             Some(ShortcutRegistration::Registered) => (
                 crate::i18n::text("blitz.texziRegisteredThisShortcut").into(),
                 "success-fg",
@@ -256,21 +268,31 @@ impl Blitz {
     /// NSH releases the old registration as the configured shortcut changes.
     pub(super) fn install(self: &Rc<Self>, shortcut: impl Fn() -> String + 'static) {
         let blitz = self.clone();
-        let shortcut = Rc::new(shortcut);
-        effect(move || {
-            let keystroke = shortcut().trim().to_owned();
-            let retry = custom_shortcut(&keystroke);
-            #[cfg(windows)]
-            {
-                let preference = shortcut.clone();
-                let expected = keystroke.clone();
-                shortcut::install(blitz.clone(), &keystroke, retry, move || {
-                    preference().trim() == expected.as_str()
-                });
-            }
-            #[cfg(not(windows))]
-            blitz.install_portable(keystroke, retry);
-        });
+        let disabled = self.clone();
+        observe_shortcut(
+            shortcut,
+            move || {
+                disabled
+                    .registration
+                    .set(Some(ShortcutRegistration::Cleared));
+                if disabled.feedback.get_untracked() == Some(Feedback::ShortcutUnavailable) {
+                    disabled.feedback.set(None);
+                }
+            },
+            move |keystroke, shortcut| {
+                let retry = custom_shortcut(&keystroke);
+                #[cfg(windows)]
+                {
+                    let preference = shortcut;
+                    let expected = keystroke.clone();
+                    shortcut::install(blitz.clone(), &keystroke, retry, move || {
+                        preference.get_untracked() == expected
+                    });
+                }
+                #[cfg(not(windows))]
+                blitz.install_portable(keystroke, retry);
+            },
+        );
     }
 
     #[cfg(not(windows))]
@@ -373,8 +395,13 @@ impl Blitz {
             .or(saved_display)
             .or(invocation.display())
             .or_else(|| self.host.state().and_then(|state| state.display));
-        self.warning
-            .set(matches!(invocation, Invocation::Unavailable(_)).then_some(TARGET_UNAVAILABLE));
+        self.warning.set(
+            matches!(
+                invocation,
+                Invocation::Unavailable(_) | Invocation::UnverifiedHost(..)
+            )
+            .then_some(TARGET_UNAVAILABLE),
+        );
         self.feedback.set(if internal {
             self.shortcut_feedback()
         } else {
@@ -703,7 +730,8 @@ impl Blitz {
         }
         match result {
             Ok(()) => self.close_draft(),
-            Err(windows::InsertError::NotDelivered) => self.warning.set(Some(TARGET_CHANGED)),
+            Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),
+            Err(windows::InsertError::NotDelivered) => self.warning.set(Some(INSERT_REFUSED)),
             Err(windows::InsertError::Unconfirmed) => self.unconfirmed_drafts.update(|drafts| {
                 drafts.retained = true;
                 // Clear starts a different draft; Undo can still restore these exact bytes.
@@ -807,6 +835,8 @@ impl Blitz {
                 warning.map(|message| {
                     text(match message {
                         TARGET_CHANGED => crate::i18n::text("blitz.targetChanged"),
+                        RESTORE_FAILED => crate::i18n::text("blitz.restoreFailed"),
+                        INSERT_REFUSED => crate::i18n::text("blitz.insertRefused"),
                         TARGET_UNAVAILABLE => crate::i18n::text("blitz.targetUnavailable"),
                         WRITEBACK_UNCONFIRMED => crate::i18n::text("blitz.deliveryUnknown"),
                         COMPOSING => crate::i18n::text("blitz.composing"),
@@ -1115,12 +1145,30 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
         )
 }
 
+// NSH runs the previous effect cleanup (revoke + native unregister) before
+// publishing the disabled state. Unrelated settings must not cycle the owner.
+fn observe_shortcut(
+    read: impl Fn() -> String + 'static,
+    cleared: impl Fn() + 'static,
+    register: impl Fn(String, Memo<String>) + 'static,
+) {
+    let shortcut = computed(move || read().trim().to_owned());
+    effect(move || {
+        let value = shortcut.get();
+        if value.is_empty() {
+            cleared();
+        } else {
+            register(value, shortcut);
+        }
+    });
+}
+
 fn custom_shortcut(keystroke: &str) -> bool {
     let Ok(shortcut) = Shortcut::parse(keystroke, false) else {
         return false;
     };
     // Ask NSH/Windows once for the public default. If the system claims it,
-    // a user can choose a custom shortcut without any global interception.
+    // retry only a custom shortcut carried over from an earlier release.
     Shortcut::parse(DEFAULT_SHORTCUT, false).is_ok_and(|default| default != shortcut)
 }
 
@@ -1134,16 +1182,16 @@ where
     F: std::future::Future<Output = Result<(), windows::InsertError>>,
 {
     if !request.await {
-        return Err(windows::InsertError::NotDelivered);
+        return Err(windows::InsertError::FocusFailed);
     }
     for _ in 0..FOCUS_SETTLE_STEPS {
         match focus() {
             windows::TargetFocus::Ready => return insert().await,
-            windows::TargetFocus::Changed => return Err(windows::InsertError::NotDelivered),
+            windows::TargetFocus::Changed => return Err(windows::InsertError::FocusFailed),
             windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL).await,
         }
     }
-    Err(windows::InsertError::NotDelivered)
+    Err(windows::InsertError::FocusFailed)
 }
 
 fn action_button(
@@ -1187,6 +1235,36 @@ mod tests {
     use std::time::SystemTime;
 
     mod live_topology;
+
+    #[test]
+    fn clearing_the_global_shortcut_releases_the_owner_before_reporting_disabled() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (owner, key) = nsh_core::element::create_root(|| {
+            let key = signal(DEFAULT_SHORTCUT.to_owned());
+            let cleared = events.clone();
+            let registered = events.clone();
+            observe_shortcut(
+                move || key.get(),
+                move || cleared.borrow_mut().push("disabled"),
+                move |chord, _| {
+                    assert_eq!(
+                        Shortcut::parse(&chord, false).unwrap(),
+                        Shortcut::parse("ctrl+meta+b", false).unwrap()
+                    );
+                    registered.borrow_mut().push("register");
+                    let released = registered.clone();
+                    cleanup(move || released.borrow_mut().push("release"));
+                },
+            );
+            key
+        });
+        key.set(format!(" {DEFAULT_SHORTCUT} "));
+        key.set(String::new());
+        owner.dispose();
+        assert_eq!(*events.borrow(), ["register", "release", "disabled"]);
+    }
 
     #[derive(Clone, PartialEq, Props)]
     struct ModeFaceProps {
@@ -1460,6 +1538,14 @@ mod tests {
         let mode = Invocation::Unavailable(Some(display));
         assert_eq!(mode.display(), Some(display));
         assert!(mode.external());
+        for name in ["VS Code", "Notepad", "WeChat", "ChatGPT"] {
+            let window_only = Invocation::UnverifiedHost(Some(display), name);
+            assert_eq!(window_only.display(), Some(display));
+            assert!(window_only.external());
+            assert!(window_only.caption().contains(name));
+            #[cfg(windows)]
+            assert!(!window_only.can_write_back());
+        }
         assert_eq!(Invocation::Internal.display(), None);
         #[cfg(windows)]
         assert_eq!(nsh_platform_windows::display_for_window(0), None);
@@ -2123,7 +2209,7 @@ mod tests {
                     (blitz.draft().unwrap(), blitz.draft_warning())
                 });
                 assert_eq!(draft, DRAFT);
-                assert_eq!(warning, Some(TARGET_CHANGED));
+                assert_eq!(warning, Some(RESTORE_FAILED));
                 assert_eq!(mounted.window, Some(window));
                 assert_eq!(mounted.closed, 0);
                 assert_eq!(probe.focus_attempts.get(), 1);
@@ -2150,7 +2236,14 @@ mod tests {
                     (blitz.draft().unwrap(), blitz.draft_warning())
                 });
                 assert_eq!(draft, DRAFT);
-                assert!(warning.is_some());
+                assert_eq!(
+                    warning,
+                    Some(if error == InsertError::NotDelivered {
+                        INSERT_REFUSED
+                    } else {
+                        WRITEBACK_UNCONFIRMED
+                    })
+                );
                 assert_eq!(probe.focus_attempts.get(), 1);
                 assert_eq!(mounted.window, Some(window));
                 assert_eq!(mounted.closed, 0);
@@ -2341,7 +2434,7 @@ mod tests {
             assert!(refused.insertions.borrow().is_empty());
             assert_eq!(
                 mounted.draft_and_warning(),
-                (DRAFT.to_owned(), Some(TARGET_CHANGED))
+                (DRAFT.to_owned(), Some(RESTORE_FAILED))
             );
             mounted.ctrl_enter(window);
             assert_eq!(

@@ -141,9 +141,8 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
         .px(px(12.0))
         .py(px(20.0))
         .gap(px(7.0))
-        .border(border_width)
-        .border_color(quiet_control_edge)
-        .border_b_color(quiet_divider_color)
+        .border_b(border_width)
+        .border_color(quiet_divider_color)
         .style_when(
             || border_width().0 > 1.0,
             |style| style.rounded(px(CARD_RADIUS)).bg(recessed_surface),

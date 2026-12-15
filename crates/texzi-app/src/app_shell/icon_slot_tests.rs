@@ -51,7 +51,7 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("settings-updates", "update-download", 15.0, false),
     ("appearance-reset", "restore-draft", 14.0, false),
     ("save-result", "save", 15.0, false),
-    ("tree-collapsed", "workspace-folder", 15.0, false),
+    ("tree-collapsed", "folder", 15.0, false),
     ("tree-expanded", "folder-open", 15.0, false),
     ("tree-markdown", "markdown-doc", 15.0, false),
     ("tree-code", "file-code", 15.0, false),

@@ -21,6 +21,8 @@ use std::{
 
 #[path = "settings_view/explorer_card.rs"]
 mod explorer_card;
+#[path = "settings_view/font_picker.rs"]
+mod font_picker;
 #[cfg(windows)]
 #[path = "settings_view/win_b_card.rs"]
 mod win_b_card;
@@ -45,6 +47,8 @@ const COMMON: &[&str] = &[
     settings::UI_LANGUAGE,
     settings::THEME,
     settings::PALETTE,
+    settings::UI_FONT,
+    settings::BODY_FONT,
     settings::FONT_FAMILY,
     settings::FONT_SIZE,
     settings::WRAP_TEXT,
@@ -513,11 +517,17 @@ struct DraftInput {
 }
 
 fn is_draft_input(id: &str) -> bool {
-    id != settings::DEFAULT_ENCODING
-        && matches!(
-            settings::definition(id)["type"].as_str(),
-            Some("integer" | "string")
-        )
+    !matches!(
+        id,
+        settings::BLITZ_SHORTCUT
+            | settings::DEFAULT_ENCODING
+            | settings::UI_FONT
+            | settings::BODY_FONT
+            | settings::FONT_FAMILY
+    ) && matches!(
+        settings::definition(id)["type"].as_str(),
+        Some("integer" | "string")
+    )
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -704,6 +714,15 @@ fn control(
     state: Rc<SettingsView>,
     root: Signal<Option<PathBuf>>,
 ) -> AnyElement {
+    if id == settings::BLITZ_SHORTCUT {
+        return win_b_card::shortcut_control(settings, state, root);
+    }
+    if matches!(
+        id,
+        settings::FONT_FAMILY | settings::BODY_FONT | settings::UI_FONT
+    ) {
+        return font_picker::control(settings, id, state, root);
+    }
     let spec = settings::definition(id);
     if id == settings::PALETTE {
         return palette_choices(settings, state, root).into_element();
@@ -1142,9 +1161,9 @@ fn row(
         .w_full()
         .px(move || px(if narrow.get() { 12.0 } else { 18.0 }))
         .py(move || px(if narrow.get() { 14.0 } else { 20.0 }))
-        .border(px(1.0))
+        .test_id("texzi.settings.row")
+        .border_b(border_width)
         .border_color(quiet_divider_color)
-        .rounded(px(CARD_RADIUS))
         .flex_row()
         .gap(move || px(if narrow.get() { 10.0 } else { 24.0 }))
         .items_start()
@@ -1243,7 +1262,7 @@ fn row(
                     .items_end()
                     .style_when(move || palette_row || narrow.get(), |style| style.items_start())
                     .child(control(settings.clone(), id, state.clone(), root))
-                    .child((!inline_reset && !matches!(id, settings::THEME | settings::PALETTE)).then(|| {
+                    .child((!inline_reset && !matches!(id, settings::THEME | settings::PALETTE | settings::BLITZ_SHORTCUT)).then(|| {
                         reset_action(settings.clone(), id, state.clone(), root)
                     }))
                     .child(palette_row.then(|| reset_appearance_action(settings.clone(), state.clone(), root)))
@@ -1479,10 +1498,11 @@ fn localized_content(
                         category == "关于与更新"
                     } else {
                         "关于与更新".contains(&term) || "检查更新".contains(&term) || "check for updates".contains(&term) || "about & updates".contains(&term)
+                            || "应用日志".contains(&term) || "application log".contains(&term)
                     };
                 let blitz = matches!(results, SettingsRows::Bindings(_))
                     && (term.is_empty()
-                        || [setting_name(settings::BLITZ_SHORTCUT), settings::BLITZ_SHORTCUT, "win+b"]
+                        || [setting_name(settings::BLITZ_SHORTCUT), settings::BLITZ_SHORTCUT, "ctrl+win+b"]
                             .iter()
                             .any(|label| label.to_lowercase().contains(&term)));
                 if results.len() == 0 && !show_explorer.get() && !writing && !updates && !blitz {
@@ -1494,8 +1514,16 @@ fn localized_content(
                         no_results(term, query, transfer_pending)
                     };
                 }
+                let heading = || {
+                    text(if term.is_empty() { category_label(category) } else { i18n::text("settings.search") })
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(|| color("ink-1"))
+                        .px(px(12.0))
+                        .pb(px(8.0))
+                };
                 if let SettingsRows::Bindings(indices) = results {
-                    let mut items = view().gap(px(6.0));
+                    let mut items = view().gap(px(6.0)).child(heading());
                     if blitz {
                         items = items.child(row(
                             settings.clone(),
@@ -1509,22 +1537,7 @@ fn localized_content(
                             let blitz = shell.blitz.clone();
                             #[cfg(windows)]
                             {
-                                use nsh_core::desktop::Shortcut;
-                                let (chosen, _) =
-                                    settings.effective(settings::BLITZ_SHORTCUT, None);
-                                let configured = chosen
-                                    .as_str()
-                                    .and_then(|key| Shortcut::parse(key, false).ok());
-                                let win_b = Shortcut::parse(
-                                    crate::app_shell::blitz::DEFAULT_SHORTCUT,
-                                    false,
-                                )
-                                .ok();
-                                items = items.child(win_b_card::WinBOverrideCard::element(
-                                    win_b_card::WinBOverrideProps {
-                                        exact_chord: configured.is_some() && configured == win_b,
-                                    },
-                                ));
+                                items = items.child(win_b_card::WinBRecoveryCard::element(()));
                                 items = items.child(dynamic(move || {
                                     let (label, tone) = blitz.shortcut_registration_message();
                                     text(label).text_color(move || color(tone))
@@ -1548,13 +1561,7 @@ fn localized_content(
                 let SettingsRows::Fields(selected) = results else {
                     unreachable!()
                 };
-                let mut list = view().gap(move || {
-                    if border_width().0 > 1.0 {
-                        px(10.0)
-                    } else {
-                        px(0.0)
-                    }
-                });
+                let mut list = view().child(heading());
                 for id in selected {
                     list = list.child(row(
                         settings.clone(),
@@ -1686,14 +1693,7 @@ mod tests {
             root: workspace.clone(),
             text: "23".into(),
         }));
-        if workspace.is_none() {
-            from.drafts[settings::BLITZ_SHORTCUT]
-                .draft
-                .set(Some(FieldDraft {
-                    root: None,
-                    text: "Ctrl+Alt+F9".into(),
-                }));
-        }
+        assert!(!from.drafts.contains_key(settings::BLITZ_SHORTCUT));
         let (before, scope) = from.handoff(workspace.as_deref()).unwrap();
         assert_eq!(scope, workspace);
         let wire = serde_json::to_vec(&before).unwrap();
@@ -2051,12 +2051,20 @@ mod tests {
             }));
 
             let mut labels = BTreeMap::new();
+            let mut row = None;
+            let mut borders = BTreeMap::new();
             for _ in 0..6 {
                 core.run_component_tasks();
                 if let Some(batch) = core.commit() {
                     for item in batch.items {
                         match item {
+                            MountItem::ViewStyle { id, style } => {
+                                borders.insert(id, style.borders);
+                            }
                             MountItem::ViewProps { id, props } => {
+                                if props.test_id.as_deref() == Some("texzi.settings.row") {
+                                    row = Some(id);
+                                }
                                 if let Some(label) = props.accessibility.label {
                                     labels.insert(label.to_string(), id);
                                 }
@@ -2083,6 +2091,12 @@ mod tests {
                 }))
                 .unwrap()
             };
+            let edge = borders[&row.expect("the matched setting row mounts")].widths;
+            assert_eq!(
+                (edge.left, edge.right, edge.top),
+                (px(0.0), px(0.0), px(0.0))
+            );
+            assert_eq!(edge.bottom, px(1.0));
             let search = measure(i18n::text("settings.search"));
             let count = measure("1 项匹配");
             assert!(!labels.contains_key("当前文件夹"));

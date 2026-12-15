@@ -16,6 +16,8 @@ use std::{
 pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
 pub const PALETTE: &str = "appearance.palette";
+pub const UI_FONT: &str = "appearance.uiFont";
+pub const BODY_FONT: &str = "markdown.bodyFont";
 pub const FONT_FAMILY: &str = "editor.fontFamily";
 pub const FONT_SIZE: &str = "editor.fontSize";
 pub const LINE_NUMBERS: &str = "editor.lineNumbers";
@@ -37,6 +39,7 @@ pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
 pub const RESTORE: &str = "session.restoreOnStartup";
+pub const DEFAULT_BLITZ_SHORTCUT: &str = "Ctrl+Win+B";
 pub const BLITZ_SHORTCUT: &str = "blitz.globalShortcut";
 pub const UPDATE_CHECK_ON_STARTUP: &str = "updates.checkOnStartup";
 pub const HUGE_FILE_THRESHOLD: &str = "performance.hugeFileThresholdMiB";
@@ -46,6 +49,8 @@ pub const ENABLED: &[&str] = &[
     UI_LANGUAGE,
     THEME,
     PALETTE,
+    UI_FONT,
+    BODY_FONT,
     FONT_FAMILY,
     FONT_SIZE,
     WRAP_TEXT,
@@ -75,10 +80,20 @@ pub fn definition(id: &str) -> &'static Value {
     static DESKTOP_FEATURES: OnceLock<Value> = OnceLock::new();
     if matches!(
         id,
-        BLITZ_SHORTCUT | UPDATE_CHECK_ON_STARTUP | BOOKSHELF_DESK_SHARE
+        BLITZ_SHORTCUT | UPDATE_CHECK_ON_STARTUP | BOOKSHELF_DESK_SHARE | UI_FONT | BODY_FONT
     ) {
         let definitions = DESKTOP_FEATURES.get_or_init(|| {
             json!({
+                UI_FONT: {
+                    "id": UI_FONT, "category": "外观", "name": "界面字体",
+                    "description": "用于菜单、标签和设置。",
+                    "type": "string", "default": "system", "scope": ["user"]
+                },
+                BODY_FONT: {
+                    "id": BODY_FONT, "category": "Markdown", "name": "正文字体",
+                    "description": "用于富文本正文和标题，不改变代码字体。",
+                    "type": "string", "default": "system", "scope": ["user"]
+                },
                 BOOKSHELF_DESK_SHARE: {
                     "id": BOOKSHELF_DESK_SHARE,
                     "name": "书架案头高度",
@@ -92,9 +107,9 @@ pub fn definition(id: &str) -> &'static Value {
                     "id": BLITZ_SHORTCUT,
                     "category": "快捷键",
                     "name": "闪写全局快捷键",
-                    "description": "使用 Win、Ctrl、Alt 或 Shift 加一个键呼出闪写，例如 Win+B。",
+                    "description": "默认 Ctrl+Win+B，仅支持清除。",
                     "type": "string",
-                    "default": "Win+B",
+                    "default": DEFAULT_BLITZ_SHORTCUT,
                     "apply": "立即生效",
                     "scope": ["user"]
                 },
@@ -182,9 +197,10 @@ fn validate(id: &str, value: &Value) -> bool {
     if id == BLITZ_SHORTCUT {
         return value.as_str().is_some_and(|shortcut| {
             let shortcut = shortcut.trim();
-            shortcut.contains('+')
-                && nsh_core::keymap::Keystroke::parse(shortcut, nsh_core::platform::Os::Windows)
-                    .is_ok()
+            shortcut.is_empty()
+                || shortcut.contains('+')
+                    && nsh_core::keymap::Keystroke::parse(shortcut, nsh_core::platform::Os::Windows)
+                        .is_ok()
         });
     }
     let spec = definition(id);
@@ -224,6 +240,14 @@ pub fn new_document_format(
     };
     let eol = if eol == "LF" { Eol::Lf } else { Eol::CrLf };
     (Format { encoding, bom }, eol)
+}
+
+pub fn body_font_stack(value: &str) -> String {
+    if value.eq_ignore_ascii_case("system") {
+        "system-ui".into()
+    } else {
+        format!("{value}, Microsoft YaHei UI, system-ui")
+    }
 }
 
 pub fn source_font_stack(value: &str) -> String {
@@ -289,7 +313,18 @@ fn effective(data: &Value, id: &str, root: Option<&Path>) -> (Value, &'static st
     (definition(id)["default"].clone(), "默认")
 }
 
+fn legacy_blitz_default(value: &Value) -> bool {
+    use nsh_core::desktop::Shortcut;
+    value.as_str().is_some_and(|key| {
+        Shortcut::parse(key.trim(), false)
+            .is_ok_and(|chord| Shortcut::parse("meta+b", false).is_ok_and(|old| old == chord))
+    })
+}
+
 fn stored_value(id: &str, value: &Value) -> Option<Value> {
+    if id == BLITZ_SHORTCUT && legacy_blitz_default(value) {
+        return Some(json!(DEFAULT_BLITZ_SHORTCUT));
+    }
     if id == MINIMAP
         && let Some(enabled) = value.as_bool()
     {
@@ -336,6 +371,14 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
         .open(directory.join("settings.lock"))?;
     lock.lock()?;
     let mut data = read(path)?;
+    if legacy_blitz_default(&data["user"][BLITZ_SHORTCUT]) {
+        change(
+            &mut data,
+            BLITZ_SHORTCUT,
+            None,
+            Some(json!(DEFAULT_BLITZ_SHORTCUT)),
+        )?;
+    }
     if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER]) {
         change(
             &mut data,
@@ -371,6 +414,62 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blitz_migrates_the_old_chord_and_keeps_a_cleared_binding_after_restart() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let root =
+            std::env::temp_dir().join(format!("texzi-blitz-migration-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        assert_eq!(effective(&empty(), BLITZ_SHORTCUT, None).0, "Ctrl+Win+B");
+        for (old, expected) in [
+            ("Win+B", "Ctrl+Win+B"),
+            ("meta+b", "Ctrl+Win+B"),
+            ("Ctrl+Alt+F9", "Ctrl+Alt+F9"),
+            ("", ""),
+        ] {
+            let mut data = empty();
+            data["user"][BLITZ_SHORTCUT] = json!(old);
+            fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            let settings = Settings::update_fixture(path.clone());
+            assert_eq!(settings.effective(BLITZ_SHORTCUT, None).0, expected);
+            assert!(settings.apply(FONT_SIZE, None, Some(json!(17))));
+            assert_eq!(read(&path).unwrap()["user"][BLITZ_SHORTCUT], expected);
+            assert!(settings.apply(BLITZ_SHORTCUT, None, Some(json!(""))));
+            let reopened = Settings::update_fixture(path.clone());
+            assert_eq!(reopened.effective(BLITZ_SHORTCUT, None).0, "");
+            assert_eq!(reopened.effective(FONT_SIZE, None).0, 17);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn independent_font_choices_survive_reopening_and_code_scope_reset() {
+        let mut data = empty();
+        let root = Path::new("font-workspace");
+        for (id, name) in [
+            (UI_FONT, "Segoe UI"),
+            (BODY_FONT, "Georgia"),
+            (FONT_FAMILY, "Consolas"),
+        ] {
+            change(&mut data, id, None, Some(json!(name))).unwrap();
+        }
+        change(
+            &mut data,
+            FONT_FAMILY,
+            Some(root),
+            Some(json!("Cascadia Mono")),
+        )
+        .unwrap();
+        let mut data: Value = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(effective(&data, FONT_FAMILY, Some(root)).0, "Cascadia Mono");
+        change(&mut data, FONT_FAMILY, Some(root), None).unwrap();
+        assert_eq!(effective(&data, FONT_FAMILY, Some(root)).0, "Consolas");
+        assert_eq!(effective(&data, UI_FONT, Some(root)).0, "Segoe UI");
+        assert_eq!(effective(&data, BODY_FONT, Some(root)).0, "Georgia");
+    }
 
     #[test]
     fn legacy_quiet_layout_falls_back_without_changing_existing_settings() {

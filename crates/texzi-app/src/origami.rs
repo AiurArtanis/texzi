@@ -84,9 +84,6 @@ static GLASS_TINTS: LazyLock<[nsh_core::Gradient; 2]> = LazyLock::new(|| {
     })
 });
 
-static GLASS_EDGES: LazyLock<[Color; 2]> =
-    LazyLock::new(|| ["light", "dark"].map(|theme| parse(&DESIGN["themes"][theme]["seam-strong"])));
-
 static GLASS_SHADOWS: LazyLock<[Vec<BoxShadow>; 2]> = LazyLock::new(|| {
     ["light", "dark"].map(|theme| {
         glass_design_style(theme, "glass-shadow", "boxShadow")
@@ -218,6 +215,7 @@ fn build_palette(id: PaletteId) -> Tokens {
     if selected_keyword != keyword {
         palette.set_color("editor-syntax-selected-keyword", selected_keyword);
     }
+    palette.set_font("font-body", "system-ui");
     palette.set_font(
         "font-sans",
         DESIGN["fonts"]["ui"].as_str().expect("UI font stack"),
@@ -390,19 +388,37 @@ fn glass_surface_with_shadows(
 ) -> View {
     let preference = use_context::<VisualPreferences>();
     let reference = element_ref();
-    let requested = Rc::new(Cell::new(None));
+    let mounted = signal(None);
     let registered = signal(false);
     let enabled = move || {
         registered.get()
             && may_sample()
             && preference.is_some_and(|value| value.0.get().local_glass())
     };
-    let style = nsh_platform_windows::LocalGlassStyle {
-        tint: &GLASS_TINTS,
-        glass_border: px(1.0),
-        glass_edge: *GLASS_EDGES,
-        glass_shadows,
-    };
+    // Layout need not change when the user switches palette. Keep the
+    // sampled edge in sync with the solid fallback on the same live node.
+    effect(move || {
+        let Some(node) = mounted.get() else { return };
+        let edge = color("seam-strong");
+        let style = nsh_platform_windows::LocalGlassStyle {
+            tint: &GLASS_TINTS,
+            glass_border: px(1.0),
+            glass_edge: [edge.light.into(), edge.dark.into()],
+            glass_shadows,
+        };
+        spawn(async move {
+            let result =
+                run_on_main_thread(move || nsh_platform_windows::set_local_glass(node, style))
+                    .await;
+            if reference.node() == Some(node) {
+                if matches!(result, Ok(true)) {
+                    registered.set(true);
+                } else {
+                    mounted.set(None);
+                }
+            }
+        });
+    });
     view()
         .absolute()
         .inset(px(0.0))
@@ -410,8 +426,8 @@ fn glass_surface_with_shadows(
         .accessible(false)
         .element_ref(&reference)
         .rounded(radius)
-        .border(px(metric("highContrastBorder")))
-        .border_color(|| color("ink-2"))
+        .border(shell_border)
+        .border_color(shell_divider)
         .bg(|| color("glass-solid"))
         .style_when(enabled, |style| {
             style
@@ -420,23 +436,10 @@ fn glass_surface_with_shadows(
         })
         .on_layout(move |_: &Bounds<Points>| {
             let Some(node) = reference.node() else { return };
-            if requested.replace(Some(node)) == Some(node) {
-                return;
+            if mounted.get_untracked() != Some(node) {
+                registered.set(false);
+                mounted.set(Some(node));
             }
-            registered.set(false);
-            let requested = requested.clone();
-            spawn(async move {
-                let result =
-                    run_on_main_thread(move || nsh_platform_windows::set_local_glass(node, style))
-                        .await;
-                if reference.node() == Some(node) {
-                    if matches!(result, Ok(true)) {
-                        registered.set(true);
-                    } else {
-                        requested.set(None);
-                    }
-                }
-            });
         })
 }
 
@@ -487,6 +490,45 @@ pub(super) const CONTROL_STATES: &str = "hover:bg-accent hover:text-accent-foreg
 
 pub(super) fn initial_tokens() -> Tokens {
     SystemVisuals::read(false).palette(PaletteId::default())
+}
+
+pub(super) fn install_workbench(
+    preferences: Rc<crate::settings::Settings>,
+    root: Signal<Option<std::path::PathBuf>>,
+) {
+    use crate::settings::{self, BODY_FONT, FONT_FAMILY, UI_FONT};
+    let visuals = use_context::<VisualPreferences>();
+    let fonts = computed(move || {
+        let root = root.get();
+        let read = |id| {
+            preferences
+                .effective(id, root.as_deref())
+                .0
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        (
+            preferences.palette(),
+            read(UI_FONT),
+            read(BODY_FONT),
+            read(FONT_FAMILY),
+        )
+    });
+    effect(move || {
+        let system = visuals.map(|value| value.0.get()).unwrap_or_default();
+        let (id, ui, body, code) = fonts.get();
+        let mut palette = system.palette(id);
+        if !ui.eq_ignore_ascii_case("system") {
+            palette.set_font(
+                "font-sans",
+                format!("{ui}, {}", DESIGN["fonts"]["ui"].as_str().unwrap()),
+            );
+        }
+        palette.set_font("font-body", settings::body_font_stack(&body));
+        palette.set_font("font-mono", settings::source_font_stack(&code));
+        set_tokens(palette);
+    });
 }
 
 pub(super) fn install(palette: impl Fn() -> PaletteId + 'static) {
@@ -664,10 +706,10 @@ impl SystemVisuals {
                 palette.set_color("mica-sidebar", solid);
                 palette.set_color("mica-statusbar", solid);
                 palette.set_color("stroke-control", required(&palette, "ink-2"));
+                palette.set_color("chrome-edge", required(&palette, "ink-2"));
+                palette.set_number("workbench-border", metric("highContrastBorder"));
             }
-            palette.set_color("chrome-edge", required(&palette, "ink-2"));
             palette.set_color("active-paper-edge", required(&palette, "iris"));
-            palette.set_number("workbench-border", metric("highContrastBorder"));
         }
         if let Some(system) = self.high_contrast {
             for (names, color) in [
@@ -1127,8 +1169,21 @@ mod tests {
         assert_eq!(opaque.color("mica-shell"), live.color("shell-solid"));
         assert_eq!(opaque.number("workbench-mica"), Some(0.0));
         assert_eq!(live.number("workbench-mica"), Some(1.0));
-        // Transient or absent Mica must not change other controls' fallback.
-        assert_eq!(opaque.number("workbench-border"), Some(1.5));
+        for id in PaletteId::ALL {
+            for transparency in [None, Some(true)] {
+                let plain = SystemVisuals {
+                    transparency,
+                    ..Default::default()
+                }
+                .palette(id);
+                assert_eq!(plain.number("workbench-border"), Some(1.0));
+                assert_eq!(
+                    plain.color("chrome-edge"),
+                    Some(palette_sample(id, "seam-strong"))
+                );
+                assert_eq!(plain.color("shell-edge"), plain.color("chrome-edge"));
+            }
+        }
     }
 
     #[test]
