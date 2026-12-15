@@ -28,6 +28,7 @@ use std::{
 };
 
 mod drag_readonly;
+mod multi_input;
 mod table_group_move;
 mod wiki_picture_tests;
 mod wiki_transfer;
@@ -114,6 +115,7 @@ struct Mounted {
     focus_requests: Vec<u32>,
     live_text: BTreeSet<u32>,
     peak_text: usize,
+    multi_boxes: BTreeMap<u32, String>,
     parents: BTreeMap<u32, u32>,
     inputs: Vec<u32>,
     content: BTreeSet<u32>,
@@ -177,6 +179,7 @@ impl Mounted {
             focus_requests: Vec::new(),
             live_text: Default::default(),
             peak_text: 0,
+            multi_boxes: Default::default(),
             parents: Default::default(),
             inputs: vec![],
             content: BTreeSet::new(),
@@ -204,6 +207,15 @@ impl Mounted {
                             pictures.push((id, source));
                         }
                         MountItem::ViewProps { id, props } => {
+                            self.multi_boxes.remove(&id);
+                            if let Some(test) = props.test_id.as_deref()
+                                && matches!(
+                                    test,
+                                    "rich-editor-multi-caret" | "rich-editor-extra-selection"
+                                )
+                            {
+                                self.multi_boxes.insert(id, test.to_string());
+                            }
                             if let Some(label) = props.accessibility.label {
                                 self.labels.insert(id, label.to_string());
                             } else {
@@ -237,6 +249,7 @@ impl Mounted {
                             self.labels.remove(&id);
                             self.cursors.remove(&id);
                             self.live_text.remove(&id);
+                            self.multi_boxes.remove(&id);
                             self.content.remove(&id);
                         }
                         MountItem::Create {
