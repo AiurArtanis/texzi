@@ -51,3 +51,14 @@ impl RichOwner {
         .then_some(selection)
     }
 }
+
+#[test]
+fn mounted_divider_history_restores_the_selected_rule_before_continued_typing() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("divider_history.json")).unwrap();
+    for case in &cases {
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(case, eol);
+        }
+    }
+}
