@@ -252,8 +252,8 @@ fn external_change_refreshes_clean_split_and_never_overwrites_pending_typing() {
         doc
     });
     pump(&mut core, &mut keys);
-    let mut poll = |edit: bool| {
-        in_shell(&mut core, &shell, move |shell| {
+    let poll = |core: &mut Core<ApproxTextEngine>, keys: &mut Option<Arc<Keymap>>, edit: bool| {
+        in_shell(core, &shell, move |shell| {
             shell.poll_external_changes();
             assert!(shell.polling_contents.get());
             if edit {
@@ -275,41 +275,48 @@ fn external_change_refreshes_clean_split_and_never_overwrites_pending_typing() {
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while shell.polling_contents.get() {
-            pump(&mut core, &mut keys);
+            pump(core, keys);
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(3));
         }
-        pump(&mut core, &mut keys);
+        pump(core, keys);
     };
-    poll(false);
+    poll(&mut core, &mut keys, false);
     fs::write(&path, b"equal").unwrap();
-    poll(false);
-    let refreshed = shell.primary().unwrap();
-    assert_eq!(refreshed.id, original.id);
-    assert!(!Rc::ptr_eq(&refreshed, &original));
-    assert_eq!(
-        refreshed.source.snapshot().unwrap().selections.ranges,
-        [(2, 2)]
-    );
-    for paper in [refreshed, shell.visible_split().unwrap()] {
-        assert_paper_mounted(&paper);
-        assert_eq!(paper.source.text().unwrap(), "equal");
-        assert!(!paper.source.is_dirty().unwrap());
-    }
+    poll(&mut core, &mut keys, false);
+    let old = original.clone();
+    in_shell(&mut core, &shell, move |shell| {
+        let refreshed = shell.primary().unwrap();
+        assert_eq!(refreshed.id, old.id);
+        assert!(!Rc::ptr_eq(&refreshed, &old));
+        assert_eq!(
+            refreshed.source.snapshot().unwrap().selections.ranges,
+            [(2, 2)]
+        );
+        for paper in [refreshed, shell.visible_split().unwrap()] {
+            assert_paper_mounted(&paper);
+            assert_eq!(paper.source.text().unwrap(), "equal");
+            assert!(!paper.source.is_dirty().unwrap());
+        }
+    });
     let temp = dir.join("replacement.txt");
     fs::write(&temp, b"world").unwrap();
     fs::rename(&temp, &path).unwrap();
-    poll(false);
-    assert_eq!(
-        shell.visible_split().unwrap().source.text().unwrap(),
-        "world"
-    );
+    poll(&mut core, &mut keys, false);
+    in_shell(&mut core, &shell, |shell| {
+        assert_eq!(
+            shell.visible_split().unwrap().source.text().unwrap(),
+            "world"
+        )
+    });
     fs::write(&path, b"third").unwrap();
-    poll(true);
-    for paper in [shell.primary().unwrap(), shell.visible_split().unwrap()] {
-        assert_eq!(paper.source.text().unwrap(), "Xworld");
-        assert!(paper.source.is_dirty().unwrap());
-    }
+    poll(&mut core, &mut keys, true);
+    in_shell(&mut core, &shell, |shell| {
+        for paper in [shell.primary().unwrap(), shell.visible_split().unwrap()] {
+            assert_eq!(paper.source.text().unwrap(), "Xworld");
+            assert!(paper.source.is_dirty().unwrap());
+        }
+    });
     assert_eq!(fs::read(&path).unwrap(), b"third");
     drop(core);
     drop(shell);

@@ -160,7 +160,9 @@ mod tests {
         tokens.set_font("font-body", "Georgia");
         tokens.set_font("font-mono", "Consolas");
         let mut core = Core::new(ApproxTextEngine, size(px(640.0), px(450.0)));
-        core.mount_root(&Root::of::<MixedFonts>().tokens(tokens));
+        // mount_root alone does not install the window engine’s initial tokens.
+        core.set_tokens(tokens);
+        core.mount_root(&Root::of::<MixedFonts>());
         let mut families = BTreeMap::new();
         for _ in 0..8 {
             core.run_component_tasks();
