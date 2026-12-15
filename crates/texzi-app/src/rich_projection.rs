@@ -54,6 +54,8 @@ mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
+#[cfg(test)]
+mod text_breaks;
 mod text_map;
 mod underline;
 pub(crate) mod wiki_images;
