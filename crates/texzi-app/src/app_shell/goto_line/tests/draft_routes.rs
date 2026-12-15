@@ -36,7 +36,6 @@ fn edit_in_rich(m: &mut Mounted, doc: &Rc<Document>, edit: Edit) {
     match edit {
         Edit::DeleteMiddle => {
             focus_input(m);
-            let doc = doc.clone();
             let view = doc.clone();
             observe(m, move || {
                 let snap = view.source.snapshot().unwrap();
@@ -51,7 +50,7 @@ fn edit_in_rich(m: &mut Mounted, doc: &Rc<Document>, edit: Edit) {
                     )
                     .unwrap();
             });
-            switch_rich(m, &doc);
+            switch_rich(m, doc);
             let view = doc.clone();
             observe(m, move || {
                 let state = view.gate.session().state();
@@ -61,7 +60,7 @@ fn edit_in_rich(m: &mut Mounted, doc: &Rc<Document>, edit: Edit) {
                 assert_eq!(p.source_position(selection.to()), Some(11));
             });
             m.key_in("delete", true);
-            assert_eq!(history(&doc), (1, 0));
+            assert_eq!(history(doc), (1, 0));
         }
         Edit::Heading => {
             jump(m, doc, "1:8", "## 示例标题".len());
@@ -77,12 +76,6 @@ fn edit_in_rich(m: &mut Mounted, doc: &Rc<Document>, edit: Edit) {
                     },
                 );
             }
-            assert_caret(
-                m,
-                doc,
-                "## 示例标题\n\n\n\n- ".len(),
-                &["doc", "bulletList", "listItem", "paragraph"],
-            );
         }
     }
 }
@@ -95,11 +88,17 @@ fn verify(m: &mut Mounted, doc: &Rc<Document>, path: &Path, expected: &str, dirt
     assert_eq!(doc.source.is_dirty().unwrap(), dirty);
     let view = doc.clone();
     let path = path.to_owned();
-    observe(m, move || {
+    let active = observe(m, move || {
         assert!(view.displayed_rich());
         assert_eq!(view.path.get(), Some(path));
         assert_eq!(view.source.file_status().unwrap().0, "UTF-8 BOM");
         assert_eq!(view.source.dirty_revision(), dirty.then_some(snap.revision));
+        view.gate
+            .selection_view()
+            .snapshot()
+            .unwrap()
+            .selections
+            .ranges
     });
     let lines: &[u32] = match expected {
         LIST => &[1, 2, 3, 4, 5, 7],
@@ -115,7 +114,7 @@ fn verify(m: &mut Mounted, doc: &Rc<Document>, path: &Path, expected: &str, dirt
         .collect::<Vec<_>>();
     assert_painted_marks(m, &marks);
     eprintln!(
-        "160-state revision={} dirty={dirty} history={:?} source={lines:?} selection={:?} body={body:?}",
+        "160-state revision={} dirty={dirty} history={:?} source={lines:?} rich={active:?} source_view={:?} body={body:?}",
         snap.revision,
         history(doc),
         snap.selections.ranges
@@ -193,7 +192,12 @@ fn run(edit: Edit, route: Route) {
         original
     };
     let record;
-    let before_close;
+    // The inactive source pane keeps its own selection. Check the displayed rich
+    // caret and its persisted UTF-8 offset independently of that pane.
+    let expected_caret = match edit {
+        Edit::DeleteMiddle => "- A\n- ".len(),
+        Edit::Heading => "## 示例标题\n\n\n\n- ".len(),
+    };
     {
         let (mut m, shell, doc) = mount(path, &runtime);
         let dir = path.parent().unwrap().to_owned();
@@ -204,7 +208,12 @@ fn run(edit: Edit, route: Route) {
         edit_in_rich(&mut m, &doc, edit);
         let rev = verify(&mut m, &doc, path, edited, true);
         assert!(rev > 0);
-        before_close = doc.source.snapshot().unwrap().selections.ranges;
+        assert_caret(
+            &mut m,
+            &doc,
+            expected_caret,
+            &["doc", "bulletList", "listItem", "paragraph"],
+        );
         let s = shell.clone();
         observe(&mut m, move || checkpoint(&s, true));
         settle(&mut m, &shell);
@@ -219,6 +228,10 @@ fn run(edit: Edit, route: Route) {
         let saved = tabs.iter().find(|tab| tab["id"] == doc.id).unwrap();
         assert_eq!(saved["draft"]["text"], expected_text);
         assert_eq!(saved["draft"]["bom"], true);
+        assert_eq!(
+            saved["view"]["selection"],
+            serde_json::json!([[[expected_caret, expected_caret]], 0])
+        );
         preserve(&record, "dirty.json");
         if route == Route::Save {
             save(&mut m, &shell, &doc, path, edited);
@@ -249,7 +262,10 @@ fn run(edit: Edit, route: Route) {
             let m = Mounted::mount(960.0, &root, Some(runtime.handle().clone()));
             let (s, d) = WORKBENCH.with(|slot| slot.take().unwrap());
             assert!(d.source.is_recovered_draft());
-            assert_eq!(d.source.snapshot().unwrap().selections.ranges, before_close);
+            assert_eq!(
+                d.source.snapshot().unwrap().selections.ranges,
+                [(expected_caret, expected_caret)]
+            );
             (m, s, d)
         } else {
             let (mut m, s, d) = mount(path, &runtime);
@@ -267,6 +283,14 @@ fn run(edit: Edit, route: Route) {
             verify(&mut m, &doc, path, expected, route == Route::Retain),
             0
         );
+        if route == Route::Retain {
+            assert_caret(
+                &mut m,
+                &doc,
+                expected_caret,
+                &["doc", "bulletList", "listItem", "paragraph"],
+            );
+        }
         assert_eq!(history(&doc), (0, 0));
         assert_eq!(fs::read(path).unwrap(), target_disk.as_bytes());
         preserve(path, "reopened.md");
