@@ -1,3 +1,5 @@
+pub(super) mod log;
+
 use super::{EditorApi, RichEditorApi, SPOTLIGHT_PANEL, Shell, language_picker};
 use crate::origami::{center_action, color, local_glass_description, local_glass_surface, metric};
 use nsh_base::rich_editor::tables::is_table;
@@ -21,7 +23,7 @@ const REOPEN_CLEARANCE: f32 = 8.0;
 const BODY_PREVIEW_LINES: u32 = 3;
 const TRANSIENT_BACKLOG_LIMIT: usize = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Severity {
     Info,
     Success,
@@ -251,6 +253,7 @@ impl Queue {
 }
 
 pub(crate) struct Center {
+    history: log::History,
     owner: Owner,
     queue: RefCell<Queue>,
     display: Signal<Presentation>,
@@ -263,6 +266,7 @@ impl Center {
     pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
             owner: Owner::current(),
+            history: log::History::new(),
             queue: RefCell::new(Queue::default()),
             display: signal(Presentation::default()),
             timer: RefCell::new(None),
@@ -279,6 +283,7 @@ impl Center {
         body: impl Into<crate::i18n::Message>,
         action: Option<Action>,
     ) {
+        self.log_notice(key, severity);
         self.change(|queue| {
             queue.insert(Notice {
                 key,
@@ -298,6 +303,7 @@ impl Center {
         title: impl Into<crate::i18n::Message>,
         body: impl Into<crate::i18n::Message>,
     ) {
+        self.log_notice(key, Severity::Warning);
         self.change(|queue| {
             queue.insert(Notice {
                 key,

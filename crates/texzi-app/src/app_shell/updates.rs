@@ -1,7 +1,11 @@
 //! Window-owned update requests. Cancelled and superseded replies cannot
 //! reopen an earlier offer.
 
-use super::{Shell, notifications, update_msix, update_release};
+use super::{
+    Shell,
+    notifications::{self, Severity, log::Event},
+    update_msix, update_release,
+};
 use crate::{
     origami::{CONTROL_STATES, color, font_size, ribbon},
     settings::{Settings, UpdateAttempt, UpdateReminder},
@@ -22,6 +26,9 @@ use std::{
 };
 use update_release::{CheckError, Distribution, Offer, RELEASE_PAGE};
 
+// One deadline covers both GitHub requests, redirects and the worker queue.
+const CHECK_DEADLINE: Duration = Duration::from_secs(20);
+type CheckResult = Result<Option<Offer>, CheckError>;
 const REMIND_AFTER: Duration = Duration::from_secs(24 * 3600);
 const INSTALL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(3600);
 const CHECKSUM_NOTICE_KEY: &str = "updates.checksum-failed";
@@ -39,6 +46,7 @@ enum State {
     },
     Ready(Arc<update_msix::Staged>),
     Applying,
+    CheckFailed(CheckError),
     Failed(String),
     ChecksumFailed {
         error: String,
@@ -63,6 +71,8 @@ pub(super) struct Controller {
     distribution: Distribution,
     state: Signal<State>,
     request: Cell<u64>,
+    #[cfg(test)]
+    replies: RefCell<std::collections::VecDeque<tokio::sync::oneshot::Receiver<CheckResult>>>,
     cancel_download: RefCell<Option<Arc<AtomicBool>>>,
     on_exit: Signal<Option<Arc<update_msix::Staged>>>,
 }
@@ -95,6 +105,8 @@ impl Controller {
             distribution,
             state: signal(State::Idle),
             request: Cell::new(0),
+            #[cfg(test)]
+            replies: RefCell::default(),
             cancel_download: RefCell::new(None),
             on_exit: signal(None),
         })
@@ -108,85 +120,125 @@ impl Controller {
             return;
         }
         let ticket = self.begin_request(shell);
-        let distribution = self.distribution;
-        let controller = self.clone();
-        let shell = Rc::downgrade(shell);
+        shell.notifications.dismiss_source("updates.check-failed");
+        shell.notifications.dismiss_source("updates.available");
+        shell
+            .notifications
+            .log_update(Severity::Info, Event::Checking);
+        let deadline = nsh_core::time::now() + CHECK_DEADLINE;
         self.state.set(State::Checking);
-        spawn(async move {
-            let result = blocking(move || update_release::check(distribution))
-                .await
-                .unwrap_or(Err(CheckError::Network));
-            if controller.request.get() != ticket {
-                return;
-            }
-            let active = shell.upgrade();
-            if result.is_ok()
-                && let Some(active) = &active
-            {
-                let _ = active
-                    .settings
-                    .write_update_preferences(|state| state.last_check = Some(now()));
-            }
-            let next = match result {
-                Ok(Some(offer))
-                    if automatic
-                        && active
-                            .as_ref()
-                            .is_some_and(|shell| quietly_deferred(shell, &offer.version)) =>
-                {
-                    State::Idle
+        // Changing state replaces the pressed row immediately. Neither the fetch nor
+        // its watchdog may be owned by that row (or by a disposable settings pane).
+        shell.owner.run(|| {
+            let timeout = Rc::downgrade(shell);
+            set_timeout(CHECK_DEADLINE, move || {
+                if let Some(shell) = timeout.upgrade() {
+                    shell
+                        .updates
+                        .finish_check(&shell, ticket, automatic, Err(CheckError::Timeout));
                 }
-                Ok(Some(offer)) => {
-                    if let Some(active) = active {
-                        let goto = shell.clone();
-                        active.notifications.post(
-                            "updates.available",
-                            notifications::Severity::Info,
-                            crate::i18n::Message::template(
-                                "updates.available",
-                                &[("version", &offer.version)],
-                            ),
-                            crate::i18n::Message::Resource(
-                                "updates.openAboutUpdatesForDownloadOptions",
-                            ),
-                            Some(notifications::Action::new(
-                                crate::i18n::Message::Resource("updates.viewUpdate"),
-                                move || {
-                                    if let Some(shell) = goto.upgrade() {
-                                        shell.settings_view.open_updates();
-                                        shell.open_settings(true);
-                                    }
-                                },
-                            )),
-                        );
-                    }
-                    State::Available(offer)
+            });
+            let distribution = self.distribution;
+            let active = Rc::downgrade(shell);
+            #[cfg(test)]
+            let reply = self.replies.borrow_mut().pop_front();
+            spawn(async move {
+                let fetch = async move {
+                    blocking(move || update_release::check(distribution))
+                        .await
+                        .unwrap_or(Err(CheckError::Network))
+                };
+                #[cfg(test)]
+                let result = match reply {
+                    Some(reply) => reply.await.unwrap_or(Err(CheckError::Network)),
+                    None => fetch.await,
+                };
+                #[cfg(not(test))]
+                let result = fetch.await;
+                if let Some(shell) = active.upgrade() {
+                    let result = if nsh_core::time::now() >= deadline {
+                        Err(CheckError::Timeout)
+                    } else {
+                        result
+                    };
+                    shell
+                        .updates
+                        .finish_check(&shell, ticket, automatic, result);
                 }
-                Ok(None) => State::Current,
-                Err(_) if automatic => State::Idle,
-                Err(error) => {
-                    if let Some(active) = shell.upgrade() {
-                        let retry = shell.clone();
-                        active.notifications.post(
-                            "updates.check-failed",
-                            notifications::Severity::Error,
-                            crate::i18n::Message::Resource("updates.cannotCheckForUpdates"),
-                            error.message(),
-                            Some(notifications::Action::new(
-                                crate::i18n::Message::Resource("common.retry"),
-                                move || {
-                                    if let Some(shell) = retry.upgrade() {
-                                        shell.updates.check(&shell, false);
-                                    }
-                                },
-                            )),
-                        );
-                    }
-                    State::Failed(error.message().into())
-                }
-            };
-            let _ = controller.state.try_set(next);
+            });
         });
+    }
+
+    fn finish_check(&self, shell: &Rc<Shell>, ticket: u64, automatic: bool, result: CheckResult) {
+        if self.request.get() != ticket || self.state.get_untracked() != State::Checking {
+            return;
+        }
+        let (level, event) = match &result {
+            Ok(Some(_)) => (Severity::Success, Event::Available),
+            Ok(None) => (Severity::Success, Event::Current),
+            Err(error) => (
+                Severity::Error,
+                match error {
+                    CheckError::Timeout => Event::Timeout,
+                    CheckError::Network => Event::Offline,
+                    CheckError::InvalidRelease => Event::InvalidRelease,
+                    CheckError::InvalidChecksum => Event::InvalidChecksum,
+                    CheckError::WrongPackage => Event::WrongPackage,
+                },
+            ),
+        };
+        shell.notifications.log_update(level, event);
+        if result.is_ok() {
+            let _ = shell
+                .settings
+                .write_update_preferences(|state| state.last_check = Some(now()));
+        }
+        let next = match result {
+            Ok(Some(offer)) if automatic && quietly_deferred(shell, &offer.version) => State::Idle,
+            Ok(Some(offer)) => {
+                let goto = Rc::downgrade(shell);
+                shell.notifications.post(
+                    "updates.available",
+                    Severity::Info,
+                    crate::i18n::Message::template(
+                        "updates.available",
+                        &[("version", &offer.version)],
+                    ),
+                    crate::i18n::Message::Resource("updates.openAboutUpdatesForDownloadOptions"),
+                    Some(notifications::Action::new(
+                        crate::i18n::Message::Resource("updates.viewUpdate"),
+                        move || {
+                            if let Some(shell) = goto.upgrade() {
+                                shell.settings_view.open_updates();
+                                shell.open_settings(true);
+                            }
+                        },
+                    )),
+                );
+                State::Available(offer)
+            }
+            Ok(None) => State::Current,
+            Err(_) if automatic => State::Idle,
+            Err(error) => {
+                let retry = Rc::downgrade(shell);
+                shell.notifications.post(
+                    "updates.check-failed",
+                    Severity::Error,
+                    crate::i18n::Message::Resource("updates.cannotCheckForUpdates"),
+                    crate::i18n::Message::Resource(error.resource()),
+                    Some(notifications::Action::new(
+                        crate::i18n::Message::Resource("common.retry"),
+                        move || {
+                            if let Some(shell) = retry.upgrade() {
+                                shell.updates.check(&shell, false);
+                            }
+                        },
+                    )),
+                );
+                State::CheckFailed(error)
+            }
+        };
+        self.state.set(next);
     }
 
     fn begin_request(&self, shell: &Shell) -> u64 {
@@ -988,14 +1040,14 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
     let controller = shell.updates.clone();
     let distribution = controller.distribution;
     let checked = shell.clone();
+    let history = shell.notifications.clone();
     view()
         .test_id("texzi.settings.update")
         .w_full()
         .p(px(16.0))
         .gap(px(9.0))
-        .rounded(px(11.0))
-        .border(px(1.0))
-        .border_color(|| color("divider-hairline"))
+        .border_b(crate::origami::border_width)
+        .border_color(super::quiet_divider_color)
         .child(text(crate::i18n::text("updates.aboutUpdates")).font_weight(FontWeight::SEMIBOLD))
         .child(text(format!(
             "Texzi v{} · {}",
@@ -1038,11 +1090,13 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                 )
                                 .child(text(crate::i18n::text("updates.checking"))),
                         )
-                        .child(action(
-                            crate::i18n::text("common.cancel"),
-                            None,
-                            move || cancel.cancel(),
-                        ))
+                        .child(action(crate::i18n::text("common.cancel"), None, {
+                            let center = shell.notifications.clone();
+                            move || {
+                                center.log_update(Severity::Info, Event::Cancelled);
+                                cancel.cancel();
+                            }
+                        }))
                         .into_element()
                 }
                 State::Current => view()
@@ -1166,7 +1220,14 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                     "updates.preservingYourSessionAndPreparingTheUpdate",
                 ))
                 .into_element(),
-                State::Failed(error) | State::ChecksumFailed { error, .. } => {
+                state @ (State::CheckFailed(_)
+                | State::Failed(_)
+                | State::ChecksumFailed { .. }) => {
+                    let error = match state {
+                        State::CheckFailed(error) => error.message().to_owned(),
+                        State::Failed(error) | State::ChecksumFailed { error, .. } => error,
+                        _ => unreachable!(),
+                    };
                     let model = controller.clone();
                     let retry_shell = shell.clone();
                     view()
@@ -1193,6 +1254,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 }
             }
         }))
+        .child(notifications::log::panel(history))
 }
 
 #[cfg(test)]
@@ -1549,6 +1611,129 @@ mod download_notice_tests {
             assert!(controls.button("立即下载更新").is_some());
             assert!(controls.button("前往下载压缩包").is_none());
             assert!(controls.button("取消").is_none());
+        });
+    }
+
+    #[test]
+    fn mounted_check_survives_its_button_and_times_out_without_overwriting_retry() {
+        use nsh_core::time::{Clock, now};
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        with_workbench(|core, shell, controller| {
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            let request = |core: &mut Core<ApproxTextEngine>,
+                           button: &str,
+                           controls: &mut SettingsControls| {
+                let (send, reply) = tokio::sync::oneshot::channel();
+                controller.replies.borrow_mut().push_back(reply);
+                let id = controls.button(button).expect("active check action");
+                assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+                controls.read(core);
+                assert!(controls.has_text("正在检查更新…"));
+                assert!(controller.replies.borrow().is_empty());
+                send
+            };
+            let old = request(core, "检查更新", &mut controls);
+            clock.advance_to(now() + CHECK_DEADLINE + Duration::from_millis(1));
+            controls.read(core);
+            assert!(controls.has_text("检查更新超时，请重试。"));
+            let retry = request(core, "重试", &mut controls);
+            old.send(Ok(Some(settings_offer()))).unwrap();
+            controls.read(core);
+            assert!(controls.has_text("正在检查更新…"));
+            assert!(!controls.has_text("发现新版本 v0.6.9"));
+            retry.send(Ok(None)).unwrap();
+            controls.read(core);
+            let current = crate::i18n::text("updates.upToDate");
+            assert!(controls.has_text(current));
+            let log = controls.button("应用日志").expect("local history");
+            assert!(core.component_event(log, EventKind::Press, &EventPayload::None));
+            controls.read(core);
+            assert!(controls.has_text("检查更新超时，请重试。"));
+            assert_eq!(
+                inspect(core, {
+                    let center = shell.notifications.clone();
+                    move || center.log_events()
+                }),
+                [
+                    Event::Current,
+                    Event::Checking,
+                    Event::Timeout,
+                    Event::Checking
+                ]
+            );
+            // A watchdog from a completed request must not end a later one.
+            clock.advance_to(now() + CHECK_DEADLINE + Duration::from_millis(1));
+            controls.read(core);
+            let failed = request(core, "检查更新", &mut controls);
+            failed.send(Err(CheckError::Network)).unwrap();
+            controls.read(core);
+            assert!(controls.has_text(CheckError::Network.message()));
+            let found = request(core, "重试", &mut controls);
+            found.send(Ok(Some(settings_offer()))).unwrap();
+            controls.read(core);
+            assert!(controls.has_text("发现新版本 v0.6.9"));
+            assert_eq!(
+                inspect(core, move || shell.notifications.log_events()),
+                [
+                    Event::Available,
+                    Event::Checking,
+                    Event::Offline,
+                    Event::Checking,
+                    Event::Current,
+                    Event::Checking,
+                    Event::Timeout,
+                    Event::Checking
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn mounted_history_retains_only_known_results_after_notification_dismissal() {
+        with_workbench(|core, shell, _| {
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            inspect(core, {
+                let center = shell.notifications.clone();
+                move || {
+                    center.post(
+                        "new-window",
+                        Severity::Success,
+                        "private text",
+                        "secret",
+                        None,
+                    );
+                    center.dismiss_source("new-window");
+                    center.post(
+                        "untrusted",
+                        Severity::Warning,
+                        "document text",
+                        "credential",
+                        None,
+                    );
+                    center.dismiss_source("untrusted");
+                    center.log_error(crate::i18n::text("saveoverwrite.saveFailed"));
+                    assert_eq!(
+                        center.log_events(),
+                        [Event::Save, Event::Redacted, Event::NewWindow]
+                    );
+                }
+            });
+            let open = controls.button("应用日志").unwrap();
+            assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
+            controls.read(core);
+            for key in [
+                "shell.openedANewTexziWindow",
+                "log.redacted",
+                "saveoverwrite.saveFailed",
+            ] {
+                assert!(controls.has_text(crate::i18n::text(key)), "{key}");
+            }
+            for secret in ["private text", "secret", "document text", "credential"] {
+                assert!(controls.text.values().all(|text| !text.contains(secret)));
+            }
         });
     }
 
