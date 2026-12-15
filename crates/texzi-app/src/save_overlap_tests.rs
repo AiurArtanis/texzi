@@ -1461,13 +1461,15 @@ fn delayed_auto_save_survives_other_tabs_and_an_edit_during_publication() {
 
 #[test]
 fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation() {
-    for (choice, confirm) in [
-        ("重载磁盘版", true),
-        ("覆盖磁盘版", true),
-        ("覆盖磁盘版", false),
+    for (choice, confirm, stale) in [
+        ("重载磁盘版", true, false),
+        ("重载磁盘版", true, true),
+        ("覆盖磁盘版", true, false),
+        ("覆盖磁盘版", true, true),
+        ("覆盖磁盘版", false, false),
     ] {
         let root = std::env::temp_dir().join(format!(
-            "external-choice-{}-{choice}-{confirm}",
+            "external-choice-{}-{choice}-{confirm}-{stale}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
@@ -1510,6 +1512,17 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
             assert!(draft.dirty);
             assert_eq!(draft.bytes, b"Xbase\nsame\nlocalTail");
             assert_eq!(std::fs::read(&path).unwrap(), b"disk\nsame\notherTail");
+            if step == 0 {
+                assert!(dialog.cancelable);
+                assert_eq!(
+                    dialog.buttons.iter().map(|b| &*b.text).collect::<Vec<_>>(),
+                    ["重试", "另存为", "取消", "比较版本"]
+                );
+                assert!(matches!(
+                    dialog.buttons[2].style,
+                    nsh_core::element::DialogButtonStyle::Cancel
+                ));
+            }
             if step == 2 {
                 let message = dialog.message.as_ref().unwrap();
                 assert!(
@@ -1523,6 +1536,9 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
                     message.contains("Xbase") && message.contains("disk"),
                     "{message}"
                 );
+            }
+            if stale && step == 4 {
+                std::fs::write(&path, b"next\nsame\nthirdTail").unwrap();
             }
             let index = dialog
                 .buttons
@@ -1541,7 +1557,12 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
         loop {
             harness.display_frame(&mut core);
             let state = harness.sample(&mut core, &probe);
-            if !confirm || !state.dirty {
+            if stale {
+                assert!(state.dirty);
+                assert_eq!(state.bytes, b"Xbase\nsame\nlocalTail");
+                assert_eq!(std::fs::read(&path).unwrap(), b"next\nsame\nthirdTail");
+                if harness.commands.iter().any(|command|matches!(command,Command::Dialog(d) if d.title.as_deref()==Some("保存失败"))){break;}
+            } else if !confirm || !state.dirty {
                 assert_eq!(state.dirty, !confirm);
                 let reload = choice == "重载磁盘版";
                 assert_eq!(

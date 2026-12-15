@@ -813,6 +813,158 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_standard_edit_checks_the_anchor_inserts_once_and_undoes() {
+        hidden_control_roundtrip("Edit", EditKind::Standard);
+    }
+
+    #[test]
+    fn hidden_system_richedit_checks_the_anchor_inserts_once_and_undoes() {
+        use ::windows::{
+            Win32::{
+                Foundation::{FreeLibrary, HMODULE},
+                System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            },
+            core::w,
+        };
+        struct Library(HMODULE);
+        impl Drop for Library {
+            fn drop(&mut self) {
+                // SAFETY: the control's guard runs before this module guard.
+                let _ = unsafe { FreeLibrary(self.0) };
+            }
+        }
+        // SAFETY: fixed DLL name, System32-only search; no caller-controlled path.
+        let _library = Library(
+            unsafe { LoadLibraryExW(w!("msftedit.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .expect("system Unicode RichEdit"),
+        );
+        hidden_control_roundtrip("RICHEDIT50W", EditKind::Rich);
+    }
+
+    fn hidden_control_roundtrip(class: &str, kind: EditKind) {
+        use windows_sys::Win32::UI::{
+            Controls::{EM_EMPTYUNDOBUFFER, EM_SETSEL, EM_UNDO},
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, ES_AUTOVSCROLL, HWND_MESSAGE, WM_SETTEXT, WS_CHILD,
+                WS_EX_NOACTIVATE,
+            },
+        };
+        struct Control(HWND);
+        impl Drop for Control {
+            fn drop(&mut self) {
+                // SAFETY: owned by this test and destroyed on the creating thread.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let class = wide(class);
+        // SAFETY: a message-only, never-visible control. No desktop owner,
+        // foreground request, keyboard, clipboard, or shortcut registration.
+        let edit = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_CHILD | (ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+                0,
+                0,
+                320,
+                100,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            !edit.is_null(),
+            "create {kind:?}: {}",
+            std::io::Error::last_os_error()
+        );
+        let _guard = Control(edit);
+        // SAFETY: the live control and output buffer belong to this thread.
+        let mut name = [0u16; 64];
+        let n = unsafe { GetClassNameW(edit, name.as_mut_ptr(), name.len() as i32) };
+        assert_eq!(EditKind::from_class(&name[..n as usize]), Some(kind));
+        assert_eq!(unsafe { IsWindowVisible(edit) }, 0);
+
+        let capture = || {
+            edit_anchor_before(edit, &[17; 32], Instant::now() + SHORTCUT_READ_BUDGET)
+                .expect("complete edit anchor")
+        };
+        let read = || {
+            let mut buffer = [0u16; 64];
+            let count =
+                message(edit, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as isize).unwrap();
+            String::from_utf16(&buffer[..count]).unwrap()
+        };
+        let seed = |text: &str| {
+            // Fixture setup only; the production dispatch below uses EM_REPLACESEL.
+            let value = wide(text);
+            assert_ne!(
+                message(edit, WM_SETTEXT, 0, value.as_ptr() as isize).unwrap(),
+                0
+            );
+            message(edit, EM_SETSEL, 1, 1).unwrap();
+            message(edit, EM_EMPTYUNDOBUFFER, 0, 0).unwrap();
+            assert_eq!(read(), text);
+            let anchor = capture();
+            assert_eq!(anchor.facts.caret, 1);
+            assert_eq!(anchor.facts.length, text.encode_utf16().count());
+            anchor
+        };
+        let before = seed("左尾");
+        let payload = replacement("甲\n😀", before.facts).unwrap();
+        let writes = std::cell::Cell::new(0);
+        let dispatch = || {
+            before.dispatch(
+                Some(capture()),
+                // Only the OS foreground gate is substituted: this message-only
+                // test deliberately never activates a window or changes focus.
+                || true,
+                || {
+                    writes.set(writes.get() + 1);
+                    message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize)
+                },
+            )
+        };
+        let changed = seed("另尾");
+        assert_eq!(changed.facts, before.facts);
+        assert_eq!(dispatch(), Err(InsertError::NotDelivered));
+        assert_eq!(writes.get(), 0);
+        assert_eq!(read(), "另尾");
+
+        assert!(seed("左尾") == before);
+        dispatch().unwrap();
+        let after = capture();
+        let selected = selection(edit).unwrap();
+        eprintln!(
+            "hidden {kind:?} before={:?} after={:?} selection={selected:?}",
+            before.facts, after.facts
+        );
+        assert!(kind.confirms(
+            before.facts,
+            &payload[..payload.len() - 1],
+            selected,
+            after.facts.length
+        ));
+        assert_eq!(
+            after.facts.caret,
+            if kind == EditKind::Rich { 5 } else { 6 }
+        );
+        assert_eq!(read(), "左甲\r\n😀尾");
+        assert_eq!(dispatch(), Err(InsertError::NotDelivered));
+        assert_eq!(writes.get(), 1);
+        assert_ne!(message(edit, EM_UNDO, 0, 0).unwrap(), 0);
+        assert_eq!(read(), "左尾");
+        assert_eq!(
+            message(edit, WM_GETTEXTLENGTH, 0, 0),
+            Some(before.facts.length)
+        );
+        assert_eq!(unsafe { IsWindowVisible(edit) }, 0);
+    }
+
+    #[test]
     fn same_length_tab_switch_or_unreadable_value_never_reaches_the_insert() {
         let facts = EditFacts {
             caret: 1,
