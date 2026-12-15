@@ -612,7 +612,56 @@ impl ExternalDocument for NativeView {
     }
 }
 
+fn normalize_ranges(
+    s: &doc::Snapshot,
+    selections: ExternalSelections,
+    wrap_ends: Option<&[bool]>,
+) -> Result<doc::SelectionSet, String> {
+    doc::normalize_selections(
+        s,
+        doc::SelectionSet {
+            primary: selections.primary,
+            rectangular: wrap_ends.is_some(),
+            selections: selections
+                .ranges
+                .into_iter()
+                .enumerate()
+                .map(|(i, (a, h))| doc::Selection {
+                    ends_at_wrap: wrap_ends.and_then(|w| w.get(i)) == Some(&true),
+                    anchor: doc::Anchor {
+                        position: doc::SourceByte::at(s, a),
+                        affinity: doc::Affinity::After,
+                    },
+                    head: doc::Anchor {
+                        position: doc::SourceByte::at(s, h),
+                        affinity: doc::Affinity::After,
+                    },
+                })
+                .collect(),
+        },
+    )
+    .map_err(err)
+}
+
 impl NativeView {
+    /// Preview the Store's overlap and direction rules before projecting
+    /// multiple text ranges. No view epoch or history changes during planning.
+    pub(crate) fn normalized_text_selection(
+        &self,
+        selections: ExternalSelections,
+    ) -> Result<ExternalSelections, String> {
+        let snapshot = self.body_snapshot().ok_or("未能读取原稿")?;
+        let set = normalize_ranges(&snapshot, selections, None)?;
+        Ok(ExternalSelections {
+            primary: set.primary,
+            ranges: set
+                .selections
+                .into_iter()
+                .map(|s| (s.anchor.position.offset, s.head.position.offset))
+                .collect(),
+        })
+    }
+
     fn apply_selection(
         &self,
         revision: u64,
@@ -630,30 +679,7 @@ impl NativeView {
         if v.epoch != epoch {
             return Err("StaleView".into());
         }
-        let set = doc::normalize_selections(
-            &s,
-            doc::SelectionSet {
-                primary: selections.primary,
-                rectangular: wrap_ends.is_some(),
-                selections: selections
-                    .ranges
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (a, h))| doc::Selection {
-                        ends_at_wrap: wrap_ends.and_then(|w| w.get(i)) == Some(&true),
-                        anchor: doc::Anchor {
-                            position: doc::SourceByte::at(&s, a),
-                            affinity: doc::Affinity::After,
-                        },
-                        head: doc::Anchor {
-                            position: doc::SourceByte::at(&s, h),
-                            affinity: doc::Affinity::After,
-                        },
-                    })
-                    .collect(),
-            },
-        )
-        .map_err(err)?;
+        let set = normalize_ranges(&s, selections, wrap_ends)?;
         let changed = set != v.selection;
         if changed {
             store.set_selection(v.id, v.epoch, set).map_err(err)?;

@@ -12,6 +12,7 @@ mod footnotes;
 #[cfg(all(test, windows))]
 pub(crate) use footnotes::activate_test_reference;
 mod paragraph_drop;
+mod parallel;
 #[cfg(windows)]
 mod pasted_images;
 mod prepared;
@@ -211,6 +212,7 @@ impl RichOwner {
         ];
         plugins.insert(0, slash::plugin(id));
         plugins.insert(0, equations::plugin(id));
+        plugins.insert(0, parallel::plugin(id));
         plugins.push(footnotes::plugin(id));
         plugins.push(wiki::plugin(id));
         plugins.push(quiet_edit::plugin(id));
@@ -559,17 +561,27 @@ impl RichOwner {
         if !p.verified_resource_transaction(next.doc(), &applied)? {
             protect_raw_blocks(&p, &applied)?;
         }
-        let (mut edits, verified_projection) = match soft_join
-            .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())
-            .or_else(|| empty_exit.and_then(|i| p.empty_exit(next.doc(), i)))
-            .or_else(|| {
-                rule_input
-                    .as_ref()
-                    .and_then(|meta| p.rule_edits(next.doc(), meta, false))
-            }) {
-            Some((edits, verified)) => (edits, Some(verified)),
-            None => p.transaction_edits_with_projection(next.doc(), &applied)?,
-        };
+        let mut multi_scope = None;
+        let (mut edits, verified_projection) =
+            if old.selection().as_custom::<parallel::Multi>().is_some()
+                && applied.iter().any(|tr| tr.doc_changed())
+            {
+                let plan = parallel::prepare(&p, &old, &next, &applied)?;
+                multi_scope = Some(plan.scopes);
+                (plan.edits, Some(plan.projection))
+            } else {
+                match soft_join
+                    .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())
+                    .or_else(|| empty_exit.and_then(|i| p.empty_exit(next.doc(), i)))
+                    .or_else(|| {
+                        rule_input
+                            .as_ref()
+                            .and_then(|meta| p.rule_edits(next.doc(), meta, false))
+                    }) {
+                    Some((edits, verified)) => (edits, Some(verified)),
+                    None => p.transaction_edits_with_projection(next.doc(), &applied)?,
+                }
+            };
         if edits.is_empty() && old.doc() != next.doc() {
             return Err("该结构变更不能映射到原文，已保留原状态".into());
         }
@@ -598,12 +610,14 @@ impl RichOwner {
             }
             // Establish write authority from the input, before resolving
             // a completed footnote to its one-position display object.
-            let mut scope = crate::markdown_adapter::intent_scope(
-                &p,
-                next.doc(),
-                &applied,
-                InputBasis::Selection(old.selection()),
-            );
+            let mut scope = multi_scope.or_else(|| {
+                crate::markdown_adapter::intent_scope(
+                    &p,
+                    next.doc(),
+                    &applied,
+                    InputBasis::Selection(old.selection()),
+                )
+            });
             if !projected.literal_footnotes.is_empty()
                 && rule_input.is_none()
                 && let Some((resolved, state, conversion)) =
@@ -989,6 +1003,9 @@ impl RichOwner {
 }
 
 fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<Selection> {
+    if let Some(multi) = parallel::restore(p, s) {
+        return Some(multi);
+    }
     if p.blocks
         .first()
         .is_some_and(|block| block.frontmatter.is_some())
@@ -1134,6 +1151,9 @@ fn block_node_range(p: &Projection, selection: &Selection) -> Option<ExternalSel
 }
 
 fn selection_matches(p: &Projection, state: &EditorState, s: &ExternalSelections) -> bool {
+    if let Some(multi) = state.selection().as_custom::<parallel::Multi>() {
+        return multi.external(p).as_ref() == Some(s);
+    }
     if let Some(exact) = block_node_range(p, state.selection()) {
         return &exact == s;
     }
@@ -1166,6 +1186,9 @@ pub(crate) fn source_selection(
     selection: &Selection,
     point: impl Fn(usize) -> Option<usize>,
 ) -> Option<ExternalSelections> {
+    if let Some(multi) = selection.as_custom::<parallel::Multi>() {
+        return multi.external(p);
+    }
     if let Some(exact) = block_node_range(p, selection) {
         return Some(exact);
     }
@@ -1788,6 +1811,17 @@ impl ModeGate {
                         == Some(saved.source_byte)
             });
             cell.map(|saved| TextSelection::create(state.doc(), saved.rich_cell, None))
+                // A multi-range from this rich view can survive a roundtrip.
+                // Unrelated source ranges (including rectangles) keep their
+                // primary-only preview and the unchanged source checkpoint.
+                .or_else(|| {
+                    let saved = self.rich.snapshot().ok()?;
+                    (saved.revision == origin.revision
+                        && !origin.rectangular
+                        && saved.selections == origin.selections)
+                        .then(|| parallel::restore(&projection, &origin.selections))
+                        .flatten()
+                })
                 .or_else(|| mode_selection(&projection, &origin.selections))
                 .ok_or("当前源码位置不能映射到正文，已保留纯文本视图")?
         };
@@ -1815,7 +1849,7 @@ impl ModeGate {
                 rich.selections.ranges
             );
         }
-        let multiple = source.selections.ranges.len() > 1;
+        let multiple = source.selections.ranges.len() > 1 && source.selections != rich.selections;
         *self.source_roundtrip.borrow_mut() =
             (source.selections != rich.selections).then_some(SourceRoundtrip {
                 revision: source.revision,

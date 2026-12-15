@@ -397,6 +397,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
     .child(caret(rv.clone()))
+    .child(extra_text_ranges(rv.clone()))
     // The touch selection's handles take touches of their own.
     .child(super::touch::handles(rv.clone()))
     .child(content_layer(rv.clone()))
@@ -2501,6 +2502,66 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
             &rv,
             Part::DropCursor,
         ))
+    })
+}
+
+/// The ordinary per-block renderer already covers the primary selection.
+/// Additional spans use the same content coordinates and layout revisions.
+fn extra_text_ranges(rv: Rv) -> impl IntoElement {
+    let (blink, focused) = (rv.blink, rv.focused);
+    dynamic(move || {
+        rv.sel_rev.get();
+        let state = rv.st.borrow();
+        let selection = state.selection();
+        let mut parts = Vec::new();
+        if !selection.draw_text_ranges()
+            || !rv.props.editable.get()
+            || rv.composition.get().is_some()
+        {
+            return parts;
+        }
+        rv.layout_rev.get();
+        rv.doc_rev.get();
+        let geo = rv.geo.borrow();
+        for (i, r) in selection.ranges().iter().enumerate() {
+            if r.from.pos == r.to.pos {
+                let Some(b) = geo.caret_glyph_rect(r.from.pos, selection.affinity()) else {
+                    continue;
+                };
+                let snap = nsh_core::element::round_to_nearest_pixel;
+                let width =
+                    snap(px(CARET_WIDTH)).max(px(1.0 / nsh_core::element::pixel_ratio().max(1.0)));
+                let bounds = Bounds::new(
+                    Point::new(snap(b.origin.x - width * 0.5), snap(b.origin.y)),
+                    Size::new(width, snap(b.size.height)),
+                );
+                parts.push(part(
+                    rect(bounds)
+                        .test_id("rich-editor-multi-caret")
+                        .bg(move || theme().foreground)
+                        .opacity(move || {
+                            if focused.get() && blink.get() {
+                                1.0_f32
+                            } else {
+                                0.0
+                            }
+                        }),
+                    &rv,
+                    Part::Caret,
+                ));
+            } else if i != 0 {
+                for b in geo.range_rects(r.from.pos, r.to.pos) {
+                    parts.push(part(
+                        rect(b)
+                            .test_id("rich-editor-extra-selection")
+                            .bg(move || theme().selection()),
+                        &rv,
+                        Part::Selection,
+                    ));
+                }
+            }
+        }
+        parts
     })
 }
 

@@ -717,7 +717,8 @@ impl Rv {
             || old.selection().json_id() != state.selection().json_id()
             || old.selection().anchor() != state.selection().anchor()
             || old.selection().head() != state.selection().head()
-            || old.selection().affinity() != state.selection().affinity();
+            || old.selection().affinity() != state.selection().affinity()
+            || (state.selection().draw_text_ranges() && old.selection() != state.selection());
         if selection_changed {
             if self.props.outline_folding.get_untracked() {
                 let selection = state.selection();
