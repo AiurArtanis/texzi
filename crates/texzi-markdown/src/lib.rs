@@ -2,6 +2,7 @@
 //! Position zero follows the file BOM. Encoding and line-ending provenance
 //! belong to the document Store; none of these queries can mutate it.
 pub mod analysis;
+pub mod breaks;
 pub mod change;
 pub mod incremental;
 pub mod list;

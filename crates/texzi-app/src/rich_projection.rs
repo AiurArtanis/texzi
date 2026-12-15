@@ -54,7 +54,6 @@ mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
-#[cfg(test)]
 mod text_breaks;
 mod text_map;
 mod underline;
@@ -611,7 +610,7 @@ impl Projection {
                 if let Some(edit) = self.delete_opaque_block(next, step)? {
                     return Ok(vec![edit]);
                 }
-                if let Some((edit, verified)) = self.paragraph_split_edit(next, step) {
+                if let Some((edit, verified)) = text_breaks::edit(self, next, step) {
                     *projection = Some(verified);
                     return Ok(vec![edit]);
                 }
@@ -745,49 +744,6 @@ impl Projection {
             }
         }
         self.source_edits(next)
-    }
-    fn paragraph_split_edit(&self, next: &Node, step: &ReplaceStep) -> Option<(SourceEdit, Self)> {
-        if !step.structure
-            || step.from != step.to
-            || step.slice.open_start != 1
-            || step.slice.open_end != 1
-        {
-            return None;
-        }
-        let caret = self.doc.resolve(step.from).ok()?;
-        if caret.depth != 1
-            || caret.parent().ty().name() != "paragraph"
-            || caret.parent_offset == 0
-            || caret.parent_offset == caret.parent().content().size()
-        {
-            return None;
-        }
-        let block = self.blocks.get(caret.index(0))?;
-        let byte = self.source_position(step.from)?;
-        if block.opaque || byte <= block.source.start || byte >= block.source.end {
-            return None;
-        }
-        // Insert at the exact text boundary and prove both paragraphs against
-        // the intended tree. Keep the source spelling of any enclosing marks.
-        let verify = |separator: String| {
-            let mut source = self.source.clone();
-            source.insert_str(byte, &separator);
-            let verified = Self::parse_live(next, source).ok()?;
-            (&verified.doc == next).then_some(((byte..byte, separator), verified))
-        };
-        if let Some(plain) = verify("\n\n".into()) {
-            return Some(plain);
-        }
-        if caret.text_offset() == 0
-            || !caret
-                .marks()
-                .iter()
-                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
-        {
-            return None;
-        }
-        let raw = self.source.get(block.source.clone())?;
-        verify(paragraph_mark_separator(raw, byte - block.source.start)?)
     }
 
     /// Only an exact, closed deletion of one parser-owned raw block enters
