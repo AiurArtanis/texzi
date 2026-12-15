@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "draft_routes.rs"]
+mod draft_routes;
+
 fn assert_painted_marks(view: &Mounted, expected: &[(u32, u32)]) {
     let actual = view
         .gutter_descriptions
