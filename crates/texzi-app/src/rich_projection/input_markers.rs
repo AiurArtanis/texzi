@@ -146,18 +146,96 @@ impl Projection {
         (&projection.doc == next).then_some((edits, projection))
     }
 
+    // CommonMark coalesces adjacent bullet lists with the same marker even
+    // across a blank line. Preserve that spelling, including a following
+    // list's padding, instead of serializing two independent lists.
+    pub(crate) fn join_neighbor_bullets(
+        &self,
+        from: usize,
+        tr: &mut nsh_base::rich_editor::state::Transaction,
+    ) {
+        let Ok(at) = self.doc.resolve(from) else {
+            return;
+        };
+        let index = at.index(0);
+        if at.depth != 1
+            || at.parent().ty().name() != "paragraph"
+            || at.parent_offset != 1
+            || tr.doc().child_count() != self.blocks.len()
+            || tr.doc().child(index).ty().name() != "bulletList"
+        {
+            return;
+        }
+        let marker = at
+            .parent()
+            .child(0)
+            .text()
+            .and_then(|s| s.as_bytes().first())
+            .copied();
+        let same = |i: usize| {
+            self.blocks.get(i).is_some_and(|block| {
+                block.node.ty().name() == "bulletList"
+                    && !block.opaque
+                    && self.source[block.source.clone()]
+                        .trim_start_matches(' ')
+                        .as_bytes()
+                        .first()
+                        .copied()
+                        == marker
+            })
+        };
+        let seam = at.start(1) - 1;
+        if same(index + 1) {
+            let right = seam + tr.doc().child(index).node_size();
+            if nsh_base::rich_editor::transform::can_join(tr.doc(), right) {
+                let _ = tr.join(right, 1);
+            }
+        }
+        if index > 0
+            && same(index - 1)
+            && nsh_base::rich_editor::transform::can_join(tr.doc(), seam)
+        {
+            let _ = tr.join(seam, 1);
+        }
+    }
+
     fn continued_marker(
         &self,
         next: &Node,
         meta: &serde_json::Value,
         inserted: bool,
     ) -> Option<(Vec<SourceEdit>, Self)> {
-        if self.blocks.len() != next.child_count() + 1 {
+        if self.blocks.len() <= next.child_count() {
             return None;
         }
         let from = usize::try_from(meta.get("from")?.as_u64()?).ok()?;
         let at = self.doc.resolve(from).ok()?;
         let i = at.index(0);
+        if at.depth == 1
+            && at.parent().ty().name() == "paragraph"
+            && at.parent_offset == 1
+            && let Some(marker @ ('-' | '+' | '*')) =
+                at.parent().maybe_child(0)?.text()?.chars().next()
+        {
+            let block = self.blocks.get(i)?;
+            if block.opaque {
+                return None;
+            }
+            let range = block.source.start..self.source_position(from + usize::from(inserted))?;
+            let raw = self.source.get(range.clone())?;
+            let tail = raw.strip_prefix('\\').unwrap_or(raw).strip_prefix(marker)?;
+            if !matches!(tail, "" | " " | "&#32;") {
+                return None;
+            }
+            let spelling = format!("{marker} ");
+            let mut source = self.source.clone();
+            source.replace_range(range.clone(), &spelling);
+            let p = Self::parse_live(next, source).ok()?;
+            return (&p.doc == next).then_some((vec![(range, spelling)], p));
+        }
+        if self.blocks.len() != next.child_count() + 1 {
+            return None;
+        }
         let old = self.blocks.get(i.checked_sub(1)?)?;
         let new = next.maybe_child(i - 1)?;
         if old.node.ty().name() != "orderedList"

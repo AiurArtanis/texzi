@@ -543,6 +543,15 @@ impl Projection {
             *projection = Some(verified);
             return Ok(vec![edit]);
         }
+        if applied
+            .iter()
+            .any(|tr| tr.get_meta("texziDeleteWholeItems").is_some())
+        {
+            let (edit, verified) = list_items::delete_items(self, next, applied)
+                .ok_or("选中的列表项无法完整映射，原文未变")?;
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let Some(edits) = list_items::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }

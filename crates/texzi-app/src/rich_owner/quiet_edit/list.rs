@@ -7,6 +7,63 @@ use nsh_base::rich_editor::{
     state::{EditorState, KeyEvent, Transaction},
 };
 
+/// When a text selection covers entire sibling items, deleting just the
+/// inline slice would join two empty paragraphs and leave a phantom marker.
+/// Keep the next sibling intact, including its marker and indentation.
+pub(super) fn delete_items(state: &EditorState) -> Option<Transaction> {
+    use nsh_base::rich_editor::state::TextSelection;
+    let selection = state.selection();
+    if selection.empty() || selection.as_text().is_none() {
+        return None;
+    }
+    let a = state.doc().resolve(selection.from()).ok()?;
+    let b = state.doc().resolve(selection.to()).ok()?;
+    if a.depth != 3
+        || b.depth != 3
+        || a.index(0) != b.index(0)
+        || a.index(2) != 0
+        || b.index(2) != 0
+        || a.parent_offset != 0
+        || a.parent().ty().name() != "paragraph"
+        || b.parent().ty().name() != "paragraph"
+        || kind(a.node(1), a.node(2)).is_none()
+    {
+        return None;
+    }
+    let list = a.node(1);
+    let first = a.index(1);
+    let last = b.index(1);
+    let end = if b.parent_offset == 0 {
+        last
+    } else if b.parent_offset == b.parent().content().size() {
+        last + 1
+    } else {
+        return None;
+    };
+    if first >= last
+        || end >= list.child_count()
+        || (first..end).any(|i| {
+            list.child(i).child_count() != 1 || list.child(i).child(0).ty().name() != "paragraph"
+        })
+        || list.child(end).child(0).ty().name() != "paragraph"
+    {
+        return None;
+    }
+    let from = a.start(2) - 1;
+    let to = b.start(2) - 1
+        + if end == last {
+            0
+        } else {
+            list.child(last).node_size()
+        };
+    let mut tr = state.tr();
+    tr.delete(from, to).ok()?;
+    tr.set_selection(TextSelection::create(tr.doc(), from + 2, None));
+    tr.set_meta("texziDeleteWholeItems", true.into());
+    tr.scroll_into_view();
+    Some(tr)
+}
+
 fn shift_item(ty: NodeType, outdent: bool) -> BoxCommand {
     if outdent {
         lift_list_item(ty)

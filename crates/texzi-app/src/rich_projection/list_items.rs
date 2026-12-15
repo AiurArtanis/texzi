@@ -973,6 +973,55 @@ fn code_join_seam(
         .then_some(left_span.end - width..right_span.start + width)
 }
 
+/// Only the keyboard command for whole siblings owns the marker-to-marker
+/// source range. Never infer this permission from a generic text deletion.
+pub(super) fn delete_items(
+    p: &Projection,
+    next: &Node,
+    applied: &[Transaction],
+) -> Option<(Edit, Projection)> {
+    let [tr] = applied else { return None };
+    let [step] = tr.steps.as_slice() else {
+        return None;
+    };
+    let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+    if step.from >= step.to || step.slice.size() != 0 || step.structure {
+        return None;
+    }
+    let a = p.doc.resolve(step.from).ok()?;
+    let b = p.doc.resolve(step.to).ok()?;
+    if a.depth != 1 || b.depth != 1 || a.index(0) != b.index(0) {
+        return None;
+    }
+    let block = p.blocks.get(a.index(0))?;
+    let items = item_sources(block, &p.source, LaterParagraphs::MapMovableItems)?;
+    let base = a.start(1) - 1;
+    let i = items
+        .iter()
+        .position(|it| it.rich.start + base == step.from && it.parent.is_none())?;
+    let j = items
+        .iter()
+        .position(|it| it.rich.start + base == step.to && it.parent.is_none())?;
+    // Never consume a hidden reference definition, another block, or its trivia.
+    for pair in items.get(i..=j)?.windows(2) {
+        if pair[0].parent.is_some()
+            || p.source.get(pair[0].span.clone())?.contains('\n')
+            || !p
+                .source
+                .get(pair[0].span.end..pair[1].span.start)?
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t' | '\n'))
+        {
+            return None;
+        }
+    }
+    let range = items[i].span.start..items[j].span.start;
+    let mut raw = p.source.clone();
+    raw.replace_range(range.clone(), "");
+    let projected = Projection::parse_live(next, raw).ok()?;
+    (&projected.doc == next).then_some(((range, String::new()), projected))
+}
+
 pub(super) fn transaction_edits(
     projection: &Projection,
     next: &Node,
