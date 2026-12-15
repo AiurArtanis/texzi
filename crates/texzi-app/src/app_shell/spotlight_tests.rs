@@ -1403,6 +1403,28 @@ fn spotlight_shows_the_current_scan_limit_only_with_file_results() {
         assert_eq!(harness.state().scope, scope);
         assert_eq!(has_limit(&harness), visible, "{scope:?}");
     }
+    for expected in [true, false] {
+        if !expected {
+            harness.with_shell(|shell| {
+                shell.limited_scan.borrow_mut().as_mut().unwrap().1 -=
+                    std::time::Duration::from_secs(60);
+            });
+            harness.reopen();
+        }
+        assert!(harness.press("escape").consumed());
+        harness.reopen();
+        assert!(has_limit(&harness));
+        harness.with_shell(|shell| assert!(shell.quick_cancel.borrow().is_none()));
+        harness.query(">打字机模式");
+        assert!(harness.press("enter").consumed());
+        harness.with_shell(move |shell| {
+            assert_eq!(
+                shell.writing_mode_active(super::writing_modes::Mode::Typewriter),
+                expected
+            )
+        });
+    }
+    harness.reopen();
     let scope = root.clone();
     harness.with_shell(move |shell| {
         shell.start_quick(Some(scope.clone()));

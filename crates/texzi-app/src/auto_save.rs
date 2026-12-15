@@ -209,6 +209,9 @@ fn schedule(shell: &Rc<Shell>, doc: &Document, generation: u64, delay: Duration)
             else {
                 return;
             };
+            if !Rc::ptr_eq(&doc.auto_save, &state) {
+                return;
+            }
             let current = target(&shell, &doc, mode(&shell));
             if current.as_ref() != state.pending.borrow().as_ref() {
                 return;

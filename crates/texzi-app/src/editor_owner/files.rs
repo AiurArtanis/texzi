@@ -127,6 +127,7 @@ pub(crate) enum SaveError {
 }
 
 enum SaveTarget {
+    Compared(SaveFileIdentity, Arc<[u8]>),
     Create,
     Replace,
     OriginalAlias(Arc<save::OriginalSaveAlias>),
@@ -721,6 +722,17 @@ impl NativeView {
             .await
     }
 
+    pub(crate) async fn save_compared(
+        &self,
+        path: PathBuf,
+        identity: SaveFileIdentity,
+        bytes: Arc<[u8]>,
+        use_utf8: bool,
+    ) -> Result<SaveCompletion, SaveError> {
+        self.save_file_to(path, SaveTarget::Compared(identity, bytes), use_utf8)
+            .await
+    }
+
     pub(crate) async fn save_confirmed_overwrite(
         &self,
         path: PathBuf,
@@ -893,8 +905,12 @@ impl NativeView {
                         .as_ref()
                         .and_then(|disk| disk.canonical.as_deref())
                         .unwrap_or(&path);
-                    if matches!(target, SaveTarget::Replace | SaveTarget::OriginalAlias(_))
-                        && previous.is_absolute()
+                    if matches!(
+                        target,
+                        SaveTarget::Replace
+                            | SaveTarget::OriginalAlias(_)
+                            | SaveTarget::Compared(..)
+                    ) && previous.is_absolute()
                         && previous.as_os_str() != canonical.as_os_str()
                         && shared_save::active(Some(profile), previous).map_err(write_error)?
                     {
@@ -971,7 +987,16 @@ impl NativeView {
             let write_path = claim
                 .as_ref()
                 .map_or(path.as_path(), |claim| claim.identified_path());
-            let written = if replace
+            // A comparison authorizes exactly the file observed, including its
+            // bytes. Use the same checked publication under the shared save lock.
+            let written = if let SaveTarget::Compared(identity, expected) = &target {
+                save::ExistingSaveTarget::pin(write_path)
+                    .and_then(|target| target.ok_or_else(missing_disk))
+                    .and_then(|target| {
+                        target.write_expected(write_path, &bytes, *identity, expected)
+                    })
+                    .map(Some)
+            } else if replace
                 && let Some(canonical) = canonical.as_deref()
                 && lock.as_ref().is_some_and(shared_save::SaveLock::active)
             {
@@ -1017,6 +1042,7 @@ impl NativeView {
                         destination.write_with_identity(write_path, &bytes)
                     }
                     SaveTarget::Replace => save::write_with_identity(write_path, &bytes, original),
+                    SaveTarget::Compared(..) => unreachable!(),
                     SaveTarget::Create => save::write_with_identity(write_path, &bytes, None),
                 }
             };
@@ -1925,6 +1951,61 @@ mod tests {
                 Some(doc::Eol::CrLf)
             );
             assert!(!empty.is_dirty().unwrap());
+        });
+    }
+
+    #[test]
+    fn compared_overwrite_rechecks_content_and_file_identity() {
+        with_file("compared-overwrite", |dir, worker| {
+            let path = dir.join("race.txt");
+            fs::write(&path, b"base").unwrap();
+            let document = NativeView::open_file(&path).unwrap();
+            append(&document, "X");
+            fs::write(&path, b"disk").unwrap();
+            assert!(
+                worker
+                    .block_on(document.save_file(path.clone(), true, false))
+                    .is_err()
+            );
+            let observed = doc::files::paged::FileSource::open(&path).unwrap();
+            let identity = observed.save_identity().unwrap();
+            let expected: Arc<[u8]> = Arc::from(b"disk".as_slice());
+            fs::write(&path, b"next").unwrap();
+            assert!(
+                worker
+                    .block_on(document.save_compared(
+                        path.clone(),
+                        identity,
+                        expected.clone(),
+                        false
+                    ))
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"next");
+            let temp = dir.join("temp.txt");
+            fs::write(&temp, b"disk").unwrap();
+            fs::rename(temp, &path).unwrap();
+            assert!(
+                worker
+                    .block_on(document.save_compared(
+                        path.clone(),
+                        identity,
+                        expected.clone(),
+                        false
+                    ))
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"disk");
+            assert!(document.is_dirty().unwrap());
+            let fresh = doc::files::paged::FileSource::open(&path)
+                .unwrap()
+                .save_identity()
+                .unwrap();
+            worker
+                .block_on(document.save_compared(path.clone(), fresh, expected, false))
+                .unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"baseX");
+            assert!(!document.is_dirty().unwrap());
         });
     }
 
