@@ -234,8 +234,9 @@ pub(super) fn keep_literal(node: &mut mdast::Node, source: &str, starts: &[usize
 
 impl super::Projection {
     /// Check both representations of an authored note: opening the document
-    /// creates an object, while newly entered bracket text stays editable in
-    /// this session. Every other node and mark must still match the edit.
+    /// creates an object. First verify newly entered brackets as editable text.
+    /// The owner can then resolve a completed reference to an existing definition.
+    /// Every other node and mark must still match the edit.
     pub(crate) fn parse_live(next: &Node, raw: String) -> Result<Self, String> {
         let parsed = Self::parse(next.ty().schema(), raw)?;
         if &parsed.doc == next || !parsed.source.contains("[^") {

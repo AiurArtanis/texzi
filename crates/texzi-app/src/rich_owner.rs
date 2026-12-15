@@ -548,7 +548,7 @@ impl RichOwner {
         } else {
             None
         };
-        let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
+        let (mut next, mut applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         if self.commit_paragraph_drop(&current, &old, &next, &applied)? {
             return Ok(());
         }
@@ -596,6 +596,23 @@ impl RichOwner {
             if &projected.doc != next.doc() {
                 return Err("该富文本操作不能保真往返；请在纯文本视图编辑此结构".into());
             }
+            // Establish write authority from the input, before resolving
+            // a completed footnote to its one-position display object.
+            let mut scope = crate::markdown_adapter::intent_scope(
+                &p,
+                next.doc(),
+                &applied,
+                InputBasis::Selection(old.selection()),
+            );
+            if !projected.literal_footnotes.is_empty()
+                && rule_input.is_none()
+                && let Some((resolved, state, conversion)) =
+                    footnotes::complete_reference(&p, &projected, &next, &applied, &edits)
+            {
+                projected = resolved;
+                next = state;
+                applied.push(conversion);
+            }
             projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
             let mut after = source_selection(&projected, next.selection(), |pos| {
@@ -619,12 +636,6 @@ impl RichOwner {
             let previous_selection = self.selection_checkpoint(old.selection());
             let mut binding = self.change_base(&current)?;
             let mut typed_fallback = None;
-            let mut scope = crate::markdown_adapter::intent_scope(
-                &p,
-                next.doc(),
-                &applied,
-                InputBasis::Selection(old.selection()),
-            );
             'input_format: {
                 let Some(meta) =
                     rule_input.filter(|m| m["text"].as_str().is_some_and(|t| !t.is_empty()))
