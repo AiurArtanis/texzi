@@ -1,6 +1,5 @@
 //! UI-thread dispatcher: rich states are projections, never a second history.
 mod block_actions;
-mod cell_history;
 pub(crate) use block_actions::RichBlockAction;
 mod copy_markdown;
 pub(crate) use copy_markdown::ID as COPY_MARKDOWN;
@@ -25,6 +24,7 @@ mod wiki;
 pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiLink};
 pub(crate) mod mark_preview;
 mod reading_marks;
+mod selection_history;
 mod slash;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
@@ -75,7 +75,7 @@ pub struct RichOwner {
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
-    cell_history: RefCell<HashMap<texzi_document::StateToken, (usize, usize)>>,
+    selection_history: RefCell<HashMap<texzi_document::StateToken, selection_history::Witness>>,
     note_history: RefCell<HashMap<texzi_document::StateToken, Vec<usize>>>,
     slash: Signal<Option<SlashMenu>>,
     slash_serial: Cell<u64>,
@@ -238,7 +238,7 @@ impl RichOwner {
             slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),
-            cell_history: Default::default(),
+            selection_history: Default::default(),
             note_history: Default::default(),
             slash: signal(None),
             slash_serial: Cell::new(0),
@@ -616,7 +616,7 @@ impl RichOwner {
             // Publish the typed spelling first so one Undo of the conversion
             // restores it (including the trigger space), using the same Store.
             // Validate both source projections before the first mutation.
-            let previous_cells = self.selected_cells_checkpoint(old.selection());
+            let previous_selection = self.selection_checkpoint(old.selection());
             let mut binding = self.change_base(&current)?;
             let mut typed_fallback = None;
             let mut scope = crate::markdown_adapter::intent_scope(
@@ -818,13 +818,12 @@ impl RichOwner {
                     return Err(error);
                 }
             };
-            if let Some((token, cells)) = previous_cells {
-                self.record_selected_cells(token, cells);
+            if let Some((token, witness)) = previous_selection {
+                self.record_selection(token, witness);
             }
-            // A table move can finish with a different cell rectangle. Redo needs
-            // its own witness just as Undo needs the rectangle before the edit.
-            if let Some((token, cells)) = self.selected_cells_checkpoint(next.selection()) {
-                self.record_selected_cells(token, cells);
+            // Redo can have a different structural selection than Undo.
+            if let Some((token, witness)) = self.selection_checkpoint(next.selection()) {
+                self.record_selection(token, witness);
             }
             self.record_literal_notes(&projected.literal_footnotes);
             self.native
@@ -927,9 +926,16 @@ impl RichOwner {
                         state.selection(),
                         &u.snapshot.selections,
                     )
-                    .or_else(|| self.history_cells(&p, &u.snapshot.selections))
+                    .or_else(|| self.history_selection(&p, &u.snapshot.selections))
                     .or_else(|| restored_selection(&p, &u.snapshot.selections))
-                    {
+                    .or_else(|| {
+                        // A raw divider edge has no text leaf. Use the same
+                        // neighboring caret as a mode switch, not document start.
+                        let [(a, h)] = u.snapshot.selections.ranges.as_slice() else {
+                            return None;
+                        };
+                        (a == h).then(|| p.divider_caret(*a)).flatten()
+                    }) {
                         config = config.selection(selection);
                     }
                     let new = EditorState::create(config).map_err(|e| e.to_string())?;
