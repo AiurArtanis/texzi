@@ -1,0 +1,197 @@
+[
+  {
+    "id": "P0-FOOTNOTE-LITERAL",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "endByte": 3,
+    "steps": [
+      {"text": "[^qa]"}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^qa]: beta definition\n"
+  },
+  {
+    "id": "MD16-defined-key-by-key",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "["},
+      {"text": "^"},
+      {"text": "q"},
+      {"text": "a"},
+      {"text": "]"}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^qa]: beta definition\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-defined-last-key",
+    "source": "QA [^qatail\n\n[^qa]: beta definition\n",
+    "caretByte": 7,
+    "steps": [
+      {"text": "]", "ownUndo": true, "selection": [5, 5]}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^qa]: beta definition\n",
+    "bom": true
+  },
+  {
+    "id": "MD16-defined-continue",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^qa]", "selection": [5, 5]},
+      {"text": "x", "selection": [6, 6]}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]xtail\n\n[^qa]: beta definition\n"
+  },
+  {
+    "id": "MD16-defined-undo-redo",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true, "selection": [5, 5], "save": true},
+      {"undo": true, "selection": [4, 4], "raw": "QA tail\n\n[^qa]: beta definition\n", "save": true},
+      {"undo": false, "selection": [5, 5], "save": true}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^qa]: beta definition\n"
+  },
+  {
+    "id": "MD16-defined-earlier",
+    "source": "[^qa]: earlier\n\nQA tail\n\nTail __keep__ &amp;\n",
+    "caretByte": 19,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true}
+    ],
+    "requiresEdit": true,
+    "final": "[^qa]: earlier\n\nQA [^qa]tail\n\nTail __keep__ &amp;\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-defined-cjk",
+    "source": "中😀 尾\n\n[^脚]: 原样 __保留__\n",
+    "caretByte": 8,
+    "steps": [
+      {"text": "[^脚]", "ownUndo": true, "selection": [6, 6]}
+    ],
+    "requiresEdit": true,
+    "final": "中😀 [^脚]尾\n\n[^脚]: 原样 __保留__\n"
+  },
+  {
+    "id": "MD16-defined-neighbor",
+    "source": "QA [^qa] and tail $x$[^qa].\n\n[^qa]: __keep__\n",
+    "caretByte": 13,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa] and [^qa]tail $x$[^qa].\n\n[^qa]: __keep__\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-defined-mixed",
+    "source": "QA tail\n\n[^qa]: beta definition\n\nTail __Keep__ &amp;",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true, "selection": [5, 5]}
+    ],
+    "requiresEdit": true,
+    "originalDisk": "﻿QA tail\r\n\n[^qa]: beta definition\r\n\r\nTail __Keep__ &amp;",
+    "finalDisk": "﻿QA [^qa]tail\r\n\n[^qa]: beta definition\r\n\r\nTail __Keep__ &amp;"
+  },
+  {
+    "id": "MD16-defined-ime",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"composing": true, "value": "x", "unpublished": true},
+      {"sink": "x", "unpublished": true},
+      {"sink": "[^qa]", "unpublished": true},
+      {"composing": false, "value": "", "ownUndo": true, "selection": [5, 5]}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^qa]: beta definition\n"
+  },
+  {
+    "id": "MD16-missing",
+    "source": "QA tail\n\nTail __keep__\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true, "selection": [9, 9]}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\nTail __keep__\n",
+    "expectTypedNote": "[^qa]",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-wrong-case",
+    "source": "QA tail\n\n[^QA]: different\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true, "selection": [9, 9]}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^QA]: different\n",
+    "expectTypedNote": "[^qa]",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-unfinished",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^qa", "ownUndo": true, "selection": [8, 8]}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qatail\n\n[^qa]: beta definition\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-contains-space",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^q a]", "ownUndo": true, "selection": [10, 10], "textContent": "QA [^q a]tail"}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^q a\\]tail\n\n[^qa]: beta definition\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-nearby-code",
+    "source": "QA `beta`\n\n[^qa]: definition\n",
+    "caretByte": 6,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true}
+    ],
+    "requiresEdit": true,
+    "final": "QA `be[^qa]ta`\n\n[^qa]: definition\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-similar",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[qa]", "ownUndo": true, "selection": [8, 8]}
+    ],
+    "requiresEdit": true,
+    "final": "QA [qa]tail\n\n[^qa]: beta definition\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD16-defined-click",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "steps": [
+      {"text": "[^qa]", "ownUndo": true, "selection": [5, 5], "save": true},
+      {"footnote": "qa", "offset": 0, "selection": [11, 11], "unpublished": true}
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^qa]: beta definition\n"
+  }
+]

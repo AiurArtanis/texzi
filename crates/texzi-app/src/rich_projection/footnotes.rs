@@ -424,6 +424,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn completing_a_defined_note_matches_its_saved_model_and_history() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("footnotes/defined.json")).unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    run_case(case, eol);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn typing_a_new_reference_keeps_every_key_and_reopens_as_a_note() {
         for eol in ["\n", "\r\n"] {
             run_case(
