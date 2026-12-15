@@ -683,6 +683,10 @@ impl Projection {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }
+                    if let Some((edits, verified)) = local_patch::strong_seam(self, next, step) {
+                        *projection = Some(verified);
+                        return Ok(edits);
+                    }
                     if let Some((edits, verified)) = local_patch::cross_mark_text(self, next, step)?
                     {
                         *projection = Some(verified);

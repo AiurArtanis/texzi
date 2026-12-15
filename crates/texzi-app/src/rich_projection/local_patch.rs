@@ -12,6 +12,127 @@ use std::{borrow::Cow, ops::Range};
 pub(super) use texzi_markdown::spelling::inline_spellings;
 use texzi_markdown::spelling::{SPACE_ENTITY, text_spellings};
 
+impl Projection {
+    /// A deletion at the edge can expose an ordinary content space to the
+    /// Markdown parser's indentation/trailing-space trimming. Shield only the
+    /// single adjacent, mapped character. Authored indentation is not text.
+    pub(crate) fn exposed_space(&self, step: &ReplaceStep) -> Option<(Range<usize>, &'static str)> {
+        if step.from >= step.to || step.slice.size() != 0 || step.structure {
+            return None;
+        }
+        let from = self.doc.resolve(step.from).ok()?;
+        let to = self.doc.resolve(step.to).ok()?;
+        if from.depth != 1
+            || !from.same_parent(&to)
+            || !matches!(from.parent().ty().name(), "paragraph" | "heading")
+        {
+            return None;
+        }
+        let block = self.blocks.get(from.index(0))?;
+        if block.opaque {
+            return None;
+        }
+        let start = from.parent_offset + 1;
+        let end = to.parent_offset + 1;
+        let (a, z, space) = if start == 1 {
+            (start, end + 1, end)
+        } else if to.parent_offset == to.parent().content().size() {
+            (start.checked_sub(1)?, end, start - 1)
+        } else {
+            return None;
+        };
+        let mut at = a;
+        let mut bytes: Option<Range<usize>> = None;
+        for unit in block
+            .text_map
+            .units
+            .iter()
+            .filter(|u| u.rich.end > a && u.rich.start < z)
+        {
+            if unit.rich.start != at || unit.rich.end > z {
+                return None;
+            }
+            if at == space && self.source.get(unit.source.clone())? != " " {
+                return None;
+            }
+            if let Some(r) = bytes.as_mut() {
+                if r.end != unit.source.start {
+                    return None;
+                }
+                r.end = unit.source.end;
+            } else {
+                bytes = Some(unit.source.clone());
+            }
+            at = unit.rich.end;
+        }
+        if at != z || space == 0 {
+            return None;
+        }
+        Some((bytes?, SPACE_ENTITY))
+    }
+}
+
+/// Deleting the separator against a strong span can make its two underscores
+/// an intraword literal. Only the facing ASCII separator and this exact
+/// delimiter pair can change. Do not reserialize the heading or its siblings.
+pub(super) fn strong_seam(
+    p: &Projection,
+    next: &Node,
+    step: &ReplaceStep,
+) -> Option<(Vec<SourceEdit>, Projection)> {
+    if step.to != step.from + 1 || step.slice.size() != 0 {
+        return None;
+    }
+    let a = p.doc.resolve(step.from).ok()?;
+    let b = p.doc.resolve(step.to).ok()?;
+    if a.depth != 1
+        || !a.same_parent(&b)
+        || !matches!(a.parent().ty().name(), "heading" | "paragraph")
+    {
+        return None;
+    }
+    let block = p.blocks.get(a.index(0))?;
+    if block.opaque || b.text_offset() != 0 {
+        return None;
+    }
+    let left = a.node_before()?;
+    let right = b.node_after()?;
+    if !left.marks().is_empty()
+        || !left.text()?.ends_with(char::is_alphanumeric)
+        || right.marks().len() != 1
+        || right.marks()[0].ty.name() != "bold"
+    {
+        return None;
+    }
+    let space = block
+        .text_map
+        .units
+        .iter()
+        .find(|u| u.rich.start == a.parent_offset + 1)?
+        .source
+        .clone();
+    let begin = space.end;
+    let end = begin.checked_add(2 + right.text()?.len())?;
+    if p.source.get(space.clone())? != " "
+        || p.source.get(begin..begin + 2)? != "__"
+        || p.source.get(begin + 2..end)? != right.text()?
+        || p.source.get(end..end + 2)? != "__"
+        || end + 2 > block.source.end
+    {
+        return None;
+    }
+    let edits = vec![
+        (space.start..begin + 2, "**".to_string()),
+        (end..end + 2, "**".to_string()),
+    ];
+    let mut raw = p.source.clone();
+    for (range, text) in edits.iter().rev() {
+        raw.replace_range(range.clone(), text);
+    }
+    let projected = Projection::parse_live(next, raw).ok()?;
+    (&projected.doc == next).then_some((edits, projected))
+}
+
 fn candidates(p: &Projection, pos: usize) -> Vec<usize> {
     let mut base = 0;
     let mut out = Vec::new();
@@ -116,6 +237,20 @@ pub(super) fn text_step(
                     }
                 }
             }
+        }
+    }
+    if text.is_empty()
+        && let Some((range, replacement)) = p.exposed_space(step)
+    {
+        let mut raw = p.source.clone();
+        raw.replace_range(range.clone(), replacement);
+        if let Ok(mut projected) = Projection::parse_live(next, raw)
+            && &projected.doc == next
+        {
+            projected
+                .generated_spaces
+                .record_inserted(range.start, &[0]);
+            return Some(((range, replacement.to_owned()), projected));
         }
     }
     fenced_line_start(p, next, step, &text)

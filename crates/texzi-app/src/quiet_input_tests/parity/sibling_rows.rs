@@ -58,3 +58,31 @@ fn delete_whole_items_preserves_following_marker_and_direction() {
         "mixed",
     );
 }
+
+#[test]
+fn deleting_up_to_a_space_after_a_heading_join_keeps_neighboring_spelling() {
+    for eol in ["\n", "\r\n"] {
+        run_case(
+            &json!({
+                "id":"85-heading-join-separator","source":"## 标题| ###\n\n正文 __保留__\n\nTail __keep__ &amp;\n",
+                "bom":true,"requiresEdit":true,"steps":[
+                    {"key":"delete","raw":"## 标题正文 __保留__ ###\n\nTail __keep__ &amp;\n"},
+                    {"key":"delete"},{"key":"delete","raw":"## 标题 __保留__ ###\n\nTail __keep__ &amp;\n"},
+                    {"key":"delete","textContent":"标题保留","offset":2}],
+                "final":"## 标题**保留** ###\n\nTail __keep__ &amp;\n"
+            }),
+            eol,
+        );
+        for suffix in ["__保留__", "尾文"] {
+            run_case(
+                &json!({
+                    "id":"85-expose-space","source":format!("## 标题 ###\n\n正文| {suffix}\n\nTail __keep__ &amp;\n"),
+                    "bom":true,"requiresEdit":true,"steps":[{"key":"backspace"},
+                        {"key":"backspace","offset":0,"textContent":(if suffix=="尾文" {" 尾文"}else{" 保留"})}],
+                    "final":format!("## 标题 ###\n\n&#32;{suffix}\n\nTail __keep__ &amp;\n")
+                }),
+                eol,
+            );
+        }
+    }
+}

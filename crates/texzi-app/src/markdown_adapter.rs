@@ -156,5 +156,13 @@ pub(super) fn intent_scope(
     {
         return Some(vec![span]);
     }
+    if let Some(step) = step.as_any().downcast_ref::<ReplaceStep>()
+        && let Some((range, _)) = p.exposed_space(step)
+        && range.start <= a
+        && h <= range.end
+        && range.len() == h.checked_sub(a)? + 1
+    {
+        return Some(vec![range]);
+    }
     Some(vec![a..h])
 }
