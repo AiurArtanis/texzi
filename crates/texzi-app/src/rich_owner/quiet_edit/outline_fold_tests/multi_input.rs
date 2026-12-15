@@ -191,3 +191,101 @@ fn unsafe_member_and_block_edge_cannot_commit_a_subset() {
         });
     }
 }
+
+#[test]
+fn adjacent_ranges_delete_as_one_text_run_and_backwards_primary_survives_undo() {
+    let original = "abCDxyEF\n\nTail __Keep__\n";
+    for key in ["delete", "backspace"] {
+        with_doc(original, |w| {
+            let a = w.position("abCDxyEF");
+            w.place(a + 2, a + 4);
+            click(w, a + 6, false);
+            click(w, a + 4, true);
+            let old = state(w);
+            assert_eq!(old, (0, vec![(2, 4), (6, 4)], (0, 0)));
+            w.key(key);
+            assert_eq!(state(w), (1, vec![(2, 2)], (1, 0)));
+            assert_eq!(w.save(), b"abEF\n\nTail __Keep__\n");
+            w.undo();
+            assert_eq!(state(w).1, old.1);
+            assert_eq!(w.save(), original.as_bytes());
+            w.key("escape");
+            assert_eq!(state(w).1, [(6, 4)]);
+            assert_eq!(state(w).2, (0, 1));
+        });
+    }
+}
+
+#[test]
+fn text_and_caret_can_type_again_and_keep_each_action_separate() {
+    let original = "正文甲\n\n09)  entry\n10)  __Keep__  \n";
+    with_doc(original, |w| {
+        let a = w.position("正文甲");
+        let b = w.position("entry");
+        w.place(a + 2, a + 1);
+        click(w, b + 2, false);
+        let old = state(w);
+        assert_eq!(old.1.len(), 2);
+        w.type_q();
+        let once = "正Q甲\n\n09)  enQtry\n10)  __Keep__  \n";
+        assert_eq!(w.save(), once.as_bytes());
+        let after = state(w);
+        w.event(
+            w.left_sink(),
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: "Q中".to_string(),
+                count: 2,
+            },
+        );
+        assert_eq!(state(w).2, (2, 0));
+        assert_eq!(
+            w.save(),
+            "正Q中甲\n\n09)  enQ中try\n10)  __Keep__  \n".as_bytes()
+        );
+        w.undo();
+        assert_eq!(state(w).1, after.1);
+        assert_eq!(w.save(), once.as_bytes());
+        w.undo();
+        assert_eq!(state(w).1, old.1);
+        assert_eq!(w.save(), original.as_bytes());
+    });
+}
+
+#[test]
+fn supported_position_next_to_a_fence_does_not_grant_a_partial_edit() {
+    let original = "abc\n\n```rs\ncode\n```\n\nTail\n";
+    with_doc(original, |w| {
+        let a = w.position("abc") + 1;
+        let b = w.position("code") + 1;
+        w.place(a, a);
+        click(w, b, false);
+        let old = state(w);
+        assert_eq!(old.1.len(), 2);
+        w.type_q();
+        assert_eq!(state(w), old);
+        assert_eq!(w.save(), original.as_bytes());
+    });
+}
+
+#[test]
+fn valid_single_range_command_cannot_bypass_a_live_batch() {
+    with_doc("ab cd\n", |w| {
+        let a = w.position("ab") + 1;
+        let b = w.position("cd") + 1;
+        w.place(a, a);
+        click(w, b, false);
+        let old = state(w);
+        assert_eq!(old.1.len(), 2);
+        w.action(move |(_, g)| {
+            let session = g[0].session();
+            let state = session.state();
+            let mut tr = state.tr();
+            tr.insert_text("solo", Some(b), Some(b));
+            assert!(tr.doc_changed());
+            let _ = session.dispatch(tr);
+        });
+        assert_eq!(state(w), old);
+        assert_eq!(w.save(), b"ab cd\n");
+    });
+}

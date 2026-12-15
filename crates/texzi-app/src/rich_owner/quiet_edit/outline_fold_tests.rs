@@ -145,7 +145,11 @@ impl Mounted {
             let case = thread.name().unwrap().rsplit("::").next().unwrap();
             let dir = PathBuf::from(root).join(case);
             fs::create_dir_all(&dir).unwrap();
-            let dir = if GRIPS.with(std::cell::Cell::get) {
+            let dir = if GRIPS.with(std::cell::Cell::get)
+                || thread
+                    .name()
+                    .is_some_and(|id| id.contains("::multi_input::"))
+            {
                 (1..)
                     .map(|i| dir.join(format!("sample-{i:02}")))
                     .find(|path| match fs::create_dir(path) {

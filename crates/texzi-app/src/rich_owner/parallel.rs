@@ -1,7 +1,6 @@
 //! A rich selection is a view on the native Store ranges. Keep the primary
 //! range first for NSH, but retain source order and direction for history.
 use super::{ExternalSelections, Projection, RichOwner, owner};
-use nsh_base::editor::ExternalDocument;
 use nsh_base::rich_editor::{
     model::{Node, ResolvedPos},
     state::{
