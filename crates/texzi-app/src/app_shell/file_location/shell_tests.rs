@@ -376,7 +376,7 @@ fn external_change_reparses_the_visible_rich_pane_beside_the_source_pane() {
         std::thread::sleep(Duration::from_millis(4));
     }
     pump(&mut core, &mut keys);
-    in_shell(&mut core, &shell, |shell| {
+    in_shell(&mut core, &shell, move |shell| {
         let left = shell.primary().unwrap();
         let right = shell.visible_split().unwrap();
         assert!(left.displayed_rich() && !right.displayed_rich());
