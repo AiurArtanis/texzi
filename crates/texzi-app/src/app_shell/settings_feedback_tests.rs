@@ -890,7 +890,7 @@ fn switching_out_keeps_the_settings_scroller_until_the_tab_is_closed() {
     let mut mounted = Mounted::new(840.0, 1.5);
     mounted.press("设置");
     let original = mounted.settings_scroll.unwrap();
-    let font = mounted.labeled("源码与代码字体");
+    let font = mounted.labeled("编辑器字号");
     let initial_y = mounted.core.measure(font).unwrap().page.y.0;
     mounted
         .core

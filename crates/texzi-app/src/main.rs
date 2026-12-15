@@ -164,7 +164,14 @@ mod app {
         let size_only = |size, style: &str| format!("text-[{:.2}px] {style}", size * scale);
         let space = |axis, value| format!("{axis}-[{:.2}px]", value * scale);
         let margins = |top, bottom| format!("{} {}", space("mt", top), space("mb", bottom));
-        classes.content = Some(typography(default_body_size, 24.0, inset).into());
+        classes.content = Some(
+            typography(
+                default_body_size,
+                24.0,
+                &format!("font-(family-name:--font-body) {inset}"),
+            )
+            .into(),
+        );
         classes.image_paragraph = Some(size_only(
             12.0,
             &format!("max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] text-(--ink-2) {}", margins(12.0, 10.0)),

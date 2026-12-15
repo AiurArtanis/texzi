@@ -211,3 +211,190 @@ fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
     fs::remove_dir(nested).unwrap();
     fs::remove_dir(folder).unwrap();
 }
+
+#[test]
+fn external_change_refreshes_clean_split_and_never_overwrites_pending_typing() {
+    use nsh_base::editor::{ExternalEditKind, ExternalSelections};
+    let dir = fixture_directory("external-refresh");
+    let path = dir.join("watch.txt");
+    fs::write(&path, b"first").unwrap();
+    let opened = path.canonicalize().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let size = Size::new(px(1100.0), px(700.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<FileLocationWorkbench>(|| ()));
+    let mut keys = None;
+    pump(&mut core, &mut keys);
+    let shell = MOUNTED.with(|mounted| mounted.take().unwrap());
+
+    let original = in_shell(&mut core, &shell, move |shell| {
+        let doc = shell.open_canonical_with_view(opened, None).unwrap();
+        let snap = doc.source.snapshot().unwrap();
+        doc.source
+            .select(
+                snap.revision,
+                snap.view_epoch,
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(2, 2)],
+                },
+            )
+            .unwrap();
+        shell.mount_split(&doc, false).unwrap();
+        doc
+    });
+    pump(&mut core, &mut keys);
+    let poll = |core: &mut Core<ApproxTextEngine>, keys: &mut Option<Arc<Keymap>>, edit: bool| {
+        in_shell(core, &shell, move |shell| {
+            shell.poll_external_changes();
+            assert!(shell.polling_contents.get());
+            if edit {
+                let doc = shell.primary().unwrap();
+                let snap = doc.source.snapshot().unwrap();
+                doc.source
+                    .edit(
+                        snap.revision,
+                        snap.view_epoch,
+                        vec![(0..0, "X".into())],
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(1, 1)],
+                        },
+                        ExternalEditKind::Typing,
+                    )
+                    .unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shell.polling_contents.get() {
+            pump(core, keys);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        pump(core, keys);
+    };
+    poll(&mut core, &mut keys, false);
+    fs::write(&path, b"equal").unwrap();
+    poll(&mut core, &mut keys, false);
+    let old = original.clone();
+    in_shell(&mut core, &shell, move |shell| {
+        let refreshed = shell.primary().unwrap();
+        assert_eq!(refreshed.id, old.id);
+        assert!(!Rc::ptr_eq(&refreshed, &old));
+        assert_eq!(
+            refreshed.source.snapshot().unwrap().selections.ranges,
+            [(2, 2)]
+        );
+        for paper in [refreshed, shell.visible_split().unwrap()] {
+            assert_paper_mounted(&paper);
+            assert_eq!(paper.source.text().unwrap(), "equal");
+            assert!(!paper.source.is_dirty().unwrap());
+        }
+    });
+    let temp = dir.join("replacement.txt");
+    fs::write(&temp, b"world").unwrap();
+    fs::rename(&temp, &path).unwrap();
+    poll(&mut core, &mut keys, false);
+    in_shell(&mut core, &shell, |shell| {
+        assert_eq!(
+            shell.visible_split().unwrap().source.text().unwrap(),
+            "world"
+        )
+    });
+    fs::write(&path, b"third").unwrap();
+    poll(&mut core, &mut keys, true);
+    in_shell(&mut core, &shell, |shell| {
+        for paper in [shell.primary().unwrap(), shell.visible_split().unwrap()] {
+            assert_eq!(paper.source.text().unwrap(), "Xworld");
+            assert!(paper.source.is_dirty().unwrap());
+        }
+    });
+    assert_eq!(fs::read(&path).unwrap(), b"third");
+    drop(core);
+    drop(shell);
+    drop(original);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn external_change_reparses_the_visible_rich_pane_beside_the_source_pane() {
+    use nsh_base::rich_editor::view::RichEditorApi;
+    let dir = fixture_directory("external-markdown");
+    let path = dir.join("note.md");
+    let original = b"\xef\xbb\xbf# One\r\n\n__keep__\n";
+    let changed = b"\xef\xbb\xbf# Two\r\n\n__keep__\n";
+    fs::write(&path, original).unwrap();
+    let opened = path.canonicalize().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let size = Size::new(px(1100.0), px(700.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<FileLocationWorkbench>(|| ()));
+    let mut keys = None;
+    pump(&mut core, &mut keys);
+    let shell = MOUNTED.with(|mounted| mounted.take().unwrap());
+
+    in_shell(&mut core, &shell, move |shell| {
+        let doc = shell.open_canonical_with_view(opened, None).unwrap();
+        if !doc.displayed_rich() {
+            doc.gate.to_rich();
+        }
+        assert!(doc.displayed_rich());
+        assert_eq!(
+            doc.gate.session().state().doc().child(0).text_content(),
+            "One"
+        );
+        let right = shell.mount_split(&doc, false).unwrap();
+        assert!(!right.displayed_rich());
+    });
+    pump(&mut core, &mut keys);
+    fs::write(&path, changed).unwrap();
+    in_shell(&mut core, &shell, |shell| {
+        shell.poll_external_changes();
+        assert!(shell.polling_contents.get());
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shell.polling_contents.get() {
+        pump(&mut core, &mut keys);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    pump(&mut core, &mut keys);
+    in_shell(&mut core, &shell, move |shell| {
+        let left = shell.primary().unwrap();
+        let right = shell.visible_split().unwrap();
+        assert!(left.displayed_rich() && !right.displayed_rich());
+        assert!(left.rich_reference.api::<RichEditorApi>().is_some());
+        assert_paper_mounted(&right);
+        assert_eq!(
+            left.gate.session().state().doc().child(0).text_content(),
+            "Two"
+        );
+        for paper in [left, right] {
+            assert_eq!(paper.source.text().unwrap(), "# Two\n\n__keep__\n");
+            assert_eq!(paper.source.recovery_format().1.unwrap().as_ref(), changed);
+            assert!(!paper.source.is_dirty().unwrap());
+        }
+    });
+    assert_eq!(fs::read(&path).unwrap(), changed);
+    drop(core);
+    drop(shell);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}

@@ -60,6 +60,7 @@ pub(super) struct Offer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CheckError {
+    Timeout,
     Network,
     InvalidRelease,
     WrongPackage,
@@ -68,13 +69,16 @@ pub(super) enum CheckError {
 
 impl CheckError {
     pub(super) fn message(self) -> &'static str {
+        crate::i18n::text(self.resource())
+    }
+
+    pub(super) fn resource(self) -> &'static str {
         match self {
-            Self::Network => crate::i18n::text("release.couldNotConnectToTheTryAgain"),
-            Self::InvalidRelease => crate::i18n::text("release.invalidReleaseVersionOrSource"),
-            Self::WrongPackage => crate::i18n::text("release.noWindowsX64UpdateIsInstallationType"),
-            Self::InvalidChecksum => {
-                crate::i18n::text("release.theReleasePackageDoesNot256Manifest")
-            }
+            Self::Timeout => "updates.timeout",
+            Self::Network => "release.couldNotConnectToTheTryAgain",
+            Self::InvalidRelease => "release.invalidReleaseVersionOrSource",
+            Self::WrongPackage => "release.noWindowsX64UpdateIsInstallationType",
+            Self::InvalidChecksum => "release.theReleasePackageDoesNot256Manifest",
         }
     }
 }
@@ -207,7 +211,13 @@ pub(super) fn check(distribution: Distribution) -> Result<Option<Offer>, CheckEr
             .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
             .call()
             .and_then(|mut response| response.body_mut().with_config().limit(limit).read_to_vec())
-            .map_err(|_| CheckError::Network)
+            .map_err(|error| match error {
+                ureq::Error::Timeout(_) => CheckError::Timeout,
+                ureq::Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    CheckError::Timeout
+                }
+                _ => CheckError::Network,
+            })
     })
 }
 

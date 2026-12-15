@@ -125,6 +125,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 Some(0) => Some("texzi.file.save-failure.retry"),
                 Some(1) => Some("texzi.file.save-failure.save-as"),
                 Some(2) => Some("texzi.file.save-failure.cancel"),
+                Some(3) => Some("texzi.file.save-failure.compare"),
                 _ => None,
             }),
             UIA_AutomationIdPropertyId => Var::opt_str(match button {

@@ -1,0 +1,206 @@
+use super::*;
+use std::sync::OnceLock;
+use windows::{
+    Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_WEIGHT_NORMAL, DWriteCreateFactory, IDWriteFactory, IDWriteFont1,
+    },
+    core::Interface,
+};
+
+// Keep only family names, never share apartment-bound objects between windows.
+fn installed() -> &'static BTreeMap<String, bool> {
+    static FAMILIES: OnceLock<BTreeMap<String, bool>> = OnceLock::new();
+    FAMILIES.get_or_init(|| enumerate().unwrap_or_default())
+}
+
+fn enumerate() -> Option<BTreeMap<String, bool>> {
+    // SAFETY: DirectWrite owns the collection. Family indices come from that collection,
+    // and GetString takes a buffer sized for its UTF-16 result including the terminator.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let mut collection = None;
+        factory
+            .GetSystemFontCollection(&mut collection, true)
+            .ok()?;
+        let collection = collection?;
+        let mut families = BTreeMap::new();
+        for index in 0..collection.GetFontFamilyCount() {
+            let Ok(family) = collection.GetFontFamily(index) else {
+                continue;
+            };
+            let Ok(names) = family.GetFamilyNames() else {
+                continue;
+            };
+            let Ok(len) = names.GetStringLength(0) else {
+                continue;
+            };
+            let mut buf = vec![0; len as usize + 1];
+            if names.GetString(0, &mut buf).is_err() {
+                continue;
+            }
+            let Ok(name) = String::from_utf16(&buf[..len as usize]) else {
+                continue;
+            };
+            // Family settings accept comma-delimited stacks. Do not offer a name
+            // that would be reinterpreted as multiple families on reopen.
+            if name.trim().is_empty() || name.contains(',') || name.chars().any(char::is_control) {
+                continue;
+            }
+            let mono = family
+                .GetFirstMatchingFont(
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )
+                .and_then(|face| face.cast::<IDWriteFont1>())
+                .is_ok_and(|face| face.IsMonospacedFont().as_bool());
+            families.insert(name, mono);
+        }
+        Some(families)
+    }
+}
+
+pub(super) fn control(
+    prefs: Rc<settings::Settings>,
+    id: &'static str,
+    state: Rc<SettingsView>,
+    root: Signal<Option<PathBuf>>,
+) -> AnyElement {
+    dynamic(move || {
+        let scope = selected_root(&state, root);
+        Some(picker(prefs.clone(), id, state.clone(), root, scope))
+    })
+    .into_element()
+}
+
+fn picker(
+    prefs: Rc<settings::Settings>,
+    id: &'static str,
+    state: Rc<SettingsView>,
+    root: Signal<Option<PathBuf>>,
+    scope: Option<PathBuf>,
+) -> impl IntoElement {
+    let read = prefs.clone();
+    let read_scope = scope.clone();
+    let selected = computed(move || {
+        let value = read.effective(id, read_scope.as_deref()).0;
+        SharedString::from(value.as_str().unwrap().to_owned())
+    });
+    let default = settings::definition(id)["default"].as_str().unwrap();
+    let default_label = i18n::text("settings.defaultFont");
+    let mut items = vec![nsh_base::SelectItem::new(default, default_label)];
+    for (name, mono) in installed() {
+        if name != default && (id != settings::FONT_FAMILY || *mono) {
+            items.push(nsh_base::SelectItem::new(name.clone(), name.clone()));
+        }
+    }
+    nsh_base::select()
+        .items(items)
+        .searchable(true)
+        .search_accessibility_label(setting_name(id))
+        .accessibility_label(setting_name(id))
+        .value(move || nsh_base::SelectValue::from(selected.get()))
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .popup_class("rounded-[10px] border border-(--chrome-edge) bg-(--glass-solid) text-(--glass-label)")
+        .list_class("max-h-64 p-1")
+        .item_class("min-h-7 rounded-md px-2 py-1 text-xs selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground")
+        .trigger(view()
+            .min_h(px(31.0))
+            .min_w(px(128.0))
+            .max_w(relative(1.0))
+            .px(px(10.0))
+            .flex_row().items_center().justify_between().gap(px(8.0))
+            .app_class(CONTROL_STATES)
+            .rounded(px(8.0))
+            .border(border_width)
+            .border_color(quiet_control_edge)
+            .bg(recessed_surface)
+            .child(text(move || {
+                let value = selected.get();
+                if value.as_ref() == default { SharedString::from(default_label) } else { value }
+            }).flex_shrink(1.0).min_w(px(0.0)).text_size(px(12.0)))
+            .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)))
+        .on_change(move |value: &Option<SharedString>| {
+            let Some(value) = value else { return };
+            if !state.can_apply(root) { return; }
+            if selected_root(&state, root) != scope {
+                prefs.error.set(Some(i18n::text("settings.choiceChanged").into()));
+                return;
+            }
+            prefs.apply(id, scope.as_deref(), Some(Value::String(value.to_string())));
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{editor_owner::NativeView, rich_owner::ModeGate};
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+
+    #[component]
+    fn MixedFonts() -> impl IntoElement {
+        let source = NativeView::fixture("Body `inline`\n\n```\nfenced\n```");
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        assert!(gate.rich_mode.get());
+        view().size_full().child(text("Chrome")).child(
+            nsh_base::rich_editor::view::rich_editor()
+                .editor(gate.session())
+                .classes(crate::app::rich_classes())
+                .size_full(),
+        )
+    }
+
+    #[test]
+    fn mounted_ui_body_inline_and_fenced_code_resolve_distinct_families() {
+        let mut tokens = crate::origami::initial_tokens();
+        tokens.set_font("font-sans", "Segoe UI");
+        tokens.set_font("font-body", "Georgia");
+        tokens.set_font("font-mono", "Consolas");
+        let mut core = Core::new(ApproxTextEngine, size(px(640.0), px(450.0)));
+        // mount_root alone does not install the window engine’s initial tokens.
+        core.set_tokens(tokens);
+        core.mount_root(&Root::of::<MixedFonts>());
+        let mut families = BTreeMap::new();
+        for _ in 0..8 {
+            core.run_component_tasks();
+            let Some(batch) = core.commit() else { continue };
+            for item in batch.items {
+                let MountItem::Text { text, .. } = item else {
+                    continue;
+                };
+                for word in ["Chrome", "Body", "inline", "fenced"] {
+                    let Some(pos) = text.text.find(word) else {
+                        continue;
+                    };
+                    let offset = text.text[..pos].encode_utf16().count() as u32;
+                    let run = text
+                        .spans
+                        .iter()
+                        .find(|run| (run.start..run.end).contains(&offset))
+                        .unwrap();
+                    families.insert(
+                        word,
+                        run.style
+                            .font_family
+                            .map(|family| family.name().to_string()),
+                    );
+                }
+            }
+        }
+        for (word, expected) in [
+            ("Chrome", "Segoe UI"),
+            ("Body", "Georgia"),
+            ("inline", "Consolas"),
+            ("fenced", "Consolas"),
+        ] {
+            assert_eq!(
+                families.get(word).and_then(|family| family.as_deref()),
+                Some(expected),
+                "{word}: {families:?}"
+            );
+        }
+    }
+}

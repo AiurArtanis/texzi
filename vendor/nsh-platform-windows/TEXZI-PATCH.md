@@ -67,6 +67,14 @@ file_requests::recycle_workspace_folder runs the explicitly approved workspace a
 
 The window-bound confirmation exposes the target path, its initially focused Cancel action and a distinct Recycle action through the P3 accessibility provider. Escape and backdrop dismissal cannot produce Recycle. A checked menu radio item can advertise Invoke when it declares a named activation action, so an accessibility client can select the exact row and still read its checked state.
 
+## Texzi: compare a conflicting save
+
+The workbench save-failure dialog accepts an optional fourth default action,
+`compare` (UIA `texzi.file.save-failure.compare`). The original three positions
+remain Retry, Save As and Cancel. Escape still selects Cancel. Only the dialog's
+actual buttons can reply. Comparison grants no write permission. The application
+revalidates the observed revision, file identity and bytes separately on confirmation.
+
 ## Texzi: confirmed file overwrite
 
 The document Save As picker is owned by the declared AppWindow, so dismissing the picker returns to that workbench. For an existing destination, its P3 confirmation presents the complete file path and owns keyboard focus while the user reviews it. Cancel receives initial focus and has a distinct UI Automation action. Only the explicit Overwrite reply authorizes replacing the already verified destination. Generic and recovery copy pickers retain native overwrite confirmation.

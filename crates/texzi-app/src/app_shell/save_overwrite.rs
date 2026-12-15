@@ -42,6 +42,7 @@ pub(super) fn ask(
 pub(super) fn failure(
     host: &ElementRef,
     message: String,
+    conflict: bool,
 ) -> impl Future<Output = Result<Option<String>, String>> + use<> {
     let options = nsh_base::alert_dialog()
         .title(crate::i18n::text("saveoverwrite.saveFailed"))
@@ -50,9 +51,15 @@ pub(super) fn failure(
             &[("message", &message)],
         ))
         .action("retry", crate::i18n::text("common.retry"))
-        .action("save-as", crate::i18n::text("common.saveAs"))
+        .action("save-as", crate::i18n::text("common.saveAs"));
+    let options = options
         .cancel("cancel", crate::i18n::text("common.cancel"))
         .close_on_escape(true);
+    let options = if conflict {
+        options.action("compare", crate::i18n::text("external.compare"))
+    } else {
+        options
+    };
     #[cfg(not(test))]
     {
         nsh_platform_windows::show_save_failure(host, options)

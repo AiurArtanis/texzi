@@ -257,7 +257,7 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                 .app_class(CONTROL_STATES)
                 .label(crate::i18n::text("workspacemenu.workspaceMenu"))
                 .child(crate::origami_icons::state_glyph(
-                    FOLDER_ICON,
+                    "workspace-folder",
                     18.0,
                     move || opened.get(),
                 ))

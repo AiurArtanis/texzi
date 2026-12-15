@@ -179,7 +179,10 @@ impl Source {
         }
         let invocation = match self.target {
             Some(target) => Invocation::External(target.confirm_shortcut()?),
-            None => Invocation::Unavailable(self.display),
+            None => match self.identity.known_host() {
+                Some(name) => Invocation::UnverifiedHost(self.display, name),
+                None => Invocation::Unavailable(self.display),
+            },
         };
         self.identity.is_current().then_some(invocation)
     }

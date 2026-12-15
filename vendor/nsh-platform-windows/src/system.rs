@@ -1193,12 +1193,12 @@ fn show_recovered_request(
     show_owned_request(host, request, open_recovered_draft)
 }
 
-const SAVE_FAILURE_ACTIONS: [&str; 3] = ["retry", "save-as", "cancel"];
+const SAVE_FAILURE_ACTIONS: [&str; 4] = ["retry", "save-as", "cancel", "compare"];
 
 fn save_failure_dialog(options: AlertDialogOptions) -> Option<Dialog> {
     if options.presentation != AlertDialogPresentation::Alert
         || options.input.is_some()
-        || options.actions.len() != SAVE_FAILURE_ACTIONS.len()
+        || !matches!(options.actions.len(), 3 | 4)
     {
         return None;
     }
@@ -3252,6 +3252,7 @@ impl DialogItem {
                 } else if let DialogReply::SaveFailure { sender, .. } = &dialog.reply
                     && let Some(sender) = sender.take()
                     && let Ok(index) = usize::try_from(index)
+                    && index < dialog.styles.len()
                     && let Some(id) = SAVE_FAILURE_ACTIONS.get(index)
                 {
                     let _ = sender.send((*id).to_owned());

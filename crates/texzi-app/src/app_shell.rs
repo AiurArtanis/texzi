@@ -9,6 +9,7 @@ mod bookshelf_new_file;
 mod breadcrumbs;
 mod caption_art;
 mod draft_close;
+mod external_change;
 mod file_location;
 pub(crate) mod find_panel;
 mod frame_context;
@@ -720,6 +721,8 @@ struct Shell {
     folder_replace: sidebar_search::ReplaceController,
     tracked_file_locations: RefCell<HashMap<u64, TrackedFileLocation>>,
     checking_file_locations: Cell<bool>,
+    polling_contents: Cell<bool>,
+    disk_checks: RefCell<HashMap<u64, external_change::Check>>,
     writing_modes: writing_modes::State,
     split_down: Signal<bool>,
     preferred_split: Signal<bool>,
@@ -741,6 +744,7 @@ struct Shell {
     recent: Signal<Vec<PathBuf>>,
     quick_files: Signal<Vec<crate::quick_open::Candidate>>,
     quick_origin: Signal<Option<PathBuf>>,
+    limited_scan: RefCell<Option<(PathBuf, std::time::Instant)>>,
     quick_notice: Signal<SearchStatus>,
     quick_scanning: Signal<bool>,
     quick_cancel: RefCell<Option<Arc<AtomicBool>>>,
@@ -1139,7 +1143,10 @@ impl Shell {
 
     fn zen_reading_width(&self, rich: bool, zoom: f32) -> Points {
         let (family, size) = if rich {
-            ("system-ui".to_owned(), self.rich_body_font_size())
+            (
+                settings::body_font_stack(self.preference(settings::BODY_FONT).as_str().unwrap()),
+                self.rich_body_font_size(),
+            )
         } else {
             (self.source_font_family(), self.source_font_size())
         };
@@ -1240,6 +1247,8 @@ impl Shell {
             folder_replace: sidebar_search::ReplaceController::new(),
             tracked_file_locations: RefCell::new(HashMap::new()),
             checking_file_locations: Cell::new(false),
+            polling_contents: Cell::new(false),
+            disk_checks: RefCell::default(),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
             preferred_split: signal(false),
@@ -1261,6 +1270,7 @@ impl Shell {
             recent: signal(vec![]),
             quick_files: signal(vec![]),
             quick_origin: signal(None),
+            limited_scan: RefCell::new(None),
             quick_notice: signal(SearchStatus::default()),
             quick_scanning: signal(false),
             quick_cancel: RefCell::new(None),
@@ -1341,14 +1351,39 @@ impl Shell {
         let quick = s.clone();
         effect(move || {
             let root = quick.root.get();
+            if quick
+                .limited_scan
+                .borrow()
+                .as_ref()
+                .is_some_and(|(old, _)| Some(old) != root.as_ref())
+            {
+                quick.limited_scan.take();
+            }
             let panel = quick.panel.get();
             if quick_lists_files(&panel) {
-                quick.start_quick(root);
+                quick.resume_quick(root);
             } else {
                 quick.cancel_quick(false);
             }
             if !is_quick_panel(&panel) {
                 quick.quick_composing.set(false);
+            }
+        });
+        // A command-only visit must not relaunch a capped scan, even after
+        // the file cache expires. Refresh when the user actually asks for files.
+        let files = s.clone();
+        effect(move || {
+            let scope = files.quick_scope.get();
+            let panel = files.panel.get();
+            if panel == "files" || (panel == SPOTLIGHT_PANEL && scope == QuickScope::Files) {
+                let expired = files
+                    .limited_scan
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(_, when)| when.elapsed() >= std::time::Duration::from_secs(30));
+                if expired {
+                    files.start_quick(files.root.get_untracked());
+                }
             }
         });
         s.add_blank();
@@ -1778,6 +1813,7 @@ impl Shell {
             set_timeout(std::time::Duration::from_millis(950), move || {
                 if let Some(shell) = weak.upgrade() {
                     shell.check_open_file_locations();
+                    shell.poll_external_changes();
                     shell.watch_open_file_locations();
                 }
             });
@@ -1956,6 +1992,7 @@ impl Shell {
             .then(|| crate::i18n::text("shell.thisCommandIsUnavailableYourNotChanged").into())
     }
     fn explain(self: &Rc<Self>, title: &str, message: &str) {
+        self.notifications.log_error(title);
         self.notice.set(message.into());
         // A palette selection unmounts its own owner. Both the native dialog
         // request and its answer task must outlive that transient command row;
@@ -2006,7 +2043,21 @@ impl Shell {
             self.notice.set(message.into());
         }
     }
+    fn resume_quick(self: &Rc<Self>, root: Option<PathBuf>) {
+        // A capped report is expensive. Reopening the command palette should
+        // retain its incomplete-results indicator without reposting the toast.
+        if self
+            .limited_scan
+            .borrow()
+            .as_ref()
+            .is_some_and(|(path, _)| root.as_ref() == Some(path))
+        {
+            return;
+        }
+        self.start_quick(root);
+    }
     fn start_quick(self: &Rc<Self>, root: Option<PathBuf>) {
+        self.limited_scan.take();
         self.cancel_quick(false);
         self.quick_files.set(vec![]);
         self.quick_origin.set(root.clone());
@@ -2058,6 +2109,8 @@ impl Shell {
                         .set(crate::i18n::format("shell.scanError", &[("error", &error)]));
                 }
                 if report.limited && !report.cancelled {
+                    self.limited_scan
+                        .replace(Some((root.clone(), std::time::Instant::now())));
                     self.notifications.post_scoped_warning(
                         "quick-scan-limit",
                         root,
@@ -2208,6 +2261,7 @@ impl Shell {
     }
 
     fn show_folder(&self, path: PathBuf) {
+        self.limited_scan.take();
         self.failed_root.set(None);
         workspace_menu::remember(self, &path);
         self.root.set(Some(path));
@@ -2497,6 +2551,7 @@ impl Shell {
             let mut destination = original.clone();
             let mut alias = None;
             let mut overwrite = None;
+            let mut compared = None;
             loop {
                 if choose_path {
                     let dialog = save_path_dialog(original.as_deref(), save_as);
@@ -2554,23 +2609,29 @@ impl Shell {
                 let pending_notice =
                     crate::i18n::format("document.saving", &[("name", &doc.name())]);
                 self.notice.set(pending_notice.clone());
-                let result = match (&alias, &overwrite) {
-                    (Some(proof), _) => {
-                        doc.source
-                            .save_original_alias(path.clone(), proof.clone(), use_utf8)
-                            .await
+                let result = if let Some((identity, bytes)) = compared.take() {
+                    doc.source
+                        .save_compared(path.clone(), identity, bytes, use_utf8)
+                        .await
+                } else {
+                    match (&alias, &overwrite) {
+                        (Some(proof), _) => {
+                            doc.source
+                                .save_original_alias(path.clone(), proof.clone(), use_utf8)
+                                .await
+                        }
+                        (_, Some(target)) => {
+                            doc.source
+                                .save_confirmed_overwrite(
+                                    path.clone(),
+                                    target.clone(),
+                                    original.clone(),
+                                    use_utf8,
+                                )
+                                .await
+                        }
+                        (None, None) => doc.source.save_file(path.clone(), replace, use_utf8).await,
                     }
-                    (_, Some(target)) => {
-                        doc.source
-                            .save_confirmed_overwrite(
-                                path.clone(),
-                                target.clone(),
-                                original.clone(),
-                                use_utf8,
-                            )
-                            .await
-                    }
-                    (None, None) => doc.source.save_file(path.clone(), replace, use_utf8).await,
                 };
                 match result {
                     Ok(completion) => {
@@ -2599,14 +2660,45 @@ impl Shell {
                         use_utf8 = true;
                     }
                     Err(SaveError::Other(message)) => {
+                        self.notifications
+                            .log_error(crate::i18n::text("saveoverwrite.saveFailed"));
+                        let conflict = if replace && alias.is_none() && overwrite.is_none() {
+                            external_change::comparison(&doc, path).await
+                        } else {
+                            None
+                        };
+                        let message = if conflict.is_some() {
+                            crate::i18n::text("external.changed").to_owned()
+                        } else {
+                            message
+                        };
                         let answer = self
                             .save_dialog(|| {
-                                save_overwrite::failure(&self.draft_dialog_host, message)
+                                save_overwrite::failure(
+                                    &self.draft_dialog_host,
+                                    message,
+                                    conflict.is_some(),
+                                )
                             })
                             .await?;
                         match answer.as_deref() {
                             Some("retry") => {}
                             Some("save-as") => choose_path = true,
+                            Some("compare") => {
+                                let Some(change) = conflict else {
+                                    return Ok(());
+                                };
+                                match self.resolve_external(&doc, path, change).await? {
+                                    external_change::Choice::Reloaded => break,
+                                    external_change::Choice::Overwrite(id, bytes) => {
+                                        compared = Some((id, bytes))
+                                    }
+                                    external_change::Choice::Cancel => {
+                                        self.show_cancelled_save(saved);
+                                        return Ok(());
+                                    }
+                                }
+                            }
                             _ => {
                                 self.show_cancelled_save(saved);
                                 return Ok(());
@@ -3603,9 +3695,11 @@ impl Shell {
         self.palette_query.set(String::new());
         self.quick_scope.set(scope);
         self.quick_composing.set(false);
-        self.quick_files.set(vec![]);
-        self.quick_notice
-            .set(crate::i18n::text("shell.preparingFileResults").into());
+        if self.limited_scan.borrow().is_none() {
+            self.quick_files.set(vec![]);
+            self.quick_notice
+                .set(crate::i18n::text("shell.preparingFileResults").into());
+        }
         self.panel.set(SPOTLIGHT_PANEL.into());
     }
     fn routes_rich_command(&self, id: &str) -> bool {
@@ -5779,7 +5873,7 @@ fn activity_icon(
         )
 }
 
-const FOLDER_ICON: &str = "workspace-folder";
+const FOLDER_ICON: &str = "folder";
 const SPLIT_ICON: &str = "split-view";
 const OUTLINE_ICON: &str = "outline";
 const FILES_ICON: &str = "open-docs";
@@ -6491,7 +6585,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     hints::install();
     hints::install_keys(&s.settings);
     let preferences = s.settings.clone();
-    crate::origami::install(move || preferences.palette());
+    crate::origami::install_workbench(preferences, s.root);
     s.bind_writing_focus_anchor(s.library_launcher);
     s.bind_writing_focus_anchor(s.folder_search_input);
     let sidebar_focus = s.sidebar_focus;
