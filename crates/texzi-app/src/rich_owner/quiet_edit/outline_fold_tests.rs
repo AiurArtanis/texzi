@@ -899,7 +899,12 @@ fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
                 .collect::<Vec<_>>()
         });
         eprintln!("160 DirectWrite start={top:?} end={bottom:?} blocks={marks:?}");
-        assert_eq!(marks, [(1, 1), (2, 3), (3, 5), (4, 7), (5, 8)]);
+        // The first coordinate is the NSH node offset (not the painted
+        // ordinal). Both ends of the wrapped line belong to the same item.
+        let next = u32::try_from(a - 2).unwrap();
+        let more = u32::try_from(w.position("More") - 2).unwrap();
+        assert_eq!(marks, [(0, 1), (6, 3), (9, 5), (next, 7), (more, 8)]);
+        assert!((next..more).contains(&u32::try_from(b).unwrap()));
         assert_eq!(w.save(), edited.as_bytes());
     });
 }

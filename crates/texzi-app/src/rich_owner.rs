@@ -315,6 +315,17 @@ impl RichOwner {
         let notes = self.history_literal_notes();
         let spaces = self.native.generated_heading_spaces(current.revision);
         let mapped = |p: &Projection| {
+            // A peer can rebase all positions without changing which view
+            // owns them. Do not publish a primary-only preview as a new
+            // selection over the Store's rebased secondary positions.
+            if previous
+                .selection()
+                .as_custom::<parallel::Multi>()
+                .is_some()
+                && current.selections.ranges.len() > 1
+            {
+                return parallel::restore(p, &current.selections);
+            }
             crate::rich_projection::table_alignment::restore(
                 p,
                 previous.selection(),
