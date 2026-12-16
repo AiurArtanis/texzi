@@ -40,6 +40,12 @@ The baseline contains the original application with test probes. The overlay ver
 
 ### What each run measures
 
+The candidate-copy counters cover the instrumented paragraph and local-patch
+sites reached by the four scripted edits. The overlay checks the literal
+and code-indentation candidates plus the edge-space and underscore branches
+when present. Copies in resource forms, including angle-link relabeling,
+and allocations internal to the parser are outside these counters.
+
 - `compare.py` accepts two frozen directories, a fresh result directory, a repeat count and one or more exact decimal byte budgets. Repeat 0 runs baseline then candidate. Repeat 1 reverses the order. Each process enters rich mode once and performs four successive edits. Insertion near the start, a reverse selection replacement in the middle, deletion near the end and punctuation each include one Undo and Redo. The harness checks the source, revision, selection and model against an independent full import. It preserves individual stdout, stderr, commands, hashes and work counters in `observations.jsonl`. The current probe also records before/after source digests and Store history charges.
 - `long` is a single paragraph. `prose` is a series of isolated paragraphs. `mixed` alternates dense nested lists, tables, references, footnotes and fences. `structured` limits the number of repeated list owners and uses larger table, code and prose segments. `containers` directly edits a nested list, a table cell and a quote, then probes punctuation. `fence` edits one long code block. Keep each scale in its own comparison directory. Use 100000, 1000000, 5000000 and 20000000 for long and prose, 100000 to 5000000 for structured, and 100000 for the dense profile. Large runs can require several GiB of memory. The original dense-list path can parse the whole source many times per action.
 - `summarize.py` rehashes the executables, build records, archives, inserted code and logs. It verifies paired inputs and keeps both execution orders separate. Pass further comparison directories after the first to audit a series of batches. Inspect raw timings and failed runs before drawing conclusions.
