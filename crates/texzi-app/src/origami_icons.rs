@@ -214,8 +214,20 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
         .binary_search_by_key(&id, |(name, _, _)| *name)
         .expect("indexed Origami track");
     let fluid = fluid::EDITIONS[motion_index].1.map(fluid::Player::new);
-    let use_fluid = move || fluid.filter(|_| edition(duotone) == Edition::Fluid);
-    let use_duotone = move || edition(duotone) != Edition::Outline;
+    // These controls own every stroke's ink, including disabled and pressed states.
+    let inherited = matches!(
+        id,
+        "trash"
+            | "rich-mode"
+            | "source-mode"
+            | "bold"
+            | "italic"
+            | "strikethrough"
+            | "inline-code"
+            | "link"
+    );
+    let use_fluid = move || fluid.filter(|_| !inherited && edition(duotone) == Edition::Fluid);
+    let use_duotone = move || !inherited && edition(duotone) != Edition::Outline;
     let (_, outline_motion, color_motion) = motion::MOTION[motion_index];
     let track = move |action| {
         Strip::read(

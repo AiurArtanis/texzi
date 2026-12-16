@@ -521,6 +521,10 @@ pub(super) fn install_workbench(
         let (id, icons, ui, body, code) = fonts.get();
         let mut palette = system.palette(id);
         crate::origami_icons::configure(&mut palette, id, &icons);
+        let family = (!ui.eq_ignore_ascii_case("system")).then(|| ui.clone());
+        drop(nsh_core::element::run_on_main_thread(move || {
+            nsh_platform_windows::set_dialog_family(family);
+        }));
         if !ui.eq_ignore_ascii_case("system") {
             palette.set_font(
                 "font-sans",

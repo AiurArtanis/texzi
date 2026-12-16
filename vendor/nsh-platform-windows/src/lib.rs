@@ -99,6 +99,7 @@ pub use crate::global_shortcut::{
 pub use crate::image::pasted_raster_mime;
 pub use crate::scroll::overlay::auto_hide_scrollbars;
 pub use crate::surface::node_presentation;
+pub use crate::system::set_dialog_family;
 pub use crate::system::{
     RecoveredDraftChoice, RecoveredDraftDetails, WorkspaceRecycleIcon,
     show_file_overwrite_confirmation, show_recovered_draft_dialog,

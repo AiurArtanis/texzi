@@ -183,7 +183,10 @@ impl FileLocation {
         // Only a confirmed vacancy or a spelling change permits following.
         match open_shared(from) {
             Ok(current) => {
-                if FileIdentity::of(&current)? != self.identity {
+                if FileIdentity::of(&current).inspect_err(|_| {
+                    self.displaced.store(true, Ordering::Relaxed);
+                })? != self.identity
+                {
                     self.displaced.store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
@@ -195,11 +198,18 @@ impl FileLocation {
                 // A dangling link still owns the directory entry.
                 match std::fs::symlink_metadata(from) {
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                    Ok(_) => return Ok(None),
+                    occupied => {
+                        self.displaced.store(true, Ordering::Relaxed);
+                        return occupied.map(|_| None);
+                    }
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // A locked replacement can disappear before the next poll.
+                // Its disappearance cannot authorize following a backup.
+                self.displaced.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
         }
 
         let reopened = match open_shared(&candidate) {
@@ -291,6 +301,34 @@ mod shell_tests;
 mod tests {
     use super::*;
     use std::{fs, time::SystemTime};
+
+    #[test]
+    fn exclusive_replacement_cannot_turn_a_backup_into_a_later_rename() {
+        let root = fixture_directory("locked-replace");
+        let original = root.join("original.md");
+        let incoming = root.join("incoming.md");
+        let backup = root.join("backup.md");
+        fs::write(&original, b"baseline").unwrap();
+        fs::write(&incoming, b"external").unwrap();
+        let pin = FileLocation::pin(&original).unwrap();
+        super::super::save_overlap_tests::replace_with_backup(&original, &incoming, &backup);
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&original)
+            .unwrap();
+        assert_eq!(
+            pin.moved_path(&original).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        drop(lock);
+        fs::remove_file(&original).unwrap();
+        assert_eq!(pin.moved_path(&original).unwrap(), None);
+        assert_eq!(fs::read(&backup).unwrap(), b"baseline");
+        drop(pin);
+        fs::remove_file(backup).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn unsupported_wide_ids_fall_back_only_to_distinct_nonzero_legacy_ids() {

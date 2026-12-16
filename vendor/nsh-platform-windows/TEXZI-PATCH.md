@@ -89,3 +89,8 @@ revalidates the observed revision, file identity and bytes separately on confirm
 The document Save As picker is owned by the declared AppWindow, so dismissing the picker returns to that workbench. For an existing destination, its P3 confirmation presents the complete file path and owns keyboard focus while the user reviews it. Cancel receives initial focus and has a distinct UI Automation action. Only the explicit Overwrite reply authorizes replacing the already verified destination. Generic and recovery copy pickers retain native overwrite confirmation.
 
 Hidden-title-bar caption hit testing uses the same 46-DIP slot starts as painting. Each left edge belongs to its button, and the right client edge is outside. Native resize routing still runs before caption-button hit testing.
+
+The workbench passes its UI family to its own surface on the engine main
+thread. Custom dialog labels use that installed family, with the system
+message family as fallback. Monospace paths and native file pickers keep
+their independent typography.

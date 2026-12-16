@@ -1751,19 +1751,6 @@ struct Label {
 }
 
 impl Label {
-    /// `text` in the UI font at `size` points and `weight`, wrapped at
-    /// `max_width` (or on one line when `wrap` is false).
-    fn new(
-        text: &str,
-        size: f32,
-        weight: i32,
-        align: DWRITE_TEXT_ALIGNMENT,
-        wrap: bool,
-    ) -> Option<Label> {
-        let family = crate::text::ui_family();
-        Self::in_family(text, size, weight, align, wrap, &family)
-    }
-
     fn in_family(
         text: &str,
         size: f32,
@@ -3834,6 +3821,16 @@ impl Hosted for DialogItem {
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
+/// Select the UI family for subsequent custom dialogs on this engine surface.
+/// Call on the main thread. An unavailable family restores the system default.
+pub fn set_dialog_family(name: Option<String>) {
+    if let Some(surface) = crate::surface::task_surface() {
+        surface
+            .dialog_family
+            .replace(name.and_then(|name| crate::text::installed_font_family(&name)));
+    }
+}
+
 pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &Dialog) {
     show_dialog_item(surface, window, dialog, None);
 }
@@ -3913,20 +3910,28 @@ fn layout_dialog(
     } else {
         None
     };
+    let family = surface
+        .dialog_family
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| crate::text::ui_family().to_string());
+    let ui_label = |text: &str, size, weight, align, wrap| {
+        Label::in_family(text, size, weight, align, wrap, &family)
+    };
     let texts = DialogTexts {
         badge: details
             .and_then(|details| details.badge.as_deref())
-            .and_then(|text| Label::new(text, 11.0 * fs, 600, text_align, true))
+            .and_then(|text| ui_label(text, 11.0 * fs, 600, text_align, true))
             .map(|label| label.with_line_spacing(17.0 * fs, 13.0 * fs)),
         title: dialog
             .title
             .as_deref()
-            .and_then(|t| Label::new(t, title_size * fs, title_weight, text_align, true)),
+            .and_then(|t| ui_label(t, title_size * fs, title_weight, text_align, true)),
         document: details
             .and_then(|details| details.document.as_deref())
             .or_else(|| parts.map(|p| p.0))
             .and_then(|text| {
-                Label::new(
+                ui_label(
                     text,
                     13.0 * fs,
                     if workspace_path.is_some() { 550 } else { 400 },
@@ -3944,13 +3949,13 @@ fn layout_dialog(
                 "Consolas",
             )?)
         } else {
-            workspace_path.and_then(|text| Label::new(text, 12.0 * fs, 400, text_align, true))
+            workspace_path.and_then(|text| ui_label(text, 12.0 * fs, 400, text_align, true))
         },
         message: parts
             .map(|p| p.2)
             .or(dialog.message.as_deref())
             .and_then(|t| {
-                let label = Label::new(
+                let label = ui_label(
                     t,
                     if sheet || recovered { 13.0 } else { 14.0 } * fs,
                     400,
@@ -3981,7 +3986,7 @@ fn layout_dialog(
                 } else {
                     400
                 };
-                Label::new(
+                ui_label(
                     &b.text,
                     if recovered { 12.5 } else { 14.0 } * fs,
                     weight,

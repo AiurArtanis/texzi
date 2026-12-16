@@ -197,6 +197,7 @@ pub(crate) struct Surface {
     ui_thread: crate::window::UiThread,
     /// The root view (node [`ROOT_ID`]): fills the window.
     pub(crate) root: NshView,
+    pub(crate) dialog_family: RefCell<Option<String>>,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
     /// The views by node id (the mounter's, readable while it applies a
@@ -348,6 +349,7 @@ impl Surface {
             presentation: Cell::new(0),
             ui_thread: crate::window::UiThread::current(),
             root: root.clone(),
+            dialog_family: RefCell::default(),
             views: mounter.views.clone(),
             mounter: RefCell::new(mounter),
             anim: RefCell::new(UiAnimation::default()),

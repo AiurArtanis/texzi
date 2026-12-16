@@ -1532,6 +1532,19 @@ impl Shell {
                     + 64.0
     }
 
+    fn modern_tabs_second_row(&self) -> bool {
+        // Reserve the split affordance even while a document is active.
+        let controls = 36.0 + 28.0 + workbench_chrome::SPLIT_CONTROL_WIDTH + 4.0;
+        let tab = metric("tabLimit") * if self.split.get().is_some() { 1.7 } else { 1.0 };
+        self.compact_menu()
+            || self.title_room()
+                - TITLE_ICON_WIDTH
+                - self.title_workspace_slot()
+                - TITLE_DRAG_MIN
+                - controls
+                < tab
+    }
+
     fn bookshelf_path_row(&self) -> bool {
         // The title menu can still fit when there is no longer room between
         // the workspace group and the shelf controls for a usable leaf.
@@ -1871,6 +1884,20 @@ impl Shell {
                         .collect::<Vec<_>>()
                 })
                 .await;
+                // Recheck after returning to the UI queue. Opening a network
+                // path can block, so keep even this last check off the UI thread.
+                let found = match found {
+                    Ok(mut candidates) if !candidates.is_empty() => {
+                        blocking(move || {
+                            candidates.retain(|(_, old, pin, new)| {
+                                pin.moved_path(old).ok().flatten().as_ref() == Some(new)
+                            });
+                            candidates
+                        })
+                        .await
+                    }
+                    other => other,
+                };
                 let Some(shell) = weak.upgrade() else { return };
                 shell.checking_file_locations.set(false);
                 let Ok(found) = found else { return };
@@ -1893,12 +1920,7 @@ impl Shell {
                             .find(|doc| doc.id == id && doc.path.get().as_ref() == Some(&old))
                             .cloned()
                     });
-                    // The old name can be filled between the worker's
-                    // observation and this UI turn (atomic save with backup).
-                    if still_original
-                        && let Some(doc) = doc
-                        && pin.moved_path(&old).ok().flatten().as_ref() == Some(&new)
-                    {
+                    if still_original && let Some(doc) = doc {
                         if let Some(large) = &doc.large {
                             large.moved_to(new.clone());
                         }
@@ -5679,7 +5701,7 @@ impl ActivityRailLayout {
         };
         let second_row = if shell.bookshelf_path_row() {
             COMPACT_BOOKSHELF_HEIGHT
-        } else if shell.compact_menu() {
+        } else if !shell.is_bookshelf() && shell.modern_tabs_second_row() {
             metric("tabTrack")
         } else {
             0.0
@@ -6412,7 +6434,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
         .pl(move || px(ActivityRailLayout::for_shell(&inset).header_inset()))
         .window_drag(false)
         .style_when(
-            move || !expanded.compact_menu(),
+            move || !expanded.modern_tabs_second_row(),
             |style| {
                 let left = left.clone();
                 let right = right.clone();

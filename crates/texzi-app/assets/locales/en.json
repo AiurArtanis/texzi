@@ -1627,7 +1627,7 @@
   "external.diff": "Difference {page}/{total} · Line {line}\nDraft  {draft}\nDisk  {disk}",
   "external.format": "Text matches. The file identity, encoding or line endings changed.",
   "external.reloadConfirm": "Discard local changes and reload the disk version?",
-  "external.overwriteConfirm": "Replace the compared disk version with this draft?",
+  "external.overwriteConfirm": "Replace the version on disk with this draft?",
   "external.end": "(End of file)",
   "blitz.clearShortcut": "Clear shortcut",
   "blitz.shortcutCleared": "Shortcut cleared. Open Blitz from the window menu.",

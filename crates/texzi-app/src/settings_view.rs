@@ -1049,7 +1049,7 @@ fn group_heading(label: &'static str, logs: bool) -> impl IntoElement {
         .pb(px(8.0))
         .border_b(border_width)
         .border_color(|| color("seam-strong"))
-        .child(logs.then(|| crate::origami_icons::glyph("settings-logs", 16.0)))
+        .child(logs.then(|| crate::origami_icons::glyph("settings-logs", 20.0)))
         .child(
             text(label)
                 .text_size(px(14.0))
@@ -1638,8 +1638,12 @@ fn localized_content(
                     // Keep the full set together on every page that used to show only
                     // one of the three fonts. Search and direct links stay filtered.
                     let mut fields = selected;
-                    if term.is_empty() && fields.iter().any(|id| font_picker::IDS.contains(id)) {
+                    let fonts =
+                        term.is_empty() && fields.iter().any(|id| font_picker::IDS.contains(id));
+                    if fonts {
                         fields.retain(|id| !font_picker::IDS.contains(id));
+                    }
+                    let font_group = |mut list: View| {
                         list = list.child(group_heading(i18n::text("settings.fonts"), false));
                         for id in font_picker::IDS {
                             list = list.child(row(
@@ -1653,6 +1657,11 @@ fn localized_content(
                         }
                         list =
                             list.child(font_picker::preview(settings.clone(), rows.clone(), root));
+                        list
+                    };
+                    let fonts_first = rows.section.get() == "编辑器";
+                    if fonts && fonts_first {
+                        list = font_group(list);
                     }
                     list = list.child(heading());
                     for id in fields {
@@ -1664,6 +1673,9 @@ fn localized_content(
                             narrow,
                             !term.is_empty(),
                         ));
+                    }
+                    if fonts && !fonts_first {
+                        list = font_group(list);
                     }
                     if let Some(shell) = &shell {
                         if logs {

@@ -586,8 +586,19 @@ fn mounted_bookshelf_settings_use_left_accent_and_group_names_without_headings()
                 .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
         );
         shell.sidebar.set(true);
-        shell.show_settings();
     });
+    app.update(|shell, _| shell.show_settings());
+    for (id, p) in &app.props {
+        if p.test_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("texzi.bookshelf"))
+        {
+            eprintln!(
+                "shelf {id:?} {:?} {:?} {:?}",
+                p.test_id, p.accessibility.role, p.accessibility.label
+            );
+        }
+    }
     let desk = app.named(AccessibilityRole::Group, "案头在读 · 打开的文档 (1)");
     let library = app.named(AccessibilityRole::Group, "书库目录");
     assert!(app.core.measure(desk).unwrap().page.y < app.core.measure(library).unwrap().page.y);

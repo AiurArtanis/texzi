@@ -1627,7 +1627,7 @@
   "external.diff": "差异 {page}/{total} · 第 {line} 行\n草稿　{draft}\n磁盘　{disk}",
   "external.format": "正文相同，文件身份、编码或行尾已变化。",
   "external.reloadConfirm": "放弃本地修改并重载磁盘版本？",
-  "external.overwriteConfirm": "用当前草稿覆盖已比较的磁盘版本？",
+  "external.overwriteConfirm": "要用当前草稿覆盖磁盘上的版本吗？",
   "external.end": "（文件末尾）",
   "blitz.clearShortcut": "清除快捷键",
   "blitz.shortcutCleared": "已清除快捷键，可从窗口菜单打开闪写。",
