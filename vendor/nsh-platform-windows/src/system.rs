@@ -3817,10 +3817,6 @@ impl Hosted for DialogItem {
     }
 }
 
-/// Shows `dialog` over the surface: a card in the middle (an alert) or at
-/// the bottom (an action sheet) over a dimmed backdrop. Answers the
-/// button's index; -1 when dismissed (a click outside or Escape, when
-/// cancelable); Escape presses the cancel button when there is one.
 /// Select the UI family for subsequent custom dialogs on this engine surface.
 /// Call on the main thread. An unavailable family restores the system default.
 pub fn set_dialog_family(name: Option<String>) {
@@ -3831,6 +3827,10 @@ pub fn set_dialog_family(name: Option<String>) {
     }
 }
 
+/// Shows `dialog` over the surface: a card in the middle (an alert) or at
+/// the bottom (an action sheet) over a dimmed backdrop. Answers the
+/// button's index; -1 when dismissed (a click outside or Escape, when
+/// cancelable); Escape presses the cancel button when there is one.
 pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &Dialog) {
     show_dialog_item(surface, window, dialog, None);
 }
@@ -5375,6 +5375,7 @@ mod tests {
                 reduce_motion: true,
                 ..Environment::default()
             });
+            surface.dialog_family.replace(Some("Arial".to_owned()));
             let dialog = save_failure_dialog(
                 nsh_base::alert_dialog()
                     .title("Conflict")
@@ -5389,6 +5390,22 @@ mod tests {
             let (tx, mut rx) = oneshot::channel();
             show_save_failure_item(&surface, ROOT_ID, &dialog, tx).unwrap();
             let item = dialog_in_window(&surface, ROOT_ID, DialogItem::takes_input).unwrap();
+            let family = |label: &Label| {
+                let format: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat =
+                    &label.layout;
+                // SAFETY: DirectWrite reports the UTF-16 length without the terminator.
+                unsafe {
+                    let len = format.GetFontFamilyNameLength() as usize;
+                    let mut buffer = vec![0; len + 1];
+                    format.GetFontFamilyName(&mut buffer).unwrap();
+                    String::from_utf16(&buffer[..len]).unwrap()
+                }
+            };
+            let texts = &item.texts;
+            assert_eq!(family(texts.title.as_ref().unwrap()), "Arial");
+            assert_eq!(family(texts.message.as_ref().unwrap()), "Arial");
+            assert_eq!(family(texts.workspace_path.as_ref().unwrap()), "Consolas");
+            assert!(texts.buttons.iter().all(|label| family(label) == "Arial"));
             assert_eq!(item.focus.get(), Some(3));
             assert_eq!(item.default, Some(3));
             let g = item.geometry((960., 640.));

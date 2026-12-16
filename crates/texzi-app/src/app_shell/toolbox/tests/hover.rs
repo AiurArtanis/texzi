@@ -512,7 +512,30 @@ fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
             .iter()
             .find(|(_, value)| value.as_str() == label)
             .unwrap();
-        let bubble = &labels.styles[&labels.parents[&title]];
+        let card = labels.parents[&title];
+        let bounds = core.measure(card).unwrap();
+        let mut arrows = labels
+            .parents
+            .iter()
+            .filter(|(_, parent)| **parent == card)
+            .filter_map(|(id, _)| core.measure(*id))
+            .filter(|item| item.frame.size == size(px(6.0), px(6.0)));
+        let arrow = arrows.next().expect("mounted arrow");
+        assert!(arrows.next().is_none());
+        let x = (arrow.page.x - bounds.page.x).0 + 3.;
+        let y = (arrow.page.y - bounds.page.y).0 + 3.;
+        let width = bounds.frame.size.width.0;
+        let height = bounds.frame.size.height.0;
+        eprintln!("hint {label} arrow=({x},{y}) card={width}x{height}");
+        assert!(
+            (x - width * 0.5).abs() <= 1.,
+            "{label}: arrow x={x} width={width}"
+        );
+        assert!(
+            y.abs().min((height - y).abs()) <= 1.,
+            "{label}: edge y={y} height={height}"
+        );
+        let bubble = &labels.styles[&card];
         let shadows = &bubble.effects.as_ref().unwrap().box_shadows;
         eprintln!(
             "hint {label}: fill={:?} borders={:?} radius={:?} shadows={shadows:?}",

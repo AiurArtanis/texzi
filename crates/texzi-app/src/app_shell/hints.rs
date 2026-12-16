@@ -262,6 +262,16 @@ where
                         .h(px(6.0))
                         .bg(hint_paper)
                         .rotate(nsh_core::geometry::radians(std::f32::consts::FRAC_PI_4))
+                        // Absolute children otherwise inherit the row's start/baseline
+                        // alignment. Anchor the diamond by its own half-size instead.
+                        .style_when(
+                            move || matches!(side.get(), Placement::Top | Placement::Bottom),
+                            |v| v.left(relative(0.5)).ml(px(-3.0)),
+                        )
+                        .style_when(
+                            move || matches!(side.get(), Placement::Left | Placement::Right),
+                            |v| v.top(relative(0.5)).mt(px(-3.0)),
+                        )
                         .style_when(move || side.get() == Placement::Top, |v| v.bottom(px(-3.0)))
                         .style_when(move || side.get() == Placement::Bottom, |v| v.top(px(-3.0)))
                         .style_when(move || side.get() == Placement::Left, |v| v.right(px(-3.0)))
