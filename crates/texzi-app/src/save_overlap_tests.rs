@@ -1600,8 +1600,12 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
             std::fs::create_dir(&root).unwrap();
             let path = root.join("note.txt");
             std::fs::write(&path, b"base\nsame\nlocalTail").unwrap();
+            // TEMP may contain an 8.3 alias. Compare the entire displayed
+            // path against the long name the document actually opened.
+            let opened = path.canonicalize().unwrap();
+            let expected_path = display_path(&opened);
             let probe = Rc::new(Probe {
-                auto_save: Some((path.canonicalize().unwrap(), "off")),
+                auto_save: Some((opened, "off")),
                 ..Probe::default()
             });
             let (_runtime, mut core, mut harness) = open_shell(&probe);
@@ -1640,7 +1644,7 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
                     assert!(dialog.cancelable);
                     let lines: Vec<_> = dialog.message.as_deref().unwrap().lines().collect();
                     assert_eq!(lines.len(), 3);
-                    assert_eq!(lines[1], display_path(&path));
+                    assert_eq!(lines[1], expected_path);
                     assert_eq!(
                         dialog.buttons.iter().map(|b| &*b.text).collect::<Vec<_>>(),
                         ["比较磁盘版本", "重载磁盘版本", "覆盖磁盘版本", "取消"]
