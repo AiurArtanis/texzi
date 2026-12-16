@@ -14,7 +14,7 @@ use std::{
 const CATALOG: &str =
     include_str!("../../../../experiments/markdown-core/qa-regression/catalog.json");
 
-fn image(gate: &Rc<ModeGate>, source: &Rc<NativeView>, raw: &str, literal: &str) -> String {
+fn image(gate: &Rc<ModeGate>, source: &Rc<NativeView>, raw: &str) {
     let session = gate.session();
     let state = session.state();
     let projection = Projection::parse(state.schema(), raw.to_owned()).unwrap();
@@ -48,8 +48,6 @@ fn image(gate: &Rc<ModeGate>, source: &Rc<NativeView>, raw: &str, literal: &str)
         }
         assert!(!c.open.get());
     }
-    // Inline resource forms serialize the destination using Markdown angle delimiters.
-    literal.replacen(url, &format!("<{url}>"), 1)
 }
 
 fn equation(id: &str, gate: &ModeGate, source: &NativeView) {
@@ -113,11 +111,10 @@ fn exercise(id: &str, eol: &str, route: &str) {
         assert_eq!(before.bytes, original.as_bytes());
         assert_eq!(before.history, (0, 0));
         assert!(!before.dirty);
-        let expected = match route {
-            "image" => image(&gate, &source, &raw, &literal),
+        match route {
+            "image" => image(&gate, &source, &raw),
             "equation" => {
                 equation(id, &gate, &source);
-                literal.clone()
             }
             "forward" | "reverse" => {
                 gate.to_source();
@@ -149,11 +146,11 @@ fn exercise(id: &str, eol: &str, route: &str) {
                         ExternalEditKind::Other,
                     )
                     .unwrap();
-                literal.clone()
             }
             _ => unreachable!(),
         }
-        .replace('\n', eol);
+        // All routes must retain every byte outside the marked source range.
+        let expected = literal.replace('\n', eol);
         let mut previous = &original;
         let mut after = None;
         for (phase, body, history) in [
