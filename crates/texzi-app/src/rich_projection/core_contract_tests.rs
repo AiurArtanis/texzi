@@ -185,3 +185,59 @@ fn composition_before_a_heading_rule_keeps_the_original_undo_boundaries() {
         }
     }
 }
+
+#[test]
+fn deleting_a_space_on_either_underscore_edge_preserves_unrelated_markers() {
+    for (marks, stars) in [("__", "**"), ("_", "*")] {
+        for (key, gap) in [("delete", "| "), ("backspace", " |")] {
+            for (side, text, result) in [
+                (
+                    "before",
+                    format!("word{gap}{marks}左{marks}"),
+                    format!("word{stars}左{stars}"),
+                ),
+                (
+                    "after",
+                    format!("{marks}右{marks}{gap}word"),
+                    format!("{stars}右{stars}word"),
+                ),
+            ] {
+                for (kind, prefix, suffix) in [("h", "## ", " ###"), ("p", "", "")] {
+                    let draft = |word: &str| {
+                        format!(
+                            "{prefix}__keep__ 基线 {word} [Ref][id] &amp;{suffix}\n\nTail __guard__\n\n[id]: <./a> 'T'\n"
+                        )
+                    };
+                    let case = serde_json::json!({
+                        "id":format!("edge-{kind}-{side}-{key}-{}",marks.len()),
+                        "source":draft(&text),"final":draft(&result),
+                        "requiresEdit":true,"bom":true,"exactKeySequence":true,
+                        "steps":[{"key":key,"ownUndo":true}]
+                    });
+                    for eol in ["\n", "\r\n"] {
+                        crate::quiet_input_tests::run_case(&case, eol);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unterminated_fence_body_edits_keep_literal_space_and_final_eol() {
+    for (fence, body) in [
+        ("~~~Rust", "b|eta\n"),
+        ("  ~~~~Rust", "  汉|字  \n  ~~~\n\n"),
+    ] {
+        let draft = format!("QA-before\n\n{fence}\n{body}");
+        let case = serde_json::json!({
+            "id":"literal-unclosed-fence",
+            "source":draft,"final":draft.replace('|',"Q"),
+            "requiresEdit":true,"bom":true,
+            "steps":[{"text":"Q","ownUndo":true,"path":"doc/codeBlock"}]
+        });
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(&case, eol);
+        }
+    }
+}

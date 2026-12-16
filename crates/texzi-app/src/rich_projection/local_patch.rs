@@ -72,10 +72,10 @@ impl Projection {
     }
 }
 
-/// Deleting the separator against a strong span can make its two underscores
-/// an intraword literal. Only the facing ASCII separator and this exact
-/// delimiter pair can change. Do not reserialize the heading or its siblings.
-pub(super) fn strong_seam(
+/// Deleting a space on either side of an underscore span can leave a
+/// delimiter inside a word. Change just that pair, after the literal
+/// deletion failed to represent the requested tree.
+pub(super) fn underscore_seam(
     p: &Projection,
     next: &Node,
     step: &ReplaceStep,
@@ -92,38 +92,57 @@ pub(super) fn strong_seam(
         return None;
     }
     let block = p.blocks.get(a.index(0))?;
-    if block.opaque || b.text_offset() != 0 {
+    if block.opaque {
         return None;
     }
     let left = a.node_before()?;
     let right = b.node_after()?;
-    if !left.marks().is_empty()
-        || !left.text()?.ends_with(char::is_alphanumeric)
-        || right.marks().len() != 1
-        || right.marks()[0].ty.name() != "bold"
+    let before = left.marks().is_empty();
+    let marked = if before && b.text_offset() == 0 && left.text()?.ends_with(char::is_alphanumeric)
     {
+        right
+    } else if !before
+        && a.text_offset() == 0
+        && right.marks().is_empty()
+        && right.text()?.starts_with(char::is_alphanumeric)
+    {
+        left
+    } else {
         return None;
-    }
+    };
+    let [mark] = marked.marks() else { return None };
+    let (old, new) = match mark.ty.name() {
+        "bold" => ("__", "**"),
+        "italic" => ("_", "*"),
+        _ => return None,
+    };
     let space = block
         .text_map
         .units
         .iter()
-        .find(|u| u.rich.start == a.parent_offset + 1)?
+        .find(|u| u.rich == (a.parent_offset + 1..b.parent_offset + 1))?
         .source
         .clone();
-    let begin = space.end;
-    let end = begin.checked_add(2 + right.text()?.len())?;
-    if p.source.get(space.clone())? != " "
-        || p.source.get(begin..begin + 2)? != "__"
-        || p.source.get(begin + 2..end)? != right.text()?
-        || p.source.get(end..end + 2)? != "__"
-        || end + 2 > block.source.end
+    let text = marked.text()?;
+    let width = old.len();
+    let begin = if before {
+        space.end
+    } else {
+        space.start.checked_sub(2 * width + text.len())?
+    };
+    let end = begin + width + text.len();
+    if begin < block.source.start
+        || end + width > block.source.end
+        || p.source.get(space.clone())? != " "
+        || p.source.get(begin..begin + width)? != old
+        || p.source.get(begin + width..end)? != text
+        || p.source.get(end..end + width)? != old
     {
         return None;
     }
     let edits = vec![
-        (space.start..begin + 2, "**".to_string()),
-        (end..end + 2, "**".to_string()),
+        (begin.min(space.start)..begin + width, new.to_owned()),
+        (end..(end + width).max(space.end), new.to_owned()),
     ];
     let mut raw = p.source.clone();
     for (range, text) in edits.iter().rev() {

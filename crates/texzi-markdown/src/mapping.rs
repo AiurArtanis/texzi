@@ -248,16 +248,23 @@ impl DecodedLeaf {
                 raw.len()
             };
             let body = raw.get(body_start..body_end.max(body_start))?;
-            let body = body.strip_suffix('\r').unwrap_or(body);
             let at = source_start + body_start;
-            if indent == 0 {
-                Some(decoded_atom(body, rendered, at, true, false)?)
-            } else {
-                Some(
-                    indented_fence_atom(body, rendered, at, indent)
-                        .or_else(|| decoded_atom(body, rendered, at, true, false))?,
-                )
+            let decode = |body: &str| {
+                if indent != 0
+                    && let Some(leaf) = indented_fence_atom(body, rendered, at, indent)
+                {
+                    return Some(leaf);
+                }
+                decoded_atom(body, rendered, at, true, false)
+            };
+            // An unterminated fence can own the final physical EOL in its
+            // source span although mdast excludes it from the code value.
+            // Keep earlier blank lines and trailing spaces as literal code.
+            if !closed && let Some(line) = body.strip_suffix('\n') {
+                let content = line.strip_suffix('\r').unwrap_or(line);
+                return decode(content).or_else(|| decode(body));
             }
+            decode(body.strip_suffix('\r').unwrap_or(body))
         } else {
             // Indented code owns only the content after each line's
             // indentation. Bind lines independently to retain indentation.
@@ -576,6 +583,31 @@ mod tests {
         let mapping = UnitEdges::new(&text, &[]).to_rich(1);
         assert_eq!(mapping, Position::BoundaryOnly(vec![2, 5]));
         assert_eq!(mapping.sole_boundary(), None);
+    }
+
+    #[test]
+    fn unterminated_fence_maps_body_without_claiming_its_final_line_ending() {
+        for eol in ["\n", "\r\n"] {
+            let opening = format!("~~~~rust{eol}");
+            let body = format!("汉  {eol}~~~{eol}");
+            let raw = format!("{opening}{body}{eol}");
+            let at = 17 + opening.len();
+            let units = DecodedLeaf::block_code(&raw, "汉  \n~~~\n", 17, 0)
+                .unwrap()
+                .into_byte_units();
+            assert_eq!(units[0], (0..3, at..at + 3));
+            assert_eq!(units.last().unwrap().1.end, at + body.len());
+            assert!(DecodedLeaf::block_code(&raw, "汉  \n~~~", 17, 0).is_none());
+            let indented = format!("{opening}  a {eol}  b{eol}");
+            let units = DecodedLeaf::block_code(&indented, "a \nb", 17, 2)
+                .unwrap()
+                .into_byte_units();
+            assert_eq!(units[0].1.start, at + 2);
+            assert_eq!(units.last().unwrap().1.end, 17 + indented.len() - eol.len());
+            let closed = format!("{indented}~~~~");
+            assert!(DecodedLeaf::block_code(&closed, "a \nb", 17, 2).is_some());
+            assert!(DecodedLeaf::block_code(&closed, "a\nb", 17, 2).is_none());
+        }
     }
 
     #[test]

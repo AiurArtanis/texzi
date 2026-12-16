@@ -138,3 +138,86 @@ fn labels_task_markers_mixed_syntax_and_container_edges_require_full_validation(
         assert!(project(&p, tr.doc(), step).is_none(), "{container}");
     }
 }
+
+// Reuse the mounted editor and Store history, forcing all mapping caches
+// warm between edits. The oracle never supplies the next live projection.
+#[test]
+fn a08_mixed_editor_sequences_match_cold_import_after_every_command() {
+    use crate::{editor_owner::NativeView, quiet_input_tests, rich_owner::ModeGate};
+    use nsh_base::editor::ExternalDocument;
+    use serde_json::json;
+
+    fn check(source: &NativeView, gate: &ModeGate, step: usize, full_parses: usize) {
+        let snapshot = source.snapshot().unwrap();
+        let state = gate.session().state();
+        let revision = snapshot.revision;
+        eprintln!("A08_CHECK step={step} revision={revision} parse_calls={full_parses}");
+        if step == 1 || step == 3 {
+            assert_eq!(full_parses, 0, "expected local word edit");
+        } else if step == 2 {
+            assert!(full_parses > 0, "Tab requires full structural validation");
+        }
+        let fresh = Projection::parse(state.schema(), snapshot.rope.to_string()).unwrap();
+        let positions: Vec<_> = (0..=fresh.doc.content().size()).collect();
+        gate.with_visible_projection(revision, |live| {
+            assert_eq!(live.doc, *state.doc());
+            compare(live, &fresh);
+            assert_eq!(
+                live.sidebar_source_positions(&positions),
+                fresh.sidebar_source_positions(&positions)
+            );
+        })
+        .expect("current projection");
+        if revision > 0 {
+            assert!(gate.with_visible_projection(revision - 1, |_| ()).is_none());
+        }
+        let caret = state.selection().head();
+        let byte = fresh.source_position(caret).expect("source caret");
+        assert_eq!(fresh.rich_position(byte), Some(caret));
+        let active = gate.selection_view().snapshot().unwrap();
+        assert_eq!(active.revision, revision);
+        assert_eq!(active.selections.ranges, [(byte, byte)]);
+    }
+
+    let source = "首 [ref][id] &amp;\n\n+ Alpha\n+ Beta\n+ \n\n| A | B |\n| --- | --- |\n| kiwi |  |\n\nTail __guard__ [next][id]\n\n[id]: <./a> 'T'\n";
+    for (seed, branch, result) in [
+        (
+            "indent-break",
+            vec![json!({"key":"shift+enter"}), json!({"text":"Ω"})],
+            "  + Be汉猫\\\n    Ω\n  + ta",
+        ),
+        (
+            "outdent",
+            vec![json!({"key":"shift+tab"})],
+            "+ Be汉猫\n+ ta",
+        ),
+    ] {
+        let mut steps = vec![
+            json!({"text":"汉"}),
+            json!({"key":"tab"}),
+            json!({"text":"猫"}),
+        ];
+        steps.extend(branch);
+        steps.extend([
+            json!({"key":"enter"}),
+            json!({"text":"空"}),
+            json!({"key":"backspace"}),
+        ]);
+        for step in &mut steps {
+            step["ownUndo"] = true.into();
+        }
+        let case = json!({
+            "id":format!("A08-{seed}"),"source":source,"caretByte":source.find("Beta").unwrap()+2,
+            "bom":true,"steps":steps,"exactKeySequence":true,"requiresEdit":true,
+            "final":source.replace("+ Beta",result)
+        });
+        for eol in ["\n", "\r\n"] {
+            quiet_input_tests::run_observed_case(
+                &case,
+                eol,
+                nsh_core::platform::Os::Windows,
+                Some(check),
+            );
+        }
+    }
+}
