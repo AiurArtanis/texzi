@@ -80,6 +80,7 @@ struct ButtonState {
 
 #[derive(Default)]
 struct Labels {
+    styles: BTreeMap<NodeId, Box<nsh_core::ViewStyle>>,
     keys: Option<std::sync::Arc<nsh_core::keymap::Keymap>>,
     names: BTreeMap<NodeId, String>,
     buttons: BTreeMap<NodeId, ButtonState>,
@@ -127,6 +128,9 @@ fn settle_events(
         if let Some(batch) = core.commit() {
             for item in batch.items {
                 match item {
+                    MountItem::ViewStyle { id, style } => {
+                        labels.styles.insert(id, style);
+                    }
                     MountItem::Keymap(keys) => labels.keys = Some(keys),
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = props
@@ -157,6 +161,7 @@ fn settle_events(
                         }
                     }
                     MountItem::Delete { id } => {
+                        labels.styles.remove(&id);
                         labels.names.remove(&id);
                         labels.buttons.remove(&id);
                         labels.visible_text.remove(&id);

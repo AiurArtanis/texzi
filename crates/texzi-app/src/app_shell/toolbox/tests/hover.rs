@@ -507,6 +507,22 @@ fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
                 .unwrap();
             core.measure(id).unwrap()
         };
+        let (&title, _) = labels
+            .visible_text
+            .iter()
+            .find(|(_, value)| value.as_str() == label)
+            .unwrap();
+        let bubble = &labels.styles[&labels.parents[&title]];
+        let shadows = &bubble.effects.as_ref().unwrap().box_shadows;
+        eprintln!(
+            "hint {label}: fill={:?} borders={:?} radius={:?} shadows={shadows:?}",
+            bubble.background_color, bubble.borders, bubble.border_radius
+        );
+        assert_eq!(bubble.border_radius, px(8.0));
+        assert_eq!(bubble.borders.widths.top, px(1.0));
+        assert_eq!(shadows.len(), 2);
+        assert_eq!((shadows[0].offset_y, shadows[0].blur), (px(6.), px(18.)));
+        assert_eq!((shadows[1].offset_y, shadows[1].blur), (px(1.), px(3.)));
         let name = frame(label);
         let end = name.page.x + name.frame.size.width;
         assert!(name.page.x >= px(0.0) && end <= client.width);

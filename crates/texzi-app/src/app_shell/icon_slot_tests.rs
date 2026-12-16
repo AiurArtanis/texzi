@@ -588,18 +588,10 @@ fn mounted_bookshelf_settings_use_left_accent_and_group_names_without_headings()
         shell.sidebar.set(true);
     });
     app.update(|shell, _| shell.show_settings());
-    for (id, p) in &app.props {
-        if p.test_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("texzi.bookshelf"))
-        {
-            eprintln!(
-                "shelf {id:?} {:?} {:?} {:?}",
-                p.test_id, p.accessibility.role, p.accessibility.label
-            );
-        }
-    }
-    let desk = app.named(AccessibilityRole::Group, "案头在读 · 打开的文档 (1)");
+    // Shell::new contributes its initial blank document. The fixture
+    // adds one named file, and the settings tab must not count as a third.
+    app.update(|shell, _| assert_eq!(shell.docs.with(Vec::len), 2));
+    let desk = app.named(AccessibilityRole::Group, "案头在读 · 打开的文档 (2)");
     let library = app.named(AccessibilityRole::Group, "书库目录");
     assert!(app.core.measure(desk).unwrap().page.y < app.core.measure(library).unwrap().page.y);
     assert!(

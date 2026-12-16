@@ -953,6 +953,8 @@ fn returning_to_settings_keeps_the_scroll_position_after_an_appearance_deep_link
         .core
         .set_scroll_offset(scroller, point(px(0.0), px(bottom)), 0);
     mounted.pump();
+    let laid_out = mounted.scroll_content[&scroller];
+    eprintln!("appearance initial={content:?} scrolled={laid_out:?} bottom={bottom}");
     let anchor = mounted.core.measure(theme).unwrap();
     let viewport = mounted.core.measure(scroller).unwrap();
     assert!(
@@ -962,7 +964,7 @@ fn returning_to_settings_keeps_the_scroll_position_after_an_appearance_deep_link
 
     mounted.press(&mounted.plain_tab());
     mounted.next_display_frame();
-    assert_eq!(mounted.scroll_content[&scroller], content);
+    assert_eq!(mounted.scroll_content[&scroller], laid_out);
     assert_eq!(mounted.core.measure(scroller).unwrap().frame.size, visible);
     mounted.focus_commands.clear();
     mounted.press("设置标签");

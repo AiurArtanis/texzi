@@ -2510,6 +2510,98 @@ mod tests {
         let _ = core.commit();
     }
 
+    #[derive(Clone, PartialEq, Props)]
+    struct FontChoiceProps {
+        path: String,
+    }
+
+    #[component]
+    fn FontChoiceFixture(props: FontChoiceProps) -> impl IntoElement {
+        let preferences = Rc::new(settings::Settings::update_fixture(props.path.into()));
+        let state = Rc::new(SettingsView::new());
+        state.section.set("编辑器");
+        content(preferences, state, signal(None), signal(false), None)
+    }
+
+    #[test]
+    fn installed_font_menus_commit_independent_choices_and_reopen() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Size,
+            element::{Environment, Root},
+            platform::Os,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "font-menus-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("settings.json");
+        let mut selected = Vec::new();
+        for key in font_picker::IDS {
+            let size = Size::new(px(960.0), px(850.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            let file = path.to_str().unwrap().to_owned();
+            core.mount_root(&Root::new::<FontChoiceFixture>(move || FontChoiceProps {
+                path: file.clone(),
+            }));
+            let mut trigger = None;
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.accessibility.role == AccessibilityRole::Combobox
+                    && props.accessibility.label.as_deref() == Some(setting_name(key))
+                {
+                    trigger = Some(id);
+                }
+            });
+            let trigger = trigger.unwrap();
+            let frame = core.measure(trigger).unwrap().frame;
+            assert!(core.component_event(trigger, EventKind::Layout, &EventPayload::Layout(frame)));
+            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+            let mut options = Vec::new();
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.accessibility.role == AccessibilityRole::Option
+                    && let Some(name) = props.accessibility.label
+                    && &*name != i18n::text("settings.defaultFont")
+                    && !name.is_empty()
+                {
+                    options.push((id, name.to_string()));
+                }
+            });
+            let (id, family) = options
+                .into_iter()
+                .find(|(id, family)| {
+                    core.measure(*id).is_some()
+                        && !selected.iter().any(|(_, prior)| prior == family)
+                })
+                .expect("a distinct installed family in the opened menu");
+            assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+            settle_layout(&mut core, |_| {});
+            eprintln!("{key} selected {family}");
+            selected.push((key, family));
+            let again = path.clone();
+            let expected = selected.clone();
+            inspect(&mut core, move || {
+                let reopened = settings::Settings::update_fixture(again);
+                for (id, family) in expected {
+                    assert_eq!(reopened.effective(id, None).0, family);
+                }
+            });
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(root.join("settings.lock")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[component]
     fn FontGroupFixture(props: SettingsLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
