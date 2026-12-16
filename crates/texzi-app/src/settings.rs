@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+pub const ICON_EDITION: &str = "appearance.iconEdition";
 pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
 pub const PALETTE: &str = "appearance.palette";
@@ -49,6 +50,7 @@ pub const ENABLED: &[&str] = &[
     UI_LANGUAGE,
     THEME,
     PALETTE,
+    ICON_EDITION,
     FONT_SIZE,
     UI_FONT,
     BODY_FONT,
@@ -140,6 +142,25 @@ pub fn definition(id: &str) -> &'static Value {
             })
         });
         return &definitions[id];
+    }
+    if id == ICON_EDITION {
+        static ICON_DEFINITION: OnceLock<Value> = OnceLock::new();
+        return ICON_DEFINITION.get_or_init(|| {
+            json!({
+                "id": ICON_EDITION,
+                "category": "外观",
+                "name": "图标样式",
+                "description": "灵动版中尚未适配的图标使用线稿版。高对比度下始终使用纯线性图标。",
+                "type": "enum",
+                "options": [
+                    {"value": "fluid", "label": "灵动版"},
+                    {"value": "line", "label": "线稿版"},
+                    {"value": "outline", "label": "纯线性"}
+                ],
+                "default": "fluid",
+                "scope": ["user"]
+            })
+        });
     }
     if id == UI_LANGUAGE {
         static LANGUAGE_DEFINITION: OnceLock<Value> = OnceLock::new();
@@ -694,6 +715,25 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(directory.join("settings.lock")).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn icon_edition_persists_and_rejects_folder_overrides_and_unknown_styles() {
+        let dir = std::env::temp_dir().join(format!("texzi-icon-edition-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let runtime = nsh_core::element::Runtime::default();
+        let _guard = runtime.enter();
+        let settings = Settings::with_path(Some(path.clone()));
+        assert_eq!(settings.effective(ICON_EDITION, None).0, "fluid");
+        for mode in ["outline", "line", "fluid"] {
+            assert!(settings.apply(ICON_EDITION, None, Some(json!(mode))));
+            assert!(!settings.apply(ICON_EDITION, Some(&dir), Some(json!("line"))));
+            assert!(!settings.apply(ICON_EDITION, None, Some(json!("other"))));
+            let opened = Settings::with_path(Some(path.clone()));
+            assert_eq!(opened.effective(ICON_EDITION, Some(&dir)).0, mode);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

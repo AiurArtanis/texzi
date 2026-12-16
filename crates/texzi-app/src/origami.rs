@@ -510,6 +510,7 @@ pub(super) fn install_workbench(
         };
         (
             preferences.palette(),
+            read(settings::ICON_EDITION),
             read(UI_FONT),
             read(BODY_FONT),
             read(FONT_FAMILY),
@@ -517,8 +518,9 @@ pub(super) fn install_workbench(
     });
     effect(move || {
         let system = visuals.map(|value| value.0.get()).unwrap_or_default();
-        let (id, ui, body, code) = fonts.get();
+        let (id, icons, ui, body, code) = fonts.get();
         let mut palette = system.palette(id);
+        crate::origami_icons::configure(&mut palette, id, &icons);
         if !ui.eq_ignore_ascii_case("system") {
             palette.set_font(
                 "font-sans",

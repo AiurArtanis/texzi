@@ -6194,7 +6194,7 @@ fn tab_ribbon(selected: impl Fn() -> bool + Clone + 'static) -> impl IntoElement
     )
 }
 
-fn settings_tab_button(shell: Rc<Shell>) -> View {
+fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
     let settings_tab = shell.settings_tab;
     let open = shell.clone();
     let close = shell.clone();
@@ -6210,7 +6210,7 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
         .relative()
         .group_named(TAB_CLOSE_GROUP)
         .h(px(metric("tab")))
-        .rounded(px(metric("tabRadius")))
+        .rounded(px(if shelf { 7.0 } else { metric("tabRadius") }))
         .flex_row()
         .flex_shrink_0()
         .items_center()
@@ -6247,7 +6247,7 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                         open.show_settings();
                     }
                 })
-                .child(shell_glyph(SETTINGS_ICON, 14.0))
+                .child(shell_glyph(SETTINGS_ICON, if shelf { 15.0 } else { 14.0 }))
                 .child(
                     text(crate::i18n::text("common.settings")).text_size(px(font_size("label"))),
                 ),
@@ -6265,9 +6265,12 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                 )
             },
         ))
-        .child(tab_ribbon(move || {
-            settings_tab.get() == SettingsTab::Active
-        }))
+        .child(if shelf {
+            bookshelf::selection_accent(move || settings_tab.get() == SettingsTab::Active)
+                .into_element()
+        } else {
+            tab_ribbon(move || settings_tab.get() == SettingsTab::Active).into_element()
+        })
 }
 
 fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
@@ -6489,7 +6492,7 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
             let shell = shell.clone();
             dynamic(move || {
                 let Row::Document(id) = row.get() else {
-                    let button = settings_tab_button(shell.clone());
+                    let button = settings_tab_button(shell.clone(), shelf);
                     return Some(
                         tab_actions::decorate(shell.clone(), Target::Settings, button)
                             .into_element(),
@@ -7666,7 +7669,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                                 dynamic(move || {
                                     crate::origami_icons::glyph(
                                         if opened() { "folder-open" } else { FOLDER_ICON },
-                                        15.0,
+                                        16.0,
                                     )
                                 })
                             }))

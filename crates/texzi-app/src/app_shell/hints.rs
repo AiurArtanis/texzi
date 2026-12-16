@@ -173,7 +173,7 @@ where
                 .and_then(|w| w.last.get())
                 .filter(|(_, previous, _)| *previous != item)
                 .map(|(g, _, at)| (g, now().saturating_duration_since(at)));
-            let ms = wait(group, *reason, motion, reduce_motion(), last);
+            let ms = wait(group, *reason, motion(), reduce_motion(), last);
             spawn(async move {
                 timer(Duration::from_millis(ms)).await;
                 if epoch.try_with(|n| *n) != Some(id) {

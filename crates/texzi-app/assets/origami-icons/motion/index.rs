@@ -1,4 +1,4 @@
-// Native frames from Origami Icon 61b05c0 with updated tracks from 50e3bf0.
+// Native frames from Origami Icon 61b05c0 with updated tracks from 50e3bf0 and additions from 0204fc7.
 #[rustfmt::skip]
 pub(super) const MOTION: &[(&str, &str, &str)] = &[
     ("align-center", include_str!("align-center-outline.frames"), include_str!("align-center-duotone.frames")),
@@ -29,6 +29,7 @@ pub(super) const MOTION: &[(&str, &str, &str)] = &[
     ("explorer", include_str!("explorer-outline.frames"), include_str!("explorer-duotone.frames")),
     ("file-code", include_str!("file-code-outline.frames"), include_str!("file-code-duotone.frames")),
     ("file-plus", include_str!("file-plus-outline.frames"), include_str!("file-plus-duotone.frames")),
+    ("folder", include_str!("folder-outline.frames"), include_str!("folder-duotone.frames")),
     ("folder-open", include_str!("folder-open-outline.frames"), include_str!("folder-open-duotone.frames")),
     ("folder-plus", include_str!("folder-plus-outline.frames"), include_str!("folder-plus-duotone.frames")),
     ("formula-math", include_str!("formula-math-outline.frames"), include_str!("formula-math-duotone.frames")),
@@ -74,6 +75,7 @@ pub(super) const MOTION: &[(&str, &str, &str)] = &[
     ("settings-editor", include_str!("settings-editor-outline.frames"), include_str!("settings-editor-duotone.frames")),
     ("settings-files", include_str!("settings-files-outline.frames"), include_str!("settings-files-duotone.frames")),
     ("settings-general", include_str!("settings-general-outline.frames"), include_str!("settings-general-duotone.frames")),
+    ("settings-logs", include_str!("settings-logs-outline.frames"), include_str!("settings-logs-duotone.frames")),
     ("sidebar-toggle", include_str!("sidebar-toggle-outline.frames"), include_str!("sidebar-toggle-duotone.frames")),
     ("source-mode", include_str!("source-mode-outline.frames"), include_str!("source-mode-duotone.frames")),
     ("split-vertical", include_str!("split-vertical-outline.frames"), include_str!("split-vertical-duotone.frames")),
