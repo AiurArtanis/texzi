@@ -306,6 +306,36 @@ fn angle_link_label_edit_keeps_destination_and_bare_neighbor() {
 }
 
 #[test]
+fn angle_mail_and_mixed_case_scheme_keep_the_original_target() {
+    for (before, after) in [
+        (
+            "<q|a@example.invalid>",
+            "[qqa@example.invalid](<mailto:qa@example.invalid>)",
+        ),
+        (
+            "<HtTp://Example.invalid/pa|th>",
+            "[HtTp://Example.invalid/paqth](<HtTp://Example.invalid/path>)",
+        ),
+        (
+            "http://example.invalid/pa|th",
+            "http://example.invalid/paqth",
+        ),
+    ] {
+        let guard = "，保留 [other](./qa.md 'keep')\n\n__QA-tail__\n";
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(
+                &json!({
+                    "id":"label-autolink-scheme","bom":true,"source":format!("{before}{guard}"),
+                    "final":format!("{after}{guard}"),"requiresEdit":true,
+                    "steps":[{"text":"q","save":true,"ownUndo":true}]
+                }),
+                eol,
+            );
+        }
+    }
+}
+
+#[test]
 fn quoted_item_enter_keeps_nested_task_and_lazy_continuation() {
     for (key, insertion) in [("enter", "\n> 2. "), ("shift+enter", "\\\n>    ")] {
         let src = "> 1. QA be|ta\n>    - [ ] next\n> keep\n\nQA-tail\n";

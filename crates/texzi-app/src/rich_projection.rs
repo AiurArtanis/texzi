@@ -565,7 +565,8 @@ impl Projection {
                 }
             }
         }
-        if let Some((edit, verified)) = self.inherited_autolink_edit(next, applied) {
+        if let Some(result) = self.shared_link_label_edit(next, applied) {
+            let (edit, verified) = result?;
             *projection = Some(verified);
             return Ok(vec![edit]);
         }

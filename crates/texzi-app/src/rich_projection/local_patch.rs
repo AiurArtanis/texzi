@@ -273,7 +273,6 @@ pub(super) fn text_step(
         }
     }
     code_line_edit(p, next, step, &text)
-        .or_else(|| p.autolink_label_edit(next, step.from, step.to, &text))
 }
 
 // The full parse above remains authoritative. Only transfer already computed

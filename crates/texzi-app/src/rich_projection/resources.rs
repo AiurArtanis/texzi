@@ -40,6 +40,7 @@ pub struct ResourceTarget {
     pub source: Range<usize>,
     pub values: ResourceValues,
     pub reference: Option<String>,
+    reference_kind: Option<mdast::ReferenceKind>,
     pub visible: String,
     /// A new link owns this exact visible text selection, not an existing AST
     /// resource. Its source span is independently reconstructed by the guard.
@@ -135,6 +136,10 @@ fn target(
         source: p.start.offset..p.end.offset,
         values: ResourceValues { url, title, alt },
         reference,
+        reference_kind: match node {
+            mdast::Node::LinkReference(r) => Some(r.reference_kind),
+            _ => None,
+        },
         visible,
         selection: None,
     })
@@ -657,6 +662,7 @@ impl Projection {
                 alt: String::new(),
             },
             reference: None,
+            reference_kind: None,
             visible: self
                 .doc
                 .text_between(selection.start, selection.end, None, None),
@@ -765,66 +771,61 @@ impl Projection {
             .map_err(Clone::clone)
     }
 
-    /// At the end of a non-inclusive label, inherit_replacement_link
-    /// contributes one mark step. It must span exactly the newly typed text.
-    pub(super) fn inherited_autolink_edit(
+    /// A shortcut reference shares its label with the identifier, and
+    /// an angle link with the destination. Once either label changes, a
+    /// literal splice can silently rebind it (even to another definition
+    /// with the same URL). Expand only that AST resource, before the
+    /// generic text rewrite or the paragraph serializer can run.
+    pub(super) fn shared_link_label_edit(
         &self,
         next: &Node,
         applied: &[Transaction],
-    ) -> Option<(super::SourceEdit, Projection)> {
+    ) -> Option<Result<(super::SourceEdit, Projection), String>> {
         use nsh_base::rich_editor::transform::{AddMarkStep, ReplaceStep};
         let [tr] = applied else {
             return None;
         };
-        let [replace, add] = tr.steps.as_slice() else {
-            return None;
-        };
+        let (replace, tail) = tr.steps.split_first()?;
         let step = replace.as_any().downcast_ref::<ReplaceStep>()?;
-        let mark = add.as_any().downcast_ref::<AddMarkStep>()?;
-        if step.structure
-            || step.from >= step.to
-            || step.slice.open_start != 0
-            || step.slice.open_end != 0
-            || tr.docs.first() != Some(&self.doc)
-            || tr.origin() != Some(&TransactionOrigin::Input)
-            || mark.mark.ty.name() != "link"
-            || mark.from != step.from
-            || mark.to != step.from + step.slice.size()
-        {
+        if step.structure || step.slice.open_start != 0 || step.slice.open_end != 0 {
             return None;
         }
-        let [leaf] = step.slice.content.children() else {
-            return None;
+        let inserted = match step.slice.content.children() {
+            [] if tail.is_empty() && step.from < step.to => "",
+            [leaf] if tail.is_empty() && leaf.marks().iter().any(|m| m.ty.name() == "link") => {
+                leaf.text()?
+            }
+            // At a label's non-inclusive end, inherit_replacement_link
+            // contributes exactly one mark spanning the typed text.
+            [leaf]
+                if leaf.marks().is_empty()
+                    && step.from < step.to
+                    && tr.origin() == Some(&TransactionOrigin::Input) =>
+            {
+                let [add] = tail else {
+                    return None;
+                };
+                let mark = add.as_any().downcast_ref::<AddMarkStep>()?;
+                if mark.mark.ty.name() != "link"
+                    || mark.from != step.from
+                    || mark.to != step.from + step.slice.size()
+                {
+                    return None;
+                }
+                leaf.text()?
+            }
+            _ => return None,
         };
-        if !leaf.marks().is_empty() {
-            return None;
-        }
-        self.autolink_label_edit(next, step.from, step.to, leaf.text()?)
-    }
-
-    /// Angle autolinks spell the label and destination only once. After
-    /// a literal edit failed, separate them without changing the href.
-    /// Both endpoints must belong to the same mapped, unescaped URL.
-    pub(super) fn autolink_label_edit(
-        &self,
-        next: &Node,
-        from: usize,
-        to: usize,
-        text: &str,
-    ) -> Option<(super::SourceEdit, Projection)> {
+        let (from, to) = (step.from, step.to);
         let pos = self.doc.resolve(from).ok()?;
-        if pos.depth != 1
-            || pos.parent().ty().name() != "paragraph"
-            || !pos.same_parent(&self.doc.resolve(to).ok()?)
-            || text.contains(['\r', '\n'])
-        {
+        if pos.depth == 0 || !pos.same_parent(&self.doc.resolve(to).ok()?) {
             return None;
         }
         let leaf = pos.parent().maybe_child(pos.index(pos.depth))?;
-        let [mark] = leaf.marks() else {
-            return None;
-        };
-        if !leaf.is_text() || mark.ty.name() != "link" {
+        if !leaf.is_text()
+            || !leaf.marks().iter().any(|m| m.ty.name() == "link")
+            || tr.docs.first() != Some(&self.doc)
+        {
             return None;
         }
         let block = self.blocks.get(pos.index(0))?;
@@ -839,49 +840,88 @@ impl Projection {
             .iter()
             .find(|t| t.kind == ResourceKind::Link && t.source.contains(&first.source.start))?;
         let raw = self.source.get(link.source.clone())?;
-        let url = raw.strip_prefix('<')?.strip_suffix('>')?;
-        if !(url.starts_with("https://") || url.starts_with("http://"))
-            || link.visible != url
-            || link.values.url != url
-            || link.reference.is_some()
-            || link.values.title.is_some()
-        {
+        let (body, suffix) = match link.reference_kind {
+            Some(mdast::ReferenceKind::Shortcut | mdast::ReferenceKind::Collapsed) => {
+                let id = if link.reference_kind == Some(mdast::ReferenceKind::Collapsed) {
+                    raw.strip_suffix("[]")?
+                } else {
+                    raw
+                };
+                (id.strip_prefix('[')?.strip_suffix(']')?, id.to_owned())
+            }
+            None if link.reference.is_none() && link.values.title.is_none() => {
+                let url = raw.strip_prefix('<')?.strip_suffix('>')?;
+                let target = &link.values.url;
+                let http = url.split_once("://").is_some_and(|(scheme, _)| {
+                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+                });
+                if link.visible != url
+                    || !(http && target == url || target.strip_prefix("mailto:") == Some(url))
+                {
+                    return None;
+                }
+                (url, format!("(<{target}>)"))
+            }
+            _ => return None,
+        };
+        let span = block.text_map.rich_span_of_source(&link.source)?;
+        if from < base + span.start || to > base + span.end {
             return None;
         }
-        let visible = block.text_map.rich_span_of_source(&link.source)?;
-        if from < base + visible.start || to > base + visible.end {
-            return None;
-        }
+        let start = link.source.start + 1;
         let endpoint = |at| {
             let mapped = block.text_map.source_positions(at - base);
             let mut owned = mapped
                 .into_iter()
-                .filter(|&i| link.source.start < i && i < link.source.end);
+                .filter(|&i| (start..=start + body.len()).contains(&i));
             let byte = owned.next()?;
-            owned
-                .next()
-                .is_none()
-                .then_some(byte - link.source.start - 1)
+            owned.next().is_none().then_some(byte - start)
         };
-        let (a, z) = (endpoint(from)?, endpoint(to)?);
-        let mut visible = format!("{}{}{}", url.get(..a)?, text, url.get(z..)?);
-        if visible.is_empty() || a > z {
-            return None;
-        }
-        for escaped in [false, true] {
-            if escaped {
-                visible = label(&visible);
+        let verify = || {
+            let (a, z) = (endpoint(from)?, endpoint(to)?);
+            if a > z || inserted.contains(['\n', '\r']) {
+                return None;
             }
-            let replacement = format!("[{visible}]({raw})");
-            let mut source = self.source.clone();
-            source.replace_range(link.source.clone(), &replacement);
-            if let Ok(projected) = Projection::parse_live(next, source)
-                && &projected.doc == next
-            {
-                return Some(((link.source.clone(), replacement), projected));
+            let left = body.get(..a)?;
+            let right = body.get(z..)?;
+            for escaped in [false, true] {
+                let text = if escaped {
+                    label(inserted)
+                } else {
+                    inserted.to_owned()
+                };
+                if escaped && text == inserted {
+                    break;
+                }
+                let replacement = if left.is_empty() && right.is_empty() && text.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{left}{text}{right}]{suffix}")
+                };
+                let mut source = self.source.clone();
+                source.replace_range(link.source.clone(), &replacement);
+                if let Ok(projected) = Projection::parse_live(next, source)
+                    && &projected.doc == next
+                {
+                    if !replacement.is_empty() && link.reference.is_some() {
+                        // Equal hrefs are not proof of the same definition.
+                        let spelling = link.source.start..link.source.start + replacement.len();
+                        if !projected.resource_entries().ok()?.iter().any(|candidate| {
+                            candidate.kind == ResourceKind::Link
+                                && candidate.source == spelling
+                                && candidate.reference == link.reference
+                        }) {
+                            continue;
+                        }
+                    }
+                    return Some(((link.source.clone(), replacement), projected));
+                }
             }
-        }
-        None
+            None
+        };
+        Some(
+            verify().ok_or_else(|| "无法保留链接原目标和相邻内容，请在源码中编辑；原文未变".into()),
+        )
     }
 
     pub fn resource_at(&self, rich: usize, kind: ResourceKind) -> Result<ResourceTarget, String> {
@@ -1240,6 +1280,51 @@ mod tests {
             !p.verified_resource_transaction(next.doc(), &applied)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn inferred_reference_edits_keep_the_definition_even_when_a_new_id_has_the_same_href() {
+        let tail = " [peer][fold] [other][foqld]\n\n[fold]: ./same 'Keep'\n[foqld]: ./same 'Keep'\n\n__Tail__\n";
+        let expected = format!("[FoqLd][FoLd]{tail}");
+        for suffix in ["", "[]"] {
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(
+                    &json!({
+                        "id":"implicit-same-href","source":format!("[Fo|Ld]{suffix}{tail}"),
+                        "bom":true,"requiresEdit":true,"final":expected,
+                        "steps":[{"text":"q","save":true,"ownUndo":true}]
+                    }),
+                    eol,
+                );
+            }
+        }
+        // Changing only the first shared definition through the resource form
+        // must still update the edited link and peer, but not the third link.
+        let (p, state) = selected(&expected, 2, 2);
+        let target = p.link_target(&state).unwrap();
+        assert_eq!(target.reference.as_deref(), Some("fold"));
+        let mut values = target.values.clone();
+        values.url = "./after.md".into();
+        let tr = p.resource_transaction(&state, &target, &values).unwrap();
+        let (after, applied) = state.apply_transaction(tr).unwrap();
+        let mut disk = expected.clone();
+        for (range, text) in transaction_edits(&p, after.doc(), &applied)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .rev()
+        {
+            disk.replace_range(range, &text);
+        }
+        assert_eq!(
+            disk,
+            expected.replacen("./same 'Keep'", "<./after.md> \"Keep\"", 1)
+        );
+        let fresh = Projection::parse(after.schema(), disk).unwrap();
+        assert_eq!(&fresh.doc, after.doc());
+        let links = fresh.resource_entries().unwrap();
+        let urls: Vec<_> = links.iter().map(|link| link.values.url.as_str()).collect();
+        assert_eq!(urls, ["./after.md", "./after.md", "./same"]);
     }
 
     #[test]
