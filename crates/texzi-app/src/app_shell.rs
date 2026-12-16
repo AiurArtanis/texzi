@@ -1885,7 +1885,12 @@ impl Shell {
                             .find(|doc| doc.id == id && doc.path.get().as_ref() == Some(&old))
                             .cloned()
                     });
-                    if still_original && let Some(doc) = doc {
+                    // The old name can be filled between the worker's
+                    // observation and this UI turn (atomic save with backup).
+                    if still_original
+                        && let Some(doc) = doc
+                        && pin.moved_path(&old).ok().flatten().as_ref() == Some(&new)
+                    {
                         if let Some(large) = &doc.large {
                             large.moved_to(new.clone());
                         }
@@ -2633,6 +2638,11 @@ impl Shell {
                         (None, None) => doc.source.save_file(path.clone(), replace, use_utf8).await,
                     }
                 };
+                // The write has ended even when conflict resolution opens
+                // another dialog or replaces this view with the disk version.
+                if self.notice.with(|notice| *notice == pending_notice) {
+                    self.notice.set(String::new());
+                }
                 match result {
                     Ok(completion) => {
                         let path = completion.shared_destination.as_deref().unwrap_or(path);
@@ -2641,9 +2651,6 @@ impl Shell {
                         doc.auto_save.after_explicit_save();
                         session_recovery::saved(self, &doc);
                         saved += 1;
-                        if self.notice.with(|notice| *notice == pending_notice) {
-                            self.notice.set(String::new());
-                        }
                         self.record_save(
                             &doc,
                             path,
@@ -2667,28 +2674,23 @@ impl Shell {
                         } else {
                             None
                         };
-                        let message = if conflict.is_some() {
-                            crate::i18n::text("external.changed").to_owned()
-                        } else {
-                            message
-                        };
                         let answer = self
                             .save_dialog(|| {
                                 save_overwrite::failure(
                                     &self.draft_dialog_host,
                                     message,
-                                    conflict.is_some(),
+                                    conflict.as_ref().map(|_| path.as_path()),
                                 )
                             })
                             .await?;
                         match answer.as_deref() {
                             Some("retry") => {}
                             Some("save-as") => choose_path = true,
-                            Some("compare") => {
+                            Some(action @ ("compare" | "reload" | "overwrite")) => {
                                 let Some(change) = conflict else {
                                     return Ok(());
                                 };
-                                match self.resolve_external(&doc, path, change).await? {
+                                match self.resolve_external(&doc, path, change, action).await? {
                                     external_change::Choice::Reloaded => break,
                                     external_change::Choice::Overwrite(id, bytes) => {
                                         compared = Some((id, bytes))

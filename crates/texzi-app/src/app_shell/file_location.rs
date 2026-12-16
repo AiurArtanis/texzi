@@ -170,14 +170,26 @@ impl FileLocation {
             return Ok(None);
         }
 
-        // If the current spelling still names a distinct hard link to the same
-        // file, keep it. Case-only renames return the new canonical spelling
-        // from either handle and can still be observed.
-        if let Ok(current) = open_shared(from)
-            && FileIdentity::of(&current)? == self.identity
-            && final_path(&current)? != candidate
-        {
-            return Ok(None);
+        // ReplaceFileW may move this handle to a backup. A different
+        // file at the original name belongs to the open tab, not the backup.
+        // Only a confirmed vacancy or a spelling change permits following.
+        match open_shared(from) {
+            Ok(current) => {
+                if FileIdentity::of(&current)? != self.identity
+                    || final_path(&current)? != candidate
+                {
+                    return Ok(None);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // A dangling link still owns the directory entry.
+                match std::fs::symlink_metadata(from) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => return Ok(None),
+                }
+            }
+            Err(error) => return Err(error),
         }
 
         let reopened = match open_shared(&candidate) {

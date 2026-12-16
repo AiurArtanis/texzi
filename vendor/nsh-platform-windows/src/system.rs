@@ -1195,6 +1195,8 @@ fn show_recovered_request(
 
 const SAVE_FAILURE_ACTIONS: [&str; 4] = ["retry", "save-as", "cancel", "compare"];
 
+const CONFLICT_ACTIONS: [&str; 4] = ["compare", "reload", "overwrite", "cancel"];
+
 fn save_failure_dialog(options: AlertDialogOptions) -> Option<Dialog> {
     if options.presentation != AlertDialogPresentation::Alert
         || options.input.is_some()
@@ -1202,14 +1204,26 @@ fn save_failure_dialog(options: AlertDialogOptions) -> Option<Dialog> {
     {
         return None;
     }
+    let conflict = options.actions.first().is_some_and(|a| &*a.id == "compare");
+    if conflict
+        && (options.actions.len() != 4 || options.description.as_deref()?.split('\n').count() != 3)
+    {
+        return None;
+    }
     let buttons = options
         .actions
         .iter()
-        .zip(SAVE_FAILURE_ACTIONS)
+        .zip(if conflict {
+            CONFLICT_ACTIONS
+        } else {
+            SAVE_FAILURE_ACTIONS
+        })
         .map(|(action, id)| {
             let style: DialogButtonStyle = action.role.into();
             let expected = if id == "cancel" {
                 DialogButtonStyle::Cancel
+            } else if id == "overwrite" {
+                DialogButtonStyle::Destructive
             } else {
                 DialogButtonStyle::Default
             };
@@ -3048,6 +3062,12 @@ impl DialogItem {
         }
     }
 
+    // Both save layouts have a checked action order. Only conflicts end
+    // with Cancel in slot four.
+    fn is_conflict(&self) -> bool {
+        matches!(self.reply, DialogReply::SaveFailure { .. }) && self.cancel == Some(3)
+    }
+
     fn takes_input(&self) -> bool {
         self.recovered.is_some() || !self.closing.get()
     }
@@ -3095,7 +3115,7 @@ impl DialogItem {
                 t.title.is_some(),
                 t.message.is_some(),
                 t.buttons.len(),
-                self.recovered.as_ref().map(|_| RecoveryParts {
+                (self.recovered.is_some() || self.is_conflict()).then(|| RecoveryParts {
                     badge: t.badge.is_some(),
                     document: t.document.is_some(),
                     workspace_recycle: self.is_workspace_recycle(),
@@ -3253,7 +3273,12 @@ impl DialogItem {
                     && let Some(sender) = sender.take()
                     && let Ok(index) = usize::try_from(index)
                     && index < dialog.styles.len()
-                    && let Some(id) = SAVE_FAILURE_ACTIONS.get(index)
+                    && let Some(id) = (if dialog.is_conflict() {
+                        &CONFLICT_ACTIONS
+                    } else {
+                        &SAVE_FAILURE_ACTIONS
+                    })
+                    .get(index)
                 {
                     let _ = sender.send((*id).to_owned());
                 }
@@ -3296,7 +3321,7 @@ impl DialogItem {
         }
         let order = focus_order(self.styles.len(), self.cancel, self.sheet);
         let step = match event.vk {
-            VK_PAGE_UP | VK_PAGE_DOWN if self.recovered.is_some() => {
+            VK_PAGE_UP | VK_PAGE_DOWN if self.recovered.is_some() || self.is_conflict() => {
                 let height = self
                     .layout
                     .borrow()
@@ -3881,6 +3906,13 @@ fn layout_dialog(
     let workspace_path = recovery
         .as_ref()
         .and_then(|(request, _, _)| request.workspace_path.as_deref());
+    let conflict = matches!(ordinary_reply, DialogReply::SaveFailure { .. }) && cancel == Some(3);
+    let parts = if conflict {
+        let mut lines = dialog.message.as_deref()?.split('\n');
+        Some((lines.next()?, lines.next()?, lines.next()?))
+    } else {
+        None
+    };
     let texts = DialogTexts {
         badge: details
             .and_then(|details| details.badge.as_deref())
@@ -3892,6 +3924,7 @@ fn layout_dialog(
             .and_then(|t| Label::new(t, title_size * fs, title_weight, text_align, true)),
         document: details
             .and_then(|details| details.document.as_deref())
+            .or_else(|| parts.map(|p| p.0))
             .and_then(|text| {
                 Label::new(
                     text,
@@ -3901,22 +3934,35 @@ fn layout_dialog(
                     true,
                 )
             }),
-        workspace_path: workspace_path
-            .and_then(|text| Label::new(text, 12.0 * fs, 400, text_align, true)),
-        message: dialog.message.as_deref().and_then(|t| {
-            let label = Label::new(
-                t,
-                if sheet || recovered { 13.0 } else { 14.0 } * fs,
+        workspace_path: if let Some((_, path, _)) = parts {
+            Some(Label::in_family(
+                path,
+                11.5 * fs,
                 400,
                 text_align,
                 true,
-            )?;
-            Some(if recovered {
-                label.with_line_spacing(13.0 * 1.55 * fs, 15.5 * fs)
-            } else {
-                label
-            })
-        }),
+                "Consolas",
+            )?)
+        } else {
+            workspace_path.and_then(|text| Label::new(text, 12.0 * fs, 400, text_align, true))
+        },
+        message: parts
+            .map(|p| p.2)
+            .or(dialog.message.as_deref())
+            .and_then(|t| {
+                let label = Label::new(
+                    t,
+                    if sheet || recovered { 13.0 } else { 14.0 } * fs,
+                    400,
+                    text_align,
+                    true,
+                )?;
+                Some(if recovered {
+                    label.with_line_spacing(13.0 * 1.55 * fs, 15.5 * fs)
+                } else {
+                    label
+                })
+            }),
         summary: details
             .and_then(|details| details.summary.as_deref())
             .and_then(|text| Label::in_family(text, 12.0 * fs, 400, text_align, false, "Consolas"))
@@ -3953,7 +3999,9 @@ fn layout_dialog(
         return None;
     }
     let default = default_button(&styles, sheet);
-    let (default, focus, cancel) = if let Some((recovery, _, _)) = &recovery {
+    let (default, focus, cancel) = if conflict {
+        (cancel, cancel, cancel)
+    } else if let Some((recovery, _, _)) = &recovery {
         (
             recovery.save_as,
             if recovery.resume_save_as {
@@ -3967,7 +4015,7 @@ fn layout_dialog(
         (default, default, cancel)
     };
     let serial = next_serial();
-    let keyboard = recovery.is_some();
+    let keyboard = recovery.is_some() || conflict;
     let recycle_icon = recovery.as_ref().and_then(|(request, _, _)| {
         let artwork = request.recycle_icon?;
         let index = request
@@ -4475,6 +4523,10 @@ impl RecoveryAccessibility {
 
     pub(crate) fn is_workspace_recycle(&self) -> bool {
         self.0.is_workspace_recycle()
+    }
+
+    pub(crate) fn is_save_conflict(&self) -> bool {
+        self.0.is_conflict()
     }
 
     pub(crate) fn is_save_failure(&self) -> bool {
@@ -5309,6 +5361,48 @@ mod tests {
         assert!(find_dialog(&surface, recovery).is_none());
         assert!(dialog.closing.get());
         assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn conflict_path_has_its_own_row_and_enter_and_escape_cancel() {
+        for vk in [VK_RETURN, VK_ESCAPE] {
+            let surface = Surface::new(Environment {
+                reduce_motion: true,
+                ..Environment::default()
+            });
+            let dialog = save_failure_dialog(
+                nsh_base::alert_dialog()
+                    .title("Conflict")
+                    .description("Draft preserved\nD:\\folder\\note.txt\nChoose a version")
+                    .action("compare", "Compare")
+                    .action("reload", "Reload")
+                    .destructive("overwrite", "Overwrite")
+                    .cancel("cancel", "Cancel")
+                    .close_on_escape(true),
+            )
+            .unwrap();
+            let (tx, mut rx) = oneshot::channel();
+            show_save_failure_item(&surface, ROOT_ID, &dialog, tx).unwrap();
+            let item = dialog_in_window(&surface, ROOT_ID, DialogItem::takes_input).unwrap();
+            assert_eq!(item.focus.get(), Some(3));
+            assert_eq!(item.default, Some(3));
+            let g = item.geometry((960., 640.));
+            let path = g.workspace_path.unwrap();
+            assert!(g.document.unwrap().origin.y.0 < path.origin.y.0);
+            assert!(path.origin.y.0 + path.size.height.0 <= g.message.unwrap().origin.y.0);
+            item.key(&KeyEvent {
+                vk,
+                down: true,
+                repeat: false,
+                modifiers: Default::default(),
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+            });
+            surface.ui_thread().dispatch_pending_calls();
+            assert_eq!(rx.try_recv().unwrap(), "cancel");
+        }
     }
 
     #[test]

@@ -1461,13 +1461,22 @@ fn delayed_auto_save_survives_other_tabs_and_an_edit_during_publication() {
     std::fs::remove_dir(root).unwrap();
 }
 
-pub(super) fn replace_with_backup(path: &std::path::Path, new: &std::path::Path, backup: &std::path::Path) {
+pub(super) fn replace_with_backup(
+    path: &std::path::Path,
+    new: &std::path::Path,
+    backup: &std::path::Path,
+) {
     use std::os::windows::ffi::OsStrExt;
     let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     let (path, new, backup) = (wide(path), wide(new), wide(backup));
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
-            path.as_ptr(), new.as_ptr(), backup.as_ptr(), 0, std::ptr::null(), std::ptr::null(),
+            path.as_ptr(),
+            new.as_ptr(),
+            backup.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
         )
     };
     assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
@@ -1508,18 +1517,28 @@ fn atomic_backup_dirty(mode: &'static str) {
     loop {
         harness.display_frame(&mut core);
         let state = harness.sample(&mut core, &probe);
-        if !state.checking { break; }
+        if !state.checking {
+            break;
+        }
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(4));
     }
-    if mode == "off" { harness.key(&mut core, "ctrl+s"); }
+    if mode == "off" {
+        harness.key(&mut core, "ctrl+s");
+    }
     let mut cancelled = false;
     loop {
         harness.display_frame(&mut core);
         let state = harness.sample(&mut core, &probe);
-        if state.notice.starts_with("已暂停 named.txt 的自动保存") || state.notice == "已取消保存" || !state.dirty {
+        if state.notice.starts_with("已暂停 named.txt 的自动保存")
+            || state.notice == "已取消保存"
+            || !state.dirty
+        {
             let saved = std::fs::read(&backup).unwrap();
-            eprintln!("path={:?} dirty={} backup={saved:?} notice={}", state.path, state.dirty, state.notice);
+            eprintln!(
+                "path={:?} dirty={} backup={saved:?} notice={}",
+                state.path, state.dirty, state.notice
+            );
             assert_eq!(saved, b"original");
             assert_eq!(state.path.as_ref(), Some(&path));
             assert!(state.dirty);
@@ -1527,15 +1546,26 @@ fn atomic_backup_dirty(mode: &'static str) {
             assert_eq!(cancelled, mode == "off");
             break;
         }
-        if let Some(d) = harness.commands.drain(..).find_map(|c| if let Command::Dialog(d) = c { Some(d) } else { None }) {
-            assert_eq!(mode,"off");
+        if let Some(d) = harness.commands.drain(..).find_map(|c| {
+            if let Command::Dialog(d) = c {
+                Some(d)
+            } else {
+                None
+            }
+        }) {
+            assert_eq!(mode, "off");
             assert!(!cancelled);
             assert!(d.buttons.iter().any(|b| b.text.contains("比较")));
             let i = d.buttons.iter().position(|b| b.text == "取消").unwrap();
-            assert!(core.component_event(ROOT_ID, EventKind::Dialog, &EventPayload::Map(vec![
-                ("id", PayloadValue::Number(d.id as f64)), ("index", PayloadValue::Number(i as f64))
-            ])));
-            cancelled=true;
+            assert!(core.component_event(
+                ROOT_ID,
+                EventKind::Dialog,
+                &EventPayload::Map(vec![
+                    ("id", PayloadValue::Number(d.id as f64)),
+                    ("index", PayloadValue::Number(i as f64))
+                ])
+            ));
+            cancelled = true;
         }
         assert!(Instant::now() < deadline, "{}", state.notice);
         std::thread::sleep(Duration::from_millis(4));
@@ -1556,11 +1586,11 @@ fn save_failure_uses_paragraphs() {
 #[test]
 fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation() {
     for (choice, confirm, stale) in [
-        ("重载磁盘版", true, false),
-        ("重载磁盘版", true, true),
-        ("覆盖磁盘版", true, false),
-        ("覆盖磁盘版", true, true),
-        ("覆盖磁盘版", false, false),
+        ("重载磁盘版本", true, false),
+        ("重载磁盘版本", true, true),
+        ("覆盖磁盘版本", true, false),
+        ("覆盖磁盘版本", true, true),
+        ("覆盖磁盘版本", false, false),
     ] {
         let root = std::env::temp_dir().join(format!(
             "external-choice-{}-{choice}-{confirm}-{stale}",
@@ -1579,7 +1609,7 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
         harness.key(&mut core, "ctrl+s");
         let deadline = Instant::now() + Duration::from_secs(10);
         for (step, answer) in [
-            "比较版本",
+            "比较磁盘版本",
             "下一处",
             "上一处",
             choice,
@@ -1608,12 +1638,15 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
             assert_eq!(std::fs::read(&path).unwrap(), b"disk\nsame\notherTail");
             if step == 0 {
                 assert!(dialog.cancelable);
+                let lines: Vec<_> = dialog.message.as_deref().unwrap().lines().collect();
+                assert_eq!(lines.len(), 3);
+                assert_eq!(lines[1], display_path(&path));
                 assert_eq!(
                     dialog.buttons.iter().map(|b| &*b.text).collect::<Vec<_>>(),
-                    ["重试", "另存为", "取消", "比较版本"]
+                    ["比较磁盘版本", "重载磁盘版本", "覆盖磁盘版本", "取消"]
                 );
                 assert!(matches!(
-                    dialog.buttons[2].style,
+                    dialog.buttons[3].style,
                     nsh_core::element::DialogButtonStyle::Cancel
                 ));
             }
@@ -1658,7 +1691,7 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
                 if harness.commands.iter().any(|command|matches!(command,Command::Dialog(d) if d.title.as_deref()==Some("保存失败"))){break;}
             } else if !confirm || !state.dirty {
                 assert_eq!(state.dirty, !confirm);
-                let reload = choice == "重载磁盘版";
+                let reload = choice == "重载磁盘版本";
                 assert!(!state.notice.contains("正在保存"), "{}", state.notice);
                 assert_eq!(
                     state.bytes,

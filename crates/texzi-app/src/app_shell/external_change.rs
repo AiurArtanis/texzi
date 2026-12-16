@@ -298,64 +298,73 @@ impl Shell {
         doc: &Rc<Document>,
         path: &Path,
         change: Change,
+        action: &str,
     ) -> Result<Choice, String> {
         let stale = || crate::i18n::text("external.stale").to_owned();
         if !self.current_version(doc, path, change.revision) {
             return Err(stale());
         }
-        let draft = doc.source.text()?;
-        let disk = change.source.text()?;
-        let (draft, disk, pages) = blocking(move || {
-            let pages = differences(&draft, &disk);
-            (draft, disk, pages)
-        })
-        .await
-        .map_err(|_| stale())?;
-        let mut index = 0usize;
-        let reload = loop {
-            if !self.current_version(doc, path, change.revision) {
-                return Err(stale());
-            }
-            let description = if let Some(page) = pages.get(index) {
-                crate::i18n::format(
-                    "external.diff",
-                    &[
-                        ("page", &(index + 1)),
-                        ("total", &pages.len()),
-                        ("line", &page.line),
-                        ("draft", &excerpt(&draft[page.local.clone()])),
-                        ("disk", &excerpt(&disk[page.remote.clone()])),
-                    ],
-                )
-            } else {
-                crate::i18n::text("external.format").to_owned()
-            };
-            let result = self
-                .save_dialog(|| {
-                    let mut dialog = nsh_base::alert_dialog()
-                        .title(crate::i18n::text("external.compare"))
-                        .description(description)
-                        .cancel("cancel", crate::i18n::text("common.cancel"));
-                    if index > 0 {
-                        dialog = dialog.action("previous", crate::i18n::text("external.previous"));
-                    }
-                    if index + 1 < pages.len() {
-                        dialog = dialog.action("next", crate::i18n::text("external.next"));
-                    }
-                    dialog
-                        .action("reload", crate::i18n::text("external.reload"))
-                        .action("overwrite", crate::i18n::text("external.overwrite"))
-                        .close_on_escape(true)
-                        .show()
+        let reload = match action {
+            "reload" => true,
+            "overwrite" => false,
+            "compare" => {
+                let draft = doc.source.text()?;
+                let disk = change.source.text()?;
+                let (draft, disk, pages) = blocking(move || {
+                    let pages = differences(&draft, &disk);
+                    (draft, disk, pages)
                 })
-                .await?;
-            match result.action.as_deref() {
-                Some("next") if index + 1 < pages.len() => index += 1,
-                Some("previous") if index > 0 => index -= 1,
-                Some("reload") => break true,
-                Some("overwrite") => break false,
-                _ => return Ok(Choice::Cancel),
+                .await
+                .map_err(|_| stale())?;
+                let mut index = 0usize;
+                loop {
+                    if !self.current_version(doc, path, change.revision) {
+                        return Err(stale());
+                    }
+                    let description = if let Some(page) = pages.get(index) {
+                        crate::i18n::format(
+                            "external.diff",
+                            &[
+                                ("page", &(index + 1)),
+                                ("total", &pages.len()),
+                                ("line", &page.line),
+                                ("draft", &excerpt(&draft[page.local.clone()])),
+                                ("disk", &excerpt(&disk[page.remote.clone()])),
+                            ],
+                        )
+                    } else {
+                        crate::i18n::text("external.format").to_owned()
+                    };
+                    let result = self
+                        .save_dialog(|| {
+                            let mut dialog = nsh_base::alert_dialog()
+                                .title(crate::i18n::text("external.compare"))
+                                .description(description)
+                                .cancel("cancel", crate::i18n::text("common.cancel"));
+                            if index > 0 {
+                                dialog = dialog
+                                    .action("previous", crate::i18n::text("external.previous"));
+                            }
+                            if index + 1 < pages.len() {
+                                dialog = dialog.action("next", crate::i18n::text("external.next"));
+                            }
+                            dialog
+                                .action("reload", crate::i18n::text("external.reload"))
+                                .action("overwrite", crate::i18n::text("external.overwrite"))
+                                .close_on_escape(true)
+                                .show()
+                        })
+                        .await?;
+                    match result.action.as_deref() {
+                        Some("next") if index + 1 < pages.len() => index += 1,
+                        Some("previous") if index > 0 => index -= 1,
+                        Some("reload") => break true,
+                        Some("overwrite") => break false,
+                        _ => return Ok(Choice::Cancel),
+                    }
+                }
             }
+            _ => return Ok(Choice::Cancel),
         };
         let answer = self
             .save_dialog(|| {
