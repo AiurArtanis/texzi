@@ -8,8 +8,9 @@ use crate::{
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{SyncSender, sync_channel},
@@ -146,7 +147,44 @@ impl Entry {
     }
 }
 
+// Do not follow a substituted leaf or allow deletion/renaming while the
+// worker holds its handle. Separate Texzi processes still share the lock.
+fn log_options() -> OpenOptions {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut options = File::options();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options
+}
+
+fn require_private_file(file: &File) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns this handle and info is a valid output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks != 1
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !file.metadata()?.is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsafe log target",
+        ));
+    }
+    super::super::file_location::FileIdentity::of(file)?;
+    Ok(())
+}
+
 fn read(file: &mut File) -> io::Result<Vec<Entry>> {
+    require_private_file(file)?;
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES as usize {
@@ -158,8 +196,7 @@ fn read(file: &mut File) -> io::Result<Vec<Entry>> {
 }
 
 fn append(path: &Path, entry: Entry) -> io::Result<()> {
-    let mut file = File::options()
-        .read(true)
+    let mut file = log_options()
         .write(true)
         .create(true)
         .truncate(false)
@@ -174,6 +211,7 @@ fn append(path: &Path, entry: Entry) -> io::Result<()> {
         return Err(io::Error::other("log limit exceeded"));
     }
     file.rewind()?;
+    require_private_file(&file)?;
     file.write_all(&data)?;
     file.set_len(data.len() as u64)
 }
@@ -188,7 +226,7 @@ enum Request {
 }
 
 fn load(path: &Path) -> io::Result<Vec<Entry>> {
-    let mut file = File::open(path)?;
+    let mut file = log_options().open(path)?;
     file.lock_shared()?;
     read(&mut file)
 }
@@ -219,12 +257,13 @@ fn initialize(folder: &Path) -> io::Result<PathBuf> {
             Err(error) => return Err(error),
         };
         // Only re-encode the allowlisted fields. Keep the legacy file untouched.
-        match File::create_new(&path) {
+        match log_options().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 file.lock()?;
                 if file.metadata()?.len() == 0 {
                     let data = serde_json::to_vec(&previous)?;
                     if data.len() as u64 <= MAX_BYTES {
+                        require_private_file(&file)?;
                         file.write_all(&data)?;
                     }
                 }
@@ -237,8 +276,9 @@ fn initialize(folder: &Path) -> io::Result<PathBuf> {
 }
 
 fn clear(path: &Path) -> io::Result<()> {
-    let mut file = File::options().write(true).open(path)?;
+    let mut file = log_options().write(true).open(path)?;
     file.lock()?;
+    require_private_file(&file)?;
     file.write_all(b"[]")?;
     file.set_len(2)
 }
@@ -695,6 +735,44 @@ pub(in crate::app_shell) fn panel(center: Rc<Center>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_rejects_hard_linked_documents_for_read_append_and_clear() {
+        let folder = std::env::temp_dir().join(format!(
+            "texzi-log-links-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&folder).unwrap();
+        let document = folder.join("notes.md");
+        let log = folder.join("app.log");
+        let original = b"# Authored document\r\n";
+        fs::write(&document, original).unwrap();
+        fs::hard_link(&document, &log).unwrap();
+        let unchanged = || {
+            for path in [&document, &log] {
+                assert_eq!(fs::read(path).unwrap(), original);
+            }
+        };
+        let event = Entry::new(false, Severity::Info, Event::NewWindow);
+        assert!(load(&log).is_err());
+        assert!(append(&log, event).is_err());
+        unchanged();
+        assert!(clear(&log).is_err());
+        unchanged();
+        fs::remove_file(&log).unwrap();
+        append(&log, event).unwrap();
+        assert!(load(&log).unwrap() == [event]);
+        clear(&log).unwrap();
+        assert_eq!(fs::read(&log).unwrap(), b"[]");
+        assert_eq!(fs::read(&document).unwrap(), original);
+        fs::remove_file(log).unwrap();
+        fs::remove_file(document).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
 
     #[test]
     fn legacy_events_migrate_once_and_clear_does_not_replay_old_records() {
