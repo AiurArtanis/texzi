@@ -1,6 +1,10 @@
 //! Exercise the two actual shell routes. The editor-only slash helper forces 3x2.
 use super::*;
 
+thread_local! {
+    static SAVE: RefCell<Option<(std::path::PathBuf, bool)>> = const { RefCell::new(None) };
+}
+
 #[component]
 fn TableOwner() -> impl IntoElement {
     let (doc, editor) = workbench("\n\nQA-tail\n", |doc| {
@@ -14,6 +18,23 @@ fn TableOwner() -> impl IntoElement {
     let redo = doc.gate.clone();
     view()
         .child(editor)
+        .child(
+            nsh_base::button()
+                .accessibility_label("QA save")
+                .on_press(move |_: &()| {
+                    // Store publishes its save completion to the mounted signal graph.
+                    let (path, existing) = SAVE.take().unwrap();
+                    tokio::runtime::Handle::current()
+                        .block_on(doc.source.save_file(path.clone(), existing, false))
+                        .unwrap();
+                    let reopened = NativeView::open_file(&path).unwrap();
+                    let raw = reopened.snapshot().unwrap().rope.to_string();
+                    assert_eq!(raw, doc.source.snapshot().unwrap().rope.to_string());
+                    let current = doc.gate.session().state();
+                    let parsed = Projection::parse(current.schema(), raw).unwrap();
+                    assert_eq!(parsed.doc.to_json(), current.doc().to_json());
+                }),
+        )
         .child(
             nsh_base::button()
                 .accessibility_label("QA undo")
@@ -129,17 +150,11 @@ fn mounted_table(sized: bool) {
         let redos = index.min(4 - index);
         assert_eq!(history(), (prior.0 + 2 - redos, redos));
         assert_eq!(source(), expected);
-        runtime
-            .block_on(doc.source.save_file(path.clone(), index != 0, false))
-            .unwrap();
+        SAVE.set(Some((path.clone(), index != 0)));
+        controls.press(&mut core, "QA save");
+        assert!(SAVE.take().is_none());
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes, expected.as_bytes());
-        let reopened = NativeView::open_file(&path).unwrap();
-        let raw = reopened.snapshot().unwrap().rope.to_string();
-        assert_eq!(raw, expected);
-        let current = doc.gate.session().state();
-        let parsed = Projection::parse(current.schema(), raw).unwrap();
-        assert_eq!(parsed.doc.to_json(), current.doc().to_json());
         eprintln!("QA_TABLE {key} {rows}x{cols} stage={index} disk={expected:?}");
     }
     std::fs::remove_file(path).unwrap();
