@@ -16,6 +16,8 @@ use nsh_core::prelude::*;
 use serde_json::Value;
 use std::{panic::AssertUnwindSafe, rc::Rc};
 
+mod qa_objects;
+
 const SPEC: &str = include_str!("../../../docs/t05/SYNTAX-MATRIX.json");
 
 #[derive(Debug, PartialEq, Eq)]
