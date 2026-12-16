@@ -334,7 +334,30 @@ fn quoted_cross_item_selection_keeps_the_unselected_text_in_the_target() {
             .unwrap();
     let mut tr = state.tr();
     tr.insert_text("q", Some(start), Some(end));
+    let action = tr.steps[0].to_json();
     let target = state.apply(tr).unwrap();
-    eprintln!("QUOTED_TARGET {start} {end} {}", target.doc().to_json());
-    assert!(target.doc().child(0).text_content().ends_with("keep"));
+    eprintln!(
+        "QUOTED_TARGET {start} {end} {action} {}",
+        target.doc().to_json()
+    );
+    let expected = "> 1. QA beq\n> keep\n\nQA-tail\n";
+    assert_eq!(
+        target.doc(),
+        &Projection::parse(state.schema(), expected.into())
+            .unwrap()
+            .doc
+    );
+    for reverse in [false, true] {
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(
+                &json!({
+                    "id":"quote-child-replace","bom":true,
+                    "source":"> 1. QA be‹ta\n>    - [ ] next›\n> keep\n\nQA-tail\n",
+                    "final":expected,"requiresEdit":true,"reverseSelection":reverse,
+                    "steps":[{"text":"q","ownUndo":true,"save":true}]
+                }),
+                eol,
+            );
+        }
+    }
 }

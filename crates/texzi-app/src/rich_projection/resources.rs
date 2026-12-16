@@ -765,6 +765,43 @@ impl Projection {
             .map_err(Clone::clone)
     }
 
+    /// At the end of a non-inclusive label, inherit_replacement_link
+    /// contributes one mark step. It must span exactly the newly typed text.
+    pub(super) fn inherited_autolink_edit(
+        &self,
+        next: &Node,
+        applied: &[Transaction],
+    ) -> Option<(super::SourceEdit, Projection)> {
+        use nsh_base::rich_editor::transform::{AddMarkStep, ReplaceStep};
+        let [tr] = applied else {
+            return None;
+        };
+        let [replace, add] = tr.steps.as_slice() else {
+            return None;
+        };
+        let step = replace.as_any().downcast_ref::<ReplaceStep>()?;
+        let mark = add.as_any().downcast_ref::<AddMarkStep>()?;
+        if step.structure
+            || step.from >= step.to
+            || step.slice.open_start != 0
+            || step.slice.open_end != 0
+            || tr.docs.first() != Some(&self.doc)
+            || tr.origin() != Some(&TransactionOrigin::Input)
+            || mark.mark.ty.name() != "link"
+            || mark.from != step.from
+            || mark.to != step.from + step.slice.size()
+        {
+            return None;
+        }
+        let [leaf] = step.slice.content.children() else {
+            return None;
+        };
+        if !leaf.marks().is_empty() {
+            return None;
+        }
+        self.autolink_label_edit(next, step.from, step.to, leaf.text()?)
+    }
+
     /// Angle autolinks spell the label and destination only once. After
     /// a literal edit failed, separate them without changing the href.
     /// Both endpoints must belong to the same mapped, unescaped URL.

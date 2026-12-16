@@ -569,6 +569,76 @@ fn selected_break_source(
     None
 }
 
+/// The fitter may retain the tail of a child paragraph by moving it
+/// into the parent. Its gap starts at the original selection end, while
+/// step.to also includes the tail and the closing nodes of the quote.
+fn quoted_child_replacement(
+    projection: &Projection,
+    next: &Node,
+    step: &ReplaceAroundStep,
+) -> Option<Vec<Edit>> {
+    if step.structure
+        || step.from >= step.gap_from
+        || step.gap_from >= step.gap_to
+        || (step.slice.open_start, step.slice.open_end) != (4, 0)
+    {
+        return None;
+    }
+    let from = projection.doc.resolve(step.from).ok()?;
+    let end = projection.doc.resolve(step.gap_from).ok()?;
+    if from.depth != 4
+        || end.depth != 6
+        || from.node(1).ty().name() != "blockquote"
+        || !list_name(from.node(2))
+        || !list_name(end.node(4))
+        || from.start(3) != end.start(3)
+        || from.index(3) != 0
+        || end.index(3) != 1
+        || end.index(4) != 0
+        || end.index(5) != 0
+        || step.gap_to != end.end(6)
+        || step.to != from.after(1)
+        || projection.blocks.get(from.index(0))?.opaque
+    {
+        return None;
+    }
+    for pos in [&from, &end] {
+        let [leaf] = pos.parent().content().children() else {
+            return None;
+        };
+        if pos.parent().ty().name() != "paragraph"
+            || !leaf.is_text()
+            || !leaf.marks().is_empty()
+            || pos.text_offset() == 0
+        {
+            return None;
+        }
+    }
+    let mut inside = &step.slice.content;
+    for depth in 1..=4 {
+        let [node] = inside.children() else {
+            return None;
+        };
+        if node.ty() != from.node(depth).ty() || node.attrs() != from.node(depth).attrs() {
+            return None;
+        }
+        inside = node.content();
+    }
+    let [leaf] = inside.children() else {
+        return None;
+    };
+    let text = leaf.text()?;
+    if !leaf.marks().is_empty() || text.contains(['\n', '\r']) || leaf.node_size() != step.insert {
+        return None;
+    }
+    let start = projection.source_position(step.from)?;
+    let finish = projection.source_position(step.gap_from)?;
+    if start >= finish {
+        return None;
+    }
+    verified(projection, next, vec![(start..finish, text.to_owned())])
+}
+
 /// A list inside a quote has two independent line prefixes. Restrict
 /// this spelling to the mapped marker line of its first paragraph. A
 /// lazy continuation, nested quote or deeper sublist needs its own map.
@@ -1151,6 +1221,16 @@ pub(super) fn transaction_edits(
         if let Some(edit) = split_candidate(projection, next, step) {
             return Ok(Some(vec![edit]));
         }
+    }
+    if let Some(step) = around
+        && applied.iter().any(|tr| {
+            tr.origin() == Some(&nsh_base::rich_editor::state::TransactionOrigin::Input)
+                && tr.steps.len() == 1
+                && tr.docs.first() == Some(&projection.doc)
+        })
+        && let Some(edits) = quoted_child_replacement(projection, next, step)
+    {
+        return Ok(Some(edits));
     }
     let (from, to) = around
         .map(|s| (s.from, s.to))

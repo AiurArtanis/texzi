@@ -565,6 +565,10 @@ impl Projection {
                 }
             }
         }
+        if let Some((edit, verified)) = self.inherited_autolink_edit(next, applied) {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
             && let Some(step) = step.as_any().downcast_ref::<ReplaceStep>()
