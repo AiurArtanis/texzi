@@ -416,6 +416,65 @@ mod tests {
         });
     }
     #[test]
+    fn image_alt_only_keeps_authored_destination_title_and_neighbours() {
+        run(|| {
+            for image in [
+                r"![o\]ld](  ./a\(b\).png?x=1&amp;y=2  'QA &amp; title' )",
+                "![old](<./an image.png>\t(keep  me))",
+                "![](./empty.png  \"\")",
+                "![old](https://example.invalid/QA.png)",
+            ] {
+                let raw =
+                    format!("\u{feff}__before__\r\n\r\n{image} &amp; ![other](./same)\n\nTail\r\n");
+                let source = NativeView::fixture(&raw);
+                let (gate, controls) = at(&source, "![");
+                controls.begin(ResourceKind::Image).unwrap();
+                let url = controls.url.get();
+                let title = controls.title.get();
+                controls.alt.set("新 ] &".into());
+                controls.apply().unwrap();
+                let (_, tail) = image.split_once("](").unwrap();
+                let expected = raw.replacen(image, &format!(r"![新 \] &amp;]({tail}"), 1);
+                let state = gate.session().state();
+                let saved = source.snapshot().unwrap().rope.to_string();
+                let pos = saved.find("![").unwrap();
+                let cold = Projection::parse(state.schema(), saved).unwrap();
+                assert_eq!(state.doc(), &cold.doc);
+                let reread = cold
+                    .resource_at(cold.rich_position(pos).unwrap(), ResourceKind::Image)
+                    .unwrap();
+                assert_eq!(reread.values.alt, "新 ] &");
+                assert_eq!(reread.values.url, url);
+                assert_eq!(reread.values.title.unwrap_or_default(), title);
+                roundtrip(&gate, &source, &raw, &expected);
+            }
+        });
+    }
+
+    #[test]
+    fn image_alt_only_preserves_shared_definition_and_reference_spelling() {
+        run(|| {
+            for image in ["![old][My  ID]", "![My  ID][]", "![My  ID]"] {
+                let raw = format!(
+                    "{image} [peer][my id]\r\n\r\n[my id]:  ./same 'keep'\n[new]:  ./same 'keep'\r\n"
+                );
+                let source = NativeView::fixture(&raw);
+                let (gate, controls) = at(&source, "![");
+                controls.begin(ResourceKind::Image).unwrap();
+                assert!(controls.reference.get());
+                controls.alt.set("new".into());
+                controls.apply().unwrap();
+                roundtrip(
+                    &gate,
+                    &source,
+                    &raw,
+                    &raw.replacen(image, "![new][My  ID]", 1),
+                );
+            }
+        });
+    }
+
+    #[test]
     fn resource_image_dialog_changes_path_and_literal_alt_without_touching_other_source() {
         run(|| {
             let raw = "before\r\n\r\n![old](<./old.png> \"keep\") &amp; **stay**\n\n<custom>stay</custom>\r\n";
