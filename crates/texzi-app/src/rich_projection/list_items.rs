@@ -569,6 +569,63 @@ fn selected_break_source(
     None
 }
 
+/// A list inside a quote has two independent line prefixes. Restrict
+/// this spelling to the mapped marker line of its first paragraph. A
+/// lazy continuation, nested quote or deeper sublist needs its own map.
+fn quoted_item_break(
+    projection: &Projection,
+    next: &Node,
+    caret: &ResolvedPos,
+    block: &Block,
+    split_item: bool,
+) -> Option<Edit> {
+    if block.opaque
+        || caret.depth != 4
+        || caret.node(1).ty().name() != "blockquote"
+        || !list_name(caret.node(2))
+        || caret.index(3) != 0
+        || caret.parent().ty().name() != "paragraph"
+    {
+        return None;
+    }
+    let first = block
+        .text_map
+        .unit_at(caret.start(4) - caret.before(1))?
+        .source
+        .start;
+    let start = projection
+        .source
+        .get(..first)?
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let line = projection.source.get(start..)?.split('\n').next()?;
+    let marker = line.trim_start_matches(' ');
+    if line.len() - marker.len() > 3 {
+        return None;
+    }
+    let inner = marker.strip_prefix('>')?;
+    let inner = inner.strip_prefix(' ').unwrap_or(inner);
+    let quote = &line[..line.len() - inner.len()];
+    let head = ItemHead::read(
+        inner,
+        0,
+        caret.node(2).ty().name() == "orderedList",
+        caret.node(3).ty().name() == "taskItem",
+    )?;
+    let at = projection.source_position(caret.pos)?;
+    if start + quote.len() + head.body.start != first || at < first || at > start + line.len() {
+        return None;
+    }
+    let insertion = if split_item {
+        format!("\n{quote}{}", head.continuation(inner)?)
+    } else {
+        let hard = head.hard_break(inner)?;
+        let (escape, indent) = hard.split_once('\n')?;
+        format!("{escape}\n{quote}{indent}")
+    };
+    verified(projection, next, vec![(at..at, insertion)])?.pop()
+}
+
 fn paragraph_break(
     projection: &Projection,
     next: &Node,
@@ -580,6 +637,9 @@ fn paragraph_break(
         return None;
     }
     let block = projection.blocks.get(caret.index(0))?;
+    if positions.is_empty() && block.node.ty().name() == "blockquote" {
+        return quoted_item_break(projection, next, &caret, block, split_item);
+    }
     let base = caret.before(1);
     let position = positions.start - base;
     let end_position = positions.end - base;

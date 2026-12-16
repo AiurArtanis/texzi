@@ -272,7 +272,8 @@ pub(super) fn text_step(
             return Some(((range, replacement.to_owned()), projected));
         }
     }
-    fenced_line_start(p, next, step, &text)
+    code_line_edit(p, next, step, &text)
+        .or_else(|| p.autolink_label_edit(next, step.from, step.to, &text))
 }
 
 // The full parse above remains authoritative. Only transfer already computed
@@ -343,16 +344,15 @@ fn reuse_list_offsets(
     }
 }
 
-/// A code line may have less indentation than its opening fence. Typing a
-/// leading space there first needs the missing syntax indentation. The usual
-/// literal edit already ran and the entire proposed document must still match.
-fn fenced_line_start(
+/// The literal edit failed. A code block can own indentation not exposed
+/// as text. Supply only that syntax, then verify the complete next tree.
+fn code_line_edit(
     p: &Projection,
     next: &Node,
     step: &ReplaceStep,
     text: &str,
 ) -> Option<(SourceEdit, Projection)> {
-    if step.from != step.to || !text.starts_with([' ', '\t', '\n']) {
+    if step.from != step.to || text.is_empty() {
         return None;
     }
     let pos = p.doc.resolve(step.from).ok()?;
@@ -362,10 +362,36 @@ fn fenced_line_start(
     }
     let indent = super::top_level_fence_indent(&p.source, block.source.start);
     let at = p.source_position(step.from)?;
-    if indent == 0 {
-        return None;
-    }
-    let replacement = if let Some(whitespace) = text.strip_prefix('\n') {
+    let replacement = if indent == 0 {
+        // An unindented fence is not an indented block. Require the
+        // actual block opening and the current mapped line to agree.
+        fn syntax(line: &str) -> Option<&'static str> {
+            if line.starts_with('\t') {
+                Some("\t")
+            } else {
+                line.starts_with("    ").then_some("    ")
+            }
+        }
+        let opening = syntax(p.source.get(block.source.clone())?)?;
+        let before = p.source.get(block.source.start..at)?;
+        let mut lines = before.rsplit('\n');
+        let line = lines.next()?;
+        if let Some(rest) = text.strip_prefix('\n') {
+            if !rest.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+                return None;
+            }
+            format!("\n{}{rest}", syntax(line)?)
+        } else if line.is_empty()
+            && p.source.get(at..block.source.end)?.starts_with('\n')
+            && !text.contains('\n')
+        {
+            // A physical blank line between code lines needs a prefix
+            // only when the first character is typed.
+            format!("{}{text}", lines.next().and_then(syntax).unwrap_or(opening))
+        } else {
+            return None;
+        }
+    } else if let Some(whitespace) = text.strip_prefix('\n') {
         if !whitespace.bytes().all(|b| matches!(b, b' ' | b'\t')) {
             return None;
         }
@@ -373,6 +399,9 @@ fn fenced_line_start(
         // new source line before exposing the code's own indentation.
         format!("\n{}{whitespace}", " ".repeat(indent))
     } else {
+        if !text.starts_with([' ', '\t']) {
+            return None;
+        }
         let before = p.source.get(block.source.start..at)?;
         let (_, prefix) = before.rsplit_once('\n')?;
         if prefix.len() >= indent || !prefix.bytes().all(|b| b == b' ') {

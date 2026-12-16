@@ -241,3 +241,100 @@ fn unterminated_fence_body_edits_keep_literal_space_and_final_eol() {
         }
     }
 }
+
+#[test]
+fn indented_code_enter_preserves_line_prefix_and_blank_line_typing() {
+    for (prefix, other) in [("    ", "\t"), ("\t", "    ")] {
+        for eol in ["\n", "\r\n"] {
+            for (line, after, steps) in [
+                (
+                    "be|ta",
+                    format!("be\n{prefix}ta"),
+                    json!([{"key":"enter","ownUndo":true,"save":true,"path":"doc/codeBlock"}]),
+                ),
+                (
+                    "beta|",
+                    format!("beta\n{prefix}Q"),
+                    json!([{"key":"enter","ownUndo":true,"save":true,"path":"doc/codeBlock"},{"text":"Q","save":true,"path":"doc/codeBlock"}]),
+                ),
+            ] {
+                let src =
+                    format!("前 __Q__\n\n{prefix}{line}\n{other}other\n\nTail __Keep__ &amp;\n");
+                crate::quiet_input_tests::run_case(
+                    &json!({
+                        "id":"indent-code-enter","bom":true,"source":src,"requiresEdit":true,
+                        "final":src.replace(line, &after),"steps":steps
+                    }),
+                    eol,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn angle_link_label_edit_keeps_destination_and_bare_neighbor() {
+    let url = "https://example.invalid/path";
+    for (marked, changed, steps) in [
+        ("pa|th", "paqth", json!([{"text":"q","ownUndo":true}])),
+        ("pa|th", "pth", json!([{"key":"backspace","ownUndo":true}])),
+        ("pa|th", "pah", json!([{"key":"delete","ownUndo":true}])),
+        ("pa‹th›", "paq", json!([{"text":"q","ownUndo":true}])),
+        (
+            "pa|th",
+            "pa中文th",
+            json!([
+                {"composing":true,"value":"zhongwen","unpublished":true},
+                {"sink":"zhongwen","unpublished":true},{"sink":"中文","unpublished":true},
+                {"composing":false,"value":"","ownUndo":true}
+            ]),
+        ),
+    ] {
+        let tail = format!("，https://example.invalid/other。\n\n__QA-tail__ <{url}>\n");
+        let src = format!("<https://example.invalid/{marked}>{tail}");
+        let expected = format!("[https://example.invalid/{changed}](<{url}>){tail}");
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(
+                &json!({
+                    "id":"angle-label","bom":true,"source":src,"requiresEdit":true,"final":expected,
+                    "steps":steps,"reverseSelection":true
+                }),
+                eol,
+            );
+        }
+    }
+}
+
+#[test]
+fn quoted_item_enter_keeps_nested_task_and_lazy_continuation() {
+    for (key, insertion) in [("enter", "\n> 2. "), ("shift+enter", "\\\n>    ")] {
+        let src = "> 1. QA be|ta\n>    - [ ] next\n> keep\n\nQA-tail\n";
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(
+                &json!({
+                    "id":"quoted-split","bom":true,"source":src,
+                    "final":src.replace('|',insertion),"requiresEdit":true,
+                    "steps":[{"key":key,"save":true,"ownUndo":true}]
+                }),
+                eol,
+            );
+        }
+    }
+}
+
+#[test]
+fn quoted_cross_item_selection_keeps_the_unselected_text_in_the_target() {
+    use nsh_base::rich_editor::state::{EditorState, EditorStateConfig};
+    let source = "> 1. QA beta\n>    - [ ] next\n> keep\n\nQA-tail\n";
+    let p = Projection::parse(manager().schema(), source.to_owned()).unwrap();
+    let start = p.rich_position(source.find("ta\n").unwrap()).unwrap();
+    let end = p.rich_position(source.find("\n> keep").unwrap()).unwrap();
+    let state =
+        EditorState::create(EditorStateConfig::new(p.doc.ty().schema().clone()).doc(p.doc.clone()))
+            .unwrap();
+    let mut tr = state.tr();
+    tr.insert_text("q", Some(start), Some(end));
+    let target = state.apply(tr).unwrap();
+    eprintln!("QUOTED_TARGET {start} {end} {}", target.doc().to_json());
+    assert!(target.doc().child(0).text_content().ends_with("keep"));
+}

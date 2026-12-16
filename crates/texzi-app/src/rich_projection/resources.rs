@@ -765,6 +765,88 @@ impl Projection {
             .map_err(Clone::clone)
     }
 
+    /// Angle autolinks spell the label and destination only once. After
+    /// a literal edit failed, separate them without changing the href.
+    /// Both endpoints must belong to the same mapped, unescaped URL.
+    pub(super) fn autolink_label_edit(
+        &self,
+        next: &Node,
+        from: usize,
+        to: usize,
+        text: &str,
+    ) -> Option<(super::SourceEdit, Projection)> {
+        let pos = self.doc.resolve(from).ok()?;
+        if pos.depth != 1
+            || pos.parent().ty().name() != "paragraph"
+            || !pos.same_parent(&self.doc.resolve(to).ok()?)
+            || text.contains(['\r', '\n'])
+        {
+            return None;
+        }
+        let leaf = pos.parent().maybe_child(pos.index(pos.depth))?;
+        let [mark] = leaf.marks() else {
+            return None;
+        };
+        if !leaf.is_text() || mark.ty.name() != "link" {
+            return None;
+        }
+        let block = self.blocks.get(pos.index(0))?;
+        if block.opaque {
+            return None;
+        }
+        let base = pos.before(1);
+        let first = block.text_map.unit_at(from - base)?;
+        let link = self
+            .resource_entries()
+            .ok()?
+            .iter()
+            .find(|t| t.kind == ResourceKind::Link && t.source.contains(&first.source.start))?;
+        let raw = self.source.get(link.source.clone())?;
+        let url = raw.strip_prefix('<')?.strip_suffix('>')?;
+        if !(url.starts_with("https://") || url.starts_with("http://"))
+            || link.visible != url
+            || link.values.url != url
+            || link.reference.is_some()
+            || link.values.title.is_some()
+        {
+            return None;
+        }
+        let visible = block.text_map.rich_span_of_source(&link.source)?;
+        if from < base + visible.start || to > base + visible.end {
+            return None;
+        }
+        let endpoint = |at| {
+            let mapped = block.text_map.source_positions(at - base);
+            let mut owned = mapped
+                .into_iter()
+                .filter(|&i| link.source.start < i && i < link.source.end);
+            let byte = owned.next()?;
+            owned
+                .next()
+                .is_none()
+                .then_some(byte - link.source.start - 1)
+        };
+        let (a, z) = (endpoint(from)?, endpoint(to)?);
+        let mut visible = format!("{}{}{}", url.get(..a)?, text, url.get(z..)?);
+        if visible.is_empty() || a > z {
+            return None;
+        }
+        for escaped in [false, true] {
+            if escaped {
+                visible = label(&visible);
+            }
+            let replacement = format!("[{visible}]({raw})");
+            let mut source = self.source.clone();
+            source.replace_range(link.source.clone(), &replacement);
+            if let Ok(projected) = Projection::parse_live(next, source)
+                && &projected.doc == next
+            {
+                return Some(((link.source.clone(), replacement), projected));
+            }
+        }
+        None
+    }
+
     pub fn resource_at(&self, rich: usize, kind: ResourceKind) -> Result<ResourceTarget, String> {
         let byte = self
             .source_position(rich)
