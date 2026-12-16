@@ -27,7 +27,7 @@
 | Q01–06 | 提示块、Wiki、附件、标题、装饰、锚 | 146 | 16 | 0 | 0 | 0 | Q05 混合标签内编辑拒绝，其余写入只证实际种子 |
 | 合计 | 1,224 | 966 | 122 | 128 | 4 | 4 | 普通调查不含以下专项 |
 
-末态不同的 966 条中，752 符合字面期望、196 由编辑历史和重开核验、18 与字面拼接不同。后者连同 qa-literal 中 14 条合为原 32 条，详见报告中“mismatch”的逐笔原文、实得与原因。另有 h2 两条初稿无换行时写入 CRLF，单列。MD10 配对标签删除是表格单元格 0/0 纯文本事务。1/1 是跨段粘贴开放的两端，不适用配对 HTML 检查。完整块、空白缝和完整投影、原样保护另验。配对 HTML 的正负控见 `tag_pair`、`opening_tag`、`complete_pair` 及 `standalone_br`。不将模板保护推及所有 HTML。
+末态不同的 966 条中，752 符合字面期望、196 由编辑历史和重开核验、18 与字面拼接不同。后者连同 qa-literal 中 14 条合为原 32 条，详见报告中“原盘面差异”的逐笔原文、实得与原因。另有 h2 两条初稿无换行时写入 CRLF，单列。MD10 配对标签删除是表格单元格 0/0 纯文本事务。1/1 是跨段粘贴开放的两端，不适用配对 HTML 检查。完整块、空白缝和完整投影、原样保护另验。配对 HTML 的正负控见 `tag_pair`、`opening_tag`、`complete_pair` 及 `standalone_br`。不将模板保护推及所有 HTML。
 
 ## 29 个优先场景
 
@@ -52,20 +52,20 @@
 
 ## 原 20 个专项动作
 
-只认对应测试实际断言。组件名在增量清单和 names.txt 中可按下列片段定位。通用 pointer-edit 每种语法的命中框未重放。真实挂载指针路径另有 pointer_contract 的段落拖选及编辑、click_shift_and_drag 的行列选区、alt_click、多组 Wiki 标签与脚注的目标命中。
+只认对应测试实际断言。structural 另收现存 32 名，包括标题样式、原样块删除、表格键权、实体与图片选择、链接真目标、查找替换、跨视图历史和长稿滚位。组件名在增量清单和 names.txt 中可按下列片段定位。通用 pointer-edit 每种语法的命中框未重放。真实挂载指针路径另有 pointer_contract 的段落拖选及编辑、click_shift_and_drag 的行列选区、alt_click、多组 Wiki 标签与脚注的目标命中。
 
 | 专项 | 对应动作和缺口 |
 |---|---|
 | hard-break-command | commands 两条 Ctrl+Enter 段落及双行尾 |
-| heading-level-change | heading_level_change_preserves 与 all_headings_toggle_back，未逐份重放四级菜单 |
+| heading-level-change | heading_level_change_preserves、all_headings_toggle_back 和 block_styles 的 H1–6、Setext、ATX 转换，未逐份重放四级菜单 |
 | format-selection | mixed_selection_first_sets_all、real_rich_ctrl_b、跨标记选区，未逐个点击字形 |
 | list-indent | 85-exact、list_indent、quiet_task_indent 及组合命令 |
 | task-check | task_checkbox_changes_only_marker、syntax_matrix_task_checkbox，非每个像素点击 |
-| select-structural-delete | divider-history、block_menu、配对原子负控，未对每个原样对象授权删除 |
+| select-structural-delete | divider-history、block_menu、raw_block_delete 的首中尾、单块、局部拒绝与配对原子负控，未对每个原样对象授权删除 |
 | attribute-cancel-and-edit | resource_draft_cancel、resource_link_dialog、resource_image_dialog |
 | code-exit-and-key-context | commands 五份代码 Tab→Shift+Tab→Ctrl+Enter，未闭合明确拒绝退出 |
 | fence-language | fence_language，保围栏和邻文；无围栏的缩进代码无语言头 |
-| table-row | table_rows_columns_and_headers、table_group_move |
+| table-row | table_rows_columns_and_headers、table_group_move、table_navigation_tests 的末项 Tab 与回车同列 |
 | table-column-and-header | 同上和 forward_and_reverse_rectangle，对齐与批量偏移 |
 | explicit-source-edit | syntax_matrix_source_entry、source_definition_edit，未逐个对原样位置投 q |
 | formula-object-edit | equation_draft、live_field_updates、editing_an_equation，非物理界面逐个输入 y+1 |

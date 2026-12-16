@@ -93,6 +93,7 @@ def capture(p,r,x,g):
              checks['open']==checks['save-restored'],k,'legacy history')
     else:
         need('open' in states and 'save-final' in checks,k,'missing stage')
+    orig=None
     start=states.get('open',{})
     finish=states.get('save-final',states.get('save-edit',{}))
     notes=[s['status'] for s in states.values() if s.get('status')]
@@ -249,9 +250,12 @@ def capture(p,r,x,g):
                 verify(start['selection']==[27,27] and before_edit['selection']==[26,26],'left before edit')
             if x['id']=='MD08-auto':
                 leaf=finish['model']['content'][0]['content'][0]
-                verify(leaf['marks'][0]['attrs']['href']=='https://example.invalid/path','link destination')
+                verify(leaf['marks'][0]['attrs']['href']=='https://example.invalid/path' and
+                       leaf['text']==goal[1:goal.index('](')],'link label or destination')
     return dict(group=g,case=x['id'],action=r['action'],level=r['level'],eol=r['eol'],exit=r['exit'],
                 receipt=k,outcome=out,errors=sorted(set(failures)),status=notes[:1],
+                diskBefore=start.get('disk',orig),
+                diskAfter=finish.get('disk'),
                 before=start.get('raw',start.get('disk')),after=finish.get('raw',finish.get('disk')),
                 changed=(finish.get('raw')!=start.get('raw') if 'raw'in start else
                          finish.get('disk')!=start.get('disk') if start else None),
@@ -396,6 +400,10 @@ def audit(roots,out,groups):
                        outcomes=Counter(r['outcome'] for r in subset),
                        errors=sum(bool(r['errors']) for r in subset))
     summary=dict(code=status,sha=hashes.pop(),groups=sorted(seen),rows=len(records),
+                 not_mapped=sum(r['outcome']=='source-position-unmapped' for r in records),
+                 unchanged_refusals=sum(r['outcome']=='owner-refused-unchanged' for r in records),
+                 legacy_observations=sum(not r.get('transition') for r in gaps),
+                 original_mismatches=sum(r.get('baseline')=='mismatch' and r['group'] in ('qa-literal','syntax-actions') for r in records),
                  recovered=sum(bool(x.get('transition')) and not x['errors'] for x in records),
                  checks=sum(x['checks']for x in records),stages=sum(x['stages'] for x in records),
                  outcomes=Counter(x['outcome']for x in records),issues=len(drift),historical=len(gaps),accepted_literal_differences=sum(bool(r.get('transition')) for r in gaps))
