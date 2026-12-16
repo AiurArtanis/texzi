@@ -5601,28 +5601,11 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
                     let id = doc.id;
                     let title = save_status::tab_accessibility_label(&shell, &doc);
                     let is_active = active == Some(id);
-                    let kind = doc.path.with(|path| path.as_deref().and_then(file_kind));
-                    nsh_base::menu_item()
+                    let icon = doc
+                        .path
+                        .with(|path| path.as_deref().map_or("open-docs", breadcrumbs::file_icon));
+                    breadcrumbs::file_row(icon, doc.name(), is_active)
                         .accessibility_label(title)
-                        .w_full()
-                        .h(px(30.0))
-                        .flex_row()
-                        .gap(px(7.0))
-                        .items_center()
-                        .px(px(7.0))
-                        .rounded(px(6.0))
-                        .app_class(CONTROL_STATES)
-                        .style_when(is_active, |style| {
-                            style
-                                .bg(selected_surface)
-                                .text_color(|| color("selected-text"))
-                        })
-                        .child(kind.map(file_type_chip))
-                        .child(
-                            text(doc.name())
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Middle),
-                        )
                         .on_select(move |_: &()| {
                             focus.focus_open_document(id);
                         })
@@ -5632,19 +5615,22 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
             if shell.settings_tab.get() != SettingsTab::Closed {
                 let settings = shell.clone();
                 entries.push(
-                    nsh_base::menu_item()
-                        .w_full()
-                        .h(px(30.0))
-                        .px(px(7.0))
-                        .app_class(CONTROL_STATES)
-                        .child(text(crate::i18n::text("common.settings")))
-                        .on_select(move |_: &()| settings.show_settings())
-                        .into_element(),
+                    breadcrumbs::file_row(
+                        SETTINGS_ICON,
+                        crate::i18n::text("common.settings").into(),
+                        shell.settings_active(),
+                    )
+                    .accessibility_label(crate::i18n::text("common.settings"))
+                    .on_select(move |_: &()| settings.show_settings())
+                    .into_element(),
                 );
             }
-            scroll()
-                .max_h(px(142.0))
-                .child(view().p(px(4.0)).children(entries))
+            scroll().max_h(px(142.0)).child(
+                view()
+                    .w_full()
+                    .p(px(breadcrumbs::MENU_PADDING))
+                    .children(entries),
+            )
         }))
 }
 

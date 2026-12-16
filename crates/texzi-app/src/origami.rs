@@ -179,13 +179,13 @@ fn build_palette(id: PaletteId) -> Tokens {
         let shell = required(&palette, "mica-shell").map(|color| color.alpha(1.0));
         palette.set_color("shell-solid", shell);
         for (name, source) in [
-            ("glass-solid", "paper-subtle"),
             ("glass-label", "ink-1"),
             ("glass-description", "muted-readable"),
         ] {
             palette.set_color(name, required(&palette, source));
         }
     }
+    palette.set_color("glass-solid", required(&palette, "paper"));
     palette.set_color("chrome-edge", required(&palette, "seam-strong"));
     palette.set_number("workbench-border", 1.0);
     palette.set_color("shell-edge", required(&palette, "seam-strong"));
@@ -1177,6 +1177,7 @@ mod tests {
                 }
                 .palette(id);
                 assert_eq!(plain.number("workbench-border"), Some(1.0));
+                assert_eq!(plain.color("glass-solid"), plain.color("paper"));
                 assert_eq!(
                     plain.color("chrome-edge"),
                     Some(palette_sample(id, "seam-strong"))

@@ -340,7 +340,15 @@ fn HintWorkbench() -> impl IntoElement {
         .p(px(22.))
         .flex_row()
         .children(
-            [("甲", "texzi.settings.open"), ("乙", "")].map(|(label, id)| {
+            [
+                ("甲", "texzi.settings.open"),
+                ("乙", ""),
+                ("向右拆分编辑组", "texzi.group.splitRight"),
+                ("新建标签", "texzi.file.new"),
+                ("设置", "texzi.settings.open"),
+                ("切换到现代布局", ""),
+            ]
+            .map(|(label, id)| {
                 nsh_base::button()
                     .w(px(40.))
                     .h(px(30.))
@@ -478,4 +486,38 @@ fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
     hover(None, &labels, &mut core);
     pump(0, &mut labels, &mut core);
     assert!(!visible("乙", &labels, &core));
+
+    // A keyless command must have no empty keycap or trailing gap. Exercise
+    // collision placement near the right edge of the narrow window as well.
+    for (label, key) in [
+        ("向右拆分编辑组", Some("Ctrl+\\")),
+        ("新建标签", Some("Ctrl+N")),
+        ("设置", Some("Ctrl+,")),
+        ("切换到现代布局", None),
+    ] {
+        hover(Some(label), &labels, &mut core);
+        pump(0, &mut labels, &mut core);
+        pump(260, &mut labels, &mut core);
+        assert!(visible(label, &labels, &core), "{label}");
+        let frame = |value: &str| {
+            let (&id, _) = labels
+                .visible_text
+                .iter()
+                .find(|(_, name)| name.as_str() == value)
+                .unwrap();
+            core.measure(id).unwrap()
+        };
+        let name = frame(label);
+        let end = name.page.x + name.frame.size.width;
+        assert!(name.page.x >= px(0.0) && end <= client.width);
+        if let Some(key) = key {
+            let chip = frame(key);
+            assert!((chip.page.x.0 - end.0 - 8.0).abs() <= 1.0, "{label}");
+            assert!(chip.page.x + chip.frame.size.width <= client.width);
+        } else {
+            assert!(!visible("Ctrl+,", &labels, &core));
+        }
+        hover(None, &labels, &mut core);
+        pump(0, &mut labels, &mut core);
+    }
 }

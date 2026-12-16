@@ -11,6 +11,8 @@ const MENU_SCAN_LIMIT: usize = 512;
 const COLLAPSE_BELOW: f32 = 760.0;
 const FOLDER_WIDTH: f32 = 140.0;
 const LEAF_WIDTH: f32 = 240.0;
+const EXTERNAL_LEAF_MIN: f32 = 96.0;
+const CHEVRON_WIDTH: f32 = 9.0;
 const DRAFT_TITLE_LEN: usize = 28;
 const SLOT_ID: &str = "texzi.breadcrumbs.slot";
 const CHEVRON_RIGHT: &str = "chevron-right";
@@ -209,13 +211,56 @@ fn directory_entries(root: &Path, directory: &Path) -> Result<(Vec<Entry>, bool)
     Ok((found, clipped))
 }
 
-const MENU_ROW_HEIGHT: f32 = 28.0;
-const MENU_ROW_INSET: f32 = 7.0;
+pub(super) const MENU_PADDING: f32 = 4.0;
+const MENU_ROW_HEIGHT: f32 = 30.0;
+const MENU_ROW_INSET: f32 = 10.0;
+const MENU_ICON: f32 = 16.0;
+const MENU_GAP: f32 = 8.0;
+
+pub(super) fn file_icon(path: &Path) -> &'static str {
+    file_kind(path)
+        .and_then(|kind| kind.tree_icon)
+        .unwrap_or("open-docs")
+}
+
+fn menu_icon(icon: &'static str) -> View {
+    view()
+        .size(px(MENU_ICON))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(shell_glyph(icon, MENU_ICON))
+}
+
+// Both menus reserve the same icon column, even for unknown file types and settings.
+pub(super) fn file_row(
+    icon: &'static str,
+    label: String,
+    active: bool,
+) -> nsh_base::MenuItemElement {
+    nsh_base::menu_item()
+        .h(px(MENU_ROW_HEIGHT))
+        .w_full()
+        .px(px(MENU_ROW_INSET))
+        .gap(px(MENU_GAP))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .app_class(CONTROL_STATES)
+        .style_when(active, |style| {
+            style
+                .bg(selected_surface)
+                .text_color(|| color("selected-text"))
+        })
+        .child(menu_icon(icon))
+        .child(view().flex_1().min_w(px(0.0)).child(menu_label(label)))
+}
 
 fn menu_label(label: String) -> impl IntoElement {
     text(label)
         .min_w(px(0.0))
-        .text_size(px(font_size("meta")))
+        .text_size(px(12.5))
+        .line_height(px(18.0))
         .number_of_lines(1)
         .text_overflow(EllipsizeMode::Tail)
 }
@@ -232,7 +277,7 @@ fn note(label: impl Into<SharedString>) -> impl IntoElement {
 }
 
 fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> View {
-    let rows = view().w_full().p(px(5.0));
+    let rows = view().w_full().p(px(MENU_PADDING));
     let Some(root) = scope.current_root(&shell) else {
         return rows.child(note(crate::i18n::text("breadcrumbs.browsingScopeChanged")));
     };
@@ -248,15 +293,8 @@ fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> V
                 } else {
                     let open = shell.clone();
                     let scope = scope.clone();
-                    nsh_base::menu_item()
-                        .h(px(MENU_ROW_HEIGHT))
-                        .w_full()
-                        .px(px(MENU_ROW_INSET))
-                        .flex_row()
-                        .items_center()
-                        .app_class(CONTROL_STATES)
-                        .accessibility_label(item.name.clone())
-                        .child(view().flex_1().min_w(px(0.0)).child(menu_label(item.name)))
+                    file_row(file_icon(&item.path), item.name.clone(), false)
+                        .accessibility_label(item.name)
                         .on_select(move |_: &()| {
                             let Some(root) = scope.current_root(&open) else {
                                 return;
@@ -307,12 +345,13 @@ fn directory_submenu(
                 .h(px(MENU_ROW_HEIGHT))
                 .w_full()
                 .px(px(MENU_ROW_INSET))
-                .gap(px(6.0))
+                .gap(px(MENU_GAP))
                 .flex_row()
                 .items_center()
+                .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .label(name.clone())
-                .child(shell_glyph(FOLDER_ICON, 12.0))
+                .child(menu_icon("folder"))
                 .child(view().flex_1().min_w(px(0.0)).child(menu_label(name)))
                 .child(shell_glyph(CHEVRON_RIGHT, 10.0)),
         )
@@ -388,7 +427,7 @@ fn collapsed(shell: Rc<Shell>, scope: BrowseScope, middle: Vec<Segment>) -> AnyE
         )
         .child(dynamic(move || {
             view()
-                .p(px(5.0))
+                .p(px(MENU_PADDING))
                 .children(middle.iter().cloned().map(|segment| {
                     directory_submenu(shell.clone(), scope.clone(), segment.label, segment.browse)
                 }))
@@ -498,6 +537,9 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>, hit: PointerEven
         }
     });
     let width = signal(0.0_f32);
+    // Fold the drive or share into the same browsable menu when even the root
+    // would take room from the filename, including in a short window with a rail.
+    let fold_root = computed(move || width.get() < 260.0);
     let narrow = computed(move || {
         let Some(PathDisplay::Path(scope, trail)) = resolved.get() else {
             return false;
@@ -523,11 +565,14 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>, hit: PointerEven
         };
         let last = trail.pop()?;
         let mut children = Vec::new();
-        if narrow.get() {
-            children.push((
-                crumb(shell.clone(), scope.clone(), trail.remove(0), false),
-                1.0,
-            ));
+        let external = scope.is_external();
+        if narrow.get() || (external && fold_root.get() && !trail.is_empty()) {
+            if !external || !fold_root.get() {
+                children.push((
+                    crumb(shell.clone(), scope.clone(), trail.remove(0), false),
+                    1.0,
+                ));
+            }
             children.push((collapsed(shell.clone(), scope.clone(), trail), 0.0));
         } else {
             children.extend(
@@ -536,6 +581,7 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>, hit: PointerEven
                     .map(|segment| (crumb(shell.clone(), scope.clone(), segment, false), 1.0)),
             );
         }
+        let leaf_index = children.len();
         children.push((crumb(shell.clone(), scope.clone(), last, true), 0.5));
         Some(
             view()
@@ -560,7 +606,11 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>, hit: PointerEven
                         .map(|(index, (crumb, shrink))| {
                             view()
                                 .flex_row()
-                                .min_w(px(0.0))
+                                .min_w(px(if external && index == leaf_index {
+                                    EXTERNAL_LEAF_MIN + if index > 0 { CHEVRON_WIDTH } else { 0.0 }
+                                } else {
+                                    0.0
+                                }))
                                 .flex_shrink(shrink)
                                 .items_center()
                                 .child((index > 0).then(|| {
@@ -568,7 +618,7 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>, hit: PointerEven
                                         .flex_shrink_0()
                                         .accessible(false)
                                         .text_color(secondary_foreground)
-                                        .child(shell_glyph(CHEVRON_RIGHT, 9.0))
+                                        .child(shell_glyph(CHEVRON_RIGHT, CHEVRON_WIDTH))
                                 }))
                                 .child(view().flex_shrink(1.0).min_w(px(0.0)).child(crumb))
                         }),
@@ -760,6 +810,66 @@ mod tests {
             let id = self.find(label).unwrap();
             assert!(
                 core.component_event(id, EventKind::Press, &EventPayload::None),
+                "{label}"
+            );
+        }
+    }
+
+    #[component]
+    fn OpenFileList() -> impl IntoElement {
+        let shell = Shell::new();
+        for file in ["山城写作稿.md", "highlight.rs", "plain.unknown"] {
+            shell.add_with_mode(
+                NativeView::fixture("fixture"),
+                Some(file.into()),
+                Some(false),
+            );
+        }
+        shell.settings_tab.set(SettingsTab::Inactive);
+        view()
+            .size_full()
+            .items_center()
+            .child(open_files_popup(shell))
+    }
+
+    #[test]
+    fn open_file_list_aligns_settings_and_all_file_types_on_the_same_rail() {
+        let window = Size::new(px(335.0), px(480.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<OpenFileList>(|| ()));
+        let mut mounted = MountedSlot::default();
+        mounted.settle(&mut core);
+        mounted.press(&mut core, "打开的文件");
+        mounted.settle(&mut core);
+        let mut hit_area = None;
+        for label in ["山城写作稿.md", "highlight.rs", "plain.unknown", "设置"] {
+            let (&id, _) = mounted
+                .text
+                .iter()
+                .find(|(_, name)| name.as_str() == label)
+                .unwrap_or_else(|| panic!("missing menu text: {label}"));
+            let text = core.measure(id).unwrap();
+            let mut row = mounted.parents[&id];
+            while !mounted.labels.contains_key(&row) {
+                row = mounted.parents[&row];
+            }
+            let item = core.measure(row).unwrap();
+            let content = core.measure(mounted.parents[&row]).unwrap();
+            assert_eq!(item.frame.size.height, px(30.0));
+            let bounds = (item.page.x, item.frame.size.width);
+            assert_eq!(*hit_area.get_or_insert(bounds), bounds);
+            assert!(
+                (text.page.x.0 - content.page.x.0 - 38.0).abs() <= 1.0,
+                "{label}"
+            );
+            let dy = text.page.y.0 - item.page.y.0;
+            assert!(
+                (2.0 * dy + text.frame.size.height.0 - 30.0).abs() <= 1.0,
                 "{label}"
             );
         }
@@ -1217,10 +1327,10 @@ mod tests {
                 })
                 .expect("visible filename in the actual menu item");
             let item = core.measure(row).unwrap();
-            assert_eq!(item.frame.size.height, px(MENU_ROW_HEIGHT));
+            assert_eq!(item.frame.size.height, px(30.0));
             let dy = label.page.y.0 - item.page.y.0;
             assert!((2.0 * dy + label.frame.size.height.0 - MENU_ROW_HEIGHT).abs() <= 1.0);
-            assert!((label.page.x.0 - item.page.x.0 - MENU_ROW_INSET).abs() <= 1.0);
+            assert!((label.page.x.0 - item.page.x.0 - 34.0).abs() <= 1.0);
         }
         fs::remove_file(file).unwrap();
         fs::remove_dir(deep).unwrap();

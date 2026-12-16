@@ -99,6 +99,19 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
     )
 }
 
+fn frosted_hint() -> bool {
+    nsh_core::element::tokens().number("workbench-mica") == Some(1.0)
+}
+
+fn hint_paper() -> AdaptiveColor {
+    let paper = color("paper");
+    if frosted_hint() {
+        AdaptiveColor::new(paper.light.alpha(0.95), paper.dark.alpha(0.96))
+    } else {
+        paper
+    }
+}
+
 pub(super) fn content<F, L, K, R>(
     group: Group,
     glyph: &str,
@@ -213,20 +226,41 @@ where
                 .ease_bezier(0.34, 1.38, 0.64, 1.0)
                 .relative()
                 .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .rounded(px(7.0))
-                .px(px(9.0))
-                .py(px(4.0))
-                .bg(|| color("ink-1"))
-                .text_color(|| color("paper"))
+                .items_baseline()
+                .gap(px(8.0))
+                .rounded(px(8.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .border(shell_border)
+                .border_color(shell_divider)
+                .bg(hint_paper)
+                .style_when(frosted_hint, |style| style.backdrop_blur(px(12.0)))
+                .style_when(
+                    || shell_border() == px(1.0),
+                    |style| {
+                        style.shadow([
+                            nsh_core::BoxShadow {
+                                offset_y: px(6.0),
+                                blur: px(18.0),
+                                color: nsh_core::Color(0x14182a1a),
+                                ..Default::default()
+                            },
+                            nsh_core::BoxShadow {
+                                offset_y: px(1.0),
+                                blur: px(3.0),
+                                color: nsh_core::Color(0x14182a0d),
+                                ..Default::default()
+                            },
+                        ])
+                    },
+                )
+                .text_color(|| color("ink-1"))
                 .child(
                     view()
                         .absolute()
                         .w(px(6.0))
                         .h(px(6.0))
-                        .bg(|| color("ink-1"))
+                        .bg(hint_paper)
                         .rotate(nsh_core::geometry::radians(std::f32::consts::FRAC_PI_4))
                         .style_when(move || side.get() == Placement::Top, |v| v.bottom(px(-3.0)))
                         .style_when(move || side.get() == Placement::Bottom, |v| v.top(px(-3.0)))
@@ -235,7 +269,12 @@ where
                 )
                 .max_w(px(260.0))
                 .flex_wrap()
-                .child(text(label).text_size(px(11.5)))
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .font_weight(FontWeight::MEDIUM),
+                )
                 .child(dynamic(move || {
                     if !mounted.get() {
                         return None;
@@ -244,10 +283,11 @@ where
                         text(keys)
                             .font_family("Cascadia Mono, Consolas, monospace")
                             .text_size(px(11.0))
-                            .px(px(4.0))
-                            .rounded(px(3.0))
-                            .border(px(1.0))
-                            .border_color(|| color("paper"))
+                            .line_height(px(16.0))
+                            .px(px(5.0))
+                            .rounded(px(4.0))
+                            .text_color(|| color("muted-readable"))
+                            .bg(|| color("surface-recessed"))
                     })
                 }))
                 .child(dynamic(move || {
