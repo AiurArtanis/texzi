@@ -69,7 +69,16 @@ The window-bound confirmation exposes the target path, its initially focused Can
 
 ## Texzi: compare a conflicting save
 
-The workbench save-failure dialog accepts an optional fourth default action,
+A disk conflict has a dedicated validated action order in system.rs. Compare,
+Reload, Overwrite and Cancel map to the UIA suffixes compare, reload, overwrite
+and cancel under texzi.file.save-failure in access/uia/recovery.rs. The path
+occupies its own wrapped monospace row between two paragraphs. Initial focus
+and the default action both select Cancel, including Enter and Escape before
+navigation. Reload and Overwrite require separate application confirmation.
+The platform regression conflict_path_has_its_own_row_and_enter_and_escape_cancel
+checks the geometry and both keys.
+
+The ordinary workbench save-failure dialog accepts an optional fourth default action,
 `compare` (UIA `texzi.file.save-failure.compare`). The original three positions
 remain Retry, Save As and Cancel. Escape still selects Cancel. Only the dialog's
 actual buttons can reply. Comparison grants no write permission. The application
@@ -80,3 +89,8 @@ revalidates the observed revision, file identity and bytes separately on confirm
 The document Save As picker is owned by the declared AppWindow, so dismissing the picker returns to that workbench. For an existing destination, its P3 confirmation presents the complete file path and owns keyboard focus while the user reviews it. Cancel receives initial focus and has a distinct UI Automation action. Only the explicit Overwrite reply authorizes replacing the already verified destination. Generic and recovery copy pickers retain native overwrite confirmation.
 
 Hidden-title-bar caption hit testing uses the same 46-DIP slot starts as painting. Each left edge belongs to its button, and the right client edge is outside. Native resize routing still runs before caption-button hit testing.
+
+The workbench passes its UI family to its own surface on the engine main
+thread. Custom dialog labels use that installed family, with the system
+message family as fallback. Monospace paths and native file pickers keep
+their independent typography.

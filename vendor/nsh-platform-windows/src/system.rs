@@ -1195,6 +1195,8 @@ fn show_recovered_request(
 
 const SAVE_FAILURE_ACTIONS: [&str; 4] = ["retry", "save-as", "cancel", "compare"];
 
+const CONFLICT_ACTIONS: [&str; 4] = ["compare", "reload", "overwrite", "cancel"];
+
 fn save_failure_dialog(options: AlertDialogOptions) -> Option<Dialog> {
     if options.presentation != AlertDialogPresentation::Alert
         || options.input.is_some()
@@ -1202,14 +1204,26 @@ fn save_failure_dialog(options: AlertDialogOptions) -> Option<Dialog> {
     {
         return None;
     }
+    let conflict = options.actions.first().is_some_and(|a| &*a.id == "compare");
+    if conflict
+        && (options.actions.len() != 4 || options.description.as_deref()?.split('\n').count() != 3)
+    {
+        return None;
+    }
     let buttons = options
         .actions
         .iter()
-        .zip(SAVE_FAILURE_ACTIONS)
+        .zip(if conflict {
+            CONFLICT_ACTIONS
+        } else {
+            SAVE_FAILURE_ACTIONS
+        })
         .map(|(action, id)| {
             let style: DialogButtonStyle = action.role.into();
             let expected = if id == "cancel" {
                 DialogButtonStyle::Cancel
+            } else if id == "overwrite" {
+                DialogButtonStyle::Destructive
             } else {
                 DialogButtonStyle::Default
             };
@@ -1737,19 +1751,6 @@ struct Label {
 }
 
 impl Label {
-    /// `text` in the UI font at `size` points and `weight`, wrapped at
-    /// `max_width` (or on one line when `wrap` is false).
-    fn new(
-        text: &str,
-        size: f32,
-        weight: i32,
-        align: DWRITE_TEXT_ALIGNMENT,
-        wrap: bool,
-    ) -> Option<Label> {
-        let family = crate::text::ui_family();
-        Self::in_family(text, size, weight, align, wrap, &family)
-    }
-
     fn in_family(
         text: &str,
         size: f32,
@@ -3048,6 +3049,12 @@ impl DialogItem {
         }
     }
 
+    // Both save layouts have a checked action order. Only conflicts end
+    // with Cancel in slot four.
+    fn is_conflict(&self) -> bool {
+        matches!(self.reply, DialogReply::SaveFailure { .. }) && self.cancel == Some(3)
+    }
+
     fn takes_input(&self) -> bool {
         self.recovered.is_some() || !self.closing.get()
     }
@@ -3095,7 +3102,7 @@ impl DialogItem {
                 t.title.is_some(),
                 t.message.is_some(),
                 t.buttons.len(),
-                self.recovered.as_ref().map(|_| RecoveryParts {
+                (self.recovered.is_some() || self.is_conflict()).then(|| RecoveryParts {
                     badge: t.badge.is_some(),
                     document: t.document.is_some(),
                     workspace_recycle: self.is_workspace_recycle(),
@@ -3253,7 +3260,12 @@ impl DialogItem {
                     && let Some(sender) = sender.take()
                     && let Ok(index) = usize::try_from(index)
                     && index < dialog.styles.len()
-                    && let Some(id) = SAVE_FAILURE_ACTIONS.get(index)
+                    && let Some(id) = (if dialog.is_conflict() {
+                        &CONFLICT_ACTIONS
+                    } else {
+                        &SAVE_FAILURE_ACTIONS
+                    })
+                    .get(index)
                 {
                     let _ = sender.send((*id).to_owned());
                 }
@@ -3296,7 +3308,7 @@ impl DialogItem {
         }
         let order = focus_order(self.styles.len(), self.cancel, self.sheet);
         let step = match event.vk {
-            VK_PAGE_UP | VK_PAGE_DOWN if self.recovered.is_some() => {
+            VK_PAGE_UP | VK_PAGE_DOWN if self.recovered.is_some() || self.is_conflict() => {
                 let height = self
                     .layout
                     .borrow()
@@ -3805,6 +3817,16 @@ impl Hosted for DialogItem {
     }
 }
 
+/// Select the UI family for subsequent custom dialogs on this engine surface.
+/// Call on the main thread. An unavailable family restores the system default.
+pub fn set_dialog_family(name: Option<String>) {
+    if let Some(surface) = crate::surface::task_surface() {
+        surface
+            .dialog_family
+            .replace(name.and_then(|name| crate::text::installed_font_family(&name)));
+    }
+}
+
 /// Shows `dialog` over the surface: a card in the middle (an alert) or at
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
@@ -3881,19 +3903,35 @@ fn layout_dialog(
     let workspace_path = recovery
         .as_ref()
         .and_then(|(request, _, _)| request.workspace_path.as_deref());
+    let conflict = matches!(ordinary_reply, DialogReply::SaveFailure { .. }) && cancel == Some(3);
+    let parts = if conflict {
+        let mut lines = dialog.message.as_deref()?.split('\n');
+        Some((lines.next()?, lines.next()?, lines.next()?))
+    } else {
+        None
+    };
+    let family = surface
+        .dialog_family
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| crate::text::ui_family().to_string());
+    let ui_label = |text: &str, size, weight, align, wrap| {
+        Label::in_family(text, size, weight, align, wrap, &family)
+    };
     let texts = DialogTexts {
         badge: details
             .and_then(|details| details.badge.as_deref())
-            .and_then(|text| Label::new(text, 11.0 * fs, 600, text_align, true))
+            .and_then(|text| ui_label(text, 11.0 * fs, 600, text_align, true))
             .map(|label| label.with_line_spacing(17.0 * fs, 13.0 * fs)),
         title: dialog
             .title
             .as_deref()
-            .and_then(|t| Label::new(t, title_size * fs, title_weight, text_align, true)),
+            .and_then(|t| ui_label(t, title_size * fs, title_weight, text_align, true)),
         document: details
             .and_then(|details| details.document.as_deref())
+            .or_else(|| parts.map(|p| p.0))
             .and_then(|text| {
-                Label::new(
+                ui_label(
                     text,
                     13.0 * fs,
                     if workspace_path.is_some() { 550 } else { 400 },
@@ -3901,22 +3939,35 @@ fn layout_dialog(
                     true,
                 )
             }),
-        workspace_path: workspace_path
-            .and_then(|text| Label::new(text, 12.0 * fs, 400, text_align, true)),
-        message: dialog.message.as_deref().and_then(|t| {
-            let label = Label::new(
-                t,
-                if sheet || recovered { 13.0 } else { 14.0 } * fs,
+        workspace_path: if let Some((_, path, _)) = parts {
+            Some(Label::in_family(
+                path,
+                11.5 * fs,
                 400,
                 text_align,
                 true,
-            )?;
-            Some(if recovered {
-                label.with_line_spacing(13.0 * 1.55 * fs, 15.5 * fs)
-            } else {
-                label
-            })
-        }),
+                "Consolas",
+            )?)
+        } else {
+            workspace_path.and_then(|text| ui_label(text, 12.0 * fs, 400, text_align, true))
+        },
+        message: parts
+            .map(|p| p.2)
+            .or(dialog.message.as_deref())
+            .and_then(|t| {
+                let label = ui_label(
+                    t,
+                    if sheet || recovered { 13.0 } else { 14.0 } * fs,
+                    400,
+                    text_align,
+                    true,
+                )?;
+                Some(if recovered {
+                    label.with_line_spacing(13.0 * 1.55 * fs, 15.5 * fs)
+                } else {
+                    label
+                })
+            }),
         summary: details
             .and_then(|details| details.summary.as_deref())
             .and_then(|text| Label::in_family(text, 12.0 * fs, 400, text_align, false, "Consolas"))
@@ -3935,7 +3986,7 @@ fn layout_dialog(
                 } else {
                     400
                 };
-                Label::new(
+                ui_label(
                     &b.text,
                     if recovered { 12.5 } else { 14.0 } * fs,
                     weight,
@@ -3953,7 +4004,9 @@ fn layout_dialog(
         return None;
     }
     let default = default_button(&styles, sheet);
-    let (default, focus, cancel) = if let Some((recovery, _, _)) = &recovery {
+    let (default, focus, cancel) = if conflict {
+        (cancel, cancel, cancel)
+    } else if let Some((recovery, _, _)) = &recovery {
         (
             recovery.save_as,
             if recovery.resume_save_as {
@@ -3967,7 +4020,7 @@ fn layout_dialog(
         (default, default, cancel)
     };
     let serial = next_serial();
-    let keyboard = recovery.is_some();
+    let keyboard = recovery.is_some() || conflict;
     let recycle_icon = recovery.as_ref().and_then(|(request, _, _)| {
         let artwork = request.recycle_icon?;
         let index = request
@@ -4475,6 +4528,10 @@ impl RecoveryAccessibility {
 
     pub(crate) fn is_workspace_recycle(&self) -> bool {
         self.0.is_workspace_recycle()
+    }
+
+    pub(crate) fn is_save_conflict(&self) -> bool {
+        self.0.is_conflict()
     }
 
     pub(crate) fn is_save_failure(&self) -> bool {
@@ -5309,6 +5366,65 @@ mod tests {
         assert!(find_dialog(&surface, recovery).is_none());
         assert!(dialog.closing.get());
         assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn conflict_path_has_its_own_row_and_enter_and_escape_cancel() {
+        for vk in [VK_RETURN, VK_ESCAPE] {
+            let surface = Surface::new(Environment {
+                reduce_motion: true,
+                ..Environment::default()
+            });
+            surface.dialog_family.replace(Some("Arial".to_owned()));
+            let dialog = save_failure_dialog(
+                nsh_base::alert_dialog()
+                    .title("Conflict")
+                    .description("Draft preserved\nD:\\folder\\note.txt\nChoose a version")
+                    .action("compare", "Compare")
+                    .action("reload", "Reload")
+                    .destructive("overwrite", "Overwrite")
+                    .cancel("cancel", "Cancel")
+                    .close_on_escape(true),
+            )
+            .unwrap();
+            let (tx, mut rx) = oneshot::channel();
+            show_save_failure_item(&surface, ROOT_ID, &dialog, tx).unwrap();
+            let item = dialog_in_window(&surface, ROOT_ID, DialogItem::takes_input).unwrap();
+            let family = |label: &Label| {
+                let format: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat =
+                    &label.layout;
+                // SAFETY: DirectWrite reports the UTF-16 length without the terminator.
+                unsafe {
+                    let len = format.GetFontFamilyNameLength() as usize;
+                    let mut buffer = vec![0; len + 1];
+                    format.GetFontFamilyName(&mut buffer).unwrap();
+                    String::from_utf16(&buffer[..len]).unwrap()
+                }
+            };
+            let texts = &item.texts;
+            assert_eq!(family(texts.title.as_ref().unwrap()), "Arial");
+            assert_eq!(family(texts.message.as_ref().unwrap()), "Arial");
+            assert_eq!(family(texts.workspace_path.as_ref().unwrap()), "Consolas");
+            assert!(texts.buttons.iter().all(|label| family(label) == "Arial"));
+            assert_eq!(item.focus.get(), Some(3));
+            assert_eq!(item.default, Some(3));
+            let g = item.geometry((960., 640.));
+            let path = g.workspace_path.unwrap();
+            assert!(g.document.unwrap().origin.y.0 < path.origin.y.0);
+            assert!(path.origin.y.0 + path.size.height.0 <= g.message.unwrap().origin.y.0);
+            item.key(&KeyEvent {
+                vk,
+                down: true,
+                repeat: false,
+                modifiers: Default::default(),
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+            });
+            surface.ui_thread().dispatch_pending_calls();
+            assert_eq!(rx.try_recv().unwrap(), "cancel");
+        }
     }
 
     #[test]

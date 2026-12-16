@@ -278,6 +278,13 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
     let close = shell.clone();
     view()
         .test_id("texzi.bookshelf.desk")
+        .role(AccessibilityRole::Group)
+        .label(move || {
+            SharedString::from(crate::i18n::format(
+                "shelf.open",
+                &[("count", &docs.with(Vec::len))],
+            ))
+        })
         .relative()
         .min_h(px(0.0))
         .overflow_hidden()
@@ -297,24 +304,39 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                 .pointer_events(PointerEvents::None),
         ))
         .child(
+            scroll()
+                .element_ref(&shell.tab_drag.strip)
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .p(px(1.0))
+                        .gap(px(4.0))
+                        .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
+                        .child(workbench_tabs(shell, true)),
+                ),
+        )
+        .child(
             view()
                 .flex_row()
                 .h(px(24.0))
                 .flex_shrink_0()
                 .items_center()
-                .child(
-                    text(move || {
-                        crate::i18n::format("shelf.open", &[("count", &docs.with(Vec::len))])
-                    })
-                    .px(px(4.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(font_size("meta")))
-                    .number_of_lines(1)
-                    .text_overflow(EllipsizeMode::Tail)
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(secondary_foreground),
-                )
+                .justify_end()
+                .child(when(
+                    move || docs.with(Vec::is_empty),
+                    || {
+                        text(crate::i18n::text("shelf.empty"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_overflow(EllipsizeMode::Tail)
+                            .text_size(px(font_size("meta")))
+                            .text_color(secondary_foreground)
+                    },
+                ))
                 .child(
                     icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 24.0, 14.0)
                         .on_press(move |_: &()| create.run("texzi.file.new")),
@@ -332,21 +354,6 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                     })
                 })),
         )
-        .child(
-            scroll()
-                .element_ref(&shell.tab_drag.strip)
-                .flex_1()
-                .min_h(px(0.0))
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .p(px(1.0))
-                        .gap(px(4.0))
-                        .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
-                        .child(workbench_tabs(shell, true)),
-                ),
-        )
 }
 
 fn library(shell: Rc<Shell>) -> View {
@@ -360,30 +367,36 @@ fn library(shell: Rc<Shell>) -> View {
         .bg(|| color("mica-sidebar"))
         .border(border_width)
         .border_color(divider_color)
-        .child(
-            text(move || {
-                root.with(|p| {
-                    p.as_ref().and_then(|path| path.file_name()).map_or_else(
-                        || crate::i18n::text("shelf.library").into(),
-                        |name| {
-                            crate::i18n::format(
-                                "shelf.libraryTitle",
-                                &[("name", &name.to_string_lossy())],
-                            )
-                        },
-                    )
-                })
-            })
-            .px(px(6.0))
-            .h(px(24.0))
-            .flex_shrink_0()
-            .number_of_lines(1)
-            .text_overflow(EllipsizeMode::Tail)
-            .font_weight(FontWeight::BOLD)
-            .text_size(px(font_size("meta")))
-            .text_color(secondary_foreground),
-        )
+        .role(AccessibilityRole::Group)
+        .label(move || {
+            SharedString::from(root.with(|p| {
+                p.as_ref().and_then(|path| path.file_name()).map_or_else(
+                    || crate::i18n::text("shelf.library").to_owned(),
+                    |name| {
+                        crate::i18n::format(
+                            "shelf.libraryTitle",
+                            &[("name", &name.to_string_lossy())],
+                        )
+                    },
+                )
+            }))
+        })
         .child(dynamic(move || folder(shell.clone(), true)))
+}
+
+pub(super) fn selection_accent(selected: impl Fn() -> bool + Clone + 'static) -> View {
+    workbench_switch_motion::tab_accent(
+        view()
+            .absolute()
+            .left(px(0.0))
+            .top(px(5.0))
+            .bottom(px(5.0))
+            .w(px(3.0))
+            .rounded_full()
+            .pointer_events(PointerEvents::None),
+        selected,
+        true,
+    )
 }
 
 pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
@@ -443,18 +456,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                 }])
             },
         )
-        .child(workbench_switch_motion::tab_accent(
-            view()
-                .absolute()
-                .left(px(0.0))
-                .top(px(5.0))
-                .bottom(px(5.0))
-                .w(px(3.0))
-                .rounded_full()
-                .pointer_events(PointerEvents::None),
-            move || selected.get(),
-            true,
-        ))
+        .child(selection_accent(move || selected.get()))
         .child(
             nsh_base::button()
                 .h_full()

@@ -212,7 +212,7 @@ fn bookshelf_external_filename_stays_readable_across_title_breakpoint() {
             eprintln!("width={width} badge={badge:?} file={file:?} files={files:?}");
             assert!(
                 badge.2 >= 23.0
-                    && file.2 >= 72.0
+                    && file.2 >= 96.0
                     && file.0 >= badge.0 + badge.2
                     && file.0 + file.2 <= files.0 + 1.0
             );
@@ -230,7 +230,7 @@ fn activated_tabs_reveal_settings_reopen_new_and_retained_documents() {
         .build()
         .unwrap();
     let _entered = rt.enter();
-    for width in [960., 1260.] {
+    for width in [335., 480., 540., 960., 1260.] {
         let (mut core, mut m) = scene(false, width, 16, &rt);
         inspect(&mut core, |s| {
             s.add_with_mode(
@@ -293,6 +293,16 @@ fn activated_tabs_reveal_settings_reopen_new_and_retained_documents() {
             );
         });
         m.pump(&mut core);
+        expect_visible(&mut core, &mut m);
+        // Switching back recreates the horizontal strip. The same active tab
+        // must be revealed even though no new activation command is issued.
+        for layout in ["bookshelf", "modern"] {
+            inspect(&mut core, move |s| {
+                s.settings
+                    .apply(settings::WORKBENCH_LAYOUT, None, Some(layout.into()));
+            });
+            m.pump(&mut core);
+        }
         expect_visible(&mut core, &mut m);
         m.press_document(&mut core, FIRST);
         expect_visible(&mut core, &mut m);

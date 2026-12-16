@@ -35,6 +35,8 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("right-align", "align-right", 14.0, false),
     ("yaml-button", "yaml-frontmatter", 14.0, false),
     ("equation-button", "formula-math", 14.0, false),
+    ("workspace-owner", "workspace-folder", 18.0, false),
+    ("settings-logs", "settings-logs", 16.0, false),
     ("workspace-open", "folder-open", 16.0, false),
     ("workspace-trash", "trash", 16.0, false),
     ("frame-open-file", "markdown-doc", 16.0, false),
@@ -51,8 +53,8 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("settings-updates", "update-download", 15.0, false),
     ("appearance-reset", "restore-draft", 14.0, false),
     ("save-result", "save", 15.0, false),
-    ("tree-collapsed", "folder", 15.0, false),
-    ("tree-expanded", "folder-open", 15.0, false),
+    ("tree-collapsed", "folder", 16.0, false),
+    ("tree-expanded", "folder-open", 16.0, false),
     ("tree-markdown", "markdown-doc", 15.0, false),
     ("tree-code", "file-code", 15.0, false),
     ("paged-preview", "lock-readonly", 14.0, false),
@@ -522,6 +524,95 @@ fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
         PointerEvents::Auto
     );
     assert_eq!(compact.props[&compact_bar].window_drag, Some(false));
+}
+
+#[test]
+fn mounted_edition_changes_pilot_ink_in_place_and_reuses_line_for_open_folder() {
+    let mut app = Workbench::new(960.0);
+    let snapshot = |app: &Workbench, slot: &str| {
+        let (&owner, _) = app
+            .props
+            .iter()
+            .find(|(_, p)| p.test_id.as_deref() == Some(slot))
+            .unwrap();
+        let drawings = app.drawings_in(owner);
+        assert_eq!(drawings.len(), 1);
+        let id = drawings[0].0;
+        (id, app.drawings[&id].clone())
+    };
+    let draw = |app: &Workbench| {
+        [
+            "workspace-owner",
+            "tree-collapsed",
+            "settings-logs",
+            "tree-expanded",
+        ]
+        .map(|slot| snapshot(app, slot))
+    };
+    let fluid = draw(&app);
+    app.update(|shell, _| {
+        assert!(
+            shell
+                .settings
+                .apply(settings::ICON_EDITION, None, Some("line".into()))
+        )
+    });
+    let line = draw(&app);
+    app.update(|shell, _| {
+        assert!(
+            shell
+                .settings
+                .apply(settings::ICON_EDITION, None, Some("outline".into()))
+        )
+    });
+    let outline = draw(&app);
+    for i in 0..4 {
+        assert_eq!(fluid[i].0, line[i].0);
+        assert_eq!(line[i].0, outline[i].0);
+        assert!(line[i].1 != outline[i].1, "line/outline slot {i}");
+        assert_eq!(fluid[i].1 == line[i].1, i == 3, "fallback slot {i}");
+    }
+    app.update(|shell, _| assert!(shell.settings.apply(settings::ICON_EDITION, None, None)));
+    assert!(draw(&app) == fluid);
+}
+
+#[test]
+fn mounted_bookshelf_settings_use_left_accent_and_group_names_without_headings() {
+    let mut app = Workbench::new(960.0);
+    app.update(|shell, _| {
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+        shell.sidebar.set(true);
+    });
+    app.update(|shell, _| shell.show_settings());
+    // Shell::new contributes its initial blank document. The fixture
+    // adds one named file, and the settings tab must not count as a third.
+    app.update(|shell, _| assert_eq!(shell.docs.with(Vec::len), 2));
+    let desk = app.named(AccessibilityRole::Group, "案头在读 · 打开的文档 (2)");
+    let library = app.named(AccessibilityRole::Group, "书库目录");
+    assert!(app.core.measure(desk).unwrap().page.y < app.core.measure(library).unwrap().page.y);
+    assert!(
+        !app.texts
+            .values()
+            .any(|value| value.starts_with("案头在读") || value.starts_with("书库目录"))
+    );
+    let setting = app.named(AccessibilityRole::Button, "设置标签");
+    assert!(app.under(setting, desk));
+    let parent = app.parents[&setting];
+    let (&accent, _) = app
+        .props
+        .iter()
+        .find(|(id, p)| {
+            p.test_id.as_deref() == Some("texzi.tab.selection") && app.under(**id, parent)
+        })
+        .unwrap();
+    let mark = app.core.measure(accent).unwrap();
+    assert_eq!(mark.frame.size.width, px(3.0));
+    assert!(mark.frame.size.height > mark.frame.size.width);
+    assert_eq!(mark.page.x, app.core.measure(parent).unwrap().page.x);
 }
 
 #[test]

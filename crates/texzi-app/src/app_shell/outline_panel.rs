@@ -658,7 +658,7 @@ fn outline_ruler(
         .py(px(8.0))
         .rounded(px(10.0))
         .border(shell_border)
-        .border_color(|| color("seam-strong"))
+        .border_color(shell_divider)
         .bg(outline_paper)
         .app_class(CONTROL_STATES)
         .child(dynamic(move || {
@@ -744,7 +744,7 @@ fn outline_card(
         .overflow_hidden()
         .rounded(px(10.0))
         .border(shell_border)
-        .border_color(|| color("seam-strong"))
+        .border_color(shell_divider)
         .bg(outline_paper)
         .style_when(outline_glass, |v| v.backdrop_blur(px(14.0)))
         .style_when(

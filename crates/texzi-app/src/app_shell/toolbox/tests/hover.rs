@@ -340,7 +340,15 @@ fn HintWorkbench() -> impl IntoElement {
         .p(px(22.))
         .flex_row()
         .children(
-            [("甲", "texzi.settings.open"), ("乙", "")].map(|(label, id)| {
+            [
+                ("甲", "texzi.settings.open"),
+                ("乙", ""),
+                ("向右拆分编辑组", "texzi.group.splitRight"),
+                ("新建标签", "texzi.file.new"),
+                ("设置", "texzi.settings.open"),
+                ("切换到现代布局", ""),
+            ]
+            .map(|(label, id)| {
                 nsh_base::button()
                     .w(px(40.))
                     .h(px(30.))
@@ -478,4 +486,77 @@ fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
     hover(None, &labels, &mut core);
     pump(0, &mut labels, &mut core);
     assert!(!visible("乙", &labels, &core));
+
+    // A keyless command must have no empty keycap or trailing gap. Exercise
+    // collision placement near the right edge of the narrow window as well.
+    for (label, key) in [
+        ("向右拆分编辑组", Some("Ctrl+\\")),
+        ("新建标签", Some("Ctrl+N")),
+        ("设置", Some("Ctrl+,")),
+        ("切换到现代布局", None),
+    ] {
+        hover(Some(label), &labels, &mut core);
+        pump(0, &mut labels, &mut core);
+        pump(260, &mut labels, &mut core);
+        assert!(visible(label, &labels, &core), "{label}");
+        let frame = |value: &str| {
+            let (&id, _) = labels
+                .visible_text
+                .iter()
+                .find(|(_, name)| name.as_str() == value)
+                .unwrap();
+            core.measure(id).unwrap()
+        };
+        let (&title, _) = labels
+            .visible_text
+            .iter()
+            .find(|(_, value)| value.as_str() == label)
+            .unwrap();
+        let card = labels.parents[&title];
+        let bounds = core.measure(card).unwrap();
+        let mut arrows = labels
+            .parents
+            .iter()
+            .filter(|(_, parent)| **parent == card)
+            .filter_map(|(id, _)| core.measure(*id))
+            .filter(|item| item.frame.size == size(px(6.0), px(6.0)));
+        let arrow = arrows.next().expect("mounted arrow");
+        assert!(arrows.next().is_none());
+        let x = (arrow.page.x - bounds.page.x).0 + 3.;
+        let y = (arrow.page.y - bounds.page.y).0 + 3.;
+        let width = bounds.frame.size.width.0;
+        let height = bounds.frame.size.height.0;
+        eprintln!("hint {label} arrow=({x},{y}) card={width}x{height}");
+        assert!(
+            (x - width * 0.5).abs() <= 1.,
+            "{label}: arrow x={x} width={width}"
+        );
+        assert!(
+            y.abs().min((height - y).abs()) <= 1.,
+            "{label}: edge y={y} height={height}"
+        );
+        let bubble = &labels.styles[&card];
+        let shadows = &bubble.effects.as_ref().unwrap().box_shadows;
+        eprintln!(
+            "hint {label}: fill={:?} borders={:?} radius={:?} shadows={shadows:?}",
+            bubble.background_color, bubble.borders, bubble.border_radius
+        );
+        assert_eq!(bubble.border_radius, px(8.0));
+        assert_eq!(bubble.borders.widths.top, px(1.0));
+        assert_eq!(shadows.len(), 2);
+        assert_eq!((shadows[0].offset_y, shadows[0].blur), (px(6.), px(18.)));
+        assert_eq!((shadows[1].offset_y, shadows[1].blur), (px(1.), px(3.)));
+        let name = frame(label);
+        let end = name.page.x + name.frame.size.width;
+        assert!(name.page.x >= px(0.0) && end <= client.width);
+        if let Some(key) = key {
+            let chip = frame(key);
+            assert!((chip.page.x.0 - end.0 - 8.0).abs() <= 1.0, "{label}");
+            assert!(chip.page.x + chip.frame.size.width <= client.width);
+        } else {
+            assert!(!visible("Ctrl+,", &labels, &core));
+        }
+        hover(None, &labels, &mut core);
+        pump(0, &mut labels, &mut core);
+    }
 }

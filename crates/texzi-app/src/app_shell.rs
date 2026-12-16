@@ -1101,24 +1101,27 @@ impl Shell {
         !doc.source_wrap_limited() && self.source_wrap_preference(doc)
     }
 
-    fn source_wrap_preference(&self, doc: &Document) -> bool {
-        doc.wrap.get().unwrap_or_else(|| {
-            let id = if doc.is_markdown() {
-                settings::WRAP_MARKDOWN
-            } else if doc.source_language().is_some()
-                || doc.language_mode.get() == source_highlight::LanguageMode::Automatic
-                    && doc.path.with(|path| {
-                        path.as_deref().is_some_and(|path| {
-                            nsh_base::editor::known_language(&path.to_string_lossy()).is_some()
-                        })
+    fn source_kind(doc: &Document) -> &'static str {
+        if doc.is_markdown() {
+            settings::WRAP_MARKDOWN
+        } else if doc.source_language().is_some()
+            || doc.language_mode.get() == source_highlight::LanguageMode::Automatic
+                && doc.path.with(|path| {
+                    path.as_deref().is_some_and(|path| {
+                        nsh_base::editor::known_language(&path.to_string_lossy()).is_some()
                     })
-            {
-                settings::WRAP_CODE
-            } else {
-                settings::WRAP_TEXT
-            };
-            self.preference(id) == "on"
-        })
+                })
+        {
+            settings::WRAP_CODE
+        } else {
+            settings::WRAP_TEXT
+        }
+    }
+
+    fn source_wrap_preference(&self, doc: &Document) -> bool {
+        doc.wrap
+            .get()
+            .unwrap_or_else(|| self.preference(Self::source_kind(doc)) == "on")
     }
 
     fn source_font_size(&self) -> f32 {
@@ -1136,19 +1139,24 @@ impl Shell {
         }
     }
 
-    fn source_font_family(&self) -> String {
+    fn source_font_family(&self, doc: &Document) -> String {
+        if Self::source_kind(doc) == settings::WRAP_TEXT {
+            return settings::body_font_stack(
+                self.preference(settings::BODY_FONT).as_str().unwrap(),
+            );
+        }
         let family = self.preference(settings::FONT_FAMILY);
         settings::source_font_stack(family.as_str().unwrap())
     }
 
-    fn zen_reading_width(&self, rich: bool, zoom: f32) -> Points {
+    fn zen_reading_width(&self, doc: &Document, rich: bool, zoom: f32) -> Points {
         let (family, size) = if rich {
             (
                 settings::body_font_stack(self.preference(settings::BODY_FONT).as_str().unwrap()),
                 self.rich_body_font_size(),
             )
         } else {
-            (self.source_font_family(), self.source_font_size())
+            (self.source_font_family(doc), self.source_font_size())
         };
         let family = nsh_core::css_font_families(&family);
         let size = size * zoom * nsh_core::element::font_scale();
@@ -1524,6 +1532,19 @@ impl Shell {
                     + 64.0
     }
 
+    fn modern_tabs_second_row(&self) -> bool {
+        // Reserve the split affordance even while a document is active.
+        let controls = 36.0 + 28.0 + workbench_chrome::SPLIT_CONTROL_WIDTH + 4.0;
+        let tab = metric("tabLimit") * if self.split.get().is_some() { 1.7 } else { 1.0 };
+        self.compact_menu()
+            || self.title_room()
+                - TITLE_ICON_WIDTH
+                - self.title_workspace_slot()
+                - TITLE_DRAG_MIN
+                - controls
+                < tab
+    }
+
     fn bookshelf_path_row(&self) -> bool {
         // The title menu can still fit when there is no longer room between
         // the workspace group and the shelf controls for a usable leaf.
@@ -1863,6 +1884,20 @@ impl Shell {
                         .collect::<Vec<_>>()
                 })
                 .await;
+                // Recheck after returning to the UI queue. Opening a network
+                // path can block, so keep even this last check off the UI thread.
+                let found = match found {
+                    Ok(mut candidates) if !candidates.is_empty() => {
+                        blocking(move || {
+                            candidates.retain(|(_, old, pin, new)| {
+                                pin.moved_path(old).ok().flatten().as_ref() == Some(new)
+                            });
+                            candidates
+                        })
+                        .await
+                    }
+                    other => other,
+                };
                 let Some(shell) = weak.upgrade() else { return };
                 shell.checking_file_locations.set(false);
                 let Ok(found) = found else { return };
@@ -2633,6 +2668,11 @@ impl Shell {
                         (None, None) => doc.source.save_file(path.clone(), replace, use_utf8).await,
                     }
                 };
+                // The write has ended even when conflict resolution opens
+                // another dialog or replaces this view with the disk version.
+                if self.notice.with(|notice| *notice == pending_notice) {
+                    self.notice.set(String::new());
+                }
                 match result {
                     Ok(completion) => {
                         let path = completion.shared_destination.as_deref().unwrap_or(path);
@@ -2641,9 +2681,6 @@ impl Shell {
                         doc.auto_save.after_explicit_save();
                         session_recovery::saved(self, &doc);
                         saved += 1;
-                        if self.notice.with(|notice| *notice == pending_notice) {
-                            self.notice.set(String::new());
-                        }
                         self.record_save(
                             &doc,
                             path,
@@ -2667,28 +2704,23 @@ impl Shell {
                         } else {
                             None
                         };
-                        let message = if conflict.is_some() {
-                            crate::i18n::text("external.changed").to_owned()
-                        } else {
-                            message
-                        };
                         let answer = self
                             .save_dialog(|| {
                                 save_overwrite::failure(
                                     &self.draft_dialog_host,
                                     message,
-                                    conflict.is_some(),
+                                    conflict.as_ref().map(|_| path.as_path()),
                                 )
                             })
                             .await?;
                         match answer.as_deref() {
                             Some("retry") => {}
                             Some("save-as") => choose_path = true,
-                            Some("compare") => {
+                            Some(action @ ("compare" | "reload" | "overwrite")) => {
                                 let Some(change) = conflict else {
                                     return Ok(());
                                 };
-                                match self.resolve_external(&doc, path, change).await? {
+                                match self.resolve_external(&doc, path, change, action).await? {
                                     external_change::Choice::Reloaded => break,
                                     external_change::Choice::Overwrite(id, bytes) => {
                                         compared = Some((id, bytes))
@@ -4491,7 +4523,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     });
     let column_doc = doc.clone();
     let target_width = computed(move || {
-        column_shell.zen_reading_width(rich_mode.get(), column_doc.page_zoom.scale())
+        column_shell.zen_reading_width(&column_doc, rich_mode.get(), column_doc.page_zoom.scale())
             + px(gutter_width())
     });
     let column_shell = s.clone();
@@ -4809,6 +4841,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let size_shell = size_shell.clone();
                 let height_shell = height_shell.clone();
                 let font_shell = font_shell.clone();
+                let font_doc = source_focus_doc.clone();
                 let focus_shell = source_focus_shell.clone();
                 let focus_doc = source_focus_doc.clone();
                 let laid_out = focus_doc.source_editor_laid_out;
@@ -4905,7 +4938,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .soft_wrap(move || {
                         !wrap_limited.get() && wrap_shell.source_wrap_preference(&wrap_doc)
                     })
-                    .font_family(move || Some(SharedString::from(font_shell.source_font_family())))
+                    .font_family(move || Some(SharedString::from(font_shell.source_font_family(&font_doc))))
                     .font_size({
                         let doc = size_doc.clone();
                         move || px(size_shell.source_font_size() * doc.page_zoom.scale())
@@ -5599,28 +5632,11 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
                     let id = doc.id;
                     let title = save_status::tab_accessibility_label(&shell, &doc);
                     let is_active = active == Some(id);
-                    let kind = doc.path.with(|path| path.as_deref().and_then(file_kind));
-                    nsh_base::menu_item()
+                    let icon = doc
+                        .path
+                        .with(|path| path.as_deref().map_or("open-docs", breadcrumbs::file_icon));
+                    breadcrumbs::file_row(icon, doc.name(), is_active)
                         .accessibility_label(title)
-                        .w_full()
-                        .h(px(30.0))
-                        .flex_row()
-                        .gap(px(7.0))
-                        .items_center()
-                        .px(px(7.0))
-                        .rounded(px(6.0))
-                        .app_class(CONTROL_STATES)
-                        .style_when(is_active, |style| {
-                            style
-                                .bg(selected_surface)
-                                .text_color(|| color("selected-text"))
-                        })
-                        .child(kind.map(file_type_chip))
-                        .child(
-                            text(doc.name())
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Middle),
-                        )
                         .on_select(move |_: &()| {
                             focus.focus_open_document(id);
                         })
@@ -5630,19 +5646,22 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
             if shell.settings_tab.get() != SettingsTab::Closed {
                 let settings = shell.clone();
                 entries.push(
-                    nsh_base::menu_item()
-                        .w_full()
-                        .h(px(30.0))
-                        .px(px(7.0))
-                        .app_class(CONTROL_STATES)
-                        .child(text(crate::i18n::text("common.settings")))
-                        .on_select(move |_: &()| settings.show_settings())
-                        .into_element(),
+                    breadcrumbs::file_row(
+                        SETTINGS_ICON,
+                        crate::i18n::text("common.settings").into(),
+                        shell.settings_active(),
+                    )
+                    .accessibility_label(crate::i18n::text("common.settings"))
+                    .on_select(move |_: &()| settings.show_settings())
+                    .into_element(),
                 );
             }
-            scroll()
-                .max_h(px(142.0))
-                .child(view().p(px(4.0)).children(entries))
+            scroll().max_h(px(142.0)).child(
+                view()
+                    .w_full()
+                    .p(px(breadcrumbs::MENU_PADDING))
+                    .children(entries),
+            )
         }))
 }
 
@@ -5682,7 +5701,7 @@ impl ActivityRailLayout {
         };
         let second_row = if shell.bookshelf_path_row() {
             COMPACT_BOOKSHELF_HEIGHT
-        } else if shell.compact_menu() {
+        } else if !shell.is_bookshelf() && shell.modern_tabs_second_row() {
             metric("tabTrack")
         } else {
             0.0
@@ -6197,7 +6216,7 @@ fn tab_ribbon(selected: impl Fn() -> bool + Clone + 'static) -> impl IntoElement
     )
 }
 
-fn settings_tab_button(shell: Rc<Shell>) -> View {
+fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
     let settings_tab = shell.settings_tab;
     let open = shell.clone();
     let close = shell.clone();
@@ -6213,7 +6232,7 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
         .relative()
         .group_named(TAB_CLOSE_GROUP)
         .h(px(metric("tab")))
-        .rounded(px(metric("tabRadius")))
+        .rounded(px(if shelf { 7.0 } else { metric("tabRadius") }))
         .flex_row()
         .flex_shrink_0()
         .items_center()
@@ -6250,7 +6269,7 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                         open.show_settings();
                     }
                 })
-                .child(shell_glyph(SETTINGS_ICON, 14.0))
+                .child(shell_glyph(SETTINGS_ICON, if shelf { 15.0 } else { 14.0 }))
                 .child(
                     text(crate::i18n::text("common.settings")).text_size(px(font_size("label"))),
                 ),
@@ -6268,9 +6287,12 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                 )
             },
         ))
-        .child(tab_ribbon(move || {
-            settings_tab.get() == SettingsTab::Active
-        }))
+        .child(if shelf {
+            bookshelf::selection_accent(move || settings_tab.get() == SettingsTab::Active)
+                .into_element()
+        } else {
+            tab_ribbon(move || settings_tab.get() == SettingsTab::Active).into_element()
+        })
 }
 
 fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
@@ -6412,7 +6434,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
         .pl(move || px(ActivityRailLayout::for_shell(&inset).header_inset()))
         .window_drag(false)
         .style_when(
-            move || !expanded.compact_menu(),
+            move || !expanded.modern_tabs_second_row(),
             |style| {
                 let left = left.clone();
                 let right = right.clone();
@@ -6492,7 +6514,7 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
             let shell = shell.clone();
             dynamic(move || {
                 let Row::Document(id) = row.get() else {
-                    let button = settings_tab_button(shell.clone());
+                    let button = settings_tab_button(shell.clone(), shelf);
                     return Some(
                         tab_actions::decorate(shell.clone(), Target::Settings, button)
                             .into_element(),
@@ -7669,7 +7691,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                                 dynamic(move || {
                                     crate::origami_icons::glyph(
                                         if opened() { "folder-open" } else { FOLDER_ICON },
-                                        15.0,
+                                        16.0,
                                     )
                                 })
                             }))

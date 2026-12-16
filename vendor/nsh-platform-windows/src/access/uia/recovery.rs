@@ -120,6 +120,14 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 Some(i) => dialog.labels().get(i).map(String::as_str),
                 None => dialog.title(),
             }),
+            UIA_AutomationIdPropertyId if dialog.is_save_conflict() => Var::opt_str(match button {
+                None => Some("texzi.file.save-failure"),
+                Some(0) => Some("texzi.file.save-failure.compare"),
+                Some(1) => Some("texzi.file.save-failure.reload"),
+                Some(2) => Some("texzi.file.save-failure.overwrite"),
+                Some(3) => Some("texzi.file.save-failure.cancel"),
+                _ => None,
+            }),
             UIA_AutomationIdPropertyId if dialog.is_save_failure() => Var::opt_str(match button {
                 None => Some("texzi.file.save-failure"),
                 Some(0) => Some("texzi.file.save-failure.retry"),

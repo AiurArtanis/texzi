@@ -179,13 +179,13 @@ fn build_palette(id: PaletteId) -> Tokens {
         let shell = required(&palette, "mica-shell").map(|color| color.alpha(1.0));
         palette.set_color("shell-solid", shell);
         for (name, source) in [
-            ("glass-solid", "paper-subtle"),
             ("glass-label", "ink-1"),
             ("glass-description", "muted-readable"),
         ] {
             palette.set_color(name, required(&palette, source));
         }
     }
+    palette.set_color("glass-solid", required(&palette, "paper"));
     palette.set_color("chrome-edge", required(&palette, "seam-strong"));
     palette.set_number("workbench-border", 1.0);
     palette.set_color("shell-edge", required(&palette, "seam-strong"));
@@ -510,6 +510,7 @@ pub(super) fn install_workbench(
         };
         (
             preferences.palette(),
+            read(settings::ICON_EDITION),
             read(UI_FONT),
             read(BODY_FONT),
             read(FONT_FAMILY),
@@ -517,8 +518,13 @@ pub(super) fn install_workbench(
     });
     effect(move || {
         let system = visuals.map(|value| value.0.get()).unwrap_or_default();
-        let (id, ui, body, code) = fonts.get();
+        let (id, icons, ui, body, code) = fonts.get();
         let mut palette = system.palette(id);
+        crate::origami_icons::configure(&mut palette, id, &icons);
+        let family = (!ui.eq_ignore_ascii_case("system")).then(|| ui.clone());
+        drop(nsh_core::element::run_on_main_thread(move || {
+            nsh_platform_windows::set_dialog_family(family);
+        }));
         if !ui.eq_ignore_ascii_case("system") {
             palette.set_font(
                 "font-sans",
@@ -1177,6 +1183,7 @@ mod tests {
                 }
                 .palette(id);
                 assert_eq!(plain.number("workbench-border"), Some(1.0));
+                assert_eq!(plain.color("glass-solid"), plain.color("paper"));
                 assert_eq!(
                     plain.color("chrome-edge"),
                     Some(palette_sample(id, "seam-strong"))

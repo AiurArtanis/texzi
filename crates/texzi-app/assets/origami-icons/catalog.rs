@@ -1,4 +1,4 @@
-// Generated from the Origami Icon 50e3bf0 manifest, ordered by ID.
+// Generated from the Origami Icon 50e3bf0 manifest + 0204fc7 additions, ordered by ID.
 #[rustfmt::skip]
 pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("align-center", include_str!("outline/align-center.svg"), include_str!("duotone/align-center.svg")),
@@ -29,6 +29,7 @@ pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("explorer", include_str!("outline/explorer.svg"), include_str!("duotone/explorer.svg")),
     ("file-code", include_str!("outline/file-code.svg"), include_str!("duotone/file-code.svg")),
     ("file-plus", include_str!("outline/file-plus.svg"), include_str!("duotone/file-plus.svg")),
+    ("folder", include_str!("outline/folder-line.svg"), include_str!("duotone/folder-line.svg")),
     ("folder-open", include_str!("outline/folder-open.svg"), include_str!("duotone/folder-open.svg")),
     ("folder-plus", include_str!("outline/folder-plus.svg"), include_str!("duotone/folder-plus.svg")),
     ("formula-math", include_str!("outline/formula-math.svg"), include_str!("duotone/formula-math.svg")),
@@ -74,6 +75,7 @@ pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("settings-editor", include_str!("outline/settings-editor.svg"), include_str!("duotone/settings-editor.svg")),
     ("settings-files", include_str!("outline/settings-files.svg"), include_str!("duotone/settings-files.svg")),
     ("settings-general", include_str!("outline/settings-general.svg"), include_str!("duotone/settings-general.svg")),
+    ("settings-logs", include_str!("outline/settings-logs-line.svg"), include_str!("duotone/settings-logs-line.svg")),
     ("sidebar-toggle", include_str!("outline/sidebar-toggle.svg"), include_str!("duotone/sidebar-toggle.svg")),
     ("source-mode", include_str!("outline/source-mode.svg"), include_str!("duotone/source-mode.svg")),
     ("split-vertical", include_str!("outline/split-vertical.svg"), include_str!("duotone/split-vertical.svg")),

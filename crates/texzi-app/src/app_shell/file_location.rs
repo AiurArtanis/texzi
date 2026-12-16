@@ -143,6 +143,9 @@ pub(super) struct FileLocation {
     identity: FileIdentity,
     opened_as: PathBuf,
     opened_at: PathBuf,
+    // A displaced handle cannot prove a rename, even if the replacement
+    // is later deleted. Reload/save installs a fresh pin.
+    displaced: std::sync::atomic::AtomicBool,
 }
 
 impl FileLocation {
@@ -159,10 +162,15 @@ impl FileLocation {
             identity,
             opened_as: path.to_owned(),
             opened_at,
+            displaced: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub(super) fn moved_path(&self, from: &Path) -> io::Result<Option<PathBuf>> {
+        use std::sync::atomic::Ordering;
+        if self.displaced.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let candidate = final_path(&self.open)?;
         if same_path(&candidate, from)
             || candidate == self.opened_at && same_path(from, &self.opened_as)
@@ -170,14 +178,38 @@ impl FileLocation {
             return Ok(None);
         }
 
-        // If the current spelling still names a distinct hard link to the same
-        // file, keep it. Case-only renames return the new canonical spelling
-        // from either handle and can still be observed.
-        if let Ok(current) = open_shared(from)
-            && FileIdentity::of(&current)? == self.identity
-            && final_path(&current)? != candidate
-        {
-            return Ok(None);
+        // ReplaceFileW may move this handle to a backup. A different
+        // file at the original name belongs to the open tab, not the backup.
+        // Only a confirmed vacancy or a spelling change permits following.
+        match open_shared(from) {
+            Ok(current) => {
+                if FileIdentity::of(&current).inspect_err(|_| {
+                    self.displaced.store(true, Ordering::Relaxed);
+                })? != self.identity
+                {
+                    self.displaced.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                if final_path(&current)? != candidate {
+                    return Ok(None);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // A dangling link still owns the directory entry.
+                match std::fs::symlink_metadata(from) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    occupied => {
+                        self.displaced.store(true, Ordering::Relaxed);
+                        return occupied.map(|_| None);
+                    }
+                }
+            }
+            Err(error) => {
+                // A locked replacement can disappear before the next poll.
+                // Its disappearance cannot authorize following a backup.
+                self.displaced.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
         }
 
         let reopened = match open_shared(&candidate) {
@@ -271,6 +303,34 @@ mod tests {
     use std::{fs, time::SystemTime};
 
     #[test]
+    fn exclusive_replacement_cannot_turn_a_backup_into_a_later_rename() {
+        let root = fixture_directory("locked-replace");
+        let original = root.join("original.md");
+        let incoming = root.join("incoming.md");
+        let backup = root.join("backup.md");
+        fs::write(&original, b"baseline").unwrap();
+        fs::write(&incoming, b"external").unwrap();
+        let pin = FileLocation::pin(&original).unwrap();
+        super::super::save_overlap_tests::replace_with_backup(&original, &incoming, &backup);
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&original)
+            .unwrap();
+        assert_eq!(
+            pin.moved_path(&original).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        drop(lock);
+        fs::remove_file(&original).unwrap();
+        assert_eq!(pin.moved_path(&original).unwrap(), None);
+        assert_eq!(fs::read(&backup).unwrap(), b"baseline");
+        drop(pin);
+        fs::remove_file(backup).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn unsupported_wide_ids_fall_back_only_to_distinct_nonzero_legacy_ids() {
         let wide = FileIdentity::Wide {
             volume: 7,
@@ -337,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_rename_follows_the_open_original_past_a_same_name_replacement_and_back() {
+    fn unicode_rename_follows_only_when_original_name_is_vacant() {
         let epoch = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -359,13 +419,17 @@ mod tests {
 
         fs::rename(&original, &moved).unwrap();
         fs::write(&original, "另外一个文件").unwrap();
+        assert_eq!(opened.moved_path(&original).unwrap(), None);
+        assert_eq!(fs::read(&original).unwrap(), "另外一个文件".as_bytes());
+        fs::remove_file(&original).unwrap();
+        assert_eq!(opened.moved_path(&original).unwrap(), None);
+        fs::rename(&moved, &original).unwrap();
+        let opened = FileLocation::pin(&original).unwrap();
+        fs::rename(&original, &moved).unwrap();
         let resolved = opened.moved_path(&original).unwrap().unwrap();
         assert_eq!(resolved, moved.canonicalize().unwrap());
         assert_eq!(fs::read(&resolved).unwrap(), "原稿字节".as_bytes());
-        assert_eq!(fs::read(&original).unwrap(), "另外一个文件".as_bytes());
         assert_eq!(opened.moved_path(&resolved).unwrap(), None);
-
-        fs::remove_file(&original).unwrap();
         fs::rename(&moved, &original).unwrap();
         assert_eq!(
             opened.moved_path(&resolved).unwrap(),

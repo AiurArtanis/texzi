@@ -26,6 +26,7 @@ struct Carets {
 }
 
 thread_local! {
+    static RESET_HOST: Cell<Option<ElementRef>> = const { Cell::new(None) };
     static CARETS: RefCell<Option<Carets>> = const { RefCell::new(None) };
     static TEXT_ENGINE: DWriteTextEngine = DWriteTextEngine::default();
     static BOOKSHELF: Cell<bool> = const { Cell::new(false) };
@@ -34,6 +35,7 @@ thread_local! {
 #[component]
 fn EmptyWorkbench() -> impl IntoElement {
     let shell = Shell::new();
+    RESET_HOST.set(Some(shell.draft_dialog_host));
     if BOOKSHELF.get() {
         assert!(
             shell
@@ -166,6 +168,7 @@ struct Mounted {
     focus_commands: Vec<NodeId>,
     rich: Option<RichLayout>,
     plain_font: Option<f32>,
+    first_lines: HashMap<NodeId, (String, f32)>,
 }
 
 impl Mounted {
@@ -204,13 +207,18 @@ impl Mounted {
             focus_commands: Vec::new(),
             rich: None,
             plain_font: None,
+            first_lines: HashMap::new(),
         };
         mounted.pump();
         mounted
     }
 
     fn pump(&mut self) {
-        for _ in 0..8 {
+        self.pump_steps(8);
+    }
+
+    fn pump_steps(&mut self, steps: usize) {
+        for _ in 0..steps {
             self.core.run_component_tasks();
             if let Some(batch) = self.core.commit() {
                 for item in batch.items {
@@ -245,6 +253,7 @@ impl Mounted {
                         }
                         MountItem::Delete { id } => {
                             self.parents.remove(&id);
+                            self.first_lines.remove(&id);
                             self.roles.remove(&id);
                             self.labels.remove(&id);
                             self.tagged.remove(&id);
@@ -275,6 +284,24 @@ impl Mounted {
                                         line_height: line.height.0,
                                         rows: lines.len(),
                                     });
+                                }
+                            });
+                        }
+                        MountItem::Text {
+                            id,
+                            text,
+                            content,
+                            layout,
+                        } => {
+                            TEXT_ENGINE.with(|engine| {
+                                if let Some(first) = engine.lines(&layout).first() {
+                                    self.first_lines.insert(
+                                        id,
+                                        (
+                                            text.visible_text().to_string(),
+                                            content.origin.y.0 + first.y.0 + first.ascender.0,
+                                        ),
+                                    );
                                 }
                             });
                         }
@@ -513,6 +540,105 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
         mounted.press(&mounted.plain_tab());
         assert_eq!(mounted.plain_font, Some(22.0));
     }
+}
+
+#[test]
+fn settings_category_switch_keeps_first_and_settled_baselines() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut failures = Vec::new();
+    for bookshelf in [false, true] {
+        BOOKSHELF.set(bookshelf);
+        let mut ui = Mounted::with_root(960.0, 1.0, Root::new::<EmptyWorkbench>(|| ()));
+        let window = size(px(960.0), px(640.0));
+        ui.core.set_viewport(window);
+        ui.core.set_environment(Environment {
+            window,
+            os: Os::Windows,
+            pixel_ratio: 1.25,
+            ..Default::default()
+        });
+        ui.pump();
+        for (button, titles) in [
+            ("设置", &["界面语言"][..]),
+            (
+                "文件与恢复",
+                &["新文件默认编码", "新文件默认换行", "自动保存"][..],
+            ),
+            ("应用日志", &[][..]),
+            ("展开日志明细", &[][..]),
+            ("编辑器", &["UI 字体", "编辑器正文字体", "等宽代码字体"][..]),
+        ] {
+            let id = ui.labeled(button);
+            assert!(
+                ui.core
+                    .component_event(id, EventKind::Press, &EventPayload::None)
+            );
+            for phase in ["first", "settled"] {
+                if phase == "first" {
+                    ui.pump_steps(1);
+                } else {
+                    ui.pump();
+                    ui.next_display_frame();
+                }
+                let line = |label: &str, from: f32| {
+                    ui.first_lines
+                        .iter()
+                        .filter_map(|(id, (name, offset))| {
+                            if name != label {
+                                return None;
+                            }
+                            let m = ui.core.measure(*id)?;
+                            (m.page.y.0 >= from).then_some(m.page.y.0 + offset)
+                        })
+                        .min_by(f32::total_cmp)
+                        .unwrap_or_else(|| panic!("missing {label} in {button} {phase}"))
+                };
+                for &title in titles {
+                    let y = line(title, 0.0);
+                    let badge = line("来源 · 默认", y - 30.0);
+                    let reset = line("重置此项", y - 30.0);
+                    eprintln!(
+                        "bookshelf={bookshelf} {phase} {title} y={y} source={badge} reset={reset}"
+                    );
+                    if (y - badge).abs() > 1.0 || (y - reset).abs() > 1.0 {
+                        failures.push((bookshelf, phase, title));
+                    }
+                }
+            }
+        }
+        let reset = ui.labeled("重置UI 字体");
+        assert_eq!(ui.roles[&reset], AccessibilityRole::Button);
+        let bounds = ui.core.measure(reset).unwrap();
+        let page_position = point(
+            bounds.page.x + bounds.frame.size.width * 0.5,
+            bounds.page.y + bounds.frame.size.height * 0.5,
+        );
+        super::reading_column_tests::inspect(&mut ui.core, move || {
+            let host = RESET_HOST.take().unwrap();
+            drop(host.press_at(nsh_core::PressEvent {
+                page_position,
+                clicks: 1,
+                ..Default::default()
+            }));
+        });
+        let _ = ui.core.commit();
+        let mut events = Vec::new();
+        ui.core.take_events(&mut events);
+        let mut presses = events.into_iter().filter_map(|e| match e {
+            JsEvent::Event(id, EventKind::Press, payload) => Some((id, payload)),
+            _ => None,
+        });
+        let (node, payload) = presses.next().expect("reset hit");
+        assert!(presses.next().is_none());
+        assert_eq!(node, reset);
+        assert!(ui.core.component_event(node, EventKind::Press, &payload));
+        ui.pump();
+    }
+    BOOKSHELF.set(false);
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]
@@ -953,6 +1079,8 @@ fn returning_to_settings_keeps_the_scroll_position_after_an_appearance_deep_link
         .core
         .set_scroll_offset(scroller, point(px(0.0), px(bottom)), 0);
     mounted.pump();
+    let laid_out = mounted.scroll_content[&scroller];
+    eprintln!("appearance initial={content:?} scrolled={laid_out:?} bottom={bottom}");
     let anchor = mounted.core.measure(theme).unwrap();
     let viewport = mounted.core.measure(scroller).unwrap();
     assert!(
@@ -962,7 +1090,7 @@ fn returning_to_settings_keeps_the_scroll_position_after_an_appearance_deep_link
 
     mounted.press(&mounted.plain_tab());
     mounted.next_display_frame();
-    assert_eq!(mounted.scroll_content[&scroller], content);
+    assert_eq!(mounted.scroll_content[&scroller], laid_out);
     assert_eq!(mounted.core.measure(scroller).unwrap().frame.size, visible);
     mounted.focus_commands.clear();
     mounted.press("设置标签");

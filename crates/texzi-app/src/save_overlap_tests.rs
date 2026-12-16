@@ -34,6 +34,7 @@ struct EditorState {
     token: StateToken,
     dirty: bool,
     path: Option<PathBuf>,
+    checking: bool,
     notice: String,
     receipt: Option<save_status::SaveReceipt>,
     active: bool,
@@ -96,6 +97,7 @@ fn SaveOverlapFixture() -> impl IntoElement {
                             token: snapshot.token,
                             dirty: doc.source.is_dirty().unwrap(),
                             path: doc.path.get(),
+                            checking: observed.checking_file_locations.get(),
                             notice: observed.notice.get(),
                             receipt: observed.last_save_receipt.get(),
                             active: observed
@@ -1459,135 +1461,278 @@ fn delayed_auto_save_survives_other_tabs_and_an_edit_during_publication() {
     std::fs::remove_dir(root).unwrap();
 }
 
+pub(super) fn replace_with_backup(
+    path: &std::path::Path,
+    new: &std::path::Path,
+    backup: &std::path::Path,
+) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (path, new, backup) = (wide(path), wide(new), wide(backup));
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
+            path.as_ptr(),
+            new.as_ptr(),
+            backup.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+}
+
 #[test]
-fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation() {
-    for (choice, confirm, stale) in [
-        ("重载磁盘版", true, false),
-        ("重载磁盘版", true, true),
-        ("覆盖磁盘版", true, false),
-        ("覆盖磁盘版", true, true),
-        ("覆盖磁盘版", false, false),
-    ] {
-        let root = std::env::temp_dir().join(format!(
-            "external-choice-{}-{choice}-{confirm}-{stale}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("note.txt");
-        std::fs::write(&path, b"base\nsame\nlocalTail").unwrap();
-        let probe = Rc::new(Probe {
-            auto_save: Some((path.canonicalize().unwrap(), "off")),
-            ..Probe::default()
-        });
-        let (_runtime, mut core, mut harness) = open_shell(&probe);
-        harness.change_input(&mut core, "X");
-        std::fs::write(&path, b"disk\nsame\notherTail").unwrap();
+fn atomic_backup_manual_save() {
+    atomic_backup_dirty("off");
+}
+
+#[test]
+fn atomic_backup_delayed_save() {
+    atomic_backup_dirty("afterDelay");
+}
+
+fn atomic_backup_dirty(mode: &'static str) {
+    let root = std::env::temp_dir().join(format!("atomic-backup-{}-{mode}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("named.txt");
+    let backup = root.join("named.txt.bak-atomic");
+    let incoming = root.join("incoming.txt");
+    std::fs::write(&path, b"original").unwrap();
+    std::fs::write(&incoming, b"external").unwrap();
+    let path = path.canonicalize().unwrap();
+    let probe = Rc::new(Probe {
+        auto_save: Some((path.clone(), mode)),
+        configure: RefCell::new(Some(Box::new(|shell| {
+            let watcher = shell.clone();
+            on_key("f5", move |_| watcher.check_open_file_locations());
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    harness.change_input(&mut core, "!");
+    replace_with_backup(&path, &incoming, &backup);
+    harness.key(&mut core, "f5");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.display_frame(&mut core);
+        let state = harness.sample(&mut core, &probe);
+        if !state.checking {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    if mode == "off" {
         harness.key(&mut core, "ctrl+s");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        for (step, answer) in [
-            "比较版本",
-            "下一处",
-            "上一处",
-            choice,
-            if confirm { choice } else { "取消" },
-        ]
-        .into_iter()
-        .enumerate()
+    }
+    let mut cancelled = false;
+    loop {
+        harness.display_frame(&mut core);
+        let state = harness.sample(&mut core, &probe);
+        if state.notice.starts_with("已暂停 named.txt 的自动保存")
+            || state.notice == "已取消保存"
+            || !state.dirty
         {
-            let dialog = loop {
-                harness.display_frame(&mut core);
-                if let Some(dialog) = harness.commands.drain(..).find_map(|c| {
-                    if let Command::Dialog(d) = c {
-                        Some(d)
-                    } else {
-                        None
-                    }
-                }) {
-                    break dialog;
-                }
-                assert!(Instant::now() < deadline, "{choice} step {step}");
-                std::thread::sleep(Duration::from_millis(4));
-            };
-            let draft = harness.sample(&mut core, &probe);
-            assert!(draft.dirty);
-            assert_eq!(draft.bytes, b"Xbase\nsame\nlocalTail");
-            assert_eq!(std::fs::read(&path).unwrap(), b"disk\nsame\notherTail");
-            if step == 0 {
-                assert!(dialog.cancelable);
-                assert_eq!(
-                    dialog.buttons.iter().map(|b| &*b.text).collect::<Vec<_>>(),
-                    ["重试", "另存为", "取消", "比较版本"]
-                );
-                assert!(matches!(
-                    dialog.buttons[2].style,
-                    nsh_core::element::DialogButtonStyle::Cancel
-                ));
+            let saved = std::fs::read(&backup).unwrap();
+            eprintln!(
+                "path={:?} dirty={} backup={saved:?} notice={}",
+                state.path, state.dirty, state.notice
+            );
+            assert_eq!(saved, b"original");
+            assert_eq!(state.path.as_ref(), Some(&path));
+            assert!(state.dirty);
+            assert_eq!(state.bytes, b"!original");
+            assert_eq!(cancelled, mode == "off");
+            break;
+        }
+        if let Some(d) = harness.commands.drain(..).find_map(|c| {
+            if let Command::Dialog(d) = c {
+                Some(d)
+            } else {
+                None
             }
-            if step == 2 {
-                let message = dialog.message.as_ref().unwrap();
-                assert!(
-                    message.contains("localTail") && message.contains("otherTail"),
-                    "{message}"
-                );
-            }
-            if step == 1 || step == 3 {
-                let message = dialog.message.as_ref().unwrap();
-                assert!(
-                    message.contains("Xbase") && message.contains("disk"),
-                    "{message}"
-                );
-            }
-            if stale && step == 4 {
-                std::fs::write(&path, b"next\nsame\nthirdTail").unwrap();
-            }
-            let index = dialog
-                .buttons
-                .iter()
-                .position(|button| button.text == answer)
-                .unwrap();
+        }) {
+            assert_eq!(mode, "off");
+            assert!(!cancelled);
+            assert!(d.buttons.iter().any(|b| b.text.contains("比较")));
+            let i = d.buttons.iter().position(|b| b.text == "取消").unwrap();
             assert!(core.component_event(
                 ROOT_ID,
                 EventKind::Dialog,
                 &EventPayload::Map(vec![
-                    ("id", PayloadValue::Number(dialog.id as f64)),
-                    ("index", PayloadValue::Number(index as f64))
+                    ("id", PayloadValue::Number(d.id as f64)),
+                    ("index", PayloadValue::Number(i as f64))
                 ])
             ));
+            cancelled = true;
         }
-        loop {
-            harness.display_frame(&mut core);
-            let state = harness.sample(&mut core, &probe);
-            if stale {
-                assert!(state.dirty);
-                assert_eq!(state.bytes, b"Xbase\nsame\nlocalTail");
-                assert_eq!(std::fs::read(&path).unwrap(), b"next\nsame\nthirdTail");
-                if harness.commands.iter().any(|command|matches!(command,Command::Dialog(d) if d.title.as_deref()==Some("保存失败"))){break;}
-            } else if !confirm || !state.dirty {
-                assert_eq!(state.dirty, !confirm);
-                let reload = choice == "重载磁盘版";
-                assert_eq!(
-                    state.bytes,
-                    if reload {
-                        b"disk\nsame\notherTail".as_slice()
-                    } else {
-                        b"Xbase\nsame\nlocalTail"
+        assert!(Instant::now() < deadline, "{}", state.notice);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    drop(core);
+    assert_eq!(std::fs::read(&path).unwrap(), b"external");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(backup).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn save_failure_uses_paragraphs() {
+    let text = crate::i18n::format("dialog.incomplete", &[("message", &"draft")]);
+    assert!(text.starts_with("draft\n"), "{text:?}");
+}
+
+#[test]
+fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation() {
+    for direct in [false, true] {
+        for (choice, confirm, stale) in [
+            ("重载磁盘版本", true, false),
+            ("重载磁盘版本", true, true),
+            ("覆盖磁盘版本", true, false),
+            ("覆盖磁盘版本", true, true),
+            ("覆盖磁盘版本", false, false),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "external-choice-{}-{choice}-{confirm}-{stale}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("note.txt");
+            std::fs::write(&path, b"base\nsame\nlocalTail").unwrap();
+            // TEMP may contain an 8.3 alias. Compare the entire displayed
+            // path against the long name the document actually opened.
+            let opened = path.canonicalize().unwrap();
+            let expected_path = display_path(&opened);
+            let probe = Rc::new(Probe {
+                auto_save: Some((opened, "off")),
+                ..Probe::default()
+            });
+            let (_runtime, mut core, mut harness) = open_shell(&probe);
+            harness.change_input(&mut core, "X");
+            std::fs::write(&path, b"disk\nsame\notherTail").unwrap();
+            harness.key(&mut core, "ctrl+s");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let answers = [
+                "比较磁盘版本",
+                "下一处",
+                "上一处",
+                choice,
+                if confirm { choice } else { "取消" },
+            ];
+            let start = if direct { 3 } else { 0 };
+            for (step, answer) in answers.into_iter().enumerate().skip(start) {
+                let dialog = loop {
+                    harness.display_frame(&mut core);
+                    if let Some(dialog) = harness.commands.drain(..).find_map(|c| {
+                        if let Command::Dialog(d) = c {
+                            Some(d)
+                        } else {
+                            None
+                        }
+                    }) {
+                        break dialog;
                     }
-                );
-                assert_eq!(
-                    std::fs::read(&path).unwrap(),
-                    if reload || !confirm {
-                        b"disk\nsame\notherTail".as_slice()
-                    } else {
-                        b"Xbase\nsame\nlocalTail"
-                    }
-                );
-                break;
+                    assert!(Instant::now() < deadline, "{choice} step {step}");
+                    std::thread::sleep(Duration::from_millis(4));
+                };
+                let draft = harness.sample(&mut core, &probe);
+                assert!(draft.dirty);
+                assert_eq!(draft.bytes, b"Xbase\nsame\nlocalTail");
+                assert_eq!(std::fs::read(&path).unwrap(), b"disk\nsame\notherTail");
+                if step == start {
+                    assert!(dialog.cancelable);
+                    let lines: Vec<_> = dialog.message.as_deref().unwrap().lines().collect();
+                    assert_eq!(lines.len(), 3);
+                    assert_eq!(lines[1], expected_path);
+                    assert_eq!(
+                        dialog.buttons.iter().map(|b| &*b.text).collect::<Vec<_>>(),
+                        ["比较磁盘版本", "重载磁盘版本", "覆盖磁盘版本", "取消"]
+                    );
+                    assert!(matches!(
+                        dialog.buttons[3].style,
+                        nsh_core::element::DialogButtonStyle::Cancel
+                    ));
+                }
+                if step == 2 {
+                    let message = dialog.message.as_ref().unwrap();
+                    assert!(
+                        message.contains("localTail") && message.contains("otherTail"),
+                        "{message}"
+                    );
+                }
+                if !direct && (step == 1 || step == 3) {
+                    let message = dialog.message.as_ref().unwrap();
+                    assert!(
+                        message.contains("Xbase") && message.contains("disk"),
+                        "{message}"
+                    );
+                }
+                if stale && step == 4 {
+                    std::fs::write(&path, b"next\nsame\nthirdTail").unwrap();
+                }
+                let index = dialog
+                    .buttons
+                    .iter()
+                    .position(|button| button.text == answer)
+                    .unwrap();
+                assert!(core.component_event(
+                    ROOT_ID,
+                    EventKind::Dialog,
+                    &EventPayload::Map(vec![
+                        ("id", PayloadValue::Number(dialog.id as f64)),
+                        ("index", PayloadValue::Number(index as f64))
+                    ])
+                ));
             }
-            assert!(Instant::now() < deadline, "{choice} never finished");
-            std::thread::sleep(Duration::from_millis(4));
+            loop {
+                harness.display_frame(&mut core);
+                let state = harness.sample(&mut core, &probe);
+                if stale {
+                    assert!(state.dirty);
+                    assert_eq!(state.bytes, b"Xbase\nsame\nlocalTail");
+                    assert_eq!(std::fs::read(&path).unwrap(), b"next\nsame\nthirdTail");
+                    if let Some(dialog) = harness.commands.iter().find_map(|cmd| match cmd {
+                        Command::Dialog(d) => Some(d),
+                        _ => None,
+                    }) {
+                        let title = if choice == "重载磁盘版本" {
+                            "保存失败"
+                        } else {
+                            "磁盘上的文件已被其他程序修改"
+                        };
+                        assert_eq!(dialog.title.as_deref(), Some(title));
+                        assert!(!state.notice.contains("正在保存"));
+                        break;
+                    }
+                } else if !confirm || !state.dirty {
+                    assert_eq!(state.dirty, !confirm);
+                    let reload = choice == "重载磁盘版本";
+                    assert!(!state.notice.contains("正在保存"), "{}", state.notice);
+                    assert_eq!(
+                        state.bytes,
+                        if reload {
+                            b"disk\nsame\notherTail".as_slice()
+                        } else {
+                            b"Xbase\nsame\nlocalTail"
+                        }
+                    );
+                    assert_eq!(
+                        std::fs::read(&path).unwrap(),
+                        if reload || !confirm {
+                            b"disk\nsame\notherTail".as_slice()
+                        } else {
+                            b"Xbase\nsame\nlocalTail"
+                        }
+                    );
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{choice} never finished");
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            drop(core);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(root).unwrap();
         }
-        drop(core);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
     }
 }

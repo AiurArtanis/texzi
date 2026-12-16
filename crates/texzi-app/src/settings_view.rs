@@ -41,6 +41,7 @@ const CATEGORIES: &[&str] = &[
     "Markdown",
     "窗口与标签",
     "快捷键",
+    "应用日志",
     "关于与更新",
 ];
 const COMMON: &[&str] = &[
@@ -406,6 +407,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                 "Markdown" => Some(("markdown-doc", 15.0)),
                 "窗口与标签" => Some(("layout-switch", 15.0)),
                 "快捷键" => Some(("keyboard", 15.0)),
+                "应用日志" => Some(("settings-logs", 16.0)),
                 "关于与更新" => Some(("update-download", 15.0)),
                 _ => None,
             };
@@ -488,7 +490,8 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                     .pt(px(12.0))
                     .pb(px(6.0))
                     .px(px(16.0))
-                    .text_size(px(11.5))
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
                     .text_color(secondary_foreground)
                     .font_weight(FontWeight::SEMIBOLD),
             )
@@ -1037,6 +1040,25 @@ fn option_label(id: &str, option: &'static serde_json::Value) -> &'static str {
     i18n::registry_text(&format!("setting.{id}.option.{value}"), fallback)
 }
 
+fn group_heading(label: &'static str, logs: bool) -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .pb(px(8.0))
+        .border_b(border_width)
+        .border_color(|| color("seam-strong"))
+        .child(logs.then(|| crate::origami_icons::glyph("settings-logs", 20.0)))
+        .child(
+            text(label)
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(|| color("ink-1")),
+        )
+}
+
 fn category_label(category: &'static str) -> &'static str {
     match category {
         "外观" => i18n::text("settings.category.appearance"),
@@ -1045,6 +1067,7 @@ fn category_label(category: &'static str) -> &'static str {
         "常用" => i18n::text("settings.category.general"),
         "Markdown" => i18n::text("settings.category.markdown"),
         "快捷键" => i18n::text("settings.category.shortcuts"),
+        "应用日志" => i18n::text("log.open"),
         "关于与更新" => i18n::text("settings.category.updates"),
         "窗口与标签" => i18n::text("settings.category.windows"),
         _ => category,
@@ -1059,6 +1082,47 @@ fn current_description(settings: &settings::Settings, id: &str) -> String {
         crate::i18n::format("setting.markdown.defaultView.description", &[("key", &key)])
     } else {
         setting_description(id).to_owned()
+    }
+}
+
+// Deferred text in a scroll view may have a cached size but no flex
+// baseline when reopening a category. Compute first-line ascents once per
+// UI font/scale, with the same half-leading as DirectWrite's line boxes.
+#[derive(Clone, Copy, PartialEq)]
+struct HeaderInsets {
+    title: Points,
+    icon: Points,
+    source: Points,
+    reset: Points,
+    key: Points,
+}
+
+fn header_insets() -> HeaderInsets {
+    use nsh_core::element::{font_scale, text_metrics, tokens};
+    let palette = tokens();
+    let family = nsh_core::css_font_families(
+        palette
+            .font("font-sans")
+            .map_or("system-ui", |f| f.as_ref()),
+    );
+    let scale = font_scale();
+    let baseline = |weight: u32, size: f32, height: f32, face: &str| {
+        let font = format!("{weight} {}px {face}", size * scale);
+        let m = text_metrics(&font, "Hg");
+        (height * scale + m.ascent.0 - m.descent.0) / 2.0
+    };
+    let title = baseline(500, 13.5, 20.0, &family);
+    let source = 1.0 + baseline(400, 11.5, 18.0, &family);
+    let reset = baseline(400, 12.0, 20.0, &family);
+    let key = baseline(600, 10.0, 20.0, "Cascadia Mono, Consolas, monospace");
+    let common = title.max(source).max(reset).max(key);
+    HeaderInsets {
+        title: px(common - title),
+        // Anchor the fixed glyph to the scaled first line, even when the header wraps.
+        icon: px(common - title + (20.0 * scale - 16.0) / 2.0),
+        source: px(common - source),
+        reset: px(common - reset),
+        key: px(common - key),
     }
 }
 
@@ -1085,7 +1149,11 @@ fn reset_action(
                 field.draft.set(None);
             }
         })
-        .child(text(i18n::text("settings.resetThis")).text_size(px(11.0)))
+        .child(
+            text(i18n::text("settings.resetThis"))
+                .text_size(px(12.0))
+                .line_height(px(20.0)),
+        )
 }
 
 pub(super) const APPEARANCE_RESET_LABEL: &str = "恢复默认（柔光缎带 · 跟随系统）";
@@ -1130,6 +1198,7 @@ fn row(
     root: Signal<Option<PathBuf>>,
     narrow: Signal<bool>,
     show_key: bool,
+    insets: Memo<HeaderInsets>,
 ) -> impl IntoElement {
     let source = settings.clone();
     let source_scope = state.clone();
@@ -1141,16 +1210,14 @@ fn row(
     let scope = state.clone();
     let can_edit =
         computed(move || settings::folder_supported(id) || selected_root(&scope, root).is_none());
-    let inline_reset = matches!(
+    let inline_reset = !matches!(
         id,
-        settings::DEFAULT_EOL | settings::AUTO_SAVE | settings::RESTORE
+        settings::THEME | settings::PALETTE | settings::BLITZ_SHORTCUT
     );
     let palette_row = id == settings::PALETTE;
     let description_settings = settings.clone();
     let reset = settings.clone();
     let reset_scope = state.clone();
-    let font = settings.clone();
-    let font_scope = state.clone();
     let control_width = match id {
         settings::PALETTE => PALETTE_OPTIONS_WIDTH,
         settings::DEFAULT_ENCODING => 344.0,
@@ -1159,8 +1226,7 @@ fn row(
     };
     view()
         .w_full()
-        .px(move || px(if narrow.get() { 12.0 } else { 18.0 }))
-        .py(move || px(if narrow.get() { 14.0 } else { 20.0 }))
+        .py(px(14.0))
         .test_id("texzi.settings.row")
         .border_b(border_width)
         .border_color(quiet_divider_color)
@@ -1190,17 +1256,23 @@ fn row(
                     view()
                         .flex_row()
                         .flex_wrap()
-                        .items_center()
+                        .items_start()
                         .gap(px(8.0))
-                        .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0)))
-                        .child((id == settings::UI_LANGUAGE).then(|| crate::origami_icons::glyph("ui-language", 16.0)))
+                        .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0).mt(move || insets.get().icon)))
+                        .child((id == settings::UI_LANGUAGE).then(|| crate::origami_icons::glyph("ui-language", 16.0).mt(move || insets.get().icon)))
                         .child(
                             text(setting_name(id))
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD),
+                                .mt(move || insets.get().title)
+                                .max_w(relative(1.0))
+                                .text_size(px(13.5))
+                                .line_height(px(20.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(|| color("ink-1")),
                         )
                         .child(when(show_key, move || {
                             text(id)
+                                .mt(move || insets.get().key)
+                                .line_height(px(20.0))
                                 .text_size(px(10.0))
                                 .font_family("Cascadia Mono, Consolas, monospace")
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1208,41 +1280,29 @@ fn row(
                         }))
                         .child(
                             view()
+                                .mt(move || insets.get().source)
                                 .rounded_full()
                                 .px(px(7.0))
                                 .py(px(1.0))
                                 .bg(move || color(if source.get() == "默认" { "paper-subtle" } else { "selected-bg" }))
                                 .child(
                                     text(move || i18n::format("settings.sourceLabel", &[("source",&i18n::text(match source.get() {"默认"=>"settings.source.default","当前文件夹"=>"settings.source.folder",_=>"settings.source.user"}))]))
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5)).line_height(px(18.0))
                                         .text_color(move || color(if source.get() == "默认" { "ink-2" } else { "selected-text" })),
                                 ),
                         )
                         .child(when(
                             move || inline_reset && can_edit.get(),
-                            move || reset_action(reset.clone(), id, reset_scope.clone(), root),
+                            move || reset_action(reset.clone(), id, reset_scope.clone(), root).mt(move || insets.get().reset),
                         )),
                 )
                 .child(
                     text(move || current_description(&description_settings, id))
-                        .text_size(px(12.0))
-                        .line_height(px(18.6))
-                        .text_color(secondary_foreground),
+                        .pl(px(if matches!(id, settings::THEME | settings::UI_LANGUAGE) { 24.0 } else { 0.0 }))
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
+                        .text_color(|| color("ink-2")),
                 )
-                .child(when(id == settings::FONT_FAMILY, move || {
-                    let font = font.clone();
-                    let font_scope = font_scope.clone();
-                    text(move || {
-                        let effective = font
-                            .effective(id, selected_root(&font_scope, root).as_deref())
-                            .0;
-                        let stack = settings::source_font_stack(effective.as_str().unwrap());
-                        let installed = nsh_platform_windows::installed_font_family(&stack);
-                        i18n::format("settings.currentFont", &[("font",&installed.as_deref().unwrap_or(i18n::text("settings.windowsGlyphFallback")))])
-                    })
-                    .text_size(px(font_size("meta")))
-                    .text_color(secondary_foreground)
-                })),
         )
         .child(
             when(
@@ -1262,9 +1322,6 @@ fn row(
                     .items_end()
                     .style_when(move || palette_row || narrow.get(), |style| style.items_start())
                     .child(control(settings.clone(), id, state.clone(), root))
-                    .child((!inline_reset && !matches!(id, settings::THEME | settings::PALETTE | settings::BLITZ_SHORTCUT)).then(|| {
-                        reset_action(settings.clone(), id, state.clone(), root)
-                    }))
                     .child(palette_row.then(|| reset_appearance_action(settings.clone(), state.clone(), root)))
             }),
         )
@@ -1304,6 +1361,15 @@ fn localized_content(
     let rows = state.clone();
     let search = state.clone();
     let term = computed(move || query.with(|query| query.trim().to_lowercase()));
+    let log_section = state.section;
+    let has_history = shell.is_some();
+    let search_log = computed(move || {
+        let term = term.get();
+        has_history
+            && log_section.get() != "快捷键"
+            && !term.is_empty()
+            && ("应用日志".contains(&term) || "application log".contains(&term))
+    });
     let binding_settings = settings.clone();
     let results = computed(move || matching_rows(&search, &binding_settings, &term.get()));
     let recorder = state.clone();
@@ -1324,7 +1390,12 @@ fn localized_content(
     let draft_focus = state.draft_focus;
     let search_selection = state.search_selection;
     let viewport_laid_out = state.viewport_laid_out;
+    // Borrow the outline width + offset from the page gutters. Keep the
+    // content and vertical scroll coordinates unchanged inside the clip.
+    let insets = computed(header_insets);
+    let focus_gutter = px(4.0);
     let page = scroll()
+        .mx(px(-focus_gutter.0))
         .test_id("texzi.settings.scroll")
         .element_ref(&state.viewport)
         .content_offset(point(px(0.0), px(scroll_y.get_untracked())))
@@ -1337,257 +1408,363 @@ fn localized_content(
                 scroll_y.set(y);
             }
         });
-    view().size_full().min_h(px(0.0)).items_center()
-        .style_when(transfer_pending, |style| style.pointer_events(PointerEvents::None))
+    view()
+        .size_full()
+        .min_h(px(0.0))
+        .items_center()
+        .style_when(transfer_pending, |style| {
+            style.pointer_events(PointerEvents::None)
+        })
         .child(
-        view()
-            .w_full()
-            .max_w(px(1040.0))
-            .flex_1()
-            .min_h(px(0.0))
-            .px(move || px(if narrow.get() { 12.0 } else { 34.0 }))
-            .pt(move || px(if narrow.get() { 12.0 } else { 22.0 }))
-            .pb(move || px(if narrow.get() { 12.0 } else { 32.0 }))
-            .gap(px(18.0))
-            .child(
-                view()
-                    .pb(px(16.0))
-                    .border_b(border_width)
-                    .border_color(quiet_divider_color)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .style_when(move || narrow.get(), |style| style.flex_col().items_start())
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .flex_shrink_0()
-                            .max_w(relative(1.0))
-                            .items_center()
-                            .gap(px(14.0))
-                            .child(
-                                text(i18n::text("common.settings"))
-                                    .text_size(px(20.0))
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .w(px(280.0))
-                            .min_w(px(0.0))
-                            .max_w(relative(1.0))
-                            .h(px(metric("field")))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .px(px(10.0))
-                            .rounded(px(9.0))
-                            .bg(recessed_surface)
-                            .style_when(move || narrow.get(), |style| style.w_full())
-                            .focus_within(input_focus)
-                            .child(shell_glyph(SEARCH_ICON, 14.0))
-                            .child(
-                                input()
-                                    .element_ref(&state.search)
-                                    .auto_focus(!transfer_pending.get_untracked())
-                                    .disabled(transfer_pending)
-                                    .readonly(transfer_pending)
-                                    .label(i18n::text("settings.search"))
-                                    .placeholder(i18n::text("settings.searchHint"))
-                                    .h_full()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .font_family(
-                                        "Cascadia Mono, Consolas, Microsoft YaHei UI, monospace",
-                                    )
-                                    .text_size(px(12.5))
-                                    .value(move || query.get())
-                                    .on_composition_change(move |event: &Composition| {
-                                        update_composition(composing, SEARCH_INPUT, event.composing)
-                                    })
-                                    .on_blur(move |_: &()| {
-                                        update_composition(composing, SEARCH_INPUT, false)
-                                    })
-                                    .on_change(move |value: &str| {
-                                        if !transfer_pending.get_untracked() {
-                                            target.set(None);
-                                            query.set(value.into());
-                                        }
-                                    })
-                                    .on_focus(move |_: &()| {
-                                        if !transfer_pending.get_untracked() {
-                                            search_recorder.cancel_recording();
-                                            draft_focus.set(None);
-                                        }
-                                    })
-                                    .on_selection_change(move |value: &Selection| {
-                                        if !transfer_pending.get_untracked() {
-                                            search_selection.set(Some((value.start, value.end)));
-                                        }
-                                    }),
-                            )
-                            .child(when(
-                                move || !term.get().is_empty(),
-                                move || {
-                                    view()
-                                        .flex_shrink_0()
-                                        .px(px(7.0))
-                                        .rounded_full()
-                                        .bg(|| color("celadon-soft"))
-                                        .border(border_width)
-                                        .border_color(quiet_control_edge)
-                                        .child(
-                                            text(move || {
-                                                results.with(|results| {
-                                                    i18n::format("settings.matches", &[("count",&results.len())])
-                                                })
-                                            })
-                                            .text_color(|| color("success-fg"))
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .tabular_nums(),
-                                        )
-                                },
-                            )),
-                    ),
-            )
-            .child(when(
-                move || notice.get().is_some(),
-                move || {
-                    text(move || notice.get().unwrap_or_default()).text_color(|| color("error-fg"))
-                },
-            ))
-            .child(dynamic(move || {
-                let scope = selected_root(&retry_scope, root);
-                let pending = retry_settings.pending_for_scope(scope.as_deref());
-                (!pending.is_empty()).then(|| {
+            view()
+                .w_full()
+                .max_w(px(1040.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .px(move || px(if narrow.get() { 12.0 } else { 34.0 }))
+                .pt(move || px(if narrow.get() { 12.0 } else { 22.0 }))
+                .pb(move || px(if narrow.get() { 12.0 } else { 32.0 }))
+                .gap(px(18.0))
+                .child(
                     view()
+                        .pb(px(16.0))
+                        .border_b(border_width)
+                        .border_color(quiet_divider_color)
                         .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(pending.into_iter().map(|entry| {
-                            let settings = retry_settings.clone();
-                            let state = retry_scope.clone();
-                            let label = entry.label();
-                            center_action(nsh_base::button())
-                                .child(text(label))
-                                .on_press(move |_: &()| {
-                                    if state.can_apply(root) {
-                                        settings.retry(&entry, selected_root(&state, root).as_deref());
-                                    }
-                                })
-                        }))
-                })
-            }))
-            .child(page.flex_1().min_h(px(0.0)).child(dynamic(move || {
-                let term = term.get();
-                let results = results.get();
-                let category = section.get();
-                let writing = shell.is_some()
-                    && if term.is_empty() {
-                        category == "窗口与标签"
-                    } else {
-                        ["写作模式", "打字机模式", "聚光灯模式", "禅模式", "writing modes", "typewriter mode", "spotlight mode", "zen mode"]
-                            .iter()
-                            .any(|label| label.contains(&term))
-                    };
-                let updates = shell.is_some()
-                    && if term.is_empty() {
-                        category == "关于与更新"
-                    } else {
-                        "关于与更新".contains(&term) || "检查更新".contains(&term) || "check for updates".contains(&term) || "about & updates".contains(&term)
-                            || "应用日志".contains(&term) || "application log".contains(&term)
-                    };
-                let blitz = matches!(results, SettingsRows::Bindings(_))
-                    && (term.is_empty()
-                        || [setting_name(settings::BLITZ_SHORTCUT), settings::BLITZ_SHORTCUT, "ctrl+win+b"]
-                            .iter()
-                            .any(|label| label.to_lowercase().contains(&term)));
-                if results.len() == 0 && !show_explorer.get() && !writing && !updates && !blitz {
-                    return if term.is_empty() {
-                        text(i18n::text("settings.emptyCategory"))
-                            .text_color(secondary_foreground)
-                            .into_element()
-                    } else {
-                        no_results(term, query, transfer_pending)
-                    };
-                }
-                let heading = || {
-                    text(if term.is_empty() { category_label(category) } else { i18n::text("settings.search") })
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(|| color("ink-1"))
-                        .px(px(12.0))
-                        .pb(px(8.0))
-                };
-                if let SettingsRows::Bindings(indices) = results {
-                    let mut items = view().gap(px(6.0)).child(heading());
-                    if blitz {
-                        items = items.child(row(
-                            settings.clone(),
-                            settings::BLITZ_SHORTCUT,
-                            rows.clone(),
-                            root,
-                            narrow,
-                            !term.is_empty(),
-                        ));
-                        if let Some(shell) = &shell {
-                            let blitz = shell.blitz.clone();
-                            #[cfg(windows)]
-                            {
-                                items = items.child(win_b_card::WinBRecoveryCard::element(()));
-                                items = items.child(dynamic(move || {
-                                    let (label, tone) = blitz.shortcut_registration_message();
-                                    text(label).text_color(move || color(tone))
-                                }));
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                items = items.child(when(
-                                    move || blitz.shortcut_available() == Some(false),
-                                    || {
-                                        text(crate::i18n::text("settings.notRegistered"))
-                                            .text_color(|| color("warning-fg"))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .style_when(move || narrow.get(), |style| style.flex_col().items_start())
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .flex_shrink_0()
+                                .max_w(relative(1.0))
+                                .items_center()
+                                .gap(px(14.0))
+                                .child(
+                                    text(i18n::text("common.settings"))
+                                        .text_size(px(20.0))
+                                        .line_height(px(28.0))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .w(px(280.0))
+                                .min_w(px(0.0))
+                                .max_w(relative(1.0))
+                                .h(px(metric("field")))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .px(px(10.0))
+                                .rounded(px(9.0))
+                                .bg(recessed_surface)
+                                .style_when(move || narrow.get(), |style| style.w_full())
+                                .focus_within(input_focus)
+                                .child(shell_glyph(SEARCH_ICON, 14.0))
+                                .child(
+                                    input()
+                                        .element_ref(&state.search)
+                                        .auto_focus(!transfer_pending.get_untracked())
+                                        .disabled(transfer_pending)
+                                        .readonly(transfer_pending)
+                                        .label(i18n::text("settings.search"))
+                                        .placeholder(i18n::text("settings.searchHint"))
+                                        .h_full()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.5))
+                                        .value(move || query.get())
+                                        .on_composition_change(move |event: &Composition| {
+                                            update_composition(
+                                                composing,
+                                                SEARCH_INPUT,
+                                                event.composing,
+                                            )
+                                        })
+                                        .on_blur(move |_: &()| {
+                                            update_composition(composing, SEARCH_INPUT, false)
+                                        })
+                                        .on_change(move |value: &str| {
+                                            if !transfer_pending.get_untracked() {
+                                                target.set(None);
+                                                query.set(value.into());
+                                            }
+                                        })
+                                        .on_focus(move |_: &()| {
+                                            if !transfer_pending.get_untracked() {
+                                                search_recorder.cancel_recording();
+                                                draft_focus.set(None);
+                                            }
+                                        })
+                                        .on_selection_change(move |value: &Selection| {
+                                            if !transfer_pending.get_untracked() {
+                                                search_selection
+                                                    .set(Some((value.start, value.end)));
+                                            }
+                                        }),
+                                )
+                                .child(when(
+                                    move || !term.get().is_empty(),
+                                    move || {
+                                        view()
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .rounded_full()
+                                            .bg(|| color("celadon-soft"))
+                                            .border(border_width)
+                                            .border_color(quiet_control_edge)
+                                            .child(
+                                                text(move || {
+                                                    results.with(|results| {
+                                                        i18n::format(
+                                                            "settings.matches",
+                                                            &[(
+                                                                "count",
+                                                                &(results.len()
+                                                                    + usize::from(
+                                                                        search_log.get(),
+                                                                    )),
+                                                            )],
+                                                        )
+                                                    })
+                                                })
+                                                .text_color(|| color("success-fg"))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .tabular_nums(),
+                                            )
                                     },
+                                )),
+                        ),
+                )
+                .child(when(
+                    move || notice.get().is_some(),
+                    move || {
+                        text(move || notice.get().unwrap_or_default())
+                            .text_color(|| color("error-fg"))
+                    },
+                ))
+                .child(dynamic(move || {
+                    let scope = selected_root(&retry_scope, root);
+                    let pending = retry_settings.pending_for_scope(scope.as_deref());
+                    (!pending.is_empty()).then(|| {
+                        view().flex_row().flex_wrap().gap(px(6.0)).children(
+                            pending.into_iter().map(|entry| {
+                                let settings = retry_settings.clone();
+                                let state = retry_scope.clone();
+                                let label = entry.label();
+                                center_action(nsh_base::button())
+                                    .child(text(label))
+                                    .on_press(move |_: &()| {
+                                        if state.can_apply(root) {
+                                            settings.retry(
+                                                &entry,
+                                                selected_root(&state, root).as_deref(),
+                                            );
+                                        }
+                                    })
+                            }),
+                        )
+                    })
+                }))
+                .child(
+                    page.flex_1()
+                        .min_h(px(0.0))
+                        .child(view().px(focus_gutter).child(dynamic(move || {
+                            let term = term.get();
+                            let results = results.get();
+                            let category = section.get();
+                            let writing = shell.is_some()
+                                && if term.is_empty() {
+                                    category == "窗口与标签"
+                                } else {
+                                    [
+                                        "写作模式",
+                                        "打字机模式",
+                                        "聚光灯模式",
+                                        "禅模式",
+                                        "writing modes",
+                                        "typewriter mode",
+                                        "spotlight mode",
+                                        "zen mode",
+                                    ]
+                                    .iter()
+                                    .any(|label| label.contains(&term))
+                                };
+                            let updates = shell.is_some()
+                                && if term.is_empty() {
+                                    category == "关于与更新"
+                                } else {
+                                    "关于与更新".contains(&term)
+                                        || "检查更新".contains(&term)
+                                        || "check for updates".contains(&term)
+                                        || "about & updates".contains(&term)
+                                };
+                            let logs = shell.is_some()
+                                && if term.is_empty() {
+                                    category == "应用日志"
+                                } else {
+                                    search_log.get()
+                                };
+                            let blitz = matches!(results, SettingsRows::Bindings(_))
+                                && (term.is_empty()
+                                    || [
+                                        setting_name(settings::BLITZ_SHORTCUT),
+                                        settings::BLITZ_SHORTCUT,
+                                        "ctrl+win+b",
+                                    ]
+                                    .iter()
+                                    .any(|label| label.to_lowercase().contains(&term)));
+                            if results.len() == 0
+                                && !show_explorer.get()
+                                && !writing
+                                && !updates
+                                && !logs
+                                && !blitz
+                            {
+                                return if term.is_empty() {
+                                    text(i18n::text("settings.emptyCategory"))
+                                        .text_color(secondary_foreground)
+                                        .into_element()
+                                } else {
+                                    no_results(term, query, transfer_pending)
+                                };
+                            }
+                            let heading = || {
+                                group_heading(
+                                    if term.is_empty() {
+                                        category_label(category)
+                                    } else {
+                                        i18n::text("settings.search")
+                                    },
+                                    logs && term.is_empty(),
+                                )
+                            };
+                            if let SettingsRows::Bindings(indices) = results {
+                                let mut items = view().gap(px(6.0)).child(heading());
+                                if blitz {
+                                    items = items.child(row(
+                                        settings.clone(),
+                                        settings::BLITZ_SHORTCUT,
+                                        rows.clone(),
+                                        root,
+                                        narrow,
+                                        !term.is_empty(),
+                                        insets,
+                                    ));
+                                    if let Some(shell) = &shell {
+                                        let blitz = shell.blitz.clone();
+                                        #[cfg(windows)]
+                                        {
+                                            items = items
+                                                .child(win_b_card::WinBRecoveryCard::element(()));
+                                            items = items.child(dynamic(move || {
+                                                let (label, tone) =
+                                                    blitz.shortcut_registration_message();
+                                                text(label).text_color(move || color(tone))
+                                            }));
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            items = items.child(when(
+                                                move || blitz.shortcut_available() == Some(false),
+                                                || {
+                                                    text(crate::i18n::text(
+                                                        "settings.notRegistered",
+                                                    ))
+                                                    .text_color(|| color("warning-fg"))
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                                items = items.child(shortcut_editor::rows(
+                                    rows.clone(),
+                                    settings.clone(),
+                                    indices,
+                                    narrow,
+                                ));
+                                return items.into_element();
+                            }
+                            let SettingsRows::Fields(selected) = results else {
+                                unreachable!()
+                            };
+                            let mut list = view();
+                            // Keep the full set together on every page that used to show only
+                            // one of the three fonts. Search and direct links stay filtered.
+                            let mut fields = selected;
+                            let fonts = term.is_empty()
+                                && fields.iter().any(|id| font_picker::IDS.contains(id));
+                            if fonts {
+                                fields.retain(|id| !font_picker::IDS.contains(id));
+                            }
+                            let font_group = |mut list: View| {
+                                list =
+                                    list.child(group_heading(i18n::text("settings.fonts"), false));
+                                for id in font_picker::IDS {
+                                    list = list.child(row(
+                                        settings.clone(),
+                                        id,
+                                        rows.clone(),
+                                        root,
+                                        narrow,
+                                        false,
+                                        insets,
+                                    ));
+                                }
+                                list = list.child(font_picker::preview(
+                                    settings.clone(),
+                                    rows.clone(),
+                                    root,
+                                ));
+                                list
+                            };
+                            let fonts_first = rows.section.get() == "编辑器";
+                            if fonts && fonts_first {
+                                list = font_group(list);
+                            }
+                            list = list.child(heading());
+                            for id in fields {
+                                list = list.child(row(
+                                    settings.clone(),
+                                    id,
+                                    rows.clone(),
+                                    root,
+                                    narrow,
+                                    !term.is_empty(),
+                                    insets,
                                 ));
                             }
-                        }
-                    }
-                    items=items.child(shortcut_editor::rows(rows.clone(),settings.clone(),indices,narrow));
-                    return items.into_element();
-                }
-                let SettingsRows::Fields(selected) = results else {
-                    unreachable!()
-                };
-                let mut list = view().child(heading());
-                for id in selected {
-                    list = list.child(row(
-                        settings.clone(),
-                        id,
-                        rows.clone(),
-                        root,
-                        narrow,
-                        !term.is_empty(),
-                    ));
-                }
-                if let Some(shell) = &shell {
-                    if writing {
-                        list = list.child(super::writing_modes::settings_card(shell.clone()));
-                    }
-                    if updates {
-                        list = list.child(super::updates::card(shell.clone()));
-                    }
-                }
-                list.child(
-                    show_explorer
-                        .get()
-                        .then(|| explorer_card::ExplorerMenuCard::element(())),
-                )
-                .into_element()
-            }))),
-    )
+                            if fonts && !fonts_first {
+                                list = font_group(list);
+                            }
+                            if let Some(shell) = &shell {
+                                if logs {
+                                    list = list.child(super::notifications::log::panel(
+                                        shell.notifications.clone(),
+                                    ));
+                                }
+                                if writing {
+                                    list = list
+                                        .child(super::writing_modes::settings_card(shell.clone()));
+                                }
+                                if updates {
+                                    list = list.child(super::updates::card(shell.clone()));
+                                }
+                            }
+                            list.child(
+                                show_explorer
+                                    .get()
+                                    .then(|| explorer_card::ExplorerMenuCard::element(())),
+                            )
+                            .into_element()
+                        }))),
+                ),
+        )
 }
 
 #[derive(Clone, PartialEq)]
@@ -1667,6 +1844,10 @@ fn no_results(term: String, query: Signal<String>, pending: Signal<bool>) -> Any
         )
         .into_element()
 }
+
+#[cfg(test)]
+#[path = "settings_view/baseline_tests.rs"]
+mod baseline_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2398,6 +2579,165 @@ mod tests {
         core.mount_root(&Root::new::<DraftScopeFixture>(|| ()));
         core.run_component_tasks();
         let _ = core.commit();
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct FontChoiceProps {
+        path: String,
+    }
+
+    #[component]
+    fn FontChoiceFixture(props: FontChoiceProps) -> impl IntoElement {
+        let preferences = Rc::new(settings::Settings::update_fixture(props.path.into()));
+        let state = Rc::new(SettingsView::new());
+        state.section.set("编辑器");
+        content(preferences, state, signal(None), signal(false), None)
+    }
+
+    #[test]
+    fn installed_font_menus_commit_independent_choices_and_reopen() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Size,
+            element::{Environment, Root},
+            platform::Os,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "font-menus-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("settings.json");
+        let mut selected = Vec::new();
+        for key in font_picker::IDS {
+            let size = Size::new(px(960.0), px(850.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            let file = path.to_str().unwrap().to_owned();
+            core.mount_root(&Root::new::<FontChoiceFixture>(move || FontChoiceProps {
+                path: file.clone(),
+            }));
+            let mut trigger = None;
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.accessibility.role == AccessibilityRole::Combobox
+                    && props.accessibility.label.as_deref() == Some(setting_name(key))
+                {
+                    trigger = Some(id);
+                }
+            });
+            let trigger = trigger.unwrap();
+            let frame = core.measure(trigger).unwrap().frame;
+            assert!(core.component_event(trigger, EventKind::Layout, &EventPayload::Layout(frame)));
+            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+            let mut options = Vec::new();
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.accessibility.role == AccessibilityRole::Option
+                    && let Some(name) = props.accessibility.label
+                    && &*name != i18n::text("settings.defaultFont")
+                    && !name.is_empty()
+                {
+                    options.push((id, name.to_string()));
+                }
+            });
+            let (id, family) = options
+                .into_iter()
+                .find(|(id, family)| {
+                    core.measure(*id).is_some()
+                        && !selected.iter().any(|(_, prior)| prior == family)
+                })
+                .expect("a distinct installed family in the opened menu");
+            assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+            settle_layout(&mut core, |_| {});
+            eprintln!("{key} selected {family}");
+            selected.push((key, family));
+            let again = path.clone();
+            let expected = selected.clone();
+            inspect(&mut core, move || {
+                let reopened = settings::Settings::update_fixture(again);
+                for (id, family) in expected {
+                    assert_eq!(reopened.effective(id, None).0, family);
+                }
+            });
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(root.join("settings.lock")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[component]
+    fn FontGroupFixture(props: SettingsLayoutProps) -> impl IntoElement {
+        let settings = Rc::new(settings::Settings::new());
+        let state = Rc::new(SettingsView::new());
+        state.section.set("编辑器");
+        content(settings, state, signal(None), signal(props.narrow), None)
+    }
+
+    #[test]
+    fn editor_settings_mount_all_three_font_controls_and_samples_together() {
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Size,
+            element::{Environment, Root},
+            platform::Os,
+        };
+        for (width, narrow) in [(960.0, false), (335.0, true)] {
+            let size = Size::new(px(width), px(850.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            let mut environment = Environment::default();
+            environment.os = Os::Windows;
+            environment.window = size;
+            core.set_environment(environment);
+            core.mount_root(&Root::new::<FontGroupFixture>(move || {
+                SettingsLayoutProps { narrow }
+            }));
+            let mut buttons = BTreeMap::new();
+            let mut samples = BTreeMap::new();
+            for _ in 0..6 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewProps { id, props }
+                                if props.accessibility.role == AccessibilityRole::Combobox =>
+                            {
+                                if let Some(label) = props.accessibility.label {
+                                    buttons.insert(label.to_string(), id);
+                                }
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                samples.insert(text.text.to_string(), id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let mut top = -1.0;
+            for id in font_picker::IDS {
+                let rect = core.measure(buttons[setting_name(id)]).unwrap();
+                assert!(rect.frame.size.width.0 > 0.0 && rect.page.x.0 >= 0.0);
+                assert!(rect.page.x.0 + rect.frame.size.width.0 <= width + 0.5);
+                assert!(rect.page.y.0 > top);
+                top = rect.page.y.0;
+            }
+            for label in [
+                "settings.preview.ui",
+                "settings.preview.prose",
+                "settings.preview.mono",
+            ] {
+                let rect = core.measure(samples[i18n::text(label)]).unwrap();
+                assert!(rect.page.y.0 > top && rect.frame.size.height.0 > 0.0);
+                top = rect.page.y.0;
+            }
+        }
     }
 
     #[component]

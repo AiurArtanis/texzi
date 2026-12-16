@@ -8,6 +8,43 @@ use nsh_core::{
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 pub(crate) mod caption;
+mod fluid;
+
+pub(super) fn configure(
+    tokens: &mut nsh_core::element::Tokens,
+    palette: crate::origami::PaletteId,
+    edition: &str,
+) {
+    tokens.set_number("origami-palette", palette as usize as f32);
+    tokens.set_number(
+        "origami-edition",
+        match edition {
+            "outline" => 0.0,
+            "line" => 1.0,
+            _ => 2.0,
+        },
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Edition {
+    Outline,
+    Line,
+    Fluid,
+}
+
+fn edition(colored: bool) -> Edition {
+    let tokens = tokens();
+    if tokens.number("workbench-high-contrast") == Some(1.0) {
+        return Edition::Outline;
+    }
+    match tokens.number("origami-edition") {
+        Some(2.0) => Edition::Fluid,
+        Some(1.0) => Edition::Line,
+        None if colored => Edition::Line,
+        _ => Edition::Outline,
+    }
+}
 
 #[path = "../assets/origami-icons/catalog.rs"]
 mod catalog;
@@ -16,14 +53,6 @@ mod catalog;
 mod motion;
 
 fn assets(id: &str) -> (&'static str, &'static str) {
-    // Closed sibling of folder-open. The pinned animated catalog only
-    // contains the workspace variant and the add-folder action.
-    if id == "folder" {
-        return (
-            include_str!("../assets/origami-icons/outline/folder.svg"),
-            include_str!("../assets/origami-icons/duotone/folder.svg"),
-        );
-    }
     let index = catalog::ASSETS
         .binary_search_by_key(&id, |(name, _, _)| *name)
         .unwrap_or_else(|_| panic!("unknown Origami icon: {id}"));
@@ -161,23 +190,44 @@ fn paint(svg: &str) -> ImageSrc {
     ImageSrc::svg_markup(&markup)
 }
 
-pub(crate) fn hover_duration(id: &str) -> u64 {
-    motion::MOTION
+pub(crate) fn hover_duration(id: &str) -> impl Fn() -> u64 + use<> {
+    let index = motion::MOTION
         .binary_search_by_key(&id, |(name, _, _)| *name)
-        .ok()
-        .and_then(|index| Strip::read(motion::MOTION[index].1, Motion::HoverOff))
-        .map_or(0, |track| track.duration.as_millis() as u64)
+        .ok();
+    move || {
+        let Some(index) = index else {
+            return 0;
+        };
+        if let Some(art) = fluid::EDITIONS[index].1
+            && edition(false) == Edition::Fluid
+        {
+            return u64::from(art.enter);
+        }
+        Strip::read(motion::MOTION[index].1, Motion::HoverOff)
+            .map_or(0, |track| track.duration.as_millis() as u64)
+    }
 }
 
 fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 'static) -> Svg {
     let (outline, colored) = assets(id);
-    let use_duotone = move || duotone && tokens().number("workbench-high-contrast") != Some(1.0);
-    let Ok(motion_index) = motion::MOTION.binary_search_by_key(&id, |(name, _, _)| *name) else {
-        return presentation(
-            move || paint(if use_duotone() { colored } else { outline }),
-            size,
-        );
-    };
+    let motion_index = motion::MOTION
+        .binary_search_by_key(&id, |(name, _, _)| *name)
+        .expect("indexed Origami track");
+    let fluid = fluid::EDITIONS[motion_index].1.map(fluid::Player::new);
+    // These controls own every stroke's ink, including disabled and pressed states.
+    let inherited = matches!(
+        id,
+        "trash"
+            | "rich-mode"
+            | "source-mode"
+            | "bold"
+            | "italic"
+            | "strikethrough"
+            | "inline-code"
+            | "link"
+    );
+    let use_fluid = move || fluid.filter(|_| !inherited && edition(duotone) == Edition::Fluid);
+    let use_duotone = move || !inherited && edition(duotone) != Edition::Outline;
     let (_, outline_motion, color_motion) = motion::MOTION[motion_index];
     let track = move |action| {
         Strip::read(
@@ -230,6 +280,7 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
         }
     };
     let previous = Cell::new(None);
+    let previous_edition = Cell::new(None);
     let follow = active.clone();
     let state_play = play.clone();
     let invalidate = sequence.clone();
@@ -238,17 +289,29 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
         let changed = previous
             .replace(Some(selected))
             .is_some_and(|before| before != selected);
-        if reduce_motion() {
+        let current = edition(duotone);
+        let switched = previous_edition.replace(Some(current)) != Some(current);
+        if reduce_motion() || switched {
             invalidate.set(invalidate.get().wrapping_add(1));
             showing.set(None);
+            if let Some(player) = fluid {
+                player.reset(selected);
+            }
         } else if changed {
-            state_play(Motion::toggle(selected));
+            if let Some(player) = use_fluid() {
+                player.play(false, selected);
+            } else {
+                state_play(Motion::toggle(selected));
+            }
         }
     });
     let hover = active.clone();
     presentation(
         move || {
             let selected = active();
+            if let Some(player) = use_fluid() {
+                return player.paint(size);
+            }
             let frame = showing
                 .get()
                 .and_then(|(action, elapsed)| track(action).map(|strip| strip.frame(elapsed)));
@@ -262,6 +325,10 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
         size,
     )
     .on_mouse_enter(move |_: &MouseEvent| {
+        if let Some(player) = use_fluid() {
+            player.play(true, true);
+            return;
+        }
         if showing
             .get_untracked()
             .is_none_or(|(motion, _)| motion.is_hover())
@@ -270,6 +337,10 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
         }
     })
     .on_mouse_leave(move |_: &MouseEvent| {
+        if let Some(player) = use_fluid() {
+            player.play(true, false);
+            return;
+        }
         if showing
             .get_untracked()
             .is_some_and(|(motion, _)| motion.is_hover())
@@ -309,7 +380,7 @@ mod tests {
 
     #[test]
     fn all_origami_assets_draw_with_the_native_svg_renderer() {
-        assert_eq!(catalog::ASSETS.len(), 99);
+        assert_eq!(catalog::ASSETS.len(), 101);
         assert!(catalog::ASSETS.windows(2).all(|ids| ids[0].0 < ids[1].0));
         for (name, outline, duotone) in catalog::ASSETS {
             for asset in [outline, duotone] {

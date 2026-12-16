@@ -88,6 +88,7 @@ impl Mounted {
             tokens.set_color(name, value.into());
         }
         if let Some(palette) = palette {
+            crate::origami_icons::configure(&mut tokens, palette, "fluid");
             for name in [
                 "iris",
                 "ink-1",

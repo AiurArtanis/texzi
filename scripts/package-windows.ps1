@@ -71,7 +71,7 @@ python scripts/verify-windows-identity.py --exe (Join-Path $package 'texzi-app.e
 Copy-Item -LiteralPath 'LICENSE' -Destination $package
 Copy-Item -LiteralPath 'docs/WINDOWS_RUN.md' -Destination (Join-Path $package 'RUN.md')
 Copy-Item -LiteralPath 'crates/texzi-app/assets/README.md' -Destination (Join-Path $licenses 'app-icon-provenance.md')
-$origamiNotice = Join-Path $licenses 'origami-icon-61b05c0'
+$origamiNotice = Join-Path $licenses 'origami-icon'
 $null = New-Item -Path $origamiNotice -ItemType Directory
 Copy-Item -LiteralPath 'crates/texzi-app/assets/origami-icons/LICENSE' -Destination $origamiNotice
 Copy-Item -LiteralPath 'docs/t05/LICENSE-SOURCES.json' -Destination (Join-Path $licenses 'supplemental-rich-sources.json')
