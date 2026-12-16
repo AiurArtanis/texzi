@@ -1091,6 +1091,7 @@ fn current_description(settings: &settings::Settings, id: &str) -> String {
 #[derive(Clone, Copy, PartialEq)]
 struct HeaderInsets {
     title: Points,
+    icon: Points,
     source: Points,
     reset: Points,
     key: Points,
@@ -1117,6 +1118,8 @@ fn header_insets() -> HeaderInsets {
     let common = title.max(source).max(reset).max(key);
     HeaderInsets {
         title: px(common - title),
+        // Anchor the fixed glyph to the scaled first line, even when the header wraps.
+        icon: px(common - title + (20.0 * scale - 16.0) / 2.0),
         source: px(common - source),
         reset: px(common - reset),
         key: px(common - key),
@@ -1255,8 +1258,8 @@ fn row(
                         .flex_wrap()
                         .items_start()
                         .gap(px(8.0))
-                        .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0)))
-                        .child((id == settings::UI_LANGUAGE).then(|| crate::origami_icons::glyph("ui-language", 16.0)))
+                        .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0).mt(move || insets.get().icon)))
+                        .child((id == settings::UI_LANGUAGE).then(|| crate::origami_icons::glyph("ui-language", 16.0).mt(move || insets.get().icon)))
                         .child(
                             text(setting_name(id))
                                 .mt(move || insets.get().title)
