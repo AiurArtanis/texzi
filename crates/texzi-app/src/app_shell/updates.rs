@@ -1044,11 +1044,16 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
     view()
         .test_id("texzi.settings.update")
         .w_full()
-        .p(px(16.0))
+        .py(px(14.0))
         .gap(px(9.0))
         .border_b(crate::origami::border_width)
         .border_color(super::quiet_divider_color)
-        .child(text(crate::i18n::text("updates.aboutUpdates")).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(crate::i18n::text("updates.aboutUpdates"))
+                .text_size(px(13.5))
+                .line_height(px(20.0))
+                .font_weight(FontWeight::MEDIUM),
+        )
         .child(text(format!(
             "Texzi v{} · {}",
             env!("CARGO_PKG_VERSION"),
@@ -1647,7 +1652,7 @@ mod download_notice_tests {
             controls.read(core);
             let current = crate::i18n::text("updates.upToDate");
             assert!(controls.has_text(current));
-            let log = controls.button("应用日志").expect("local history");
+            let log = controls.button("展开日志明细").expect("local history");
             assert!(core.component_event(log, EventKind::Press, &EventPayload::None));
             controls.read(core);
             assert!(controls.has_text("检查更新超时，请重试。"));
@@ -1721,7 +1726,11 @@ mod download_notice_tests {
                     );
                 }
             });
-            let open = controls.button("应用日志").unwrap();
+            controls.read(core);
+            assert!(controls.button("打开本地日志位置").is_some());
+            assert!(controls.button("复制摘要").is_none());
+            assert!(!controls.has_text(crate::i18n::text("log.redacted")));
+            let open = controls.button("展开日志明细").unwrap();
             assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
             controls.read(core);
             for key in [
@@ -1731,6 +1740,16 @@ mod download_notice_tests {
             ] {
                 assert!(controls.has_text(crate::i18n::text(key)), "{key}");
             }
+            assert!(controls.button("复制摘要").is_some());
+            let errors = controls.button("报错 / 超时").unwrap();
+            assert!(core.component_event(errors, EventKind::Press, &EventPayload::None));
+            controls.read(core);
+            assert!(controls.has_text(crate::i18n::text("saveoverwrite.saveFailed")));
+            assert!(!controls.has_text(crate::i18n::text("shell.openedANewTexziWindow")));
+            let close = controls.button("收起应用日志").unwrap();
+            assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
+            controls.read(core);
+            assert!(controls.button("复制摘要").is_none());
             for secret in ["private text", "secret", "document text", "credential"] {
                 assert!(controls.text.values().all(|text| !text.contains(secret)));
             }

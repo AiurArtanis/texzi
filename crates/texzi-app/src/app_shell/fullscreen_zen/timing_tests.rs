@@ -1221,7 +1221,9 @@ fn reading_column_handoffs(rich: bool) {
             let shell = workbench.shell.clone();
             let current = doc.clone();
             let width = inspect(&mut workbench.core, move || {
-                shell.zen_reading_width(rich, current.page_zoom.scale()).0
+                shell
+                    .zen_reading_width(&current, rich, current.page_zoom.scale())
+                    .0
                     + nsh_base::rich_editor::view::source_gutter_width(
                         if rich && shell.preference(settings::LINE_NUMBERS) == true {
                             current.gate.source_line_marks().0

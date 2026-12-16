@@ -1101,24 +1101,27 @@ impl Shell {
         !doc.source_wrap_limited() && self.source_wrap_preference(doc)
     }
 
-    fn source_wrap_preference(&self, doc: &Document) -> bool {
-        doc.wrap.get().unwrap_or_else(|| {
-            let id = if doc.is_markdown() {
-                settings::WRAP_MARKDOWN
-            } else if doc.source_language().is_some()
-                || doc.language_mode.get() == source_highlight::LanguageMode::Automatic
-                    && doc.path.with(|path| {
-                        path.as_deref().is_some_and(|path| {
-                            nsh_base::editor::known_language(&path.to_string_lossy()).is_some()
-                        })
+    fn source_kind(doc: &Document) -> &'static str {
+        if doc.is_markdown() {
+            settings::WRAP_MARKDOWN
+        } else if doc.source_language().is_some()
+            || doc.language_mode.get() == source_highlight::LanguageMode::Automatic
+                && doc.path.with(|path| {
+                    path.as_deref().is_some_and(|path| {
+                        nsh_base::editor::known_language(&path.to_string_lossy()).is_some()
                     })
-            {
-                settings::WRAP_CODE
-            } else {
-                settings::WRAP_TEXT
-            };
-            self.preference(id) == "on"
-        })
+                })
+        {
+            settings::WRAP_CODE
+        } else {
+            settings::WRAP_TEXT
+        }
+    }
+
+    fn source_wrap_preference(&self, doc: &Document) -> bool {
+        doc.wrap
+            .get()
+            .unwrap_or_else(|| self.preference(Self::source_kind(doc)) == "on")
     }
 
     fn source_font_size(&self) -> f32 {
@@ -1136,19 +1139,24 @@ impl Shell {
         }
     }
 
-    fn source_font_family(&self) -> String {
+    fn source_font_family(&self, doc: &Document) -> String {
+        if Self::source_kind(doc) == settings::WRAP_TEXT {
+            return settings::body_font_stack(
+                self.preference(settings::BODY_FONT).as_str().unwrap(),
+            );
+        }
         let family = self.preference(settings::FONT_FAMILY);
         settings::source_font_stack(family.as_str().unwrap())
     }
 
-    fn zen_reading_width(&self, rich: bool, zoom: f32) -> Points {
+    fn zen_reading_width(&self, doc: &Document, rich: bool, zoom: f32) -> Points {
         let (family, size) = if rich {
             (
                 settings::body_font_stack(self.preference(settings::BODY_FONT).as_str().unwrap()),
                 self.rich_body_font_size(),
             )
         } else {
-            (self.source_font_family(), self.source_font_size())
+            (self.source_font_family(doc), self.source_font_size())
         };
         let family = nsh_core::css_font_families(&family);
         let size = size * zoom * nsh_core::element::font_scale();
@@ -4493,7 +4501,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     });
     let column_doc = doc.clone();
     let target_width = computed(move || {
-        column_shell.zen_reading_width(rich_mode.get(), column_doc.page_zoom.scale())
+        column_shell.zen_reading_width(&column_doc, rich_mode.get(), column_doc.page_zoom.scale())
             + px(gutter_width())
     });
     let column_shell = s.clone();
@@ -4811,6 +4819,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let size_shell = size_shell.clone();
                 let height_shell = height_shell.clone();
                 let font_shell = font_shell.clone();
+                let font_doc = source_focus_doc.clone();
                 let focus_shell = source_focus_shell.clone();
                 let focus_doc = source_focus_doc.clone();
                 let laid_out = focus_doc.source_editor_laid_out;
@@ -4907,7 +4916,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .soft_wrap(move || {
                         !wrap_limited.get() && wrap_shell.source_wrap_preference(&wrap_doc)
                     })
-                    .font_family(move || Some(SharedString::from(font_shell.source_font_family())))
+                    .font_family(move || Some(SharedString::from(font_shell.source_font_family(&font_doc))))
                     .font_size({
                         let doc = size_doc.clone();
                         move || px(size_shell.source_font_size() * doc.page_zoom.scale())

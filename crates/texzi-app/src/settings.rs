@@ -17,8 +17,8 @@ pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
 pub const PALETTE: &str = "appearance.palette";
 pub const UI_FONT: &str = "appearance.uiFont";
-pub const BODY_FONT: &str = "markdown.bodyFont";
-pub const FONT_FAMILY: &str = "editor.fontFamily";
+pub const BODY_FONT: &str = "editor.proseFont";
+pub const FONT_FAMILY: &str = "editor.monoFont";
 pub const FONT_SIZE: &str = "editor.fontSize";
 pub const LINE_NUMBERS: &str = "editor.lineNumbers";
 pub const TAB_SIZE: &str = "editor.tabSize";
@@ -80,19 +80,29 @@ pub fn definition(id: &str) -> &'static Value {
     static DESKTOP_FEATURES: OnceLock<Value> = OnceLock::new();
     if matches!(
         id,
-        BLITZ_SHORTCUT | UPDATE_CHECK_ON_STARTUP | BOOKSHELF_DESK_SHARE | UI_FONT | BODY_FONT
+        BLITZ_SHORTCUT
+            | UPDATE_CHECK_ON_STARTUP
+            | BOOKSHELF_DESK_SHARE
+            | UI_FONT
+            | BODY_FONT
+            | FONT_FAMILY
     ) {
         let definitions = DESKTOP_FEATURES.get_or_init(|| {
             json!({
                 UI_FONT: {
-                    "id": UI_FONT, "category": "外观", "name": "界面字体",
+                    "id": UI_FONT, "category": "外观", "name": "UI 字体",
                     "description": "用于菜单、标签和设置。",
                     "type": "string", "default": "system", "scope": ["user"]
                 },
                 BODY_FONT: {
-                    "id": BODY_FONT, "category": "Markdown", "name": "正文字体",
-                    "description": "用于富文本正文和标题，不改变代码字体。",
+                    "id": BODY_FONT, "category": "Markdown", "name": "编辑器正文字体",
+                    "description": "用于 Markdown 富文本正文、标题和普通文本文档。",
                     "type": "string", "default": "system", "scope": ["user"]
+                },
+                FONT_FAMILY: {
+                    "id": FONT_FAMILY, "category": "编辑器", "name": "等宽代码字体",
+                    "description": "用于代码文件、Markdown 源码、行内代码和代码块。",
+                    "type": "string", "default": "Cascadia Mono, Consolas", "scope": ["user", "workspaceLocal"]
                 },
                 BOOKSHELF_DESK_SHARE: {
                     "id": BOOKSHELF_DESK_SHARE,
@@ -297,17 +307,29 @@ fn folder_key(path: &Path) -> String {
     }
 }
 
+// Keep the original scope of a pre-0.6.4 font until edited or reset.
+fn legacy_font(id: &str) -> Option<&'static str> {
+    match id {
+        BODY_FONT => Some("markdown.bodyFont"),
+        FONT_FAMILY => Some("editor.fontFamily"),
+        _ => None,
+    }
+}
+
+fn scoped_value(scope: &Value, id: &str) -> Option<Value> {
+    let value = scope.get(id).or_else(|| scope.get(legacy_font(id)?))?;
+    stored_value(id, value)
+}
+
 fn effective(data: &Value, id: &str, root: Option<&Path>) -> (Value, &'static str) {
     if folder_supported(id)
         && let Some(root) = root
     {
-        let selected = &data["folders"][folder_key(root)][id];
-        if let Some(value) = stored_value(id, selected) {
+        if let Some(value) = scoped_value(&data["folders"][folder_key(root)], id) {
             return (value, "当前文件夹");
         }
     }
-    let selected = &data["user"][id];
-    if let Some(value) = stored_value(id, selected) {
+    if let Some(value) = scoped_value(&data["user"], id) {
         return (value, "用户");
     }
     (definition(id)["default"].clone(), "默认")
@@ -345,6 +367,11 @@ fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>)
         Some(root) => &mut data["folders"][folder_key(root)],
         None => &mut data["user"],
     };
+    if let Some(old) = legacy_font(id)
+        && let Some(object) = scope.as_object_mut()
+    {
+        object.remove(old);
+    }
     if let Some(value) = value {
         if scope.is_null() {
             *scope = json!({});
@@ -443,6 +470,24 @@ mod tests {
             assert_eq!(reopened.effective(FONT_SIZE, None).0, 17);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_fonts_keep_scope_until_replaced_or_reset() {
+        let root = Path::new("font-workspace");
+        let mut data = json!({
+            "user": {"markdown.bodyFont":"Georgia","editor.fontFamily":"Consolas"},
+            "folders": {(folder_key(root)): {"editor.fontFamily":"Cascadia Mono"}}
+        });
+        assert_eq!(effective(&data, BODY_FONT, Some(root)).0, "Georgia");
+        assert_eq!(effective(&data, FONT_FAMILY, Some(root)).0, "Cascadia Mono");
+        change(&mut data, BODY_FONT, None, Some(json!("Cambria"))).unwrap();
+        change(&mut data, FONT_FAMILY, Some(root), None).unwrap();
+        assert_eq!(data["user"]["editor.proseFont"], "Cambria");
+        assert!(data["user"].get("markdown.bodyFont").is_none());
+        assert_eq!(effective(&data, FONT_FAMILY, Some(root)).0, "Consolas");
+        change(&mut data, BODY_FONT, None, None).unwrap();
+        assert_eq!(effective(&data, BODY_FONT, None).0, "system");
     }
 
     #[test]

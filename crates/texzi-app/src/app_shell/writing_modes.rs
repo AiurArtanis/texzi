@@ -49,7 +49,8 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
         .rounded(px(8.0))
         .child(
             text(crate::i18n::text("writingmodes.writingModes"))
-                .text_size(px(font_size("label")))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD),
         )
         .children(Mode::ALL.map(|mode| {
@@ -88,14 +89,20 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
                     18.0,
                     icon_state,
                 ))
-                .child(text(name).flex_shrink_0())
+                .child(
+                    text(name)
+                        .text_size(px(13.5))
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_shrink_0(),
+                )
                 .child(
                     text(detail)
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
                         .flex_1()
                         .min_w(px(0.0))
-                        .number_of_lines(1)
-                        .text_overflow(EllipsizeMode::Tail)
-                        .text_color(|| color("muted-readable")),
+                        .text_color(|| color("ink-2")),
                 )
                 .child(
                     view()

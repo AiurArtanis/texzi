@@ -61,6 +61,84 @@ fn enumerate() -> Option<BTreeMap<String, bool>> {
     }
 }
 
+pub(super) const IDS: [&str; 3] = [
+    settings::UI_FONT,
+    settings::BODY_FONT,
+    settings::FONT_FAMILY,
+];
+
+pub(super) fn preview(
+    prefs: Rc<settings::Settings>,
+    state: Rc<SettingsView>,
+    root: Signal<Option<PathBuf>>,
+) -> impl IntoElement {
+    let stack = move |id: &'static str| {
+        let prefs = prefs.clone();
+        let state = state.clone();
+        move || {
+            let value = prefs
+                .effective(id, selected_root(&state, root).as_deref())
+                .0;
+            let value = value.as_str().unwrap();
+            match id {
+                settings::FONT_FAMILY => settings::source_font_stack(value),
+                settings::UI_FONT => nsh_core::element::tokens().font("font-sans").map_or_else(
+                    || settings::body_font_stack(value),
+                    |family| family.to_string(),
+                ),
+                _ => settings::body_font_stack(value),
+            }
+        }
+    };
+    let sample = |id: &'static str, label: &'static str, size: f32| {
+        let family = stack(id);
+        text(i18n::text(label))
+            .font_family(move || SharedString::from(family()))
+            .text_size(px(size))
+            .line_height(px(21.0))
+    };
+    let report = stack(settings::FONT_FAMILY);
+    view()
+        .test_id("texzi.settings.font-preview")
+        .w_full()
+        .py(px(14.0))
+        .gap(px(6.0))
+        .child(
+            view()
+                .rounded(px(8.0))
+                .p(px(10.0))
+                .gap(px(5.0))
+                .bg(recessed_surface)
+                .text_color(|| color("ink-1"))
+                .child(sample(settings::UI_FONT, "settings.preview.ui", 13.5))
+                .child(sample(settings::BODY_FONT, "settings.preview.prose", 15.0))
+                .child(sample(settings::FONT_FAMILY, "settings.preview.mono", 13.0)),
+        )
+        .child(
+            text(move || {
+                let resolved = nsh_platform_windows::installed_font_family(&report());
+                i18n::format(
+                    "settings.currentFont",
+                    &[(
+                        "font",
+                        &resolved
+                            .as_deref()
+                            .unwrap_or(i18n::text("settings.windowsGlyphFallback")),
+                    )],
+                )
+            })
+            .text_size(px(12.5))
+            .line_height(px(19.0))
+            .text_color(|| color("ink-2")),
+        )
+        .child(
+            text(i18n::text("settings.preview.fallback"))
+                .text_size(px(12.5))
+                .line_height(px(19.0))
+                .text_color(|| color("ink-2")),
+        )
+}
+
 pub(super) fn control(
     prefs: Rc<settings::Settings>,
     id: &'static str,
@@ -119,7 +197,13 @@ fn picker(
             .bg(recessed_surface)
             .child(text(move || {
                 let value = selected.get();
-                if value.as_ref() == default { SharedString::from(default_label) } else { value }
+                if value.as_ref() == default {
+                    SharedString::from(default_label)
+                } else if installed().contains_key::<str>(&value) {
+                    value
+                } else {
+                    SharedString::from(i18n::format("settings.fontUnavailable", &[("font", &value.to_string())]))
+                }
             }).flex_shrink(1.0).min_w(px(0.0)).text_size(px(12.0)))
             .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)))
         .on_change(move |value: &Option<SharedString>| {

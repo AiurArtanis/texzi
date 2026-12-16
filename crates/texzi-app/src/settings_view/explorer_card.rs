@@ -138,8 +138,7 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
         }
     });
     view()
-        .px(px(12.0))
-        .py(px(20.0))
+        .py(px(14.0))
         .gap(px(7.0))
         .border_b(border_width)
         .border_color(quiet_divider_color)
@@ -149,10 +148,14 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
         )
         .child(
             text(crate::i18n::text("explorer.explorerContextMenu"))
-                .font_weight(FontWeight::SEMIBOLD),
+                .text_size(px(13.5))
+                .line_height(px(20.0))
+                .font_weight(FontWeight::MEDIUM),
         )
         .child(
             text(crate::i18n::text("explorer.addOpenInTexziToWindowsUser"))
+                .text_size(px(12.5))
+                .line_height(px(19.0))
                 .text_color(super::secondary_foreground),
         )
         .child(dynamic(move || {

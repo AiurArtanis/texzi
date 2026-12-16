@@ -187,7 +187,7 @@ pub(super) fn rows(
         };
         let mut row = view()
             .gap(px(5.0))
-            .py(px(7.0))
+            .py(px(14.0))
             .border_b(border_width)
             .border_color(quiet_divider_color)
             .child(
@@ -201,11 +201,17 @@ pub(super) fn rows(
                         view()
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(text(name.clone()))
+                            .child(
+                                text(name.clone())
+                                    .text_size(px(13.5))
+                                    .line_height(px(20.0))
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
                             .child(
                                 text(category)
-                                    .text_color(secondary_foreground)
-                                    .text_size(px(font_size("meta"))),
+                                    .text_color(|| color("ink-2"))
+                                    .line_height(px(19.0))
+                                    .text_size(px(12.5)),
                             ),
                     )
                     .child(
