@@ -69,7 +69,16 @@ The window-bound confirmation exposes the target path, its initially focused Can
 
 ## Texzi: compare a conflicting save
 
-The workbench save-failure dialog accepts an optional fourth default action,
+A disk conflict has a dedicated validated action order in system.rs. Compare,
+Reload, Overwrite and Cancel map to the UIA suffixes compare, reload, overwrite
+and cancel under texzi.file.save-failure in access/uia/recovery.rs. The path
+occupies its own wrapped monospace row between two paragraphs. Initial focus
+and the default action both select Cancel, including Enter and Escape before
+navigation. Reload and Overwrite require separate application confirmation.
+The platform regression conflict_path_has_its_own_row_and_enter_and_escape_cancel
+checks the geometry and both keys.
+
+The ordinary workbench save-failure dialog accepts an optional fourth default action,
 `compare` (UIA `texzi.file.save-failure.compare`). The original three positions
 remain Retry, Save As and Cancel. Escape still selects Cancel. Only the dialog's
 actual buttons can reply. Comparison grants no write permission. The application

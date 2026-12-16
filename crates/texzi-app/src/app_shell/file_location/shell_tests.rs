@@ -311,19 +311,27 @@ fn external_change_refreshes_clean_split_and_never_overwrites_pending_typing() {
         }
     });
     assert_eq!(fs::read(&backup).unwrap(), b"equal");
-    fs::remove_file(backup).unwrap();
     poll(&mut core, &mut keys, false);
+    assert_eq!(fs::read(&backup).unwrap(), b"equal");
+    fs::remove_file(backup).unwrap();
     in_shell(&mut core, &shell, |shell| {
         assert_eq!(
             shell.visible_split().unwrap().source.text().unwrap(),
             "world"
         )
     });
+    fs::write(&temp, b"clean").unwrap();
+    fs::rename(&temp, &path).unwrap();
+    check_locations(&mut core, &shell, &mut keys);
+    poll(&mut core, &mut keys, false);
+    in_shell(&mut core, &shell, |shell| {
+        assert_eq!(shell.primary().unwrap().source.text().unwrap(), "clean");
+    });
     fs::write(&path, b"third").unwrap();
     poll(&mut core, &mut keys, true);
     in_shell(&mut core, &shell, |shell| {
         for paper in [shell.primary().unwrap(), shell.visible_split().unwrap()] {
-            assert_eq!(paper.source.text().unwrap(), "Xworld");
+            assert_eq!(paper.source.text().unwrap(), "Xclean");
             assert!(paper.source.is_dirty().unwrap());
         }
     });

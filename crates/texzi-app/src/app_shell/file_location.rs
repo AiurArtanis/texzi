@@ -143,6 +143,9 @@ pub(super) struct FileLocation {
     identity: FileIdentity,
     opened_as: PathBuf,
     opened_at: PathBuf,
+    // A displaced handle cannot prove a rename, even if the replacement
+    // is later deleted. Reload/save installs a fresh pin.
+    displaced: std::sync::atomic::AtomicBool,
 }
 
 impl FileLocation {
@@ -159,10 +162,15 @@ impl FileLocation {
             identity,
             opened_as: path.to_owned(),
             opened_at,
+            displaced: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub(super) fn moved_path(&self, from: &Path) -> io::Result<Option<PathBuf>> {
+        use std::sync::atomic::Ordering;
+        if self.displaced.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let candidate = final_path(&self.open)?;
         if same_path(&candidate, from)
             || candidate == self.opened_at && same_path(from, &self.opened_as)
@@ -175,9 +183,11 @@ impl FileLocation {
         // Only a confirmed vacancy or a spelling change permits following.
         match open_shared(from) {
             Ok(current) => {
-                if FileIdentity::of(&current)? != self.identity
-                    || final_path(&current)? != candidate
-                {
+                if FileIdentity::of(&current)? != self.identity {
+                    self.displaced.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                if final_path(&current)? != candidate {
                     return Ok(None);
                 }
             }
@@ -374,6 +384,10 @@ mod tests {
         assert_eq!(opened.moved_path(&original).unwrap(), None);
         assert_eq!(fs::read(&original).unwrap(), "另外一个文件".as_bytes());
         fs::remove_file(&original).unwrap();
+        assert_eq!(opened.moved_path(&original).unwrap(), None);
+        fs::rename(&moved, &original).unwrap();
+        let opened = FileLocation::pin(&original).unwrap();
+        fs::rename(&original, &moved).unwrap();
         let resolved = opened.moved_path(&original).unwrap().unwrap();
         assert_eq!(resolved, moved.canonicalize().unwrap());
         assert_eq!(fs::read(&resolved).unwrap(), "原稿字节".as_bytes());
