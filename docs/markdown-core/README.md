@@ -61,7 +61,19 @@ cargo test -p texzi-markdown --locked
 cargo tree -p texzi-markdown --locked --all-features --target all -e normal,build,dev
 cargo test -p texzi-app --bin texzi-app --locked -- core_contract_tests dependency_invalidation_tests rich_owner::prepared::tests rich_thumb_tests::markdown_composition --test-threads=1
 cargo fmt --all -- --check
-cargo test --workspace --locked -- --test-threads=1
+```
+
+The unfiltered `cargo test --workspace --locked -- --test-threads=1` includes [Explorer integration tests](../../crates/texzi-app/src/explorer_menu.rs) that create and remove real registry entries under the current user's `HKEY_CURRENT_USER` (HKCU). Redirecting profile or temporary directories does not isolate that registry hive.
+
+For the isolated Windows regression, use a private build target, profile and scratch paths with dependencies already cached. Run this PowerShell command to exclude the five registry cases. Report filtered and ignored tests separately. The filters apply only to this invocation.
+
+```powershell
+cargo test --workspace --no-fail-fast --offline --locked -j1 -- --test-threads=1 `
+    --skip repairs_both_explorer_verbs_and_removes_only_owned_entries `
+    --skip detects_hidden_explorer_verbs_and_repairs_only_the_current_package `
+    --skip legacy_verbatim_commands_for_this_executable_need_repair `
+    --skip missing_shell_target_at_install_leaves_existing_registrations_untouched `
+    --skip registry_install_preflight_reports_the_first_native_read_error
 ```
 
 The [mounted regression guide](../../experiments/markdown-core/qa-regression/README.md) and [coverage matrix](../../experiments/markdown-core/qa-regression/coverage.md) track syntax, editing, history and protected cases. On Windows, build the test executable from the same checkout as the fixtures. Run the following in PowerShell 7 from the repository root. Choose a new absolute output path outside the checkout.
