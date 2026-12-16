@@ -421,6 +421,50 @@ fn smallest(range: Range<usize>, old: &str, new: String) -> Option<(Range<usize>
         new[prefix..new.len() - suffix].to_owned(),
     ))
 }
+// The destination belongs to the author, even when a different spelling
+// would import with the same URL and title. Check the actual replacement
+// rather than a newly serialized destination. Only a shorthand reference
+// needs a new suffix: its original label is also its definition key.
+fn image_alt_edit(
+    source: &str,
+    index: &AuthoredResources,
+    image: &ResourceTarget,
+    values: &ResourceValues,
+) -> Result<Vec<super::SourceEdit>, String> {
+    const INVALID: &str = "图片替代文字不能保真映射，原文未变";
+    let raw = &source[image.source.clone()];
+    let end = bracket_end(raw, 2).ok_or(INVALID)?;
+    let suffix = match (&image.reference, &raw[end + 1..]) {
+        (None, tail) if tail.starts_with('(') => tail,
+        (Some(_), "" | "[]") => &raw[1..=end],
+        (Some(_), tail) if tail.starts_with('[') => tail,
+        _ => return Err(INVALID.into()),
+    };
+    let replacement = format!("![{}]{suffix}", label(&values.alt));
+    let mut probe = replacement.clone();
+    if let Some(id) = &image.reference {
+        let span = index
+            .definitions
+            .get(&key(id))
+            .and_then(Option::as_ref)
+            .ok_or(INVALID)?;
+        probe.push_str("\n\n");
+        probe.push_str(&source[span.clone()]);
+    }
+    let checked = AuthoredResources::parse(&probe)?;
+    if !checked.targets.iter().any(|t| {
+        t.kind == ResourceKind::Image
+            && t.source == (0..replacement.len())
+            && t.reference == image.reference
+            && t.values == *values
+    }) {
+        return Err(INVALID.into());
+    }
+    Ok(smallest(image.source.clone(), raw, replacement)
+        .into_iter()
+        .collect())
+}
+
 fn edits(
     p: &Projection,
     wanted: &ResourceTarget,
@@ -447,6 +491,12 @@ fn edits(
     }
     if actual.values == *values {
         return Ok(vec![]);
+    }
+    if actual.kind == ResourceKind::Image
+        && actual.values.url == values.url
+        && actual.values.title == values.title
+    {
+        return image_alt_edit(&p.source, index, actual, values);
     }
     let suffix = values
         .title
