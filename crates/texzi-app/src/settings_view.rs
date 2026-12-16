@@ -1085,6 +1085,44 @@ fn current_description(settings: &settings::Settings, id: &str) -> String {
     }
 }
 
+// Deferred text in a scroll view may have a cached size but no flex
+// baseline when reopening a category. Compute first-line ascents once per
+// UI font/scale, with the same half-leading as DirectWrite's line boxes.
+#[derive(Clone, Copy, PartialEq)]
+struct HeaderInsets {
+    title: Points,
+    source: Points,
+    reset: Points,
+    key: Points,
+}
+
+fn header_insets() -> HeaderInsets {
+    use nsh_core::element::{font_scale, text_metrics, tokens};
+    let palette = tokens();
+    let family = nsh_core::css_font_families(
+        palette
+            .font("font-sans")
+            .map_or("system-ui", |f| f.as_ref()),
+    );
+    let scale = font_scale();
+    let baseline = |weight: u32, size: f32, height: f32, face: &str| {
+        let font = format!("{weight} {}px {face}", size * scale);
+        let m = text_metrics(&font, "Hg");
+        (height * scale + m.ascent.0 - m.descent.0) / 2.0
+    };
+    let title = baseline(500, 13.5, 20.0, &family);
+    let source = 1.0 + baseline(400, 11.5, 18.0, &family);
+    let reset = baseline(400, 12.0, 20.0, &family);
+    let key = baseline(600, 10.0, 20.0, "Cascadia Mono, Consolas, monospace");
+    let common = title.max(source).max(reset).max(key);
+    HeaderInsets {
+        title: px(common - title),
+        source: px(common - source),
+        reset: px(common - reset),
+        key: px(common - key),
+    }
+}
+
 fn reset_action(
     settings: Rc<settings::Settings>,
     id: &'static str,
@@ -1092,12 +1130,7 @@ fn reset_action(
     root: Signal<Option<PathBuf>>,
 ) -> nsh_base::ButtonElement {
     let name = setting_name(id);
-    // Let the button expose its label's first baseline to the row.
-    nsh_base::button()
-        .flex_row()
-        .items_baseline()
-        .justify_center()
-        .text_center()
+    center_action(nsh_base::button())
         .min_h(px(16.0))
         .px(px(4.0))
         .rounded(px(4.0))
@@ -1162,6 +1195,7 @@ fn row(
     root: Signal<Option<PathBuf>>,
     narrow: Signal<bool>,
     show_key: bool,
+    insets: Memo<HeaderInsets>,
 ) -> impl IntoElement {
     let source = settings.clone();
     let source_scope = state.clone();
@@ -1219,12 +1253,13 @@ fn row(
                     view()
                         .flex_row()
                         .flex_wrap()
-                        .items_baseline()
+                        .items_start()
                         .gap(px(8.0))
                         .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0)))
                         .child((id == settings::UI_LANGUAGE).then(|| crate::origami_icons::glyph("ui-language", 16.0)))
                         .child(
                             text(setting_name(id))
+                                .mt(move || insets.get().title)
                                 .max_w(relative(1.0))
                                 .text_size(px(13.5))
                                 .line_height(px(20.0))
@@ -1233,6 +1268,8 @@ fn row(
                         )
                         .child(when(show_key, move || {
                             text(id)
+                                .mt(move || insets.get().key)
+                                .line_height(px(20.0))
                                 .text_size(px(10.0))
                                 .font_family("Cascadia Mono, Consolas, monospace")
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1240,8 +1277,7 @@ fn row(
                         }))
                         .child(
                             view()
-                                .flex_row()
-                                .items_baseline()
+                                .mt(move || insets.get().source)
                                 .rounded_full()
                                 .px(px(7.0))
                                 .py(px(1.0))
@@ -1254,7 +1290,7 @@ fn row(
                         )
                         .child(when(
                             move || inline_reset && can_edit.get(),
-                            move || reset_action(reset.clone(), id, reset_scope.clone(), root),
+                            move || reset_action(reset.clone(), id, reset_scope.clone(), root).mt(move || insets.get().reset),
                         )),
                 )
                 .child(
@@ -1353,6 +1389,7 @@ fn localized_content(
     let viewport_laid_out = state.viewport_laid_out;
     // Borrow the outline width + offset from the page gutters. Keep the
     // content and vertical scroll coordinates unchanged inside the clip.
+    let insets = computed(header_insets);
     let focus_gutter = px(4.0);
     let page = scroll()
         .mx(px(-focus_gutter.0))
@@ -1614,6 +1651,7 @@ fn localized_content(
                                         root,
                                         narrow,
                                         !term.is_empty(),
+                                        insets,
                                     ));
                                     if let Some(shell) = &shell {
                                         let blitz = shell.blitz.clone();
@@ -1672,6 +1710,7 @@ fn localized_content(
                                         root,
                                         narrow,
                                         false,
+                                        insets,
                                     ));
                                 }
                                 list = list.child(font_picker::preview(
@@ -1694,6 +1733,7 @@ fn localized_content(
                                     root,
                                     narrow,
                                     !term.is_empty(),
+                                    insets,
                                 ));
                             }
                             if fonts && !fonts_first {
