@@ -1531,183 +1531,196 @@ fn localized_content(
                         )
                     })
                 }))
-                .child(page.flex_1().min_h(px(0.0)).child(view().px(focus_gutter).child(dynamic(move || {
-                    let term = term.get();
-                    let results = results.get();
-                    let category = section.get();
-                    let writing = shell.is_some()
-                        && if term.is_empty() {
-                            category == "窗口与标签"
-                        } else {
-                            [
-                                "写作模式",
-                                "打字机模式",
-                                "聚光灯模式",
-                                "禅模式",
-                                "writing modes",
-                                "typewriter mode",
-                                "spotlight mode",
-                                "zen mode",
-                            ]
-                            .iter()
-                            .any(|label| label.contains(&term))
-                        };
-                    let updates = shell.is_some()
-                        && if term.is_empty() {
-                            category == "关于与更新"
-                        } else {
-                            "关于与更新".contains(&term)
-                                || "检查更新".contains(&term)
-                                || "check for updates".contains(&term)
-                                || "about & updates".contains(&term)
-                        };
-                    let logs = shell.is_some()
-                        && if term.is_empty() {
-                            category == "应用日志"
-                        } else {
-                            search_log.get()
-                        };
-                    let blitz = matches!(results, SettingsRows::Bindings(_))
-                        && (term.is_empty()
-                            || [
-                                setting_name(settings::BLITZ_SHORTCUT),
-                                settings::BLITZ_SHORTCUT,
-                                "ctrl+win+b",
-                            ]
-                            .iter()
-                            .any(|label| label.to_lowercase().contains(&term)));
-                    if results.len() == 0
-                        && !show_explorer.get()
-                        && !writing
-                        && !updates
-                        && !logs
-                        && !blitz
-                    {
-                        return if term.is_empty() {
-                            text(i18n::text("settings.emptyCategory"))
-                                .text_color(secondary_foreground)
-                                .into_element()
-                        } else {
-                            no_results(term, query, transfer_pending)
-                        };
-                    }
-                    let heading = || {
-                        group_heading(
-                            if term.is_empty() {
-                                category_label(category)
-                            } else {
-                                i18n::text("settings.search")
-                            },
-                            logs && term.is_empty(),
-                        )
-                    };
-                    if let SettingsRows::Bindings(indices) = results {
-                        let mut items = view().gap(px(6.0)).child(heading());
-                        if blitz {
-                            items = items.child(row(
-                                settings.clone(),
-                                settings::BLITZ_SHORTCUT,
-                                rows.clone(),
-                                root,
-                                narrow,
-                                !term.is_empty(),
-                            ));
-                            if let Some(shell) = &shell {
-                                let blitz = shell.blitz.clone();
-                                #[cfg(windows)]
-                                {
-                                    items = items.child(win_b_card::WinBRecoveryCard::element(()));
-                                    items = items.child(dynamic(move || {
-                                        let (label, tone) = blitz.shortcut_registration_message();
-                                        text(label).text_color(move || color(tone))
-                                    }));
+                .child(
+                    page.flex_1()
+                        .min_h(px(0.0))
+                        .child(view().px(focus_gutter).child(dynamic(move || {
+                            let term = term.get();
+                            let results = results.get();
+                            let category = section.get();
+                            let writing = shell.is_some()
+                                && if term.is_empty() {
+                                    category == "窗口与标签"
+                                } else {
+                                    [
+                                        "写作模式",
+                                        "打字机模式",
+                                        "聚光灯模式",
+                                        "禅模式",
+                                        "writing modes",
+                                        "typewriter mode",
+                                        "spotlight mode",
+                                        "zen mode",
+                                    ]
+                                    .iter()
+                                    .any(|label| label.contains(&term))
+                                };
+                            let updates = shell.is_some()
+                                && if term.is_empty() {
+                                    category == "关于与更新"
+                                } else {
+                                    "关于与更新".contains(&term)
+                                        || "检查更新".contains(&term)
+                                        || "check for updates".contains(&term)
+                                        || "about & updates".contains(&term)
+                                };
+                            let logs = shell.is_some()
+                                && if term.is_empty() {
+                                    category == "应用日志"
+                                } else {
+                                    search_log.get()
+                                };
+                            let blitz = matches!(results, SettingsRows::Bindings(_))
+                                && (term.is_empty()
+                                    || [
+                                        setting_name(settings::BLITZ_SHORTCUT),
+                                        settings::BLITZ_SHORTCUT,
+                                        "ctrl+win+b",
+                                    ]
+                                    .iter()
+                                    .any(|label| label.to_lowercase().contains(&term)));
+                            if results.len() == 0
+                                && !show_explorer.get()
+                                && !writing
+                                && !updates
+                                && !logs
+                                && !blitz
+                            {
+                                return if term.is_empty() {
+                                    text(i18n::text("settings.emptyCategory"))
+                                        .text_color(secondary_foreground)
+                                        .into_element()
+                                } else {
+                                    no_results(term, query, transfer_pending)
+                                };
+                            }
+                            let heading = || {
+                                group_heading(
+                                    if term.is_empty() {
+                                        category_label(category)
+                                    } else {
+                                        i18n::text("settings.search")
+                                    },
+                                    logs && term.is_empty(),
+                                )
+                            };
+                            if let SettingsRows::Bindings(indices) = results {
+                                let mut items = view().gap(px(6.0)).child(heading());
+                                if blitz {
+                                    items = items.child(row(
+                                        settings.clone(),
+                                        settings::BLITZ_SHORTCUT,
+                                        rows.clone(),
+                                        root,
+                                        narrow,
+                                        !term.is_empty(),
+                                    ));
+                                    if let Some(shell) = &shell {
+                                        let blitz = shell.blitz.clone();
+                                        #[cfg(windows)]
+                                        {
+                                            items = items
+                                                .child(win_b_card::WinBRecoveryCard::element(()));
+                                            items = items.child(dynamic(move || {
+                                                let (label, tone) =
+                                                    blitz.shortcut_registration_message();
+                                                text(label).text_color(move || color(tone))
+                                            }));
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            items = items.child(when(
+                                                move || blitz.shortcut_available() == Some(false),
+                                                || {
+                                                    text(crate::i18n::text(
+                                                        "settings.notRegistered",
+                                                    ))
+                                                    .text_color(|| color("warning-fg"))
+                                                },
+                                            ));
+                                        }
+                                    }
                                 }
-                                #[cfg(not(windows))]
-                                {
-                                    items = items.child(when(
-                                        move || blitz.shortcut_available() == Some(false),
-                                        || {
-                                            text(crate::i18n::text("settings.notRegistered"))
-                                                .text_color(|| color("warning-fg"))
-                                        },
+                                items = items.child(shortcut_editor::rows(
+                                    rows.clone(),
+                                    settings.clone(),
+                                    indices,
+                                    narrow,
+                                ));
+                                return items.into_element();
+                            }
+                            let SettingsRows::Fields(selected) = results else {
+                                unreachable!()
+                            };
+                            let mut list = view();
+                            // Keep the full set together on every page that used to show only
+                            // one of the three fonts. Search and direct links stay filtered.
+                            let mut fields = selected;
+                            let fonts = term.is_empty()
+                                && fields.iter().any(|id| font_picker::IDS.contains(id));
+                            if fonts {
+                                fields.retain(|id| !font_picker::IDS.contains(id));
+                            }
+                            let font_group = |mut list: View| {
+                                list =
+                                    list.child(group_heading(i18n::text("settings.fonts"), false));
+                                for id in font_picker::IDS {
+                                    list = list.child(row(
+                                        settings.clone(),
+                                        id,
+                                        rows.clone(),
+                                        root,
+                                        narrow,
+                                        false,
                                     ));
                                 }
+                                list = list.child(font_picker::preview(
+                                    settings.clone(),
+                                    rows.clone(),
+                                    root,
+                                ));
+                                list
+                            };
+                            let fonts_first = rows.section.get() == "编辑器";
+                            if fonts && fonts_first {
+                                list = font_group(list);
                             }
-                        }
-                        items = items.child(shortcut_editor::rows(
-                            rows.clone(),
-                            settings.clone(),
-                            indices,
-                            narrow,
-                        ));
-                        return items.into_element();
-                    }
-                    let SettingsRows::Fields(selected) = results else {
-                        unreachable!()
-                    };
-                    let mut list = view();
-                    // Keep the full set together on every page that used to show only
-                    // one of the three fonts. Search and direct links stay filtered.
-                    let mut fields = selected;
-                    let fonts =
-                        term.is_empty() && fields.iter().any(|id| font_picker::IDS.contains(id));
-                    if fonts {
-                        fields.retain(|id| !font_picker::IDS.contains(id));
-                    }
-                    let font_group = |mut list: View| {
-                        list = list.child(group_heading(i18n::text("settings.fonts"), false));
-                        for id in font_picker::IDS {
-                            list = list.child(row(
-                                settings.clone(),
-                                id,
-                                rows.clone(),
-                                root,
-                                narrow,
-                                false,
-                            ));
-                        }
-                        list =
-                            list.child(font_picker::preview(settings.clone(), rows.clone(), root));
-                        list
-                    };
-                    let fonts_first = rows.section.get() == "编辑器";
-                    if fonts && fonts_first {
-                        list = font_group(list);
-                    }
-                    list = list.child(heading());
-                    for id in fields {
-                        list = list.child(row(
-                            settings.clone(),
-                            id,
-                            rows.clone(),
-                            root,
-                            narrow,
-                            !term.is_empty(),
-                        ));
-                    }
-                    if fonts && !fonts_first {
-                        list = font_group(list);
-                    }
-                    if let Some(shell) = &shell {
-                        if logs {
-                            list = list.child(super::notifications::log::panel(
-                                shell.notifications.clone(),
-                            ));
-                        }
-                        if writing {
-                            list = list.child(super::writing_modes::settings_card(shell.clone()));
-                        }
-                        if updates {
-                            list = list.child(super::updates::card(shell.clone()));
-                        }
-                    }
-                    list.child(
-                        show_explorer
-                            .get()
-                            .then(|| explorer_card::ExplorerMenuCard::element(())),
-                    )
-                    .into_element()
-                })))),
+                            list = list.child(heading());
+                            for id in fields {
+                                list = list.child(row(
+                                    settings.clone(),
+                                    id,
+                                    rows.clone(),
+                                    root,
+                                    narrow,
+                                    !term.is_empty(),
+                                ));
+                            }
+                            if fonts && !fonts_first {
+                                list = font_group(list);
+                            }
+                            if let Some(shell) = &shell {
+                                if logs {
+                                    list = list.child(super::notifications::log::panel(
+                                        shell.notifications.clone(),
+                                    ));
+                                }
+                                if writing {
+                                    list = list
+                                        .child(super::writing_modes::settings_card(shell.clone()));
+                                }
+                                if updates {
+                                    list = list.child(super::updates::card(shell.clone()));
+                                }
+                            }
+                            list.child(
+                                show_explorer
+                                    .get()
+                                    .then(|| explorer_card::ExplorerMenuCard::element(())),
+                            )
+                            .into_element()
+                        }))),
+                ),
         )
 }
 
