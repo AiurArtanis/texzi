@@ -64,4 +64,23 @@ cargo fmt --all -- --check
 cargo test --workspace --locked -- --test-threads=1
 ```
 
+The [mounted regression guide](../../experiments/markdown-core/qa-regression/README.md) and [coverage matrix](../../experiments/markdown-core/qa-regression/coverage.md) track syntax, editing, history and protected cases. On Windows, build the test executable from the same checkout as the fixtures. Run the following in PowerShell 7 from the repository root. Choose a new absolute output path outside the checkout.
+
+```powershell
+$events = cargo test -p texzi-app --bin texzi-app --no-run --locked -j1 --message-format=json-render-diagnostics
+if ($LASTEXITCODE) { throw 'Workbench test build failed' }
+$tests = @($events | ForEach-Object { $_ | ConvertFrom-Json -AsHashtable } |
+    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and
+        $_.target.name -eq 'texzi-app' -and $_.target.kind -contains 'bin' -and $_.executable })
+if ($tests.Count -ne 1) { throw 'Expected one workbench test executable' }
+$exe = $tests[0].executable
+$sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+$out = Read-Host 'New absolute regression output directory'
+if (![IO.Path]::IsPathFullyQualified($out) -or (Test-Path -LiteralPath $out)) { throw 'Choose a fresh path' }
+python -I -B -X utf8 experiments/markdown-core/qa-regression/run.py --exe $exe --sha $sha --out $out
+$LASTEXITCODE
+```
+
+Keep the digest with the report and read the exit code using the guide. Code 3 leaves historical observations open.
+
 If an unselected byte changes, a stale reply publishes or a composition loses its input object, preserve the failing source, transaction and last accepted revision. Revert the affected layer with its dependent adapter changes on a separate branch and replay the failing vector. For a full comparison use the original application with the baseline probes in `9a3ae627`. For a coordinate or paragraph issue isolate the commits adding the local edit class and shared unit buffers before changing the importer. No file-format or history migration is required.
