@@ -18,6 +18,26 @@ $LASTEXITCODE
 
 打开 `report/index.html` 离线筛选。先查“需复查”，再查“历史观察”。按“对照基线”下的“原盘面差异”查看旧 32 条。末端自动链接另保留通用探针非零及独立判据。summary.json 中 historical 扣除 accepted_literal_differences 后是表中“历史观察”行数 legacy_observations。未定位 not_mapped 不算已投操作。每条记录链接原日志，检查 `QUIET_PARITY` 和组件首断言。组件组链接同批输出与诊断，按全名定位。表格两条另核 `QA_TABLE` 五个阶段。命令动作指挂载工作台或组件分发。没有采集系统按键、冷启、屏幕、系统候选词或真实桌面拖拽。
 
+## 另验 8 份原稿的源码原位与对象入口
+
+旧调查中普通富文光标未到达 128 次。原 30 组及其退出码保留。用同一工作台测试件在两个全新、同级的输出目录先跑补验，再跑主表。主表在报告程序 SHA-256 一致时链接 [对象补验页](objects.py) 生成的 `objects/index.html`。另有 `objects/verified.json`，含逐阶段真实盘面、修订、范围与重开模型。两次退出码单独采集。
+
+~~~powershell
+$qa = 'experiments/markdown-core/qa-regression'
+$exe = 'D:/qa/workbench-mounted.exe'
+$root = 'D:/qa/r02'
+python -I -B -X utf8 "$qa/objects.py" --exe $exe --out "$root/objects"
+if ($LASTEXITCODE -ne 0) { throw "原稿补验失败，保留 $root/objects" }
+python -I -B -X utf8 "$qa/run.py" --exe $exe --out "$root/matrix"
+$LASTEXITCODE
+~~~
+
+补验退出 0 要求 8 个测试名全过、44 路每路 3 个实际保存与重开阶段完整、选区以外逐字不变。1 为测试失败或未选字节变化，2 为输入、范围或回执不完整。可选 `--sha` 固定受信映像，`--scratch` 指向另一个新建的隔离运行根。
+
+- 同一 [catalog.json](catalog.json) 去标记。MD07-rule、MD11/12-image、MD14 四种公式、MD16-meta 各 LF 和 CRLF，切回源码在原 UTF-8 范围正选、反选替换 32 路，撤销恢复方向，重做恢复落点。选 z 用于区别相邻的 q 公式。
+- 4 次图片对象先改 alt 草稿后取消，重开再提交。只比较属性和稿件，不请求链接或图片。8 次公式走点击处理器，未输入前关闭，再次打开并更新正文。公式输入即时提交，未宣称关闭能回滚已提交的修改。
+- 覆盖编辑器、属性和文件层，不含系统真实按键、原生窗口或跨进程重启。替代入口能完成的操作与旧调查未投递的 Enter、组合输入等分开。
+
 ## 固定范围与增量
 
 * [覆盖清单](coverage.md) 给出 MD01–16、方言、原 29 个优先和 20 个专项动作如何落到对应路径。历史输入来自 12-04-editor-parity-design-dna 任务的 parity-cases.json 和历次独验归档，已随本目录固定。`catalog.json` 保留 68 展开语法与 29 优先原本。`seeds/syntax-actions.json` 采用当时 27 优先的调查版本，只对两种表格标签 Delete 多标了保护。原生 pointer-edit 无法凭文本入口投递，单列组件证据。

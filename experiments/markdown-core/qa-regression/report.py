@@ -43,7 +43,13 @@ def render(out, rows, summary):
                        '选择' if row['outcome']=='selection-only' else '通过')
         payload.append(row)
     body=json.dumps([payload,summary,coverage],ensure_ascii=False).replace('<','\\u003c')
-    (out/'index.html').write_text(PAGE.replace('@@DATA@@',body),'utf8')
+    link = ''
+    side = out.parent.parent / 'objects'
+    if (side/'index.html').is_file() and (side/'verified.json').is_file():
+        receipt = json.loads((side/'verified.json').read_bytes())
+        if receipt['before']['sha'] == summary['sha']:
+            link = '<p><a href="../../objects/index.html">同映像源码原位与对象编辑补验</a>（单独计数，不改变原调查）</p>'
+    (out/'index.html').write_text(PAGE.replace('@@OBJECTS@@',link).replace('@@DATA@@',body),'utf8')
 
 PAGE="""<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -59,6 +65,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;margin:0}a{color:
 #main{table-layout:fixed}#main td:first-child{width:24%}#main td:nth-child(2){width:19%}#main td:last-child{width:26%}
 </style>
 <h1>Markdown 编辑回归</h1><b id="total"></b><br><small id="hash"></small>
+@@OBJECTS@@
 <p>“历史观察”含旧盘面差异、无法定位、拒绝和未见编辑。“独立判据通过”另查目标与原文，保留原始非零退出。保护与仅选择单列。
 组件项链接整组记录，按全名查找。保存点按实际捕获计数。换行用转义表示，未采集显示“—”。</p>
 <details><summary>按语法查普通位置调查（点行首编号筛选）</summary><table id="coverage"></table></details>

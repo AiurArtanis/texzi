@@ -141,6 +141,35 @@ def verify(stdout, stderr, status, names):
                 byteMismatches=changed, incomplete=failed, routes=routes)
 
 
+def report(out, result, sha):
+    from html import escape
+    rows = []
+    for r in result['routes']:
+        stages = r['stages']
+        cells = [r['id'], r['route'], r['eol'], str(stages[0]['range']),
+                 '逐字一致' if r['literal'] else '未选字节改变']
+        for raw in [stages[0]['source'], stages[0]['literal'], *(s['disk'] for s in stages)]:
+            cells.append(json.dumps(raw, ensure_ascii=False))
+        rows.append('<tr>' + ''.join('<td>' + escape(s) + '</td>' for s in cells) + '</tr>')
+    for r in result['incomplete']:
+        rows.append('<tr><td colspan="10">未完成 ' + escape(repr(r['token'])) + '</td></tr>')
+    html = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
+<title>原稿原位 · 源码与对象</title>
+<style>body{{font:15px/1.5 system-ui;margin:2em}}table{{border-collapse:collapse;width:100%}}
+th,td{{border:1px solid #bccad4;padding:.45rem;text-align:left;vertical-align:top}}
+th{{background:#ecf5f7;position:sticky;top:0}}td:nth-child(n+6){{font:13px/1.5 monospace;overflow-wrap:anywhere}}</style>
+<h1>源码原位与对象编辑</h1>
+<p>独立退出码 {result['exit']} · 完整 {result['completed']}/44 · 未选字节和撤重逐字一致 {result['literal']}/44</p>
+<p>同一原稿，正选、反选在切回源码后替换为 z。图片取消草稿后重开修改 alt。
+公式点击后先未输入即关闭，再次打开修改。每次保存后新建文档模型核查。原调查中未定位的动作仍未送达。</p>
+<p>范围按 LF 归一后的 UTF-8 字节，右端不含。物理行尾按 JSON 转义显示。</p>
+<code>{sha}</code> · <a href="verified.json">阶段记录与重开模型</a> ·
+<a href="stdout.log">具名</a> · <a href="stderr.log">原始数据</a>
+<table><thead><tr><th>原稿<th>入口<th>行尾<th>范围<th>结论<th>原文<th>仅换选区的预期<th>保存<th>撤销保存<th>重做保存</tr></thead>
+<tbody>{''.join(rows)}</tbody></table></html>"""
+    (out / 'index.html').write_text(html, 'utf8')
+
+
 def main():
     if not __debug__:
         raise RuntimeError('Run without -O')
@@ -186,6 +215,7 @@ def main():
     assert after['original'] == after['copy'] == sha
     result = verify(stdout.read_text('utf8'), stderr.read_text('utf8'), proc.returncode, names)
     dump(out / 'verified.json', dict(before=before, after=after, **result))
+    report(out, result, sha)
     print({k: v for k, v in result.items() if k not in ('routes', 'incomplete')})
     print('incomplete', len(result['incomplete']), 'sha256', digest(out / 'verified.json'))
     return result['exit']
