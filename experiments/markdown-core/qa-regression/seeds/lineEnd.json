@@ -1,0 +1,96 @@
+[
+  {
+    "id": "no-eol-0",
+    "source": "## 示例标题",
+    "caretByte": 15,
+    "endByte": 15,
+    "steps": [
+      {
+        "key": "enter"
+      },
+      {
+        "key": "enter"
+      },
+      {
+        "text": "-"
+      },
+      {
+        "text": " ",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "originalDisk": "﻿## 示例标题",
+    "finalDisk": "﻿## 示例标题\r\n\r\n\r\n\r\n- ",
+    "stageDisks": {
+      "save-final": "﻿## 示例标题\r\n\r\n\r\n\r\n- ",
+      "undo-0": "﻿## 示例标题",
+      "undo-1": "﻿## 示例标题\r\n\r\n",
+      "undo-2": "﻿## 示例标题\r\n\r\n\r\n\r\n",
+      "undo-3": "﻿## 示例标题\r\n\r\n\r\n\r\n\\-&#32;",
+      "redo-1": "﻿## 示例标题\r\n\r\n",
+      "redo-2": "﻿## 示例标题\r\n\r\n\r\n\r\n",
+      "redo-3": "﻿## 示例标题\r\n\r\n\r\n\r\n\\-&#32;",
+      "redo-4": "﻿## 示例标题\r\n\r\n\r\n\r\n- "
+    }
+  },
+  {
+    "id": "no-eol-11",
+    "source": "",
+    "caretByte": 0,
+    "endByte": 0,
+    "steps": [
+      {
+        "text": "#"
+      },
+      {
+        "text": "#"
+      },
+      {
+        "text": " "
+      },
+      {
+        "text": "示例标题"
+      },
+      {
+        "key": "enter"
+      },
+      {
+        "key": "enter"
+      },
+      {
+        "text": "-"
+      },
+      {
+        "text": " ",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "originalDisk": "﻿",
+    "finalDisk": "﻿## 示例标题\r\n\r\n\r\n\r\n- ",
+    "stageDisks": {
+      "save-final": "﻿## 示例标题\r\n\r\n\r\n\r\n- ",
+      "undo-0": "﻿",
+      "undo-1": "﻿\\##&#32;",
+      "undo-2": "﻿## ",
+      "undo-3": "﻿## 示例标题",
+      "undo-4": "﻿## 示例标题\r\n\r\n",
+      "undo-5": "﻿## 示例标题\r\n\r\n\r\n\r\n",
+      "undo-6": "﻿## 示例标题\r\n\r\n\r\n\r\n\\-&#32;",
+      "redo-1": "﻿\\##&#32;",
+      "redo-2": "﻿## ",
+      "redo-3": "﻿## 示例标题",
+      "redo-4": "﻿## 示例标题\r\n\r\n",
+      "redo-5": "﻿## 示例标题\r\n\r\n\r\n\r\n",
+      "redo-6": "﻿## 示例标题\r\n\r\n\r\n\r\n\\-&#32;",
+      "redo-7": "﻿## 示例标题\r\n\r\n\r\n\r\n- "
+    }
+  }
+]

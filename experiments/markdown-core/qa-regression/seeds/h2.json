@@ -1,0 +1,348 @@
+[
+ {
+  "id": "h2-0",
+  "source": "## 示例标题",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-1",
+  "source": "## 示例标题\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-2",
+  "source": "## 示例标题\n\nTail __keep__  \n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-3",
+  "source": "## 示例标题 ###\n\nTail __keep__\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-4",
+  "source": "## 示例标题\n\n- Next\n- More\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-5",
+  "source": "## 示例标题\n\n\n\nTail\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-6",
+  "source": "## 示例标题\n\n## 邻居\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-7",
+  "source": "## 示例标题\n\n\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-8",
+  "source": "## 示例标题\n\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-9",
+  "source": "示例标题\n",
+  "caretByte": 12,
+  "endByte": 12,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-10",
+  "source": "## 示例标题\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-11",
+  "source": "",
+  "caretByte": 0,
+  "endByte": 0,
+  "steps": [
+   {
+    "text": "#"
+   },
+   {
+    "text": "#"
+   },
+   {
+    "text": " "
+   },
+   {
+    "text": "示例标题"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "h2-12",
+  "source": "\n\nTail __keep__\n",
+  "caretByte": 0,
+  "endByte": 0,
+  "steps": [
+   {
+    "text": "#"
+   },
+   {
+    "text": "#"
+   },
+   {
+    "text": " "
+   },
+   {
+    "text": "示例标题"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " ",
+    "path": "doc/bulletList/listItem/paragraph",
+    "textContent": "",
+    "offset": 0
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ }
+]

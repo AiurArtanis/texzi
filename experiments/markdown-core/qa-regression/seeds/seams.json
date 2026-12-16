@@ -1,0 +1,242 @@
+[
+ {
+  "id": "seam-p-2-l-delete",
+  "source": "__keep__ 基线 word| __左__ [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 word**左** [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-p-2-l-backspace",
+  "source": "__keep__ 基线 word |__左__ [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 word**左** [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-p-2-r-delete",
+  "source": "__keep__ 基线 __右__| word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 **右**word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-p-2-r-backspace",
+  "source": "__keep__ 基线 __右__ |word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 **右**word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-p-1-l-delete",
+  "source": "__keep__ 基线 word| _左_ [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 word*左* [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-p-1-l-backspace",
+  "source": "__keep__ 基线 word |_左_ [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 word*左* [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-p-1-r-delete",
+  "source": "__keep__ 基线 _右_| word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 *右*word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-p-1-r-backspace",
+  "source": "__keep__ 基线 _右_ |word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "__keep__ 基线 *右*word [Ref][id] &amp;\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-2-l-delete",
+  "source": "## __keep__ 基线 word| __左__ [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 word**左** [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-2-l-backspace",
+  "source": "## __keep__ 基线 word |__左__ [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 word**左** [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-2-r-delete",
+  "source": "## __keep__ 基线 __右__| word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 **右**word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-2-r-backspace",
+  "source": "## __keep__ 基线 __右__ |word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 **右**word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-1-l-delete",
+  "source": "## __keep__ 基线 word| _左_ [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 word*左* [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-1-l-backspace",
+  "source": "## __keep__ 基线 word |_左_ [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 word*左* [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-1-r-delete",
+  "source": "## __keep__ 基线 _右_| word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 *右*word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "delete",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ },
+ {
+  "id": "seam-h-1-r-backspace",
+  "source": "## __keep__ 基线 _右_ |word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "final": "## __keep__ 基线 *右*word [Ref][id] &amp; ###\n\nTail __guard__\n\n[id]: <./a> 'T'\n",
+  "bom": true,
+  "requiresEdit": true,
+  "exactKeySequence": true,
+  "steps": [
+   {
+    "key": "backspace",
+    "ownUndo": true,
+    "save": true
+   }
+  ]
+ }
+]

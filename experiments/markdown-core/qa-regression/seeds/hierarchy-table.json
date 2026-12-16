@@ -1,0 +1,10 @@
+[
+  {"id":"SCOPE-PARAGRAPH-1","source":"Left &amp; A\n\nMiddle\n\nRight","caretByte":17,"steps":[{"key":"ctrl+a"},{"text":"Q"}],"requiresEdit":true,"final":"Left &amp; A\n\nQ\n\nRight"},
+  {"id":"SCOPE-PARAGRAPH-2","source":"Left &amp; A\n\nMiddle\n\nRight","caretByte":17,"steps":[{"key":"ctrl+a"},{"key":"ctrl+a"},{"text":"Q"}],"requiresEdit":true,"final":"Q"},
+  {"id":"SCOPE-TABLE-1","source":"Lead\n\n| A | B |\n| --- | --- |\n| alpha | beta |\n\nTail &amp;","caretByte":42,"steps":[{"key":"ctrl+a"},{"text":"Q"}],"requiresEdit":true,"final":"Lead\n\n| A | B |\n| --- | --- |\n| alpha | Q |\n\nTail &amp;"},
+  {"id":"SCOPE-TABLE-2","source":"Lead\n\n| A | B |\n| --- | --- |\n| alpha | beta |\n\nTail &amp;","caretByte":42,"steps":[{"key":"ctrl+a"},{"key":"ctrl+a"},{"text":"Q"}],"requiresEdit":true,"final":"Lead\n\nQ\n\nTail &amp;"},
+  {"id":"SCOPE-TABLE-3","source":"Lead\n\n| A | B |\n| --- | --- |\n| alpha | beta |\n\nTail &amp;","caretByte":42,"steps":[{"key":"ctrl+a"},{"key":"ctrl+a"},{"key":"ctrl+a"},{"text":"Q"}],"requiresEdit":true,"final":"Q"},
+  {"id":"SCOPE-CELL-TAB","source":"Lead\n\n| A | B |\n| --- | --- |\n| alpha | beta |\n\nTail &amp;","caretByte":34,"steps":[{"key":"tab","path":"doc/table/tableRow/tableCell/paragraph","textContent":"beta"},{"text":"Q"}],"requiresEdit":true,"untouchedSuffix":"Tail &amp;"},
+  {"id":"SCOPE-CELL-BACKTAB","source":"Lead\n\n| A | B |\n| --- | --- |\n| alpha | beta |\n\nTail &amp;","caretByte":42,"steps":[{"key":"shift+tab","path":"doc/table/tableRow/tableCell/paragraph","textContent":"alpha"},{"text":"Q"}],"requiresEdit":true,"untouchedSuffix":"Tail &amp;"},
+  {"id":"SCOPE-CELL-LAST-TAB","source":"Lead\n\n| A | B |\n| --- | --- |\n| alpha | beta |\n\nTail &amp;","caretByte":42,"steps":[{"key":"tab","path":"doc/table/tableRow/tableCell/paragraph","textContent":""},{"text":"Q"}],"requiresEdit":true,"untouchedSuffix":"Tail &amp;"}
+]

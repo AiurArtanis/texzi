@@ -1,0 +1,235 @@
+[
+ {
+  "id": "160-typed-five-0",
+  "source": "\n",
+  "caretByte": 0,
+  "endByte": 0,
+  "steps": [
+   {
+    "text": "-"
+   },
+   {
+    "text": " "
+   },
+   {
+    "text": "A"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "B"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "C"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "D"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "E"
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "160-typed-five-1",
+  "source": "\n\nTail __Keep__\n",
+  "caretByte": 0,
+  "endByte": 0,
+  "steps": [
+   {
+    "text": "-"
+   },
+   {
+    "text": " "
+   },
+   {
+    "text": "A"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "B"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "C"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "D"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "E"
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "160-typed-five-2",
+  "source": "## 示例标题\n\nTail __Keep__\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " "
+   },
+   {
+    "text": "A"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "B"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "C"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "D"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "E"
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "160-typed-five-3",
+  "source": "## 示例标题\n\n- Next\n- More\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " "
+   },
+   {
+    "text": "A"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "B"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "C"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "D"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "E"
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ },
+ {
+  "id": "160-typed-five-4",
+  "source": "## 示例标题 \n\n- Next\n- More\n",
+  "caretByte": 15,
+  "endByte": 15,
+  "steps": [
+   {
+    "key": "enter"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "-"
+   },
+   {
+    "text": " "
+   },
+   {
+    "text": "A"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "B"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "C"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "D"
+   },
+   {
+    "key": "enter"
+   },
+   {
+    "text": "E"
+   }
+  ],
+  "requiresEdit": true,
+  "bom": true
+ }
+]

@@ -1,0 +1,138 @@
+[
+ {
+  "id": "160-delete-False-False",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 11,
+  "steps": [
+   {
+    "key": "delete",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": false,
+  "bom": true
+ },
+ {
+  "id": "160-delete-False-True",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 11,
+  "steps": [
+   {
+    "key": "delete",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": true,
+  "bom": true
+ },
+ {
+  "id": "160-delete-True-False",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 14,
+  "steps": [
+   {
+    "key": "delete",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": false,
+  "bom": true
+ },
+ {
+  "id": "160-delete-True-True",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 14,
+  "steps": [
+   {
+    "key": "delete",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": true,
+  "bom": true
+ },
+ {
+  "id": "160-backspace-False-False",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 11,
+  "steps": [
+   {
+    "key": "backspace",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": false,
+  "bom": true
+ },
+ {
+  "id": "160-backspace-False-True",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 11,
+  "steps": [
+   {
+    "key": "backspace",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": true,
+  "bom": true
+ },
+ {
+  "id": "160-backspace-True-False",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 14,
+  "steps": [
+   {
+    "key": "backspace",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": false,
+  "bom": true
+ },
+ {
+  "id": "160-backspace-True-True",
+  "source": "- A\n- B\n- C\n- D\n- E\n\nTail __keep__\n",
+  "caretByte": 6,
+  "endByte": 14,
+  "steps": [
+   {
+    "key": "backspace",
+    "save": true,
+    "ownUndo": true
+   }
+  ],
+  "requiresEdit": true,
+  "final": "- A\n- D\n- E\n\nTail __keep__\n",
+  "reverseSelection": true,
+  "bom": true
+ }
+]

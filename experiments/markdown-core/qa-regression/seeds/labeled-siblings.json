@@ -1,0 +1,322 @@
+[
+  {
+    "id": "rows-number-0-0-delete",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 12,
+    "endByte": 20,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-number-0-0-backspace",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 12,
+    "endByte": 20,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-number-0-1-delete",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 12,
+    "endByte": 26,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-number-0-1-backspace",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 12,
+    "endByte": 26,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-number-1-0-delete",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 12,
+    "endByte": 20,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-number-1-0-backspace",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 12,
+    "endByte": 20,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-number-1-1-delete",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 12,
+    "endByte": 26,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-number-1-1-backspace",
+    "source": "09)  A\n10)  B\n11)  C\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 12,
+    "endByte": 26,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "09)  A\n12)  D\n13)  E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-0-0-delete",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 14,
+    "endByte": 23,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-0-0-backspace",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 14,
+    "endByte": 23,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-0-1-delete",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 14,
+    "endByte": 30,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-0-1-backspace",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": false,
+    "caretByte": 14,
+    "endByte": 30,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-1-0-delete",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 14,
+    "endByte": 23,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-1-0-backspace",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 14,
+    "endByte": 23,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-1-1-delete",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 14,
+    "endByte": 30,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  },
+  {
+    "id": "rows-task-1-1-backspace",
+    "source": "* [x] A\n* [ ] B\n* [x] C\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n",
+    "bom": true,
+    "reverseSelection": true,
+    "caretByte": 14,
+    "endByte": 30,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true,
+        "ownUndo": true,
+        "path": "doc/taskList/taskItem/paragraph",
+        "textContent": "D",
+        "offset": 0
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* [x] A\n* [ ] D\n* [x] E\n\nTail __keep__ &amp;  \n"
+  }
+]
