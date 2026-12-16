@@ -538,6 +538,9 @@ fn locate(center: Rc<Center>, feedback: Feedback) -> impl IntoElement {
             }
         });
     })
+    .bg(|| color("iris"))
+    .text_color(|| color("on-primary"))
+    .font_weight(FontWeight::MEDIUM)
 }
 
 fn refresh(center: Rc<Center>, feedback: Feedback) -> impl IntoElement {
@@ -644,42 +647,72 @@ pub(in crate::app_shell) fn panel(center: Rc<Center>) -> impl IntoElement {
                 .line_height(px(20.0)),
         )
         .child(
-            text(i18n::text("log.limit"))
-                .text_size(px(12.5))
-                .line_height(px(19.0))
-                .text_color(|| color("ink-2")),
-        )
-        .child(
-            controls()
-                .child(locate(center.clone(), feedback))
-                .child(
-                    center_action(nsh_base::button())
-                        .min_h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .app_class(CONTROL_STATES)
-                        .accessibility_label(move || Some(SharedString::from(label())))
-                        .selected(expanded)
-                        .child(
-                            text(label)
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM),
-                        )
-                        .on_press(move |_: &()| expanded.update(|v| *v = !*v)),
-                )
-                .child(clear_button(center.clone(), feedback)),
+            controls().child(locate(center.clone(), feedback)).child(
+                center_action(nsh_base::button())
+                    .min_h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .app_class(CONTROL_STATES)
+                    .accessibility_label(move || Some(SharedString::from(label())))
+                    .selected(expanded)
+                    .child(
+                        text(label)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .on_press(move |_: &()| expanded.update(|v| *v = !*v)),
+            ),
         )
         .child(dynamic(move || {
             feedback.get().map(|key| text(i18n::text(key)))
         }))
         .child(when(expanded, move || {
+            // Reserve the final layout immediately, so scrolling and focus do
+            // not chase a moving height. Only the newly mounted drawer moves.
+            let shown = signal(nsh_core::element::reduce_motion());
+            if !shown.get_untracked() {
+                spawn(async move {
+                    let _ = next_frame().await;
+                    shown.try_set(true);
+                });
+            }
+            let settled = move || shown.get() || nsh_core::element::reduce_motion();
             view()
                 .w_full()
                 .gap(px(8.0))
+                .opacity(move || if settled() { 1.0_f32 } else { 0.0 })
+                .translate_y(move || DefiniteLength::from(px(if settled() { 0.0 } else { -6.0 })))
+                .transition()
+                .duration(|| {
+                    if nsh_core::element::reduce_motion() {
+                        0.0_f32
+                    } else {
+                        150.0
+                    }
+                })
+                .ease_bezier(0.2, 0.0, 0.0, 1.0)
+                .child(
+                    text(i18n::text("log.limit"))
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
+                        .text_color(|| color("ink-2")),
+                )
                 .child(
                     controls()
                         .children(Filter::ALL.map(|kind| {
-                            action(kind.label(), move || filter.set(kind))
+                            let button = action(kind.label(), move || filter.set(kind));
+                            // The update settings page has a real Check for updates
+                            // button. Keep its accessible command unambiguous.
+                            let button = if kind == Filter::Updates {
+                                button.accessibility_label(format!(
+                                    "{} · {}",
+                                    i18n::text("log.open"),
+                                    kind.label()
+                                ))
+                            } else {
+                                button
+                            };
+                            button
                                 .selected(move || filter.get() == kind)
                                 .bg(move || {
                                     color(if filter.get() == kind {
@@ -697,7 +730,8 @@ pub(in crate::app_shell) fn panel(center: Rc<Center>) -> impl IntoElement {
                                 })
                         }))
                         .child(refresh(center.clone(), feedback))
-                        .child(copy(entries, feedback)),
+                        .child(copy(entries, feedback))
+                        .child(clear_button(center.clone(), feedback)),
                 )
                 .child(
                     nsh_core::element::scroll()

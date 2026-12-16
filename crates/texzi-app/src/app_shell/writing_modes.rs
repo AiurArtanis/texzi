@@ -45,10 +45,12 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
     view()
         .test_id("texzi.settings.writing-modes")
         .w_full()
-        .gap(px(6.0))
-        .rounded(px(8.0))
         .child(
             text(crate::i18n::text("writingmodes.writingModes"))
+                .pt(px(14.0))
+                .pb(px(8.0))
+                .border_b(px(1.0))
+                .border_color(|| color("seam-strong"))
                 .text_size(px(14.0))
                 .line_height(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD),
@@ -80,29 +82,32 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
                 .app_class(CONTROL_STATES)
                 .flex_row()
                 .items_center()
-                .min_h(px(30.0))
+                .py(px(14.0))
                 .gap(px(8.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
+                .border_b(px(1.0))
+                .border_color(quiet_divider_color)
                 .child(crate::origami_icons::state_glyph(
                     mode.icon(),
                     18.0,
                     icon_state,
                 ))
                 .child(
-                    text(name)
-                        .text_size(px(13.5))
-                        .line_height(px(20.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    text(detail)
-                        .text_size(px(12.5))
-                        .line_height(px(19.0))
+                    view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_color(|| color("ink-2")),
+                        .gap(px(4.0))
+                        .child(
+                            text(name)
+                                .text_size(px(13.5))
+                                .line_height(px(20.0))
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(
+                            text(detail)
+                                .text_size(px(12.5))
+                                .line_height(px(19.0))
+                                .text_color(|| color("ink-2")),
+                        ),
                 )
                 .child(
                     view()

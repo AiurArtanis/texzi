@@ -7,7 +7,7 @@ use super::{
     update_msix, update_release,
 };
 use crate::{
-    origami::{CONTROL_STATES, color, font_size, ribbon},
+    origami::{CONTROL_STATES, color, ribbon},
     settings::{Settings, UpdateAttempt, UpdateReminder},
     update_deploy::{PrepareError, ReceiptRead, WorkerStatus, worker_status},
 };
@@ -1046,7 +1046,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
         .w_full()
         .py(px(14.0))
         .gap(px(9.0))
-        .border_b(crate::origami::border_width)
+        .border_b(px(1.0))
         .border_color(super::quiet_divider_color)
         .child(
             text(crate::i18n::text("updates.aboutUpdates"))
@@ -1054,15 +1054,25 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 .line_height(px(20.0))
                 .font_weight(FontWeight::MEDIUM),
         )
-        .child(text(format!(
-            "Texzi v{} · {}",
-            env!("CARGO_PKG_VERSION"),
-            match distribution {
-                Distribution::Portable => crate::i18n::text("updates.portableManualUpdates"),
-                Distribution::Installed => crate::i18n::text("updates.installed"),
-            }
-        )))
-        .child(text(move || last_checked(&checked)).text_size(px(font_size("meta"))))
+        .child(
+            text(format!(
+                "Texzi v{} · {}",
+                env!("CARGO_PKG_VERSION"),
+                match distribution {
+                    Distribution::Portable => crate::i18n::text("updates.portableManualUpdates"),
+                    Distribution::Installed => crate::i18n::text("updates.installed"),
+                }
+            ))
+            .text_size(px(12.5))
+            .line_height(px(19.0))
+            .text_color(|| color("ink-2")),
+        )
+        .child(
+            text(move || last_checked(&checked))
+                .text_size(px(12.5))
+                .line_height(px(19.0))
+                .text_color(|| color("ink-2")),
+        )
         .child(dynamic(move || {
             let model = controller.clone();
             let check_shell = shell.clone();
@@ -1134,14 +1144,18 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                 "updates.newVersion",
                                 &[("version", &offer.version)],
                             ))
-                            .font_weight(FontWeight::SEMIBOLD),
+                            .text_size(px(13.5))
+                            .line_height(px(20.0))
+                            .font_weight(FontWeight::MEDIUM),
                         )
                         .child(
                             text(format!(
                                 "{:.1} MiB · SHA-256 {sha}…",
                                 offer.bytes as f64 / 1_048_576.0
                             ))
-                            .text_size(px(font_size("meta"))),
+                            .text_size(px(12.5))
+                            .line_height(px(19.0))
+                            .text_color(|| color("ink-2")),
                         )
                         .child((!offer.notes.is_empty()).then(|| release_notes(offer.notes)))
                         .child(
