@@ -77,15 +77,19 @@ fn mounted_table(sized: bool) {
         &EventPayload::Value(PayloadValue::Number(f64::from(cmd))),
     ));
     controls.settle(&mut core);
+    // Accepting a command consumes its trigger before the form commits.
+    let cleared = "\n\nQA-tail\n";
     if sized {
+        assert_eq!(source(), cleared);
+        assert_eq!(history(), (prior.0 + 1, 0));
         for (label, value) in [("行数", "0"), ("列数", "4"), ("行数", "2")] {
             let id = controls.id(label);
             change(&mut core, &mut controls, id, value);
             if value == "0" {
                 controls.press(&mut core, "插入");
             }
-            assert_eq!(source(), before);
-            assert_eq!(history(), prior);
+            assert_eq!(source(), cleared);
+            assert_eq!(history(), (prior.0 + 1, 0));
         }
         controls.press(&mut core, "插入");
     }
@@ -98,7 +102,7 @@ fn mounted_table(sized: bool) {
     let after = source();
     assert!(after.ends_with("\n\nQA-tail\n"));
     assert!(!after.contains(query));
-    assert_eq!(history(), (prior.0 + 1, 0));
+    assert_eq!(history(), (prior.0 + 2, 0));
     let dir = std::env::temp_dir().join(format!(
         "qa-table-{}-{sized}-{}",
         std::process::id(),
@@ -109,11 +113,22 @@ fn mounted_table(sized: bool) {
     ));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("table.md");
-    for (index, expected) in [&after, &before, &after].into_iter().enumerate() {
+    for (index, expected) in [
+        after.as_str(),
+        cleared,
+        before.as_str(),
+        cleared,
+        after.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if index > 0 {
-            controls.press(&mut core, if index == 1 { "QA undo" } else { "QA redo" });
+            controls.press(&mut core, if index <= 2 { "QA undo" } else { "QA redo" });
         }
-        assert_eq!(&source(), expected);
+        let redos = index.min(4 - index);
+        assert_eq!(history(), (prior.0 + 2 - redos, redos));
+        assert_eq!(source(), expected);
         runtime
             .block_on(doc.source.save_file(path.clone(), index != 0, false))
             .unwrap();
@@ -121,7 +136,7 @@ fn mounted_table(sized: bool) {
         assert_eq!(bytes, expected.as_bytes());
         let reopened = NativeView::open_file(&path).unwrap();
         let raw = reopened.snapshot().unwrap().rope.to_string();
-        assert_eq!(&raw, expected);
+        assert_eq!(raw, expected);
         let current = doc.gate.session().state();
         let parsed = Projection::parse(current.schema(), raw).unwrap();
         assert_eq!(parsed.doc.to_json(), current.doc().to_json());
