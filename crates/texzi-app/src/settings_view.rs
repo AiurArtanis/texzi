@@ -1092,7 +1092,12 @@ fn reset_action(
     root: Signal<Option<PathBuf>>,
 ) -> nsh_base::ButtonElement {
     let name = setting_name(id);
-    center_action(nsh_base::button())
+    // Let the button expose its label's first baseline to the row.
+    nsh_base::button()
+        .flex_row()
+        .items_baseline()
+        .justify_center()
+        .text_center()
         .min_h(px(16.0))
         .px(px(4.0))
         .rounded(px(4.0))
@@ -1235,6 +1240,8 @@ fn row(
                         }))
                         .child(
                             view()
+                                .flex_row()
+                                .items_baseline()
                                 .rounded_full()
                                 .px(px(7.0))
                                 .py(px(1.0))
@@ -1344,7 +1351,11 @@ fn localized_content(
     let draft_focus = state.draft_focus;
     let search_selection = state.search_selection;
     let viewport_laid_out = state.viewport_laid_out;
+    // Borrow the outline width + offset from the page gutters. Keep the
+    // content and vertical scroll coordinates unchanged inside the clip.
+    let focus_gutter = px(4.0);
     let page = scroll()
+        .mx(px(-focus_gutter.0))
         .test_id("texzi.settings.scroll")
         .element_ref(&state.viewport)
         .content_offset(point(px(0.0), px(scroll_y.get_untracked())))
@@ -1520,7 +1531,7 @@ fn localized_content(
                         )
                     })
                 }))
-                .child(page.flex_1().min_h(px(0.0)).child(dynamic(move || {
+                .child(page.flex_1().min_h(px(0.0)).child(view().px(focus_gutter).child(dynamic(move || {
                     let term = term.get();
                     let results = results.get();
                     let category = section.get();
@@ -1696,7 +1707,7 @@ fn localized_content(
                             .then(|| explorer_card::ExplorerMenuCard::element(())),
                     )
                     .into_element()
-                }))),
+                })))),
         )
 }
 
@@ -1777,6 +1788,10 @@ fn no_results(term: String, query: Signal<String>, pending: Signal<bool>) -> Any
         )
         .into_element()
 }
+
+#[cfg(test)]
+#[path = "settings_view/baseline_tests.rs"]
+mod baseline_tests;
 
 #[cfg(test)]
 mod tests {
