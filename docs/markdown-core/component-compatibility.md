@@ -13,7 +13,11 @@ Keep the patched NSH 0.7.1 Windows adapter for the Markdown core refactor. The S
 
 Check both feature declarations and resolved package sources when updating a pin. Keep NSH types on one source graph and keep UI dependencies out of the core. [Workspace manifest](../../Cargo.toml) · [App manifest](../../crates/texzi-app/Cargo.toml) · [Dependency lock](../../Cargo.lock) · [Toolchain](../../rust-toolchain.toml) · [Windows CI](../../.github/workflows/windows-ci.yml)
 
-The base vendor tree is `a8e35db6e996467b585ca1d425406464b405bb19`. Its M0 upstream comparison counted 46 modified and 13 added source/font files. The Windows tree is `668b1d0b0ef7c8628edd5f1cb66aa0a9680e3bba`, with 31 modified and 22 added source files. Compare the two `UPSTREAM-MANIFEST.json` files, upstream Cargo manifests and patch notes to decide which patches a candidate has absorbed and which still need a port. Retain the licenses and font notices. [Base patch inventory](../../vendor/nsh-base/TEXZI-PATCH.md) · [Windows patch inventory](../../vendor/nsh-platform-windows/TEXZI-PATCH.md)
+At M0 (`a99d65b7`), the vendored base tree was `a8e35db6e996467b585ca1d425406464b405bb19`. The comparison against upstream at that point counted 46 modified and 13 added source/font files in the base, and 31 modified and 22 added source files in the Windows platform.
+
+The regression build at `3925a590` uses base tree `8acf62120fa5ab00e751c980854f693ab1a8e23e`. Since M0, `99618517` added opt-in drawing and invalidation for multiple rich selections, and `419c8810` kept extended graphemes intact during ordinary rich input. The changes cover three Rust files and the base patch inventory. Both revisions use Windows tree `668b1d0b0ef7c8628edd5f1cb66aa0a9680e3bba`. Run `git ls-tree HEAD vendor/nsh-base vendor/nsh-platform-windows` to check the two objects in a checkout.
+
+Compare the two `UPSTREAM-MANIFEST.json` files, upstream Cargo manifests and patch notes to decide which patches a candidate has absorbed and which still need a port. Retain the licenses and font notices. [Base patch inventory](../../vendor/nsh-base/TEXZI-PATCH.md) · [Windows patch inventory](../../vendor/nsh-platform-windows/TEXZI-PATCH.md)
 
 ## Candidate trial order
 
