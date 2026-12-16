@@ -1459,6 +1459,24 @@ fn delayed_auto_save_survives_other_tabs_and_an_edit_during_publication() {
     std::fs::remove_dir(root).unwrap();
 }
 
+pub(super) fn replace_with_backup(path: &std::path::Path, new: &std::path::Path, backup: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (path, new, backup) = (wide(path), wide(new), wide(backup));
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
+            path.as_ptr(), new.as_ptr(), backup.as_ptr(), 0, std::ptr::null(), std::ptr::null(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[test]
+fn save_failure_uses_paragraphs() {
+    let text = crate::i18n::format("dialog.incomplete", &[("message", &"draft")]);
+    assert!(text.starts_with("draft\n"), "{text:?}");
+}
+
 #[test]
 fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation() {
     for (choice, confirm, stale) in [
@@ -1565,6 +1583,7 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
             } else if !confirm || !state.dirty {
                 assert_eq!(state.dirty, !confirm);
                 let reload = choice == "重载磁盘版";
+                assert!(!state.notice.contains("正在保存"), "{}", state.notice);
                 assert_eq!(
                     state.bytes,
                     if reload {

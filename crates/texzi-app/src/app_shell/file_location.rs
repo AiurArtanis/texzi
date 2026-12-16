@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_rename_follows_the_open_original_past_a_same_name_replacement_and_back() {
+    fn unicode_rename_follows_only_when_original_name_is_vacant() {
         let epoch = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -359,13 +359,13 @@ mod tests {
 
         fs::rename(&original, &moved).unwrap();
         fs::write(&original, "另外一个文件").unwrap();
+        assert_eq!(opened.moved_path(&original).unwrap(), None);
+        assert_eq!(fs::read(&original).unwrap(), "另外一个文件".as_bytes());
+        fs::remove_file(&original).unwrap();
         let resolved = opened.moved_path(&original).unwrap().unwrap();
         assert_eq!(resolved, moved.canonicalize().unwrap());
         assert_eq!(fs::read(&resolved).unwrap(), "原稿字节".as_bytes());
-        assert_eq!(fs::read(&original).unwrap(), "另外一个文件".as_bytes());
         assert_eq!(opened.moved_path(&resolved).unwrap(), None);
-
-        fs::remove_file(&original).unwrap();
         fs::rename(&moved, &original).unwrap();
         assert_eq!(
             opened.moved_path(&resolved).unwrap(),

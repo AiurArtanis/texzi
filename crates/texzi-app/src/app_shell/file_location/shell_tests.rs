@@ -185,7 +185,7 @@ fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
 
     fs::rename(&original, &renamed).unwrap();
     fs::write(&original, REPLACEMENT).unwrap();
-    let destination = renamed.canonicalize().unwrap();
+    let destination = original.canonicalize().unwrap();
     let hard_link_path = hard_link.canonicalize().unwrap();
     check_locations(&mut core, &shell, &mut keys);
     in_shell(&mut core, &shell, move |shell| {
@@ -301,7 +301,17 @@ fn external_change_refreshes_clean_split_and_never_overwrites_pending_typing() {
     });
     let temp = dir.join("replacement.txt");
     fs::write(&temp, b"world").unwrap();
-    fs::rename(&temp, &path).unwrap();
+    let backup = path.with_extension("bak-atomic");
+    super::super::save_overlap_tests::replace_with_backup(&path, &temp, &backup);
+    check_locations(&mut core, &shell, &mut keys);
+    let expected = path.canonicalize().unwrap();
+    in_shell(&mut core, &shell, move |shell| {
+        for doc in [shell.primary().unwrap(), shell.visible_split().unwrap()] {
+            assert_eq!(doc.path.get().as_ref(), Some(&expected));
+        }
+    });
+    assert_eq!(fs::read(&backup).unwrap(), b"equal");
+    fs::remove_file(backup).unwrap();
     poll(&mut core, &mut keys, false);
     in_shell(&mut core, &shell, |shell| {
         assert_eq!(
