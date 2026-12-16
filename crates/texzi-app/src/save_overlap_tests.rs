@@ -34,6 +34,7 @@ struct EditorState {
     token: StateToken,
     dirty: bool,
     path: Option<PathBuf>,
+    checking: bool,
     notice: String,
     receipt: Option<save_status::SaveReceipt>,
     active: bool,
@@ -96,6 +97,7 @@ fn SaveOverlapFixture() -> impl IntoElement {
                             token: snapshot.token,
                             dirty: doc.source.is_dirty().unwrap(),
                             path: doc.path.get(),
+                            checking: observed.checking_file_locations.get(),
                             notice: observed.notice.get(),
                             receipt: observed.last_save_receipt.get(),
                             active: observed
@@ -1469,6 +1471,80 @@ pub(super) fn replace_with_backup(path: &std::path::Path, new: &std::path::Path,
         )
     };
     assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[test]
+fn atomic_backup_manual_save() {
+    atomic_backup_dirty("off");
+}
+
+#[test]
+fn atomic_backup_delayed_save() {
+    atomic_backup_dirty("afterDelay");
+}
+
+fn atomic_backup_dirty(mode: &'static str) {
+    let root = std::env::temp_dir().join(format!("atomic-backup-{}-{mode}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("named.txt");
+    let backup = root.join("named.txt.bak-atomic");
+    let incoming = root.join("incoming.txt");
+    std::fs::write(&path, b"original").unwrap();
+    std::fs::write(&incoming, b"external").unwrap();
+    let path = path.canonicalize().unwrap();
+    let probe = Rc::new(Probe {
+        auto_save: Some((path.clone(), mode)),
+        configure: RefCell::new(Some(Box::new(|shell| {
+            let watcher = shell.clone();
+            on_key("f5", move |_| watcher.check_open_file_locations());
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    harness.change_input(&mut core, "!");
+    replace_with_backup(&path, &incoming, &backup);
+    harness.key(&mut core, "f5");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.display_frame(&mut core);
+        let state = harness.sample(&mut core, &probe);
+        if !state.checking { break; }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    if mode == "off" { harness.key(&mut core, "ctrl+s"); }
+    let mut cancelled = false;
+    loop {
+        harness.display_frame(&mut core);
+        let state = harness.sample(&mut core, &probe);
+        if state.notice.starts_with("已暂停 named.txt 的自动保存") || state.notice == "已取消保存" || !state.dirty {
+            let saved = std::fs::read(&backup).unwrap();
+            eprintln!("path={:?} dirty={} backup={saved:?} notice={}", state.path, state.dirty, state.notice);
+            assert_eq!(saved, b"original");
+            assert_eq!(state.path.as_ref(), Some(&path));
+            assert!(state.dirty);
+            assert_eq!(state.bytes, b"!original");
+            assert_eq!(cancelled, mode == "off");
+            break;
+        }
+        if let Some(d) = harness.commands.drain(..).find_map(|c| if let Command::Dialog(d) = c { Some(d) } else { None }) {
+            assert_eq!(mode,"off");
+            assert!(!cancelled);
+            assert!(d.buttons.iter().any(|b| b.text.contains("比较")));
+            let i = d.buttons.iter().position(|b| b.text == "取消").unwrap();
+            assert!(core.component_event(ROOT_ID, EventKind::Dialog, &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(d.id as f64)), ("index", PayloadValue::Number(i as f64))
+            ])));
+            cancelled=true;
+        }
+        assert!(Instant::now() < deadline, "{}", state.notice);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    drop(core);
+    assert_eq!(std::fs::read(&path).unwrap(), b"external");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(backup).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[test]
