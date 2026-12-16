@@ -132,6 +132,39 @@ fn heading_paragraph_and_list_replace_preserve_bom_mixed_endings_and_selection_d
 }
 
 #[test]
+fn a_combined_grapheme_replaces_both_ranges_in_one_revision() {
+    let original = "ab cd\r\n\r\nTail __Keep__ &amp;\r\n";
+    with_doc(original, |w| {
+        let a = w.position("ab");
+        let b = w.position("cd");
+        w.place(a + 1, a);
+        click(w, b, false);
+        click(w, b + 1, true);
+        let initial = state(w);
+        assert_eq!(initial.1, [(1, 0), (3, 4)]);
+        let text = "👨‍👩‍👧";
+        w.event(
+            w.left_sink(),
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.to_owned(),
+                count: 1,
+            },
+        );
+        let after = state(w);
+        assert_eq!(after.0, initial.0 + 1);
+        assert_eq!(after.2, (1, 0));
+        let edited = format!("{text}b {text}d\r\n\r\nTail __Keep__ &amp;\r\n");
+        assert_eq!(w.save(), edited.as_bytes());
+        w.undo();
+        assert_eq!(state(w).1, initial.1);
+        assert_eq!(w.save(), original.as_bytes());
+        w.action(|(_, g)| g[0].shell_history(false).unwrap());
+        assert_eq!(w.save(), edited.as_bytes());
+    });
+}
+
+#[test]
 fn backward_and_forward_delete_whole_graphemes_once() {
     for key in ["delete", "backspace"] {
         let original = "ab😀cd\n\nx中y\n";

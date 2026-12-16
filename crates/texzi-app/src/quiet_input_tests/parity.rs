@@ -281,7 +281,7 @@ pub(super) fn replay(
             assert!(
                 faults.is_empty(),
                 "{id}/{variant}/{stage}/{}: {}",
-                step["key"].as_str().unwrap(),
+                step["key"].as_str().unwrap_or("input"),
                 faults.join("; ")
             );
         }

@@ -126,6 +126,29 @@ fn cross_paragraph_list_paste_cannot_replace_a_source_only_definition() {
 }
 
 #[test]
+fn a_coalesced_replacement_never_saves_part_of_the_first_grapheme_on_undo() {
+    for first in ["e\u{301}", "👨‍👩‍👧", "👍🏾", "🇨🇳", "✈\u{fe0f}"] {
+        let typed = format!("{first}Q");
+        for reverse in [false, true] {
+            let case = json!({
+                "id":format!("149-grapheme-{}-{reverse}", first.len()),
+                "source":"### 左‹ab›右 ###\n\n__Keep__ &amp;\n", "bom":true,
+                "final":format!("### 左{typed}右 ###\n\n__Keep__ &amp;\n"),
+                "reverseSelection":reverse, "requiresEdit":true,
+                "steps":[
+                    {"text":typed,"save":true},
+                    {"undo":true,"textContent":format!("左{first}右"),"save":true},
+                    {"undo":false,"textContent":format!("左{typed}右")}
+                ]
+            });
+            for eol in ["\n", "\r\n"] {
+                run_case(&case, eol);
+            }
+        }
+    }
+}
+
+#[test]
 fn one_coalesced_sink_change_and_individual_character_changes_share_the_q_boundary() {
     for (range, (selected, replacement), intermediate) in [
         ("word", WORD, "Q开始。"),

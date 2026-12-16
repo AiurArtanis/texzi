@@ -34,6 +34,11 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Rich editor
 
+- The hidden input in `rich_editor/view/controller.rs` routes a single
+  ordinary text change by extended grapheme. Replacing a selection cannot
+  leave part of a combined character in the first undo entry. Separate
+  keystrokes retain their input-rule boundaries and IME commits stay whole.
+
 - Custom selections may opt in to text range drawing. Their collapsed carets
   and secondary selections follow the existing content geometry and clip.
   The default remains off for table cells and other custom selections.

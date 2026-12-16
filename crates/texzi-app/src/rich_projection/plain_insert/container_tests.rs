@@ -176,7 +176,12 @@ fn a08_mixed_editor_sequences_match_cold_import_after_every_command() {
         assert_eq!(fresh.rich_position(byte), Some(caret));
         let active = gate.selection_view().snapshot().unwrap();
         assert_eq!(active.revision, revision);
-        assert_eq!(active.selections.ranges, [(byte, byte)]);
+        // A hard break and the following leaf can share a caret. The
+        // default source edge precedes the indentation, whereas the edit
+        // ends just after it. Both edges must resolve to the same caret.
+        let suffix = fresh.source.find("ta\n+ ").expect("unchanged suffix");
+        assert_eq!(fresh.rich_position(suffix), Some(caret));
+        assert_eq!(active.selections.ranges, [(suffix, suffix)]);
     }
 
     let source = "首 [ref][id] &amp;\n\n+ Alpha\n+ Beta\n+ \n\n| A | B |\n| --- | --- |\n| kiwi |  |\n\nTail __guard__ [next][id]\n\n[id]: <./a> 'T'\n";

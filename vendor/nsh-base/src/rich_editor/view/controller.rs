@@ -4089,16 +4089,14 @@ pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
 }
 
 /// The insertions a change of the sink's text makes: an input method's
-/// commit as one, else each character on its own, as it was typed. A
-/// platform may coalesce a frame's keys (or a test's typed string) into one
-/// change; input rules must still see each character.
+/// commit as one, otherwise one extended grapheme at a time. A platform
+/// can coalesce several keys into one change. Input rules still see the
+/// distinct keys, without publishing a partial grapheme into history.
 fn typed_pieces(text: &str, composed: bool) -> Vec<&str> {
     if composed {
         return vec![text];
     }
-    text.char_indices()
-        .map(|(i, c)| &text[i..i + c.len_utf8()])
-        .collect()
+    text.graphemes(true).collect()
 }
 
 /// `selection` widened to the whole sibling blocks it spans, when it spans
@@ -4133,6 +4131,10 @@ mod tests {
         assert_eq!(typed_pieces("a**b", false), ["a", "*", "*", "b"]);
         assert_eq!(typed_pieces("中文", false), ["中", "文"]);
         assert_eq!(typed_pieces("中文", true), ["中文"]);
+        assert_eq!(
+            typed_pieces("e\u{301}👨‍👩‍👧👍🏾🇨🇳Q", false),
+            ["e\u{301}", "👨‍👩‍👧", "👍🏾", "🇨🇳", "Q"]
+        );
         assert!(typed_pieces("", false).is_empty());
     }
 
