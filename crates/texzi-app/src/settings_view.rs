@@ -1016,7 +1016,7 @@ fn dropdown_picker(
                 ("utf-16le", "UTF-16 LE"),
             ]
             .into_iter()
-            .filter(move |_|id == settings::DEFAULT_ENCODING)
+            .filter(move |_| id == settings::DEFAULT_ENCODING)
             .map(move |(value, label)| {
                 let choose = choose.clone();
                 choice_control(move || selected.get().as_ref() == value)
@@ -2753,21 +2753,37 @@ mod tests {
     }
 
     #[component]
-    fn DefaultEncodingFixture(props: SettingsLayoutProps) -> impl IntoElement {
+    fn DropdownFixture(props: AppearanceLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
         let view = Rc::new(SettingsView::new());
-        view.locate(settings::DEFAULT_ENCODING);
+        view.locate(if props.setting == settings::TAB_DISPLAY_WIDTH {
+            settings::TAB_DISPLAY_WIDTH
+        } else {
+            settings::DEFAULT_ENCODING
+        });
         content(settings, view, signal(None), signal(props.narrow), None)
     }
 
     #[test]
     fn default_encoding_combobox_contains_all_seven_real_encodings() {
         for (width, narrow) in [(800.0, false), (335.0, true)] {
-            assert_default_encoding_options(width, narrow);
+            assert_dropdown_options(width, narrow, settings::DEFAULT_ENCODING, "新文件默认编码");
         }
     }
 
-    fn assert_default_encoding_options(width: f32, narrow: bool) {
+    #[test]
+    fn tab_display_width_combobox_contains_only_display_stops() {
+        for (width, narrow) in [(800.0, false), (335.0, true)] {
+            assert_dropdown_options(width, narrow, settings::TAB_DISPLAY_WIDTH, "Tab 显示宽度");
+        }
+    }
+
+    fn assert_dropdown_options(
+        width: f32,
+        narrow: bool,
+        setting: &'static str,
+        name: &'static str,
+    ) {
         use nsh_core::{
             ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Size,
             element::{Environment, Root},
@@ -2779,8 +2795,11 @@ mod tests {
         environment.os = Os::Windows;
         environment.window = size;
         core.set_environment(environment);
-        core.mount_root(&Root::new::<DefaultEncodingFixture>(move || {
-            SettingsLayoutProps { narrow }
+        core.mount_root(&Root::new::<DropdownFixture>(move || {
+            AppearanceLayoutProps {
+                narrow,
+                setting: setting.to_owned(),
+            }
         }));
         let mut trigger = None;
         let mut description = None;
@@ -2791,13 +2810,12 @@ mod tests {
                     match item {
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Combobox
-                                && props.accessibility.label.as_deref()
-                                    == Some("新文件默认编码") =>
+                                && props.accessibility.label.as_deref() == Some(name) =>
                         {
                             trigger = Some(id);
                         }
                         MountItem::Text { id, text, .. }
-                            if text.text == setting_description(settings::DEFAULT_ENCODING) =>
+                            if text.text == setting_description(setting) =>
                         {
                             description = Some(id);
                         }
@@ -2843,10 +2861,17 @@ mod tests {
                 }
             }
         }
-        let expected = settings::definition(settings::DEFAULT_ENCODING)["options"]
-            .as_array()
-            .unwrap();
-        assert_eq!(expected.len(), 7);
+        let expected = settings::definition(setting)["options"].as_array().unwrap();
+        if setting == settings::TAB_DISPLAY_WIDTH {
+            let stops = labels
+                .iter()
+                .filter_map(|label| label.parse::<usize>().ok())
+                .collect::<Vec<_>>();
+            assert_eq!(stops, [1, 2, 4]);
+            assert_eq!(expected.len(), 3);
+        } else {
+            assert_eq!(expected.len(), 7);
+        }
         for expected in expected {
             let label = expected["label"].as_str().unwrap();
             assert!(
