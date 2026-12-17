@@ -34,9 +34,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
 
-mod motion;
 #[cfg(windows)]
 mod delivery;
+mod motion;
+#[cfg(windows)]
+mod probe;
 #[cfg(windows)]
 mod shortcut;
 #[cfg(windows)]
@@ -373,7 +375,12 @@ impl Blitz {
     }
 
     pub(super) fn open_internal(self: &Rc<Self>) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.window.borrow().is_some() && !self.sending.get_untracked() {
+            #[cfg(windows)]
+            self.revoke();
             self.invocation.set(Some(Invocation::Internal));
             self.warning.set(None);
             self.feedback.set(self.shortcut_feedback());
@@ -385,12 +392,18 @@ impl Blitz {
     }
 
     fn focus_window(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if let Some(window) = self.window.borrow().clone() {
             window.focus();
         }
     }
 
     fn open(self: &Rc<Self>, invocation: Invocation) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.window.borrow().is_some() {
             self.focus_window();
             return;
@@ -496,6 +509,9 @@ impl Blitz {
     }
 
     fn close_draft(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         #[cfg(windows)]
         if self.sending.get_untracked() {
             self.revoke();
@@ -522,6 +538,7 @@ impl Blitz {
             self.generation.set(self.generation.get().wrapping_add(1));
         }
         self.window.take();
+        let _ = self.motion.folding.try_set(false);
         let _ = self.invocation.try_set(None);
         let _ = self.sending.try_set(false);
         let _ = self.feedback.try_set(None);
@@ -532,6 +549,9 @@ impl Blitz {
     }
 
     fn set_mode(&self, rich: bool) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.sending.get_untracked() {
             return;
         }
@@ -575,6 +595,9 @@ impl Blitz {
     }
 
     fn clear(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.gate.busy() || self.sending.get_untracked() {
             return;
         }
@@ -618,6 +641,9 @@ impl Blitz {
     }
 
     fn copy(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.gate.busy() || self.sending.get_untracked() {
             return;
         }
@@ -702,7 +728,11 @@ impl Blitz {
     fn can_send(&self) -> bool {
         #[cfg(windows)]
         {
-            self.show_insert() && !self.sending.get() && !self.gate.busy() && self.has_draft()
+            self.show_insert()
+                && !self.motion.folding()
+                && !self.sending.get()
+                && !self.gate.busy()
+                && self.has_draft()
         }
         #[cfg(not(windows))]
         false
@@ -864,7 +894,7 @@ impl Blitz {
                     .snapshot()
                     .is_ok_and(|s| s.revision == attempt.revision) =>
             {
-                self.close_draft()
+                self.verified_close()
             }
             Ok(()) => self.warning.set(Some(TARGET_CHANGED)),
             Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),
@@ -2133,7 +2163,6 @@ mod tests {
             launcher: NodeId,
             controls: HashMap<String, (NodeId, bool)>,
             input: Option<NodeId>,
-            warning: Option<NodeId>,
             keys: Option<Arc<Keymap>>,
             window: Option<NodeId>,
             closed: usize,
@@ -2176,7 +2205,6 @@ mod tests {
                     launcher,
                     controls: HashMap::new(),
                     input: None,
-                    warning: None,
                     keys: None,
                     window: None,
                     closed: 0,
@@ -2270,7 +2298,6 @@ mod tests {
                             }
                             match props.test_id.as_deref() {
                                 Some(BLITZ_KEYBOARD_INPUT_ID) => self.input = Some(id),
-                                Some("texzi.blitz.warning") => self.warning = Some(id),
                                 _ => {}
                             }
                         }
@@ -2287,14 +2314,10 @@ mod tests {
                                 self.closed += 1;
                                 self.controls.clear();
                                 self.input = None;
-                                self.warning = None;
                             } else {
                                 self.controls.retain(|_, (control, _)| *control != id);
                                 if self.input == Some(id) {
                                     self.input = None;
-                                }
-                                if self.warning == Some(id) {
-                                    self.warning = None;
                                 }
                             }
                         }
@@ -2411,6 +2434,10 @@ mod tests {
             mounted.pump();
             assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
             assert_eq!(probe.focus_attempts.get(), 1);
+            assert_eq!(mounted.closed, 0);
+            assert!(!mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(250));
+            mounted.pump();
             assert_eq!(mounted.closed, 1, "confirmed insert must close the draft");
             assert!(!mounted.ctrl_enter(window));
             assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
@@ -2648,10 +2675,7 @@ mod tests {
             assert_eq!(mounted.window, Some(window));
             assert_eq!(mounted.closed, 1);
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(
-                mounted.warning.is_some(),
-                "the reopened window shows the warning"
-            );
+            assert_eq!(mounted.footer(), crate::i18n::text("blitz.unknownStatus"));
             assert!(!mounted.controls.contains_key("回填"));
             assert!(!mounted.controls["复制"].1, "manual copy is available");
 
@@ -2698,6 +2722,8 @@ mod tests {
             clock.advance_to(now() + Duration::from_millis(1));
             mounted.pump();
             assert_eq!(&*next.insertions.borrow(), &[DRAFT]);
+            clock.advance_to(now() + Duration::from_millis(250));
+            mounted.pump();
             assert_eq!(mounted.closed, 2);
             assert_eq!(mounted.window, None);
         }
@@ -2732,6 +2758,8 @@ mod tests {
             clock.advance_to(now() + Duration::from_millis(1));
             mounted.pump();
             assert_eq!(&*next.insertions.borrow(), &[NEW_DRAFT]);
+            clock.advance_to(now() + Duration::from_millis(250));
+            mounted.pump();
             assert_eq!(mounted.closed, 2);
             assert_eq!(mounted.window, None);
         }
