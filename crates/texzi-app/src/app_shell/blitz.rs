@@ -43,6 +43,8 @@ mod probe;
 #[cfg(windows)]
 mod shortcut;
 #[cfg(windows)]
+mod submit_keys;
+#[cfg(windows)]
 mod windows;
 
 pub(super) const DEFAULT_SHORTCUT: &str = crate::settings::DEFAULT_BLITZ_SHORTCUT;
@@ -189,6 +191,8 @@ pub(super) struct Blitz {
     #[cfg(windows)]
     pending: RefCell<Option<delivery::Attempt>>,
     #[cfg(windows)]
+    submit_keys: submit_keys::Keys,
+    #[cfg(windows)]
     generation: Cell<u64>,
     #[cfg(windows)]
     draft_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -249,6 +253,8 @@ impl Blitz {
             ticket: RefCell::default(),
             #[cfg(windows)]
             pending: RefCell::default(),
+            #[cfg(windows)]
+            submit_keys: submit_keys::Keys::default(),
             #[cfg(windows)]
             generation: Cell::default(),
             #[cfg(windows)]
@@ -433,6 +439,8 @@ impl Blitz {
         }
         #[cfg(windows)]
         self.external_activation_attempted.set(false);
+        #[cfg(windows)]
+        self.submit_keys.reset();
         #[cfg(windows)]
         {
             self.draft_open
@@ -772,7 +780,9 @@ impl Blitz {
         false
     }
 
-    fn send(self: &Rc<Self>) {
+    fn send(self: &Rc<Self>, shortcut: bool) {
+        #[cfg(not(windows))]
+        let _ = shortcut;
         #[cfg(windows)]
         {
             if !self.can_send() {
@@ -838,15 +848,23 @@ impl Blitz {
                 self.revoke();
                 return;
             };
+            if !self.submit_keys.begin(shortcut) {
+                self.revoke();
+                return;
+            }
             // Keep the window and source bytes in place until the target
             // confirms the full insert. A failed or uncertain delivery can
             // never turn into a second attempt against the same ticket.
             let blitz = self.clone();
             spawn(async move {
                 if !delivery::wait_release(|| {
-                    blitz.current_attempt(&attempt)
-                        && windows::active_blitz(blitz.native_title.get())
+                    if !blitz.current_attempt(&attempt)
+                        || !windows::active_blitz(blitz.native_title.get())
                             .is_some_and(|o| o == origin)
+                    {
+                        return None;
+                    }
+                    blitz.submit_keys.released()
                 })
                 .await
                 {
@@ -866,6 +884,7 @@ impl Blitz {
                         run_on_main_thread(move || {
                             alive.live()
                                 && std::time::Instant::now() < deadline
+                                && delivery::released()
                                 && alive.start_restore()
                                 && activate.request_focus(origin)
                         })
@@ -987,6 +1006,17 @@ impl Blitz {
         });
     }
 
+    #[cfg(windows)]
+    fn submit_edge(&self, event: &nsh_core::KeyEvent, down: bool) {
+        let waiting = self.sending.get_untracked();
+        self.submit_keys
+            .edge(event, down, self.gate.busy(), waiting);
+        if waiting && self.submit_keys.released().is_none() {
+            // Also rescind a queued restore before the main thread claims it.
+            self.revoke();
+        }
+    }
+
     fn bind_shortcuts(self: &Rc<Self>) {
         let options = KeyOptions {
             when: When::Always,
@@ -1010,7 +1040,7 @@ impl Blitz {
                     let send = send.clone();
                     // Sending drops this binding. The pending insert belongs to the draft.
                     on_key_with("ctrl+enter", options, move |_| {
-                        draft_owner.run(|| send.send())
+                        draft_owner.run(|| send.send(true))
                     });
                 }
             }
@@ -1031,7 +1061,7 @@ impl Blitz {
                             .snapshot()
                             .is_ok_and(|s| s.revision == a.revision)
                     });
-                    if stale {
+                    if stale || draft.gate.busy() {
                         draft.revoke()
                     }
                 }
@@ -1160,6 +1190,14 @@ impl Blitz {
                     })),
             )
             .child(crate::i18n::chrome(move || footer.actions()));
+        #[cfg(windows)]
+        let sheet = {
+            let down = self.clone();
+            let up = self.clone();
+            sheet
+                .on_key_down(move |event: &nsh_core::KeyEvent| down.submit_edge(event, true))
+                .on_key_up(move |event: &nsh_core::KeyEvent| up.submit_edge(event, false))
+        };
         self.origami_sheet(sheet, opening)
     }
 
@@ -1302,7 +1340,7 @@ impl Blitz {
                         crate::i18n::text("blitz.insert"),
                         move || !availability.can_send() || availability.motion.folding(),
                         || true,
-                        move || send.send(),
+                        move || send.send(false),
                     )
                 },
             ))
@@ -2415,6 +2453,9 @@ mod tests {
                             }
                             match props.test_id.as_deref() {
                                 Some(BLITZ_KEYBOARD_INPUT_ID) => self.input = Some(id),
+                                Some("texzi.blitz") => {
+                                    self.controls.insert("sheet".to_owned(), (id, false));
+                                }
                                 _ => {}
                             }
                         }
@@ -2637,6 +2678,62 @@ mod tests {
             assert_eq!(mounted.closed, 1, "confirmed insert must close the draft");
             assert!(!mounted.ctrl_enter(window));
             assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+        }
+
+        #[test]
+        fn submit_edges_reach_the_mounted_sheet_without_editing_the_document() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let mut mounted = MountedWriteback::new(Some(probe(Ok(()), true)));
+            let sheet = mounted.controls["sheet"].0;
+            let mut edge = |code: &'static str, kind, ctrl| {
+                let mut e = nsh_core::KeyEvent::default();
+                e.code = code.into();
+                e.modifiers.ctrl = ctrl;
+                assert!(
+                    mounted
+                        .core
+                        .component_event(sheet, kind, &EventPayload::Key(e))
+                );
+            };
+            edge("ControlRight", EventKind::KeyDown, true);
+            edge("NumpadEnter", EventKind::KeyDown, true);
+            assert!(mounted.blitz.submit_keys.begin(true));
+            edge("ControlRight", EventKind::KeyUp, false);
+            assert_eq!(mounted.blitz.submit_keys.released(), Some(false));
+            edge("NumpadEnter", EventKind::KeyUp, false);
+            assert_eq!(mounted.blitz.submit_keys.released(), Some(true));
+            assert_eq!(mounted.draft_and_warning().0, DRAFT);
+        }
+
+        #[test]
+        fn ctrl_enter_observes_late_focus_but_never_writes_at_or_after_deadline() {
+            for (ready_ms, expected) in [(180, 1), (200, 0), (201, 0)] {
+                let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+                let _clock = clock.enter();
+                let probe = probe(Ok(()), true);
+                probe.focus.set(ProbeFocus::Waiting);
+                let mut mounted = MountedWriteback::new(Some(probe.clone()));
+                let window = mounted.window.unwrap();
+                let start = now();
+                assert!(mounted.ctrl_enter(window));
+                for ms in [1, 25, 49, 73, 97, 121, 145, 169] {
+                    clock.advance_to(start + Duration::from_millis(ms));
+                    mounted.pump();
+                }
+                clock.advance_to(start + Duration::from_millis(ready_ms));
+                probe.focus.set(ProbeFocus::Ready);
+                if ready_ms < 193 {
+                    clock.advance_to(start + Duration::from_millis(193));
+                }
+                mounted.pump();
+                assert_eq!(probe.insertions.borrow().len(), expected);
+                assert_eq!(probe.focus_attempts.get(), 1);
+                if expected == 0 {
+                    assert_eq!(mounted.window, Some(window));
+                    assert_eq!(mounted.closed, 0);
+                }
+            }
         }
 
         #[test]

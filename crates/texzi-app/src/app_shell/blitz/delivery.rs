@@ -7,7 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RWIN,
+    VK_SHIFT,
 };
 
 pub(super) struct Permit {
@@ -63,16 +64,27 @@ impl Attempt {
 // Observe the high bit only. Never replay the chord or synthesize input.
 pub(super) fn released() -> bool {
     // SAFETY: these virtual-key state queries take no pointers.
-    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RETURN]
-        .into_iter()
-        .all(|key| unsafe { GetAsyncKeyState(key.into()) } >= 0)
+    [
+        VK_CONTROL,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_MENU,
+        VK_SHIFT,
+        VK_LWIN,
+        VK_RWIN,
+        VK_RETURN,
+    ]
+    .into_iter()
+    .all(|key| unsafe { GetAsyncKeyState(key.into()) } >= 0)
 }
 
-pub(super) async fn wait_release(current: impl Fn() -> bool) -> bool {
+pub(super) async fn wait_release(current: impl Fn() -> Option<bool>) -> bool {
     let until = Instant::now() + Duration::from_millis(1500);
-    while current() && Instant::now() < until {
-        if released() {
-            return true;
+    while Instant::now() < until {
+        match current() {
+            None => return false,
+            Some(true) if released() => return Instant::now() < until,
+            Some(_) => {}
         }
         nsh_core::element::timer(Duration::from_millis(20)).await;
     }

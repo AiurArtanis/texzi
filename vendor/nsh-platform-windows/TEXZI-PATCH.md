@@ -94,3 +94,11 @@ The workbench passes its UI family to its own surface on the engine main
 thread. Custom dialog labels use that installed family, with the system
 message family as fallback. Monospace paths and native file pickers keep
 their independent typography.
+
+### Blitz submit-key release (#164)
+
+Only the opted-in `texzi.blitz.keyboard-input` in its own child window reports
+Ctrl, Return and modifier edges directly to the listening `texzi.blitz` sheet.
+The native text field does not use the custom-view release path. The notification
+precedes keymap consumption, carries no text, and does not change capture, IME,
+menu routing or the keymap's existing suppression of held shortcuts.
