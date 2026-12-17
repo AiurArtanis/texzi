@@ -907,10 +907,10 @@ fn dropdown_picker(
     scope: Option<PathBuf>,
 ) -> impl IntoElement {
     let definition = settings::definition(id);
-    let key = |option: &'static serde_json::Value| {
-        option["value"]
-            .as_str()
-            .unwrap_or_else(|| option["label"].as_str().unwrap())
+    let key = |option: &'static serde_json::Value| match &option["value"] {
+        serde_json::Value::String(value) => value.clone(),
+        serde_json::Value::Number(value) => value.to_string(),
+        _ => unreachable!("dropdown registry accepts only string and numeric values"),
     };
     let options = definition["options"].as_array().unwrap();
     let read = prefs.clone();

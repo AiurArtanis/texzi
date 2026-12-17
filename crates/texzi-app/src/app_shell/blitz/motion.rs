@@ -91,7 +91,7 @@ impl Blitz {
                             blitz.close_draft();
                         } else {
                             p.set(1.);
-                            blitz.warning.set(Some(TARGET_CHANGED));
+                            blitz.warning.set(Some(DraftWarning::Changed));
                         }
                     }
                 });

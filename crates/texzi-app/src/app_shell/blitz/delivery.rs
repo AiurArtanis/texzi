@@ -16,6 +16,7 @@ pub(super) struct Permit {
 const WAITING: u8 = 0;
 const REVOKED: u8 = 1;
 const DISPATCHED: u8 = 2;
+const RESTORING: u8 = 3;
 
 #[derive(Clone)]
 pub(super) struct Attempt {
@@ -35,16 +36,26 @@ impl Attempt {
         }
     }
     pub fn live(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == WAITING
+        matches!(self.phase.load(Ordering::Acquire), WAITING | RESTORING)
+    }
+    pub fn restoring(&self) -> bool {
+        matches!(self.phase.load(Ordering::Acquire), RESTORING | DISPATCHED)
+    }
+    pub fn start_restore(&self) -> bool {
+        self.phase
+            .compare_exchange(WAITING, RESTORING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
     pub fn begin(&self) -> bool {
         self.phase
-            .compare_exchange(WAITING, DISPATCHED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(RESTORING, DISPATCHED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
     pub fn cancel(&self) -> bool {
         self.phase
-            .compare_exchange(WAITING, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+                (p != DISPATCHED).then_some(REVOKED)
+            })
             != Err(DISPATCHED)
     }
 }
@@ -76,6 +87,9 @@ mod tests {
         for cancel_first in [true, false] {
             let a = Attempt::new(Permit { generation: 2 }, 7, [0; 32]);
             let worker = a.clone();
+            assert!(!worker.begin());
+            assert!(worker.start_restore());
+            assert!(!worker.start_restore());
             if cancel_first {
                 assert!(a.cancel())
             } else {

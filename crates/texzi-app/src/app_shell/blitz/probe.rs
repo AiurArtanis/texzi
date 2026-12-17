@@ -3,7 +3,7 @@
 use super::windows::{ShortcutSource, Target};
 use std::{
     sync::{
-        OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
@@ -32,6 +32,7 @@ pub(super) enum Evidence {
     Unrelated,
     ReadOnly,
     NativeEdit,
+    Confirmed,
     SelectionConflict,
     Composing,
     FocusedEdit,
@@ -39,7 +40,63 @@ pub(super) enum Evidence {
     Unsupported,
 }
 
+enum Check {
+    Bind,
+    Recheck(Arc<()>),
+    Receipt(Target, String),
+}
+
+// This stays on the MTA. A window handle or a fresh provider with a
+// similar accessibility tree cannot supply the original document witness.
+struct Witness {
+    token: Weak<()>,
+    leaf: IUIAutomationElement,
+    pattern: Option<IUIAutomationTextPattern>,
+}
+
+impl Witness {
+    fn same(&self, client: &IUIAutomation, token: &Arc<()>, leaf: &IUIAutomationElement) -> bool {
+        self.token.ptr_eq(&Arc::downgrade(token)) &&
+        // SAFETY: both proxies are kept on this MTA.
+        unsafe {client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
+    }
+
+    fn confirms(
+        &self,
+        client: &IUIAutomation,
+        expected: &str,
+        current: impl Fn() -> bool,
+    ) -> Option<()> {
+        if expected.is_empty() || expected.len() > 32768 || !current() {
+            return None;
+        }
+        // SAFETY: query only the retained pattern of the *original* empty
+        // inbox Edit. No provider found after dispatch gets the draft. Never
+        // fetch its text. Compare the case-sensitive match with BOTH ends.
+        unsafe {
+            let document = self.pattern.as_ref()?.DocumentRange().ok()?;
+            if !client
+                .CompareElements(&self.leaf, &document.GetEnclosingElement().ok()?)
+                .ok()?
+                .as_bool()
+                || !current()
+            {
+                return None;
+            }
+            let needle = windows::core::BSTR::from(expected);
+            let found = document.FindText(&needle, false, false).ok()?;
+            for end in [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End] {
+                if document.CompareEndpoints(end, &found, end).ok()? != 0 {
+                    return None;
+                }
+            }
+            current().then_some(())
+        }
+    }
+}
+
 struct Request {
+    check: Check,
     until: Instant,
     identity: ShortcutSource,
     reply: oneshot::Sender<(Evidence, Option<Target>)>,
@@ -69,25 +126,78 @@ fn start() -> Option<SyncSender<Request>> {
                     let _ = c.SetTransactionTimeout(80);
                 }
             }
-            for req in receive {
+            let mut witness: Option<Witness> = None;
+            loop {
+                let req = match receive.recv_timeout(Duration::from_secs(1)) {
+                    Ok(r) => r,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if witness
+                            .as_ref()
+                            .is_some_and(|w| w.token.strong_count() == 0)
+                        {
+                            witness = None;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut leaf = None;
                 let current = || {
                     !req.reply.is_closed()
                         && Instant::now() < req.until
                         && req.identity.is_current()
                 };
-                let evidence = if current() && req.identity.ordinary_peer() {
+                let mut evidence = if current() && req.identity.ordinary_peer() {
                     client
                         .as_ref()
-                        .and_then(|c| observe(c, &req.identity, &current))
+                        .and_then(|c| observe(c, &req.identity, &current, &mut leaf))
                         .unwrap_or(Evidence::Unavailable)
                 } else {
                     Evidence::Protected
                 };
-                let native = if current() && evidence == Evidence::NativeEdit {
-                    req.identity.target(req.until)
-                } else {
-                    None
-                };
+                let mut native = None;
+                if current()
+                    && evidence == Evidence::NativeEdit
+                    && let (Some(c), Some(leaf)) = (&client, leaf)
+                {
+                    match &req.check {
+                        Check::Bind => {
+                            witness = None;
+                            if let Some(t) = req.identity.target(req.until) {
+                                // SAFETY: same guarded focused leaf, metadata only.
+                                let pattern = unsafe {
+                                    leaf.GetCurrentPatternAs::<IUIAutomationTextPattern>(
+                                        UIA_TextPatternId,
+                                    )
+                                    .ok()
+                                };
+                                witness = Some(Witness {
+                                    token: Arc::downgrade(&t.token),
+                                    leaf,
+                                    pattern,
+                                });
+                                native = Some(t);
+                            }
+                        }
+                        Check::Recheck(token) => {
+                            if witness.as_ref().is_some_and(|w| w.same(c, token, &leaf))
+                                && current()
+                            {
+                                native = req.identity.target(req.until);
+                            }
+                        }
+                        Check::Receipt(t, text) => {
+                            if let Some(original) = witness.take()
+                                && original.same(c, &t.token, &leaf)
+                                && original
+                                    .confirms(c, text, || current() && t.has_focus())
+                                    .is_some()
+                            {
+                                evidence = Evidence::Confirmed;
+                            }
+                        }
+                    }
+                }
                 let _ = req.reply.send((evidence, native));
                 BUSY.store(false, Ordering::Release);
             }
@@ -104,6 +214,29 @@ pub(super) async fn preflight(
     identity: &ShortcutSource,
     until: Instant,
 ) -> (Evidence, Option<Target>) {
+    request(Check::Bind, identity, until).await
+}
+pub(super) async fn recheck(
+    identity: &ShortcutSource,
+    until: Instant,
+    token: Arc<()>,
+) -> Option<Target> {
+    request(Check::Recheck(token), identity, until).await.1
+}
+pub(super) async fn confirmed(identity: &ShortcutSource, target: Target, expected: String) -> bool {
+    request(
+        Check::Receipt(target, expected),
+        identity,
+        Instant::now() + BUDGET,
+    )
+    .await
+    .0 == Evidence::Confirmed
+}
+async fn request(
+    check: Check,
+    identity: &ShortcutSource,
+    until: Instant,
+) -> (Evidence, Option<Target>) {
     if Instant::now() >= until {
         return (Evidence::Timeout, None);
     }
@@ -116,6 +249,7 @@ pub(super) async fn preflight(
     let (reply, mut receive) = oneshot::channel();
     if queue
         .try_send(Request {
+            check,
             identity: identity.clone(),
             until,
             reply,
@@ -142,6 +276,7 @@ fn observe(
     client: &IUIAutomation,
     source: &ShortcutSource,
     current: &impl Fn() -> bool,
+    original: &mut Option<IUIAutomationElement>,
 ) -> Option<Evidence> {
     // SAFETY: requests are scoped to one element. No COM object leaves the worker.
     unsafe {
@@ -292,6 +427,7 @@ fn observe(
                     return None;
                 }
             }
+            *original = Some(leaf);
             current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)

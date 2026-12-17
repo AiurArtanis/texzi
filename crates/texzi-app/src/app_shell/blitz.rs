@@ -61,13 +61,15 @@ const RETRY_SHORTCUT_INTERVAL: Duration = Duration::from_secs(3);
 const FOCUS_SETTLE_INTERVAL: Duration = Duration::from_millis(24);
 #[cfg(test)]
 const FOCUS_SETTLE_STEPS: u8 = 9;
-const TARGET_CHANGED: &str = "原输入焦点已变更，未自动插入；草稿已完整保留，可手动复制。";
-const RESTORE_FAILED: &str = "未能恢复原输入框焦点，草稿已保留，可手动复制。";
-const INSERT_REFUSED: &str = "原输入框已恢复，但未能安全插入，草稿已保留，可手动复制。";
-const TARGET_UNAVAILABLE: &str = "无法确认原光标可安全回写；草稿已完整保留，可手动复制。";
-#[cfg(windows)]
-const WRITEBACK_UNCONFIRMED: &str =
-    "回写结果未确认。请检查原输入框，可手动复制草稿。若要另起草稿，请从内部入口清空。";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftWarning {
+    Changed,
+    RestoreFailed,
+    Refused,
+    Unavailable,
+    Unknown,
+}
+
 // Only fixed internal stage codes are accepted. Never format window,
 // control, COM, clipboard, input, or document objects into diagnostics.
 #[cfg(windows)]
@@ -173,7 +175,7 @@ pub(super) struct Blitz {
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
     invocation: Signal<Option<Invocation>>,
-    warning: Signal<Option<&'static str>>,
+    warning: Signal<Option<DraftWarning>>,
     #[cfg(windows)]
     unconfirmed_drafts: Signal<UnconfirmedDrafts>,
     #[cfg(windows)]
@@ -466,7 +468,7 @@ impl Blitz {
                 invocation,
                 Invocation::Unavailable(_) | Invocation::UnverifiedHost(..)
             )
-            .then_some(TARGET_UNAVAILABLE),
+            .then_some(DraftWarning::Unavailable),
         );
         self.feedback.set(if internal {
             self.shortcut_feedback()
@@ -721,8 +723,10 @@ impl Blitz {
             }
             Some(Feedback::CopyPending(_)) => crate::i18n::text("blitz.copyingDraft").into(),
             None => crate::i18n::text(match self.draft_warning() {
-                Some(WRITEBACK_UNCONFIRMED) => "blitz.unknownStatus",
-                Some(TARGET_CHANGED | INSERT_REFUSED | RESTORE_FAILED) => "blitz.refusedStatus",
+                Some(DraftWarning::Unknown) => "blitz.unknownStatus",
+                Some(
+                    DraftWarning::Changed | DraftWarning::Refused | DraftWarning::RestoreFailed,
+                ) => "blitz.refusedStatus",
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => "blitz.unboundStatus",
             })
@@ -735,10 +739,10 @@ impl Blitz {
             .with(|mode| mode.as_ref().is_some_and(Invocation::external))
     }
 
-    fn draft_warning(&self) -> Option<&'static str> {
+    fn draft_warning(&self) -> Option<DraftWarning> {
         #[cfg(windows)]
         if self.blocked_draft.get() {
-            return Some(WRITEBACK_UNCONFIRMED);
+            return Some(DraftWarning::Unknown);
         }
         self.warning.get()
     }
@@ -805,7 +809,9 @@ impl Blitz {
                     let result = send_when_target_is_ready(
                         async move {
                             timer(Duration::from_millis(1)).await;
-                            guard.current_attempt(&check) && request.restore_focus()
+                            guard.current_attempt(&check)
+                                && check.start_restore()
+                                && request.restore_focus()
                         },
                         move || match observed.focus.get() {
                             tests::ProbeFocus::Waiting => windows::TargetFocus::Waiting,
@@ -860,6 +866,7 @@ impl Blitz {
                         run_on_main_thread(move || {
                             alive.live()
                                 && std::time::Instant::now() < deadline
+                                && alive.start_restore()
                                 && activate.request_focus(origin)
                         })
                         .await
@@ -873,9 +880,12 @@ impl Blitz {
                         {
                             return Err(windows::InsertError::NotDelivered);
                         }
-                        blocking(move || target.insert(origin, &text, &writing, deadline))
-                            .await
-                            .unwrap_or(Err(windows::InsertError::Unconfirmed))
+                        let original = target.clone();
+                        let delta =
+                            blocking(move || target.insert(origin, &text, &writing, deadline))
+                                .await
+                                .unwrap_or(Err(windows::InsertError::Unconfirmed))?;
+                        original.confirm_delta(delta).await
                     },
                 )
                 .await;
@@ -896,6 +906,22 @@ impl Blitz {
     }
 
     #[cfg(windows)]
+    fn focus_changed(&self, acquired: &Cell<bool>, focused: bool) {
+        if focused {
+            acquired.set(true);
+        } else if acquired.get()
+            && (self.ticket.borrow().is_some()
+                || self
+                    .pending
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|a| !a.restoring()))
+        {
+            self.revoke();
+        }
+    }
+
+    #[cfg(windows)]
     fn revoke(&self) {
         let armed = self.ticket.take().is_some();
         if let Some(attempt) = self.pending.take() {
@@ -903,11 +929,11 @@ impl Blitz {
                 trace("cancel", "already_dispatched");
                 self.remember_unknown(attempt.fingerprint);
             } else {
-                let _ = self.warning.try_set(Some(TARGET_CHANGED));
+                let _ = self.warning.try_set(Some(DraftWarning::Changed));
             }
             let _ = self.sending.try_set(false);
         } else if armed {
-            let _ = self.warning.try_set(Some(TARGET_CHANGED));
+            let _ = self.warning.try_set(Some(DraftWarning::Changed));
         }
     }
 
@@ -931,17 +957,19 @@ impl Blitz {
                     .snapshot()
                     .is_ok_and(|s| s.revision == attempt.revision) =>
             {
-                trace("verify", "native_delta_confirmed");
+                trace("verify", "full_range_confirmed");
                 self.verified_close(attempt.revision);
                 if let Some(cue) = cue {
                     cue.present();
                 }
             }
-            Ok(()) => self.warning.set(Some(TARGET_CHANGED)),
-            Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),
+            Ok(()) => self.warning.set(Some(DraftWarning::Changed)),
+            Err(windows::InsertError::FocusFailed) => {
+                self.warning.set(Some(DraftWarning::RestoreFailed))
+            }
             Err(windows::InsertError::NotDelivered) => {
                 trace("dispatch", "rejected_prewrite");
-                self.warning.set(Some(INSERT_REFUSED))
+                self.warning.set(Some(DraftWarning::Refused))
             }
             Err(windows::InsertError::Unconfirmed) => {
                 trace("verify", "unconfirmed");
@@ -1039,11 +1067,7 @@ impl Blitz {
             let owner = self.clone();
             let acquired = Cell::new(false);
             effect(move || {
-                if draft.state().is_some_and(|s| s.focused) {
-                    acquired.set(true);
-                } else if acquired.get() && owner.ticket.borrow().is_some() {
-                    owner.revoke();
-                }
+                owner.focus_changed(&acquired, draft.state().is_some_and(|s| s.focused));
             });
         }
         let display = computed(move || window.state().and_then(|state| state.display));
@@ -1280,10 +1304,10 @@ impl Blitz {
     fn footer_ink(&self) -> &'static str {
         let warning = self.draft_warning();
         #[cfg(windows)]
-        if warning == Some(WRITEBACK_UNCONFIRMED) {
+        if warning == Some(DraftWarning::Unknown) {
             return "error-fg";
         }
-        if warning.is_some_and(|message| message != TARGET_UNAVAILABLE) {
+        if warning.is_some_and(|message| message != DraftWarning::Unavailable) {
             return "warning-fg";
         }
         match self.feedback.get() {
@@ -2320,7 +2344,7 @@ mod tests {
                 self.pump();
             }
 
-            fn draft_and_warning(&mut self) -> (String, Option<&'static str>) {
+            fn draft_and_warning(&mut self) -> (String, Option<DraftWarning>) {
                 let blitz = self.blitz.clone();
                 inspect(&mut self.core, move || {
                     (blitz.draft().unwrap(), blitz.draft_warning())
@@ -2513,6 +2537,36 @@ mod tests {
         }
 
         #[test]
+        fn loss_before_restore_consumes_even_an_unchanged_empty_target_ticket() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for waiting in [false, true] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                let window = mounted.window.unwrap();
+                if waiting {
+                    assert!(mounted.ctrl_enter(window));
+                }
+                let blitz = mounted.blitz.clone();
+                inspect(&mut mounted.core, move || {
+                    let acquired = Cell::new(false);
+                    for focused in [false, true, false, true] {
+                        blitz.focus_changed(&acquired, focused);
+                    }
+                });
+                clock.advance_to(now() + Duration::from_millis(40));
+                mounted.pump();
+                assert!(!mounted.ctrl_enter(window));
+                assert_eq!(target.focus_attempts.get(), 0);
+                assert!(target.insertions.borrow().is_empty());
+                assert_eq!(
+                    mounted.draft_and_warning(),
+                    (DRAFT.into(), Some(DraftWarning::Changed))
+                );
+            }
+        }
+
+        #[test]
         fn draft_revision_change_while_waiting_prevents_dispatch_and_close() {
             let clock = Clock::manual(SystemTime::UNIX_EPOCH);
             let _clock = clock.enter();
@@ -2592,7 +2646,7 @@ mod tests {
                     (blitz.draft().unwrap(), blitz.draft_warning())
                 });
                 assert_eq!(draft, DRAFT);
-                assert_eq!(warning, Some(RESTORE_FAILED));
+                assert_eq!(warning, Some(DraftWarning::RestoreFailed));
                 assert_eq!(mounted.window, Some(window));
                 assert_eq!(mounted.closed, 0);
                 assert_eq!(probe.focus_attempts.get(), 1);
@@ -2622,9 +2676,9 @@ mod tests {
                 assert_eq!(
                     warning,
                     Some(if error == InsertError::NotDelivered {
-                        INSERT_REFUSED
+                        DraftWarning::Refused
                     } else {
-                        WRITEBACK_UNCONFIRMED
+                        DraftWarning::Unknown
                     })
                 );
                 assert_eq!(probe.focus_attempts.get(), 1);
@@ -2825,7 +2879,7 @@ mod tests {
             assert!(refused.insertions.borrow().is_empty());
             assert_eq!(
                 mounted.draft_and_warning(),
-                (DRAFT.to_owned(), Some(RESTORE_FAILED))
+                (DRAFT.to_owned(), Some(DraftWarning::RestoreFailed))
             );
             mounted.ctrl_enter(window);
             assert_eq!(

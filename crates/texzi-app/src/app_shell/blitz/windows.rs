@@ -191,8 +191,11 @@ fn host_label(stem: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) struct ObservedDelta(String);
+
 #[derive(Clone)]
 pub(super) struct Target {
+    pub(super) token: Arc<()>,
     window: usize,
     edit: usize,
     thread: u32,
@@ -305,6 +308,7 @@ impl Target {
         }
         let anchor = empty_document(edit, deadline)?;
         Some(Self {
+            token: Arc::new(()),
             window: window as usize,
             edit: edit as usize,
             thread,
@@ -344,9 +348,12 @@ impl Target {
         if !source.exact_leaf(self.edit, self.pid) {
             return false;
         }
-        let (_, fresh) =
-            super::probe::preflight(&source, deadline.min(Instant::now() + super::probe::BUDGET))
-                .await;
+        let fresh = super::probe::recheck(
+            &source,
+            deadline.min(Instant::now() + super::probe::BUDGET),
+            self.token.clone(),
+        )
+        .await;
         fresh.is_some_and(|t| {
             t.edit == self.edit
                 && t.window == self.window
@@ -358,13 +365,29 @@ impl Target {
         })
     }
 
+    pub(super) async fn confirm_delta(&self, delta: ObservedDelta) -> Result<(), InsertError> {
+        let missing = InsertError::Unconfirmed;
+        if !self.has_focus() {
+            return Err(missing);
+        }
+        let source = ShortcutSource::capture(self.window).ok_or(missing)?;
+        if !source.exact_leaf(self.edit, self.pid)
+            || !super::probe::confirmed(&source, self.clone(), delta.0).await
+            || !source.is_current()
+            || !self.has_focus()
+        {
+            return Err(missing);
+        }
+        Ok(())
+    }
+
     pub(super) fn insert(
         &self,
         origin: Origin,
         text: &str,
         attempt: &super::delivery::Attempt,
         until: Instant,
-    ) -> Result<(), InsertError> {
+    ) -> Result<ObservedDelta, InsertError> {
         let edit = self.edit as HWND;
         let not_sent = InsertError::NotDelivered;
         if !is_blitz(origin.hwnd as HWND, origin.title) || !self.has_focus() {
@@ -400,7 +423,8 @@ impl Target {
         {
             return Err(InsertError::Unconfirmed);
         }
-        Ok(())
+        super::trace("verify", "observed_delta");
+        Ok(ObservedDelta(text.replace('\n', "\r\n")))
     }
 
     pub(super) fn request_focus(&self, origin: Origin) -> bool {
