@@ -19,6 +19,7 @@
   "blitz.draftCopied": "Copied · Replaces clipboard (will not auto-paste)",
   "blitz.insert": "Insert",
   "blitz.insertPlacesThisDraftInDraftManually": "Insert places this draft in the original field without sending it. If the caret cannot be verified, copy and paste the draft manually.",
+  "blitz.internalDraftShort": "Internal draft",
   "blitz.internalDraftCurrentDocumentUnchanged": "Internal draft · Current document unchanged",
   "blitz.originalField": "Insert into original field",
   "blitz.shortcutError": "Windows refused this shortcut (0x{code}).",

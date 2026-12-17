@@ -1223,7 +1223,13 @@ impl Blitz {
             .child(view().min_w(px(0.)).flex_1().child(dynamic(move || {
                 let mode = title.invocation.get();
                 let caption = mode.as_ref().map(Invocation::caption).unwrap_or_default();
-                let badge = text(caption.clone())
+                let compact = matches!(mode.as_ref(), Some(Invocation::Internal))
+                    && crate::i18n::current() == crate::i18n::Language::English;
+                let badge = text(if compact {
+                    crate::i18n::text("blitz.internalDraftShort").to_owned()
+                } else {
+                    caption.clone()
+                })
                     .text_color(|| color("muted-readable"))
                     .text_size(px(11.5))
                     .number_of_lines(1)
@@ -1240,6 +1246,15 @@ impl Blitz {
                 } else {
                     let clear = clear.clone();
                     let enabled = clear.clone();
+                    let badge = if compact {
+                        badge.role(nsh_core::AccessibilityRole::Text)
+                            .accessible(true)
+                            .label(caption.clone())
+                            .tooltip(nsh_base::tooltip().child(text(caption).max_w(px(300.))))
+                            .into_element()
+                    } else {
+                        badge.into_element()
+                    };
                     view().flex_row().items_center().gap(px(4.))
                         .child(view().min_w(px(0.)).flex_1().child(badge))
                         .child(button()
@@ -2804,6 +2819,28 @@ mod tests {
                 mounted.ctrl_enter(window);
                 assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
             }
+        }
+
+        #[test]
+        fn english_internal_header_keeps_the_full_accessible_explanation() {
+            let mut mounted = MountedWriteback::new(None);
+            let items = {
+                inspect(&mut mounted.core, || {
+                    nsh_core::prelude::global::<crate::i18n::Language>()
+                        .set(crate::i18n::Language::English);
+                });
+                mounted.settle()
+            };
+            let id = items
+                .iter()
+                .find_map(|item| label(item, "Internal draft · Current document unchanged"))
+                .expect("full draft description");
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Text { id: node, text, .. }
+                if *node == id && text.visible_text() == "Internal draft"))
+            );
         }
 
         #[test]

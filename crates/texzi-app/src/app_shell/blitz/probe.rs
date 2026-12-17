@@ -248,6 +248,7 @@ fn start() -> Option<SyncSender<Request>> {
                 let _ = req.reply.send((evidence, native));
                 BUSY.store(false, Ordering::Release);
             }
+            drop(witness);
             drop(client);
             if initialized {
                 unsafe { CoUninitialize() }
@@ -459,7 +460,11 @@ fn observe(
                     }
                 }
             }
-            if flag(UIA_IsTextEditPatternAvailablePropertyId) == Some(true) && current() {
+            // A missing/unsupported property value is not an explicit false.
+            if flag(UIA_IsTextEditPatternAvailablePropertyId)? {
+                if !current() {
+                    return None;
+                }
                 let edit: IUIAutomationTextEditPattern =
                     leaf.GetCurrentPatternAs(UIA_TextEditPatternId).ok()?;
                 // GetActiveComposition returns S_OK + null for no composition.
