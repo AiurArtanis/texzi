@@ -1249,6 +1249,7 @@ impl Blitz {
         let copy = self.clone();
         let send = self.clone();
         let status = self.clone();
+        let message = computed(move || status.footer_status());
         let tone = self.clone();
         let empty = self.clone();
         let actions = self.clone();
@@ -1264,14 +1265,20 @@ impl Blitz {
             .border_t(px(1.))
             .border_color(|| color("seam"))
             .child(
-                text(move || status.footer_status())
+                text(move || message.get())
                     .test_id("texzi.blitz.status")
+                    .role(nsh_core::AccessibilityRole::Text)
+                    .accessible(true)
+                    .label(move || message.get())
                     .text_color(move || color(tone.footer_ink()))
                     .text_size(px(11.5))
                     .min_w(px(0.))
                     .number_of_lines(1)
                     .text_overflow(EllipsizeMode::Tail)
-                    .flex_1(),
+                    .flex_1()
+                    .tooltip(
+                        nsh_base::tooltip().child(text(move || message.get()).max_w(px(300.))),
+                    ),
             )
             .child(action_button(
                 "texzi.blitz.copy",
@@ -1407,7 +1414,7 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
             style.opacity(0.45).cursor(nsh_core::Cursor::NotAllowed)
         })
         .on_press(move |_: &()| blitz.set_mode(rich))
-        .child(crate::origami_icons::glyph(
+        .child(crate::origami_icons::control_glyph(
             if rich { "rich-mode" } else { "source-mode" },
             12.0,
         ))
@@ -1494,9 +1501,9 @@ fn action_button(
 ) -> impl IntoElement {
     // The primary surface owns its ink, even in the colored icon edition.
     let art = if id == "texzi.blitz.copy" {
-        include_str!("../../assets/origami-icons/outline/copy.svg")
+        "copy"
     } else {
-        include_str!("../../assets/origami-icons/outline/check-confirm.svg")
+        "check-confirm"
     };
     button()
         .test_id(id)
@@ -1521,12 +1528,7 @@ fn action_button(
         .app_class("disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)")
         .disabled(disabled)
         .on_press(move |_: &()| action())
-        .child(
-            svg(nsh_core::element::ImageSrc::svg_markup(art))
-                .w(px(14.))
-                .h(px(14.))
-                .accessible(false),
-        )
+        .child(crate::origami_icons::control_glyph(art, 14.))
         .child(
             text(label)
                 .text_size(px(12.))
@@ -1648,8 +1650,14 @@ mod tests {
         };
         let size = Size::new(px(120.0), px(48.0));
         for rich in [true, false] {
-            for (selected, contrast) in [(true, false), (false, false), (true, true), (false, true)]
-            {
+            for (selected, contrast, edition) in [
+                (true, false, 1.),
+                (false, false, 1.),
+                (true, false, 2.),
+                (false, false, 2.),
+                (true, true, 2.),
+                (false, true, 2.),
+            ] {
                 let mut core = Core::new(ApproxTextEngine, size);
                 core.set_environment(Environment {
                     window: size,
@@ -1663,6 +1671,7 @@ mod tests {
                     ..Default::default()
                 });
                 let mut tokens = nsh_base::tokens_of(None).unwrap();
+                tokens.set_number("origami-edition", edition);
                 for (name, value) in [
                     ("selected-text", 0xe9edf6ff),
                     ("ink-1", 0xf1f2f3ff),

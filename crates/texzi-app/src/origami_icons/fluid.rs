@@ -110,10 +110,14 @@ impl Player {
         });
     }
 
+    pub(super) fn frame(self, size: f32) -> &'static str {
+        self.art.frame(size, self.pose.get())
+    }
+
     pub(super) fn paint(self, size: f32) -> ImageSrc {
         let palette = tokens().number("origami-palette").unwrap_or(0.0) as usize;
         let index = palette * 2 + usize::from(dark());
-        ImageSrc::svg_markup(&theme(self.art.frame(size, self.pose.get()), index))
+        ImageSrc::svg_markup(&theme(self.frame(size), index))
     }
 
     pub(super) fn play(self, hover: bool, enter: bool) {
