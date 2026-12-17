@@ -2553,16 +2553,27 @@ mod tests {
                 let target = probe(Ok(()), true);
                 let mut mounted = MountedWriteback::new(Some(target.clone()));
                 let window = mounted.window.unwrap();
+                use nsh_core::desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState};
+                let focus = |mounted: &mut MountedWriteback, focused: bool| {
+                    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(440.), px(214.)));
+                    let mut state =
+                        WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+                    state.visible = true;
+                    state.focused = focused;
+                    mounted.core.component_event(
+                        window,
+                        EventKind::Window,
+                        &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+                    );
+                    mounted.pump();
+                };
+                focus(&mut mounted, false);
+                focus(&mut mounted, true);
                 if waiting {
                     assert!(mounted.ctrl_enter(window));
                 }
-                let blitz = mounted.blitz.clone();
-                inspect(&mut mounted.core, move || {
-                    let acquired = Cell::new(false);
-                    for focused in [false, true, false, true] {
-                        blitz.focus_changed(&acquired, focused);
-                    }
-                });
+                focus(&mut mounted, false);
+                focus(&mut mounted, true);
                 clock.advance_to(now() + Duration::from_millis(40));
                 mounted.pump();
                 assert!(!mounted.ctrl_enter(window));
