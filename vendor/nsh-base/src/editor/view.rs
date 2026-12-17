@@ -1371,10 +1371,20 @@ fn row_view(
             .absolute()
             .top_0()
             .left(move || Length::from(indent()))
-            // A row is one line: a text the platform draws a little wider
-            // than measured is cut where the content ends, never wrapped
-            // over the next row.
-            .number_of_lines(1u32)
+            // DisplayMap already wrapped this row. A one-line clamp lets
+            // DirectWrite wrap it again and discard trailing clusters when
+            // the final box rounds down. Core only uses no_wrap without a
+            // clamp. Keep the clamp for embedded mandatory line separators.
+            .whitespace_nowrap()
+            .number_of_lines(move || {
+                content.with(|row| {
+                    u32::from(row.spans.iter().any(|span| {
+                        span.text.contains(|ch| {
+                            matches!(ch, '\r' | '\n') || super::buffer::is_other_break(ch)
+                        })
+                    }))
+                })
+            })
             .text_overflow(nsh_core::EllipsizeMode::Clip)
             // Only a folded row's text takes presses (its placeholder
             // unfolds): over the scroll views, any other row's glyphs would
