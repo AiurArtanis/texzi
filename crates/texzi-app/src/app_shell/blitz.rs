@@ -35,6 +35,8 @@ use sha2::{Digest, Sha256};
 use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
 
 #[cfg(windows)]
+mod delivery;
+#[cfg(windows)]
 mod shortcut;
 #[cfg(windows)]
 mod windows;
@@ -161,6 +163,14 @@ pub(super) struct Blitz {
     copy_request: Cell<u64>,
     show_safety: Signal<bool>,
     sending: Signal<bool>,
+    #[cfg(windows)]
+    ticket: RefCell<Option<delivery::Permit>>,
+    #[cfg(windows)]
+    pending: RefCell<Option<delivery::Attempt>>,
+    #[cfg(windows)]
+    generation: Cell<u64>,
+    #[cfg(windows)]
+    draft_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     editor_generation: Signal<u64>,
     registration: Signal<Option<ShortcutRegistration>>,
     opened_once: Cell<bool>,
@@ -213,6 +223,14 @@ impl Blitz {
             copy_request: Cell::new(0),
             show_safety: signal(false),
             sending: signal(false),
+            #[cfg(windows)]
+            ticket: RefCell::default(),
+            #[cfg(windows)]
+            pending: RefCell::default(),
+            #[cfg(windows)]
+            generation: Cell::default(),
+            #[cfg(windows)]
+            draft_open: Default::default(),
             editor_generation: signal(0),
             registration: signal(None),
             opened_once: Cell::new(false),
@@ -272,6 +290,8 @@ impl Blitz {
         observe_shortcut(
             shortcut,
             move || {
+                #[cfg(windows)]
+                disabled.revoke();
                 disabled
                     .registration
                     .set(Some(ShortcutRegistration::Cleared));
@@ -377,6 +397,18 @@ impl Blitz {
         }
         #[cfg(windows)]
         self.external_activation_attempted.set(false);
+        #[cfg(windows)]
+        {
+            self.draft_open
+                .store(true, std::sync::atomic::Ordering::Release);
+            let generation = self.generation.get().wrapping_add(1);
+            self.generation.set(generation);
+            self.ticket.replace(
+                invocation
+                    .can_write_back()
+                    .then_some(delivery::Permit { generation }),
+            );
+        }
         let internal = !invocation.external();
         let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
             .and_then(|raw| raw.parse().ok())
@@ -413,9 +445,9 @@ impl Blitz {
         let mut attributes = crate::origami::VisualPreferences::window_attributes();
         let mut title = TitleBarOptions::default();
         title.style = TitleBarStyle::Hidden;
-        title.height = Some(px(38.0));
+        title.height = Some(px(36.0));
         attributes.title_bar = Some(title);
-        attributes.min_size = Some(Some(size(px(360.0), px(260.0))));
+        attributes.min_size = Some(Some(size(px(360.0), px(214.0))));
         attributes.close_on_press = Some(false);
         attributes.close_on_escape = Some(false);
         attributes.maximizable = Some(false);
@@ -432,7 +464,7 @@ impl Blitz {
             .kind(WindowKind::Normal)
             .title(self.native_title.get())
             .attributes(attributes)
-            .default_size(size(px(560.0), px(420.0)))
+            .default_size(size(px(440.0), px(214.0)))
             .default_position(WindowPosition::Center)
             .restore_bounds(true)
             .on_close_press(move |_| close.close_draft())
@@ -461,6 +493,11 @@ impl Blitz {
     }
 
     fn close_draft(&self) {
+        #[cfg(windows)]
+        if self.sending.get_untracked() {
+            self.revoke();
+            return;
+        }
         if !self.sending.get_untracked() {
             let window = self.window.borrow().clone();
             if let Some(window) = window {
@@ -474,6 +511,13 @@ impl Blitz {
     }
 
     fn closed(&self) {
+        #[cfg(windows)]
+        {
+            self.draft_open
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.revoke();
+            self.generation.set(self.generation.get().wrapping_add(1));
+        }
         self.window.take();
         let _ = self.invocation.try_set(None);
         let _ = self.sending.try_set(false);
@@ -593,6 +637,9 @@ impl Blitz {
     }
 
     fn footer_status(&self) -> String {
+        if self.sending.get() {
+            return crate::i18n::text("blitz.inserting").into();
+        }
         let edit_status = self.gate.status.get();
         match self.feedback.get() {
             Some(Feedback::Copy(result)) => {
@@ -614,10 +661,13 @@ impl Blitz {
                 crate::i18n::registry_text("blitz.unregistered", SHORTCUT_UNAVAILABLE).into()
             }
             Some(Feedback::CopyPending(_)) => crate::i18n::text("blitz.copyingDraft").into(),
-            None if self.external() => {
-                crate::i18n::text("blitz.ctrlShiftCCopyCtrlEnterInsert").into()
-            }
-            None => crate::i18n::text("blitz.ctrlShiftCCopyEscClose").into(),
+            None => crate::i18n::text(match self.draft_warning() {
+                Some(WRITEBACK_UNCONFIRMED) => "blitz.unknownStatus",
+                Some(TARGET_CHANGED | INSERT_REFUSED | RESTORE_FAILED) => "blitz.refusedStatus",
+                _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
+                _ => "blitz.unboundStatus",
+            })
+            .into(),
         }
     }
 
@@ -634,15 +684,22 @@ impl Blitz {
         self.warning.get()
     }
 
-    fn can_send(&self) -> bool {
+    fn show_insert(&self) -> bool {
         #[cfg(windows)]
         {
             self.invocation
                 .with(|mode| mode.as_ref().is_some_and(Invocation::can_write_back))
                 && self.draft_warning().is_none()
-                && !self.sending.get()
-                && !self.gate.busy()
-                && self.has_draft()
+                && (self.sending.get() || self.ticket.borrow().is_some())
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn can_send(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.show_insert() && !self.sending.get() && !self.gate.busy() && self.has_draft()
         }
         #[cfg(not(windows))]
         false
@@ -660,19 +717,32 @@ impl Blitz {
             let Ok(snapshot) = self.source.snapshot() else {
                 return;
             };
-            let fingerprint = draft_fingerprint(&snapshot);
+            let Some(permit) = self.ticket.take() else {
+                return;
+            };
+            if permit.generation != self.generation.get() {
+                return;
+            }
+            let attempt =
+                delivery::Attempt::new(permit, snapshot.revision, draft_fingerprint(&snapshot));
+            self.pending.replace(Some(attempt.clone()));
+            self.feedback.set(None);
+            self.sending.set(true);
             let text = snapshot.rope.to_string();
             #[cfg(test)]
             if let Invocation::WritebackProbe(probe) = invocation {
-                self.sending.set(true);
                 let blitz = self.clone();
                 spawn(async move {
+                    let guard = blitz.clone();
+                    let check = attempt.clone();
                     let request = probe.clone();
                     let observed = probe.clone();
+                    let prewrite = blitz.clone();
+                    let writing = attempt.clone();
                     let result = send_when_target_is_ready(
                         async move {
                             timer(Duration::from_millis(1)).await;
-                            request.restore_focus()
+                            guard.current_attempt(&check) && request.restore_focus()
                         },
                         move || match observed.focus.get() {
                             tests::ProbeFocus::Waiting => windows::TargetFocus::Waiting,
@@ -680,12 +750,15 @@ impl Blitz {
                             tests::ProbeFocus::Changed => windows::TargetFocus::Changed,
                         },
                         move || async move {
+                            if !prewrite.current_attempt(&writing) || !writing.begin() {
+                                return Err(windows::InsertError::NotDelivered);
+                            }
                             probe.insertions.borrow_mut().push(text);
                             probe.delivery
                         },
                     )
                     .await;
-                    blitz.finish_writeback(result, fingerprint);
+                    blitz.finish_writeback(result, &attempt);
                 });
                 return;
             }
@@ -693,51 +766,117 @@ impl Blitz {
                 return;
             };
             let Some(origin) = windows::active_blitz(self.native_title.get()) else {
-                self.warning.set(Some(TARGET_CHANGED));
+                self.revoke();
                 return;
             };
             // Keep the window and source bytes in place until the target
             // confirms the full insert. A failed or uncertain delivery can
             // never turn into a second attempt against the same ticket.
-            self.sending.set(true);
             let blitz = self.clone();
             spawn(async move {
+                if !delivery::wait_release(|| {
+                    blitz.current_attempt(&attempt)
+                        && windows::active_blitz(blitz.native_title.get())
+                            .is_some_and(|o| o == origin)
+                })
+                .await
+                {
+                    blitz.finish_writeback(Err(windows::InsertError::NotDelivered), &attempt);
+                    return;
+                }
                 let activate = target.clone();
                 let observed = target.clone();
+                let prewrite = blitz.clone();
+                let writing = attempt.clone();
+                let alive = attempt.clone();
+                let deadline = std::time::Instant::now() + Duration::from_millis(200);
                 let result = send_when_target_is_ready(
                     async move {
-                        run_on_main_thread(move || activate.request_focus(origin))
-                            .await
-                            .unwrap_or(false)
+                        run_on_main_thread(move || {
+                            alive.live()
+                                && std::time::Instant::now() < deadline
+                                && activate.request_focus(origin)
+                        })
+                        .await
+                        .unwrap_or(false)
                     },
                     move || observed.focus_state(Some(origin)),
                     move || async move {
-                        blocking(move || target.insert(origin, &text))
+                        if !prewrite.current_attempt(&writing) {
+                            return Err(windows::InsertError::NotDelivered);
+                        }
+                        blocking(move || target.insert(origin, &text, &writing, deadline))
                             .await
                             .unwrap_or(Err(windows::InsertError::Unconfirmed))
                     },
                 )
                 .await;
-                blitz.finish_writeback(result, fingerprint);
+                blitz.finish_writeback(result, &attempt);
             });
         }
     }
 
     #[cfg(windows)]
-    fn finish_writeback(&self, result: Result<(), windows::InsertError>, fingerprint: [u8; 32]) {
+    fn current_attempt(&self, attempt: &delivery::Attempt) -> bool {
+        attempt.live()
+            && self.generation.get() == attempt.generation
+            && !self.gate.busy()
+            && self
+                .source
+                .snapshot()
+                .is_ok_and(|s| s.revision == attempt.revision)
+    }
+
+    #[cfg(windows)]
+    fn revoke(&self) {
+        let armed = self.ticket.take().is_some();
+        if let Some(attempt) = self.pending.take() {
+            if !attempt.cancel() {
+                self.remember_unknown(attempt.fingerprint);
+            } else {
+                let _ = self.warning.try_set(Some(TARGET_CHANGED));
+            }
+            let _ = self.sending.try_set(false);
+        } else if armed {
+            let _ = self.warning.try_set(Some(TARGET_CHANGED));
+        }
+    }
+
+    #[cfg(windows)]
+    fn finish_writeback(
+        self: &Rc<Self>,
+        result: Result<(), windows::InsertError>,
+        attempt: &delivery::Attempt,
+    ) {
+        if self.generation.get() != attempt.generation || self.pending.take().is_none() {
+            return;
+        }
         if !self.sending.try_set(false) {
             return;
         }
         match result {
-            Ok(()) => self.close_draft(),
+            Ok(())
+                if self
+                    .source
+                    .snapshot()
+                    .is_ok_and(|s| s.revision == attempt.revision) =>
+            {
+                self.close_draft()
+            }
+            Ok(()) => self.warning.set(Some(TARGET_CHANGED)),
             Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),
             Err(windows::InsertError::NotDelivered) => self.warning.set(Some(INSERT_REFUSED)),
-            Err(windows::InsertError::Unconfirmed) => self.unconfirmed_drafts.update(|drafts| {
-                drafts.retained = true;
-                // Clear starts a different draft; Undo can still restore these exact bytes.
-                drafts.fingerprints.insert(fingerprint);
-            }),
+            Err(windows::InsertError::Unconfirmed) => self.remember_unknown(attempt.fingerprint),
         }
+    }
+
+    #[cfg(windows)]
+    fn remember_unknown(&self, fingerprint: [u8; 32]) {
+        self.unconfirmed_drafts.update(|drafts| {
+            drafts.retained = true;
+            // Clear starts a different draft; Undo can still restore these exact bytes.
+            drafts.fingerprints.insert(fingerprint);
+        });
     }
 
     fn bind_shortcuts(self: &Rc<Self>) {
@@ -756,10 +895,10 @@ impl Blitz {
         // Keep the editor's own IME/Enter routing for an in-progress
         // composition and keep normal Ctrl+Enter in the internal editor.
         effect(move || {
-            if !send.gate.busy() && !send.sending.get() {
+            if !send.gate.busy() {
                 let dismiss = dismiss.clone();
                 on_key_with("escape", options, move |_| dismiss.close_draft());
-                if send.external() {
+                if !send.sending.get() && send.show_insert() {
                     let send = send.clone();
                     // Sending drops this binding. The pending insert belongs to the draft.
                     on_key_with("ctrl+enter", options, move |_| {
@@ -772,6 +911,24 @@ impl Blitz {
 
     fn view(self: Rc<Self>) -> impl IntoElement {
         self.bind_shortcuts();
+        #[cfg(windows)]
+        {
+            let draft = self.clone();
+            effect(move || {
+                if draft.sending.get() {
+                    draft.source.track();
+                    let stale = draft.pending.borrow().as_ref().is_some_and(|a| {
+                        !draft
+                            .source
+                            .snapshot()
+                            .is_ok_and(|s| s.revision == a.revision)
+                    });
+                    if stale {
+                        draft.revoke()
+                    }
+                }
+            });
+        }
         let window = current_window();
         #[cfg(windows)]
         if matches!(
@@ -1020,11 +1177,11 @@ impl Blitz {
                 "texzi.blitz.copy",
                 crate::i18n::text("blitz.copy"),
                 move || !empty.has_draft() || empty.gate.busy() || empty.sending.get(),
-                !self.external(),
+                !self.show_insert(),
                 move || copy.copy(),
             ))
             .child(when(
-                move || actions.external(),
+                move || actions.show_insert(),
                 move || {
                     let send = send.clone();
                     let availability = send.clone();
@@ -1733,7 +1890,7 @@ mod tests {
             !opened
                 .items
                 .iter()
-                .any(|item| label(item, "回写").is_some())
+                .any(|item| label(item, "回填").is_some())
         );
         let close = opened
             .items
@@ -2076,7 +2233,7 @@ mod tests {
                             if let Some(label) = props.accessibility.label.as_deref()
                                 && matches!(
                                     label,
-                                    "关闭闪写" | "富文本" | "纯文本" | "清空" | "复制" | "回写"
+                                    "关闭闪写" | "富文本" | "纯文本" | "清空" | "复制" | "回填"
                                 )
                             {
                                 self.controls.insert(
@@ -2317,9 +2474,19 @@ mod tests {
             let mut mounted = MountedWriteback::with_draft(None, COPY_DRAFT);
 
             for (switch, rich, written, readback) in [
-                (None, true, true, "已复制草稿"),
-                (Some("纯文本"), false, true, "已复制草稿"),
-                (Some("富文本"), true, false, "无法访问剪贴板，草稿仍在"),
+                (None, true, true, "已复制，将替换当前剪贴板（不会代粘贴）"),
+                (
+                    Some("纯文本"),
+                    false,
+                    true,
+                    "已复制，将替换当前剪贴板（不会代粘贴）",
+                ),
+                (
+                    Some("富文本"),
+                    true,
+                    false,
+                    "无法访问剪贴板，草稿已完整保留",
+                ),
             ] {
                 if let Some(mode) = switch {
                     mounted.press(mode);
@@ -2394,9 +2561,10 @@ mod tests {
                 );
                 assert_eq!(mounted.footer(), "正在复制草稿…");
             }
-            for (written, expected) in
-                [(true, "正在复制草稿…"), (false, "无法访问剪贴板，草稿仍在")]
-            {
+            for (written, expected) in [
+                (true, "正在复制草稿…"),
+                (false, "无法访问剪贴板，草稿已完整保留"),
+            ] {
                 assert!(mounted.core.component_event(
                     ROOT_ID,
                     EventKind::ClipboardWrite,
@@ -2457,7 +2625,7 @@ mod tests {
                 mounted.warning.is_some(),
                 "the reopened window shows the warning"
             );
-            assert!(mounted.controls["回写"].1, "writeback is disabled");
+            assert!(!mounted.controls.contains_key("回填"));
             assert!(!mounted.controls["复制"].1, "manual copy is available");
 
             assert_eq!(
@@ -2466,7 +2634,7 @@ mod tests {
                 "internal entry keeps the same window"
             );
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(!mounted.controls.contains_key("回写"));
+            assert!(!mounted.controls.contains_key("回填"));
             assert!(!mounted.controls["复制"].1);
         }
 
@@ -2498,7 +2666,7 @@ mod tests {
             let next = probe(Ok(()), true);
             let window = mounted.open(Some(next.clone()));
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), None));
-            assert!(!mounted.controls["回写"].1);
+            assert!(!mounted.controls["回填"].1);
             assert!(mounted.ctrl_enter(window));
             clock.advance_to(now() + Duration::from_millis(1));
             mounted.pump();
@@ -2532,7 +2700,7 @@ mod tests {
 
             let next = probe(Ok(()), true);
             let window = mounted.open(Some(next.clone()));
-            assert!(!mounted.controls["回写"].1);
+            assert!(!mounted.controls["回填"].1);
             assert!(mounted.ctrl_enter(window));
             clock.advance_to(now() + Duration::from_millis(1));
             mounted.pump();
@@ -2581,7 +2749,7 @@ mod tests {
             );
             assert_eq!(next.focus_attempts.get(), 0);
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(mounted.controls["回写"].1);
+            assert!(!mounted.controls.contains_key("回填"));
             assert!(!mounted.controls["复制"].1);
             assert_eq!(mounted.window, Some(window));
         }

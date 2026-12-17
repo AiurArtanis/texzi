@@ -1,0 +1,86 @@
+//! A displayable invocation never owns a replayable write capability.
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+};
+
+pub(super) struct Permit {
+    pub generation: u64,
+}
+const WAITING: u8 = 0;
+const REVOKED: u8 = 1;
+const DISPATCHED: u8 = 2;
+
+#[derive(Clone)]
+pub(super) struct Attempt {
+    pub generation: u64,
+    pub revision: u64,
+    pub fingerprint: [u8; 32],
+    phase: Arc<AtomicU8>,
+}
+
+impl Attempt {
+    pub fn new(permit: Permit, revision: u64, fingerprint: [u8; 32]) -> Self {
+        Self {
+            generation: permit.generation,
+            revision,
+            fingerprint,
+            phase: Arc::new(AtomicU8::new(WAITING)),
+        }
+    }
+    pub fn live(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == WAITING
+    }
+    pub fn begin(&self) -> bool {
+        self.phase
+            .compare_exchange(WAITING, DISPATCHED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    pub fn cancel(&self) -> bool {
+        self.phase
+            .compare_exchange(WAITING, REVOKED, Ordering::AcqRel, Ordering::Acquire)
+            != Err(DISPATCHED)
+    }
+}
+
+// Observe the high bit only. Never replay the chord or synthesize input.
+pub(super) async fn wait_release(current: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_millis(1500);
+    while current() && Instant::now() < until {
+        // SAFETY: these virtual-key state queries take no pointers.
+        if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RETURN]
+            .into_iter()
+            .all(|key| unsafe { GetAsyncKeyState(key.into()) } >= 0)
+        {
+            return true;
+        }
+        nsh_core::element::timer(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancellation_and_dispatch_cannot_both_win() {
+        for cancel_first in [true, false] {
+            let a = Attempt::new(Permit { generation: 2 }, 7, [0; 32]);
+            let worker = a.clone();
+            if cancel_first {
+                assert!(a.cancel())
+            } else {
+                assert!(worker.begin())
+            }
+            assert_eq!(a.cancel(), cancel_first);
+            assert!(!worker.begin());
+            assert!(!a.live());
+        }
+    }
+}

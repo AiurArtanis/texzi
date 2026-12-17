@@ -337,17 +337,23 @@ impl Target {
         self.display
     }
 
-    pub(super) fn insert(&self, origin: Origin, text: &str) -> Result<(), InsertError> {
+    pub(super) fn insert(
+        &self,
+        origin: Origin,
+        text: &str,
+        attempt: &super::delivery::Attempt,
+        until: Instant,
+    ) -> Result<(), InsertError> {
         let edit = self.edit as HWND;
         let not_sent = InsertError::NotDelivered;
         if !is_blitz(origin.hwnd as HWND, origin.title) || !self.has_focus() {
             return Err(not_sent);
         }
         let payload = replacement(text, self.anchor.facts).ok_or(not_sent)?;
-        let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS.into());
+        let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
         self.anchor.dispatch(
             edit_anchor_before(edit, &self.salt, deadline),
-            || self.has_focus(),
+            || self.has_focus() && Instant::now() < until && attempt.begin(),
             // EM_REPLACESEL is a system-range message. User32 marshals its
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
@@ -451,7 +457,7 @@ fn classify_edit_focus(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Origin {
     hwnd: usize,
     title: &'static str,
