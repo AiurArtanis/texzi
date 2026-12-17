@@ -180,6 +180,20 @@ fn indented_fence_atom(
     })
 }
 
+/// Exact source spelling of the first four Markdown columns of an
+/// indented code line. A tab at column 0..=3 reaches the same stop.
+/// Any further whitespace belongs to the literal code.
+pub fn indented_code_prefix(line: &str) -> Option<&str> {
+    let spaces = line.bytes().take(4).take_while(|b| *b == b' ').count();
+    if spaces == 4 {
+        Some(&line[..4])
+    } else if line.as_bytes().get(spaces) == Some(&b'\t') {
+        Some(&line[..spaces + 1])
+    } else {
+        None
+    }
+}
+
 impl DecodedLeaf {
     pub fn prose(raw: &str, rendered: &str, source_start: usize) -> Option<Self> {
         decoded_atom(raw, rendered, source_start, false, false)
@@ -271,12 +285,12 @@ impl DecodedLeaf {
             let mut units = Vec::new();
             let (mut offset, mut visible) = (source_start, 0);
             for line in raw.split_inclusive('\n') {
-                let indent = if line.starts_with('\t') {
-                    1
-                } else {
-                    line.bytes().take_while(|b| *b == b' ').count().min(4)
+                let body = match indented_code_prefix(line) {
+                    Some(prefix) => &line[prefix.len()..],
+                    // Short blank lines may not have all four columns.
+                    None => line.trim_start_matches(' '),
                 };
-                let body = &line[indent..];
+                let indent = line.len() - body.len();
                 let remaining = rendered.get(visible..)?;
                 let length = body.len().min(remaining.len());
                 let atom = decoded_atom(
@@ -495,6 +509,27 @@ impl<'a> UnitEdges<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indented_code_maps_literal_whitespace_after_the_fourth_column() {
+        for prefix in ["\t", " \t", "  \t", "   \t", "    "] {
+            let raw = format!("{prefix}\t字\n    x");
+            assert_eq!(indented_code_prefix(&raw), Some(prefix));
+            let leaf = DecodedLeaf::block_code(&raw, "\t字\nx", 10, 0).unwrap();
+            let at = 10 + prefix.len();
+            assert_eq!(
+                leaf.into_byte_units(),
+                [
+                    (0..1, at..at + 1),
+                    (1..4, at + 1..at + 4),
+                    (4..5, at + 4..at + 5),
+                    (5..6, at + 9..at + 10),
+                ]
+            );
+        }
+        assert_eq!(indented_code_prefix("   x\t"), None);
+        assert_eq!(indented_code_prefix("   "), None);
+    }
 
     #[test]
     fn entity_spelling_scalar_and_surrogate_interiors_do_not_map() {

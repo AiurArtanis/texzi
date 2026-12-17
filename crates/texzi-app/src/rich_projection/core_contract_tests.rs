@@ -244,7 +244,13 @@ fn unterminated_fence_body_edits_keep_literal_space_and_final_eol() {
 
 #[test]
 fn indented_code_enter_preserves_line_prefix_and_blank_line_typing() {
-    for (prefix, other) in [("    ", "\t"), ("\t", "    ")] {
+    for (prefix, other) in [
+        ("    ", "\t"),
+        ("\t", "    "),
+        (" \t", "\t"),
+        ("  \t", "   \t"),
+        ("   \t", "    "),
+    ] {
         for eol in ["\n", "\r\n"] {
             for (line, after, steps) in [
                 (

@@ -112,6 +112,40 @@ fn feedback_table_sizes(doc: &nsh_base::rich_editor::model::Node) -> Vec<Vec<usi
 }
 
 #[test]
+fn mixed_tab_code_round_trips_line_end_carets_and_reverse_selections() {
+    runtime(|| {
+        let source = NativeView::fixture("\tA\r\n\t\tB\r\n    C\r\n \tD\r\nE");
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        let clean = body(&source);
+        let text = source.snapshot().unwrap().rope.to_string();
+        for marker in ['A', 'B', 'C', 'D', 'E'] {
+            let end = text.find(marker).unwrap() + 1;
+            for head in [end, end - 1] {
+                let selected = ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(end, head)],
+                };
+                let snap = source.snapshot().unwrap();
+                source
+                    .select(snap.revision, snap.view_epoch, selected.clone())
+                    .unwrap();
+                gate.to_rich();
+                assert!(gate.rich_mode.get(), "{marker}: {}", gate.status.get());
+                assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+                let state = gate.session().state();
+                let selection = state.selection();
+                assert_eq!(selection.anchor(), selection.head() + (end - head));
+                gate.to_source();
+                gate.source_mounted();
+                assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+                assert_eq!(source.snapshot().unwrap().selections, selected, "{marker}");
+                assert_eq!(body(&source), clean);
+            }
+        }
+    });
+}
+
+#[test]
 fn ordinary_mode_switch_is_silent_and_preserves_the_file_and_undo_step() {
     use std::{fs, time::SystemTime};
 

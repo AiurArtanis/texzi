@@ -9,6 +9,7 @@ use nsh_base::rich_editor::{
 };
 use std::{borrow::Cow, ops::Range};
 
+use texzi_markdown::mapping::indented_code_prefix;
 pub(super) use texzi_markdown::spelling::inline_spellings;
 use texzi_markdown::spelling::{SPACE_ENTITY, text_spellings};
 
@@ -364,14 +365,7 @@ fn code_line_edit(
     let replacement = if indent == 0 {
         // An unindented fence is not an indented block. Require the
         // actual block opening and the current mapped line to agree.
-        fn syntax(line: &str) -> Option<&'static str> {
-            if line.starts_with('\t') {
-                Some("\t")
-            } else {
-                line.starts_with("    ").then_some("    ")
-            }
-        }
-        let opening = syntax(p.source.get(block.source.clone())?)?;
+        let opening = indented_code_prefix(p.source.get(block.source.clone())?)?;
         let before = p.source.get(block.source.start..at)?;
         let mut lines = before.rsplit('\n');
         let line = lines.next()?;
@@ -379,14 +373,20 @@ fn code_line_edit(
             if !rest.bytes().all(|b| matches!(b, b' ' | b'\t')) {
                 return None;
             }
-            format!("\n{}{rest}", syntax(line)?)
+            format!("\n{}{rest}", indented_code_prefix(line)?)
         } else if line.is_empty()
             && p.source.get(at..block.source.end)?.starts_with('\n')
             && !text.contains('\n')
         {
             // A physical blank line between code lines needs a prefix
             // only when the first character is typed.
-            format!("{}{text}", lines.next().and_then(syntax).unwrap_or(opening))
+            format!(
+                "{}{text}",
+                lines
+                    .next()
+                    .and_then(indented_code_prefix)
+                    .unwrap_or(opening)
+            )
         } else {
             return None;
         }
