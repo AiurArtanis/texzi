@@ -461,7 +461,23 @@ fn modern_title_empty_scroll_viewport_does_not_steal_the_caption() {
         .iter()
         .find_map(|(&id, p)| (p.test_id.as_deref() == Some("texzi.frame.title")).then_some(id))
         .unwrap();
-    let close = app.named(AccessibilityRole::Button, "关闭此标签");
+    // Shell::new already adds an untitled tab. Select the close button
+    // by the last document's actual drag anchor, not by label alone.
+    let shell = app.shell.clone();
+    let target = tab_actions::Target::Document(app.doc.id);
+    let tab = inspect(&mut app.core, move || {
+        tab_drag::mounted_anchor(&shell, target).node().unwrap()
+    });
+    let close = app
+        .props
+        .iter()
+        .find_map(|(&id, props)| {
+            (app.under(id, tab)
+                && props.accessibility.role == AccessibilityRole::Button
+                && props.accessibility.label.as_deref() == Some("关闭此标签"))
+            .then_some(id)
+        })
+        .unwrap();
     let plus = app.named(AccessibilityRole::Button, "新建标签");
     let overlay = std::iter::successors(Some(plus), |id| app.parents.get(id).copied())
         .find(|&id| app.under(viewport, id))
@@ -471,10 +487,10 @@ fn modern_title_empty_scroll_viewport_does_not_steal_the_caption() {
         Bounds::new(rect.page, rect.frame.size)
     };
     let row = frame(viewport);
-    let last = frame(close);
+    let last = frame(tab);
     let left = last.origin.x + last.size.width + px(24.0);
     let right = row.origin.x + row.size.width - px(24.0);
-    assert!(right > left + px(100.0), "viewport={row:?} close={last:?}");
+    assert!(right > left + px(100.0), "viewport={row:?} tab={last:?}");
     assert!(app.under(close, viewport) && app.core.listens(close, EventKind::Press));
     assert_eq!(app.props[&close].pointer_events, PointerEvents::Auto);
     assert_eq!(app.props[&title].window_drag, Some(true));
