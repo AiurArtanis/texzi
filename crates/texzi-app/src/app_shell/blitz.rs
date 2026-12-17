@@ -1095,9 +1095,34 @@ impl Blitz {
             // restore request invalidates the old binding even if focus returns.
             let draft = window.clone();
             let owner = self.clone();
-            let acquired = Cell::new(false);
+            // First presentation can precede the activation reply. Bound this
+            // handoff as well: a much later click cannot revive an old ticket.
+            let acquired = Rc::new(Cell::new(false));
+            let generation = self.generation.get();
+            let until = nsh_core::time::now() + Duration::from_millis(200);
+            if self.ticket.borrow().is_some() {
+                let activated = acquired.clone();
+                let weak = Rc::downgrade(self);
+                spawn(async move {
+                    timer(until.saturating_duration_since(nsh_core::time::now())).await;
+                    if !activated.get()
+                        && let Some(owner) = weak.upgrade()
+                        && owner.generation.get() == generation
+                        && owner.ticket.borrow().is_some()
+                    {
+                        owner.revoke();
+                    }
+                });
+            }
             effect(move || {
-                owner.focus_changed(&acquired, draft.state().is_some_and(|s| s.focused));
+                let focused = draft.state().is_some_and(|s| s.visible && s.focused);
+                if owner.generation.get() != generation {
+                    return;
+                }
+                if !acquired.get() && focused && nsh_core::time::now() >= until {
+                    owner.revoke();
+                }
+                owner.focus_changed(&acquired, focused);
             });
         }
         let display = computed(move || window.state().and_then(|state| state.display));
@@ -2601,6 +2626,49 @@ mod tests {
             assert_eq!(mounted.closed, 1);
         }
 
+        fn draft_focus(mounted: &mut MountedWriteback, focused: bool) {
+            use nsh_core::desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState};
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(440.), px(214.)));
+            let mut state =
+                WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+            state.visible = true;
+            state.focused = focused;
+            mounted.core.component_event(
+                mounted.window.unwrap(),
+                EventKind::Window,
+                &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+            );
+            mounted.pump();
+        }
+
+        #[test]
+        fn only_prompt_first_activation_can_keep_the_original_ticket() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for late in [true, false] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                draft_focus(&mut mounted, false);
+                if !late {
+                    draft_focus(&mut mounted, true);
+                }
+                clock.advance_to(now() + Duration::from_secs(1));
+                mounted.pump();
+                if late {
+                    assert_eq!(
+                        mounted.draft_and_warning(),
+                        (DRAFT.into(), Some(DraftWarning::Changed))
+                    );
+                    draft_focus(&mut mounted, true);
+                }
+                let window = mounted.window.unwrap();
+                assert_eq!(mounted.ctrl_enter(window), !late);
+                clock.advance_to(now() + Duration::from_millis(10));
+                mounted.pump();
+                assert_eq!(target.insertions.borrow().len(), usize::from(!late));
+            }
+        }
+
         #[test]
         fn loss_before_restore_consumes_even_an_unchanged_empty_target_ticket() {
             let clock = Clock::manual(SystemTime::UNIX_EPOCH);
@@ -2609,27 +2677,13 @@ mod tests {
                 let target = probe(Ok(()), true);
                 let mut mounted = MountedWriteback::new(Some(target.clone()));
                 let window = mounted.window.unwrap();
-                use nsh_core::desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState};
-                let focus = |mounted: &mut MountedWriteback, focused: bool| {
-                    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(440.), px(214.)));
-                    let mut state =
-                        WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
-                    state.visible = true;
-                    state.focused = focused;
-                    mounted.core.component_event(
-                        window,
-                        EventKind::Window,
-                        &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
-                    );
-                    mounted.pump();
-                };
-                focus(&mut mounted, false);
-                focus(&mut mounted, true);
+                draft_focus(&mut mounted, false);
+                draft_focus(&mut mounted, true);
                 if waiting {
                     assert!(mounted.ctrl_enter(window));
                 }
-                focus(&mut mounted, false);
-                focus(&mut mounted, true);
+                draft_focus(&mut mounted, false);
+                draft_focus(&mut mounted, true);
                 clock.advance_to(now() + Duration::from_millis(40));
                 mounted.pump();
                 assert!(!mounted.ctrl_enter(window));
