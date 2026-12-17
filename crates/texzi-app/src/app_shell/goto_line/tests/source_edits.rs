@@ -111,12 +111,15 @@ fn source_punctuation_ime_commit_and_paste_preserve_exact_disk_bytes() {
             file.0 = txt;
         }
         let (mut mounted, shell, doc) = mount(&file.0, &runtime);
+        // Finish the wrap-dependent row remount before positioning the caret.
+        let target = doc.clone();
+        observe(&mut mounted, move || target.wrap.set(Some(wrap)));
+        mounted.pump();
         focus_input(&mut mounted);
         let input = *mounted.inputs.first().unwrap();
         let position = EditorPosition::new(0, prefix.encode_utf16().count() as u32);
         let target = doc.clone();
         observe(&mut mounted, move || {
-            target.wrap.set(Some(wrap));
             target
                 .reference
                 .api::<EditorApi>()
@@ -171,7 +174,10 @@ fn source_punctuation_ime_commit_and_paste_preserve_exact_disk_bytes() {
                 let x = api.scroll_offset().x.0;
                 assert_eq!(x > 0., !wrap);
                 let caret = api.caret_bounds().expect("visible caret").page_bounds;
-                assert!((0.0..960.0).contains(&caret.origin.x.0), "{caret:?}");
+                assert!(
+                    (0.0..960.0).contains(&caret.origin.x.0),
+                    "{caret:?} scroll={x} wrap={wrap} n={n}"
+                );
             });
             save(&mut mounted, &shell, &doc, &file.0, &expected);
         }

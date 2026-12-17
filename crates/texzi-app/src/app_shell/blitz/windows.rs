@@ -1,6 +1,8 @@
 //! Guarded insertion into a verified single-document native Edit. No synthetic keys
 //! or clipboard writes are used. Other providers can keep the draft for Copy.
 
+pub(super) mod landing;
+
 use std::{
     mem::{MaybeUninit, size_of},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},

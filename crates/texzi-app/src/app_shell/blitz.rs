@@ -19,7 +19,7 @@ use nsh_base::{
 use nsh_core::element::{create_root, desktop::register_global_shortcut};
 use nsh_core::{
     EllipsizeMode,
-    desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
+    desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind},
     element::{
         ClipboardWrite, KeyOptions, SignalEquals, blocking,
         desktop::{WindowRef, current_window, displays, open_window, window},
@@ -37,6 +37,7 @@ use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
 #[cfg(windows)]
 mod delivery;
 mod motion;
+mod placement;
 #[cfg(windows)]
 mod probe;
 #[cfg(windows)]
@@ -401,6 +402,9 @@ impl Blitz {
     }
 
     fn open(self: &Rc<Self>, invocation: Invocation) {
+        self.open_at(invocation, None);
+    }
+    fn open_at(self: &Rc<Self>, invocation: Invocation, anchor: Option<placement::Anchor>) {
         if self.motion.folding.get_untracked() {
             return;
         }
@@ -458,6 +462,9 @@ impl Blitz {
         self.show_safety.set(false);
         self.invocation.set(Some(invocation));
 
+        let initial_size = size(px(440.), px(214.));
+        let plan = placement::plan(anchor, &connected, display, saved_display, initial_size);
+        self.motion.prepare(plan.anchor, plan.center);
         let mut attributes = crate::origami::VisualPreferences::window_attributes();
         let mut title = TitleBarOptions::default();
         title.style = TitleBarStyle::Hidden;
@@ -480,8 +487,8 @@ impl Blitz {
             .kind(WindowKind::Normal)
             .title(self.native_title.get())
             .attributes(attributes)
-            .default_size(size(px(440.0), px(214.0)))
-            .default_position(WindowPosition::Center)
+            .default_size(initial_size)
+            .default_position(plan.position)
             .restore_bounds(true)
             .on_close_press(move |_| close.close_draft())
             .on_open_change(move |_| {
@@ -490,7 +497,7 @@ impl Blitz {
                 }
             })
             .content(move || content.clone().view());
-        if let Some(display) = display {
+        if let Some(display) = plan.display {
             window = window.display(display);
         }
         if internal {
@@ -791,7 +798,7 @@ impl Blitz {
                         },
                     )
                     .await;
-                    blitz.finish_writeback(result, &attempt);
+                    blitz.finish_writeback(result, &attempt, None);
                 });
                 return;
             }
@@ -814,9 +821,10 @@ impl Blitz {
                 })
                 .await
                 {
-                    blitz.finish_writeback(Err(windows::InsertError::NotDelivered), &attempt);
+                    blitz.finish_writeback(Err(windows::InsertError::NotDelivered), &attempt, None);
                     return;
                 }
+                let cue = windows::landing::Cue::new(&target, &text);
                 let activate = target.clone();
                 let observed = target.clone();
                 let prewrite = blitz.clone();
@@ -847,7 +855,7 @@ impl Blitz {
                     },
                 )
                 .await;
-                blitz.finish_writeback(result, &attempt);
+                blitz.finish_writeback(result, &attempt, cue);
             });
         }
     }
@@ -883,6 +891,7 @@ impl Blitz {
         self: &Rc<Self>,
         result: Result<(), windows::InsertError>,
         attempt: &delivery::Attempt,
+        cue: Option<windows::landing::Cue>,
     ) {
         if self.generation.get() != attempt.generation || self.pending.take().is_none() {
             return;
@@ -897,7 +906,10 @@ impl Blitz {
                     .snapshot()
                     .is_ok_and(|s| s.revision == attempt.revision) =>
             {
-                self.verified_close(attempt.revision)
+                self.verified_close(attempt.revision);
+                if let Some(cue) = cue {
+                    cue.present();
+                }
             }
             Ok(()) => self.warning.set(Some(TARGET_CHANGED)),
             Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),

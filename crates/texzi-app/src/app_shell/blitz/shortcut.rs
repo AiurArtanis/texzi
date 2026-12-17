@@ -101,6 +101,10 @@ pub(super) fn install(
                 }
             }
             let draft_open = blitz.window.borrow().is_some();
+            let anchor = match &notice.source {
+                Capture::Bound(source) if !draft_open => super::placement::sample(&source.identity),
+                _ => None,
+            };
             let action = notice.consume(
                 &owner,
                 registration,
@@ -113,7 +117,7 @@ pub(super) fn install(
             }
             match action {
                 Some(Action::FocusDraft) => blitz.focus_window(),
-                Some(Action::Open(invocation)) => blitz.open(invocation),
+                Some(Action::Open(invocation)) => blitz.open_at(invocation, anchor),
                 None => {}
             }
         }
