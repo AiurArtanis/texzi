@@ -588,3 +588,5 @@ fn rich_column_honors_the_persisted_width_and_source_remains_full_width() {
         "{narrow} → {narrow_after}"
     );
 }
+
+mod source_layout;
