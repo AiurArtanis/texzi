@@ -1,6 +1,8 @@
 //! Motion belongs to the mounted window, never to a clipboard or insertion
 //! request. Keep the live editor and keyboard sink mounted throughout.
 mod geometry;
+#[cfg(test)]
+mod tests;
 
 use super::*;
 use geometry::{Axis, Pose, Surface, progress, ribbon_phase};
@@ -196,6 +198,7 @@ fn sheet_face(content: View, pose: Memo<Pose>, p: Signal<f32>, axis: Axis) -> Vi
         .style_when(cut, move |s| s.rotate(deg(-angle)))
         .child(paper);
     view()
+        .test_id("texzi.blitz.cut")
         .size_full()
         .transform_origin(corner)
         .style_when(cut, move |s| {
