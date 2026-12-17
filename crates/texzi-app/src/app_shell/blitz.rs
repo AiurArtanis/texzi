@@ -1102,7 +1102,7 @@ impl Blitz {
             let until = nsh_core::time::now() + Duration::from_millis(200);
             if self.ticket.borrow().is_some() {
                 let activated = acquired.clone();
-                let weak = Rc::downgrade(self);
+                let weak = Rc::downgrade(&self);
                 spawn(async move {
                     timer(until.saturating_duration_since(nsh_core::time::now())).await;
                     if !activated.get()
