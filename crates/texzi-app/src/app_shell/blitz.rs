@@ -2149,6 +2149,56 @@ mod tests {
         }
 
         #[test]
+        fn window_only_evidence_does_not_offer_or_bind_insert() {
+            let mut mounted = MountedWriteback::new(None);
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                blitz
+                    .invocation
+                    .set(Some(Invocation::UnverifiedHost(None, "Notepad")));
+            });
+            mounted.pump();
+            let window = mounted.window.unwrap();
+            let bound = mounted.ctrl_enter(window);
+            assert_eq!(
+                (mounted.footer(), bound),
+                ("未锁定原输入框，可手动复制", false)
+            );
+            assert_eq!(mounted.draft_and_warning().0, DRAFT);
+        }
+
+        #[test]
+        fn draft_revision_change_while_waiting_prevents_dispatch_and_close() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let window = mounted.window.unwrap();
+            assert!(mounted.ctrl_enter(window));
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                let before = blitz.source.snapshot().unwrap();
+                blitz
+                    .source
+                    .edit_scoped(
+                        before.revision,
+                        before.view_epoch,
+                        vec![(0..0, "X".into())],
+                        ExternalSelections {
+                            ranges: vec![(1, 1)],
+                            primary: 0,
+                        },
+                        texzi_document::InputKind::Structural,
+                    )
+                    .unwrap();
+            });
+            clock.advance_to(now() + Duration::from_millis(25));
+            mounted.pump();
+            assert_eq!((target.insertions.borrow().len(), mounted.closed), (0, 0));
+            assert_eq!(mounted.draft_and_warning().0, format!("X{DRAFT}"));
+        }
+
+        #[test]
         fn ctrl_enter_closes_after_confirmed_writeback_to_the_restored_edit() {
             let clock = Clock::manual(SystemTime::UNIX_EPOCH);
             let _clock = clock.enter();
