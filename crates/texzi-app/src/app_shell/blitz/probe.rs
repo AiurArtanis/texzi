@@ -32,6 +32,7 @@ pub(super) enum Evidence {
     Unrelated,
     ReadOnly,
     NativeEdit,
+    NoReceipt,
     Confirmed,
     SelectionConflict,
     Composing,
@@ -51,10 +52,27 @@ enum Check {
 struct Witness {
     token: Weak<()>,
     leaf: IUIAutomationElement,
-    pattern: Option<IUIAutomationTextPattern>,
+    pattern: IUIAutomationTextPattern,
 }
 
 impl Witness {
+    fn empty(&self, client: &IUIAutomation) -> bool {
+        // SAFETY: only opaque ranges and ownership are compared on this MTA.
+        unsafe {
+            let Ok(document) = self.pattern.DocumentRange() else {
+                return false;
+            };
+            document
+                .GetEnclosingElement()
+                .and_then(|owner| client.CompareElements(&self.leaf, &owner))
+                .is_ok_and(|same| same.as_bool())
+                && document.CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    &document,
+                    TextPatternRangeEndpoint_End,
+                ) == Ok(0)
+        }
+    }
     fn same(&self, client: &IUIAutomation, token: &Arc<()>, leaf: &IUIAutomationElement) -> bool {
         self.token.ptr_eq(&Arc::downgrade(token)) &&
         // SAFETY: both proxies are kept on this MTA.
@@ -67,14 +85,14 @@ impl Witness {
         expected: &str,
         current: impl Fn() -> bool,
     ) -> Option<()> {
-        if expected.is_empty() || expected.len() > 32768 || !current() {
+        if expected.is_empty() || expected.len() > super::windows::MAX_RECEIPT_BYTES || !current() {
             return None;
         }
         // SAFETY: query only the retained pattern of the *original* empty
         // inbox Edit. No provider found after dispatch gets the draft. Never
         // fetch its text. Compare the case-sensitive match with BOTH ends.
         unsafe {
-            let document = self.pattern.as_ref()?.DocumentRange().ok()?;
+            let document = self.pattern.DocumentRange().ok()?;
             if !client
                 .CompareElements(&self.leaf, &document.GetEnclosingElement().ok()?)
                 .ok()?
@@ -93,6 +111,25 @@ impl Witness {
             current().then_some(())
         }
     }
+}
+
+// Construct a witness only for a present provider with a proved empty
+// range in the original field. There is no length-only fallback.
+fn eligible<P, W>(
+    pattern: Option<P>,
+    bind: impl FnOnce(P) -> W,
+    prove: impl FnOnce(&W) -> bool,
+) -> Option<W> {
+    pattern.map(bind).filter(prove)
+}
+
+#[test]
+fn missing_or_conflicting_receipt_witness_never_enables_insertion() {
+    let bind = |range: (usize, usize)| range;
+    let prove = |&(first, last): &(usize, usize)| first == last;
+    assert!(eligible(None, bind, |_| panic!("no provider to query")).is_none());
+    assert!(eligible(Some((0, 1)), bind, prove).is_none());
+    assert!(eligible(Some((0, 0)), bind, prove).is_some());
 }
 
 struct Request {
@@ -171,16 +208,26 @@ fn start() -> Option<SyncSender<Request>> {
                                     )
                                     .ok()
                                 };
-                                witness = Some(Witness {
-                                    token: Arc::downgrade(&t.token),
-                                    leaf,
+                                witness = eligible(
                                     pattern,
-                                });
-                                native = Some(t);
+                                    |pattern| Witness {
+                                        token: Arc::downgrade(&t.token),
+                                        leaf,
+                                        pattern,
+                                    },
+                                    |w| current() && w.empty(c) && current(),
+                                );
+                                if witness.is_some() {
+                                    native = Some(t);
+                                } else {
+                                    evidence = Evidence::NoReceipt;
+                                }
                             }
                         }
                         Check::Recheck(token) => {
-                            if witness.as_ref().is_some_and(|w| w.same(c, token, &leaf))
+                            if witness
+                                .as_ref()
+                                .is_some_and(|w| w.same(c, token, &leaf) && current() && w.empty(c))
                                 && current()
                             {
                                 native = req.identity.target(req.until);

@@ -192,6 +192,28 @@ fn host_label(stem: &str) -> Option<&'static str> {
 }
 
 pub(super) struct ObservedDelta(String);
+pub(super) const MAX_RECEIPT_BYTES: usize = 32768;
+
+// Bound the CRLF-expanded UTF-8 needle separately from native UTF-16 capacity.
+fn receipt_text(text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > MAX_RECEIPT_BYTES || text.contains(['\r', '\0']) {
+        return None;
+    }
+    let bytes = text.len() + text.bytes().filter(|&b| b == b'\n').count();
+    (bytes <= MAX_RECEIPT_BYTES).then(|| text.replace('\n', "\r\n"))
+}
+
+#[test]
+fn receipt_budget_checks_expanded_bytes_before_any_native_write() {
+    let near = "中".repeat(10922);
+    assert_eq!(near.len(), 32766);
+    let exact = receipt_text(&format!("{near}\n")).unwrap();
+    assert_eq!(exact.len(), 32768);
+    assert!(exact.ends_with("\r\n"));
+    assert!(receipt_text(&format!("{near}。")).is_none());
+    assert!(receipt_text(&format!("{near}a\n")).is_none());
+    assert!(receipt_text(&format!("{near}\r")).is_none());
+}
 
 #[derive(Clone)]
 pub(super) struct Target {
@@ -393,6 +415,7 @@ impl Target {
         if !is_blitz(origin.hwnd as HWND, origin.title) || !self.has_focus() {
             return Err(not_sent);
         }
+        let expected = receipt_text(text).ok_or(not_sent)?;
         let payload = replacement(text, self.anchor.facts).ok_or(not_sent)?;
         let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
         self.anchor.dispatch(
@@ -424,7 +447,7 @@ impl Target {
             return Err(InsertError::Unconfirmed);
         }
         super::trace("verify", "observed_delta");
-        Ok(ObservedDelta(text.replace('\n', "\r\n")))
+        Ok(ObservedDelta(expected))
     }
 
     pub(super) fn request_focus(&self, origin: Origin) -> bool {
