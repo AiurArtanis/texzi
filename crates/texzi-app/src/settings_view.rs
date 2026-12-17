@@ -730,10 +730,11 @@ fn control(
     if id == settings::PALETTE {
         return palette_choices(settings, state, root).into_element();
     }
-    if id == settings::DEFAULT_ENCODING {
+    if matches!(id, settings::DEFAULT_ENCODING | settings::TAB_DISPLAY_WIDTH) {
         return dynamic(move || {
             let scope = selected_root(&state, root);
-            Some(encoding_picker(
+            Some(dropdown_picker(
+                id,
                 settings.clone(),
                 state.clone(),
                 root,
@@ -898,23 +899,31 @@ fn control(
         .into_element()
 }
 
-fn encoding_picker(
+fn dropdown_picker(
+    id: &'static str,
     prefs: Rc<settings::Settings>,
     state: Rc<SettingsView>,
     root: Signal<Option<PathBuf>>,
     scope: Option<PathBuf>,
 ) -> impl IntoElement {
-    let definition = settings::definition(settings::DEFAULT_ENCODING);
+    let definition = settings::definition(id);
+    let key = |option: &'static serde_json::Value| {
+        option["value"]
+            .as_str()
+            .unwrap_or_else(|| option["label"].as_str().unwrap())
+    };
     let options = definition["options"].as_array().unwrap();
     let read = prefs.clone();
     let read_scope = scope.clone();
     let selected = computed(move || {
-        let value = read
-            .effective(settings::DEFAULT_ENCODING, read_scope.as_deref())
-            .0;
-        SharedString::from(value.as_str().unwrap_or("utf-8").to_owned())
+        let value = read.effective(id, read_scope.as_deref()).0;
+        let option = options
+            .iter()
+            .find(|option| option["value"] == value)
+            .expect("validated dropdown value");
+        SharedString::from(key(option))
     });
-    let choose = Rc::new(move |encoding: &str| {
+    let choose = Rc::new(move |choice: &str| {
         if !state.can_apply(root) {
             return;
         }
@@ -924,11 +933,9 @@ fn encoding_picker(
                 .set(Some(i18n::text("settings.choiceChanged").into()));
             return;
         }
-        prefs.apply(
-            settings::DEFAULT_ENCODING,
-            scope.as_deref(),
-            Some(encoding.into()),
-        );
+        if let Some(option) = options.iter().find(|option| key(option) == choice) {
+            prefs.apply(id, scope.as_deref(), Some(option["value"].clone()));
+        }
     });
     let choose_from_picker = choose.clone();
     view()
@@ -943,13 +950,17 @@ fn encoding_picker(
                         .iter()
                         .map(|option| {
                             nsh_base::SelectItem::new(
-                                option["value"].as_str().unwrap(),
-                                option_label(settings::DEFAULT_ENCODING, option),
+                                key(option),
+                                option_label(id, option),
                             )
                         })
                         .collect::<Vec<_>>(),
                 )
-                .accessibility_label(i18n::text("settings.encoding"))
+                .accessibility_label(if id == settings::DEFAULT_ENCODING {
+                    i18n::text("settings.encoding")
+                } else {
+                    setting_name(id)
+                })
                 .value(move || nsh_base::SelectValue::from(selected.get()))
                 .offset(px(4.0))
                 .margin(px(8.0))
@@ -983,8 +994,8 @@ fn encoding_picker(
                                 let value = selected.get();
                                 options
                                     .iter()
-                                    .find(|option| option["value"] == value.as_ref())
-                                    .map(|option| option_label(settings::DEFAULT_ENCODING, option))
+                                    .find(|option| key(option) == value.as_ref())
+                                    .map(|option| option_label(id, option))
                                     .unwrap_or_default()
                             })
                             .text_size(px(12.0))
@@ -1005,6 +1016,7 @@ fn encoding_picker(
                 ("utf-16le", "UTF-16 LE"),
             ]
             .into_iter()
+            .filter(move |_|id == settings::DEFAULT_ENCODING)
             .map(move |(value, label)| {
                 let choose = choose.clone();
                 choice_control(move || selected.get().as_ref() == value)

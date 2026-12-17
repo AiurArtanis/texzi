@@ -1163,6 +1163,12 @@ impl Shell {
         nsh_core::element::measure_text(&format!("{size}px {family}"), &"0".repeat(68))
     }
 
+    fn tab_display_width(&self) -> u32 {
+        self.preference(settings::TAB_DISPLAY_WIDTH)
+            .as_u64()
+            .unwrap() as u32
+    }
+
     fn tab_size(&self, doc: &Document) -> u32 {
         doc.tab_size
             .get()
@@ -4836,6 +4842,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             .otherwise(move || {
                 source.source_mounted();
                 let initial_scroll = session_recovery::initial_scroll(&source_restore, false);
+                let stops = tab_shell.clone();
                 let tab_shell = tab_shell.clone();
                 let tab_doc = tab_doc.clone();
                 let size_shell = size_shell.clone();
@@ -4934,6 +4941,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         marks
                     })
                     .tab_size(move || Some(tab_shell.tab_size(&tab_doc)))
+                    .tab_display_width(move || Some(stops.tab_display_width()))
                     .hard_tabs(false)
                     .soft_wrap(move || {
                         !wrap_limited.get() && wrap_shell.source_wrap_preference(&wrap_doc)

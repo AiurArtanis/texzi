@@ -22,6 +22,8 @@ pub const BODY_FONT: &str = "editor.proseFont";
 pub const FONT_FAMILY: &str = "editor.monoFont";
 pub const FONT_SIZE: &str = "editor.fontSize";
 pub const LINE_NUMBERS: &str = "editor.lineNumbers";
+// Existing global/folder input policy and per-document overrides remain independent.
+pub const TAB_DISPLAY_WIDTH: &str = "editor.tabDisplayWidth";
 pub const TAB_SIZE: &str = "editor.tabSize";
 pub const WRAP_TEXT: &str = "editor.wordWrap.text";
 pub const WRAP_MARKDOWN: &str = "editor.wordWrap.markdown";
@@ -59,7 +61,7 @@ pub const ENABLED: &[&str] = &[
     WRAP_MARKDOWN,
     WRAP_CODE,
     LINE_NUMBERS,
-    TAB_SIZE,
+    TAB_DISPLAY_WIDTH,
     DEFAULT_ENCODING,
     DEFAULT_EOL,
     MARKDOWN_VIEW,
@@ -142,6 +144,21 @@ pub fn definition(id: &str) -> &'static Value {
             })
         });
         return &definitions[id];
+    }
+    if id == TAB_DISPLAY_WIDTH {
+        static STOPS: OnceLock<Value> = OnceLock::new();
+        return STOPS.get_or_init(|| {
+            let options = [1, 2, 4].map(|width| json!({"value":width, "label":width.to_string()}));
+            json!({
+                "id": TAB_DISPLAY_WIDTH, "category": "编辑器",
+                "name": "Tab 显示宽度",
+                "description": "按 1、2 或 4 列显示制表符。不会修改文本或调整输入缩进。",
+                "type": "enum",
+                "options": options,
+                "default": 2,
+                "scope": ["user","workspaceLocal"]
+            })
+        });
     }
     if id == ICON_EDITION {
         static ICON_DEFINITION: OnceLock<Value> = OnceLock::new();
@@ -670,6 +687,41 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::remove_file(&lock).unwrap();
         fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn tab_display_width_reopens_per_scope_without_changing_legacy_indentation() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let root = std::env::temp_dir().join(format!("texzi-tab-display-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let mut legacy = empty();
+        change(&mut legacy, TAB_SIZE, None, Some(json!(6))).unwrap();
+        change(&mut legacy, TAB_SIZE, Some(&root), Some(json!(8))).unwrap();
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let open = || Settings::with_path(Some(path.clone()));
+        let prefs = open();
+        let key = TAB_DISPLAY_WIDTH;
+        assert_eq!(prefs.effective(key, Some(&root)).0, 2);
+        assert!(!prefs.apply(key, None, Some(json!(3))));
+        assert!(!prefs.apply(key, None, Some(json!(8))));
+        assert!(prefs.apply(key, None, Some(json!(1))));
+        for width in [4, 2, 1, 4] {
+            assert!(prefs.apply(key, Some(&root), Some(json!(width))));
+            let reopened = open();
+            assert_eq!(reopened.effective(key, Some(&root)).0, width);
+            assert_eq!(reopened.effective(key, None).0, 1);
+            assert_eq!(reopened.effective(TAB_SIZE, Some(&root)).0, 8);
+            assert_eq!(reopened.effective(TAB_SIZE, None).0, 6);
+        }
+        assert!(prefs.apply(key, Some(&root), None));
+        assert_eq!(open().effective(key, Some(&root)).0, 1);
+        assert!(prefs.apply(key, None, None));
+        assert_eq!(read(&path).unwrap(), legacy);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(root.join("settings.lock")).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

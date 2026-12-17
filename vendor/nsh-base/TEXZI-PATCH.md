@@ -4,6 +4,8 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 
 ## Source editor
 
+- Optional `tab_display_width` reflows display stops, indentation guides, hit testing and caret geometry without changing the language or document indentation policy. Unset editors still derive both from `tab_size` (#181).
+
 - Both source gutter layers reserve the widest regular or semibold digit at the active font scale, with a whole-point rounding allowance. Number cells follow the live width, never wrap or shrink, and keep the fold slot separate (#174).
 
 - The optional `preserve_small_han_strokes` property marks visible document
