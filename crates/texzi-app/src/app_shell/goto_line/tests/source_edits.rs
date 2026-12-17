@@ -88,3 +88,95 @@ fn tab_display_width_reflows_open_source_without_editing_or_changing_indent() {
     assert_eq!(history(&doc), (0, 0));
     assert_eq!(body_bytes(&mut reopened, &doc), changed.as_bytes());
 }
+
+#[test]
+fn source_punctuation_ime_commit_and_paste_preserve_exact_disk_bytes() {
+    use nsh_base::editor::EditorSelection;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let line = "1-4. 参考资料：【示例一】【示例二】";
+    for (prefix, suffix, mark, paste, wrap) in [
+        (line.to_owned(), "", "、", false, true),
+        ("短句".to_owned(), "", "。", false, true),
+        (line.repeat(8), "", "，", false, true),
+        (line.repeat(8), "", "！", false, false),
+        ("前".to_owned(), "后", "、", true, true),
+    ] {
+        let mut file = FixtureFile::new(&format!("{prefix}{suffix}"));
+        if mark == "。" {
+            let txt = file.0.with_extension("txt");
+            fs::rename(&file.0, &txt).unwrap();
+            file.0 = txt;
+        }
+        let (mut mounted, shell, doc) = mount(&file.0, &runtime);
+        focus_input(&mut mounted);
+        let input = *mounted.inputs.first().unwrap();
+        let position = EditorPosition::new(0, prefix.encode_utf16().count() as u32);
+        let target = doc.clone();
+        observe(&mut mounted, move || {
+            target.wrap.set(Some(wrap));
+            target
+                .reference
+                .api::<EditorApi>()
+                .unwrap()
+                .set_selections(vec![EditorSelection::caret(position)]);
+        });
+        mounted.pump();
+        let mut expected = String::new();
+        for n in 1..=2 {
+            let inserted = mark.repeat(n);
+            if paste {
+                mounted.event(
+                    input,
+                    EventKind::Paste,
+                    EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(mark))),
+                );
+            } else {
+                let composition = |composing| {
+                    EventPayload::Map(vec![
+                        ("composing", PayloadValue::Bool(composing)),
+                        (
+                            "text",
+                            PayloadValue::Str(if composing {
+                                mark.to_owned()
+                            } else {
+                                String::new()
+                            }),
+                        ),
+                    ])
+                };
+                let rev = doc.source.snapshot().unwrap().revision;
+                mounted.event(input, EventKind::CompositionChange, composition(true));
+                mounted.event(
+                    input,
+                    EventKind::ChangeText,
+                    EventPayload::Text {
+                        text: inserted.clone(),
+                        count: n as u32,
+                    },
+                );
+                assert_eq!(doc.source.snapshot().unwrap().revision, rev);
+                mounted.event(input, EventKind::CompositionChange, composition(false));
+            }
+            let byte = prefix.len() + inserted.len();
+            expected = format!("{prefix}{inserted}{suffix}");
+            let snapshot = doc.source.snapshot().unwrap();
+            assert_eq!(snapshot.rope.to_string(), expected);
+            assert_eq!(snapshot.selections.ranges, [(byte, byte)]);
+            let target = doc.clone();
+            observe(&mut mounted, move || {
+                let api = target.reference.api::<EditorApi>().unwrap();
+                let x = api.scroll_offset().x.0;
+                assert_eq!(x > 0., !wrap);
+                let caret = api.caret_bounds().expect("visible caret").page_bounds;
+                assert!((0.0..960.0).contains(&caret.origin.x.0), "{caret:?}");
+            });
+            save(&mut mounted, &shell, &doc, &file.0, &expected);
+        }
+        drop(mounted);
+        let (mut reopened, _, doc) = mount(&file.0, &runtime);
+        assert_eq!(body_bytes(&mut reopened, &doc), expected.as_bytes());
+    }
+}
