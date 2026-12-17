@@ -519,21 +519,18 @@ fn modern_title_empty_scroll_viewport_does_not_steal_the_caption() {
 
 #[test]
 fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
-    let controls = |app: &Workbench| {
+    let controls = |app: &mut Workbench| {
         let plus = app.named(AccessibilityRole::Button, "新建标签");
-        let (&track, _) = app
-            .props
-            .iter()
-            .find(|(_, props)| props.test_id.as_deref() == Some("texzi.frame.tabs"))
-            .unwrap();
+        let strip = app.shell.tab_drag.strip;
+        let track = inspect(&mut app.core, move || strip.node().unwrap());
         let overlay = std::iter::successors(Some(plus), |node| app.parents.get(node).copied())
             .find(|&node| app.under(track, node))
             .unwrap();
         (plus, track, overlay)
     };
 
-    let app = Workbench::new(960.0);
-    let (plus, track, overlay) = controls(&app);
+    let mut app = Workbench::new(960.0);
+    let (plus, track, overlay) = controls(&mut app);
     let (&title, _) = app
         .props
         .iter()
@@ -573,8 +570,7 @@ fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
             );
         }
     }
-    assert_eq!(app.props[&track].pointer_events, PointerEvents::Auto);
-    assert!(app.core.listens(track, EventKind::ContextMenu));
+    assert_eq!(app.props[&track].pointer_events, PointerEvents::BoxNone);
     assert_eq!(app.props[&plus].pointer_events, PointerEvents::Auto);
     assert_eq!(app.props[&plus].hit_slop.left, px(0.0));
     assert!(app.core.listens(plus, EventKind::Press));
@@ -585,8 +581,8 @@ fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
     let reserved = Point::new((overlay_right + title_right) * 0.5, y);
     assert!(title_frame.contains(&reserved) && !overlay_frame.contains(&reserved));
 
-    let compact = Workbench::new(335.0);
-    let (_, _, compact_bar) = controls(&compact);
+    let mut compact = Workbench::new(335.0);
+    let (_, _, compact_bar) = controls(&mut compact);
     assert_eq!(
         compact.props[&compact_bar].pointer_events,
         PointerEvents::Auto

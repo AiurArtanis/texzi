@@ -6447,13 +6447,9 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .h(px(metric("title")))
             },
         )
-        .child(view().flex_1().min_w(px(0.0)).h_full().child(
-            frame_context::region(
-                s.clone(),
-                view().size_full().test_id("texzi.frame.tabs").child(
-                    tab_actions::modern_tab_strip(s.tab_drag.strip, workbench_tabs(s, false)),
-                ),
-            ),
+        .child(tab_actions::modern_tab_strip(
+            s.clone(),
+            workbench_tabs(s, false),
         ))
         .child(
             icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 32.0, 16.0)
