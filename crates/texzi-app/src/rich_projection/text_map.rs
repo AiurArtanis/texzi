@@ -168,6 +168,19 @@ fn indented_fence_atom(body: &str, value: &str, start: usize, indent: usize) -> 
     })
 }
 
+/// Markdown consumes four columns independently of the editor's display
+/// setting. A tab after zero to three spaces reaches that same fourth column.
+pub(super) fn indented_code_prefix(line: &str) -> Option<&str> {
+    let spaces = line.bytes().take(4).take_while(|b| *b == b' ').count();
+    if spaces == 4 {
+        Some(&line[..4])
+    } else if line.as_bytes().get(spaces) == Some(&b'\t') {
+        Some(&line[..spaces + 1])
+    } else {
+        None
+    }
+}
+
 fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: bool) -> Option<()> {
     let p = node.position();
     let atom = match node {
@@ -248,17 +261,16 @@ fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: b
                 let mut units = Vec::new();
                 let (mut offset, mut visible) = (p.start.offset, 0);
                 for line in raw.split_inclusive('\n') {
-                    let indent = if line.starts_with('\t') {
-                        1
-                    } else {
-                        line.bytes().take_while(|b| *b == b' ').count().min(4)
+                    let body = match indented_code_prefix(line) {
+                        Some(prefix) => &line[prefix.len()..],
+                        None => line.trim_start_matches(' '), // short blank line
                     };
-                    let body = &line[indent..];
-                    let remaining = &c.value[visible..];
+                    let indent = line.len() - body.len();
+                    let remaining = c.value.get(visible..)?;
                     let length = body.len().min(remaining.len());
                     let atom = decoded_atom(
-                        &body[..length],
-                        &remaining[..length],
+                        body.get(..length)?,
+                        remaining.get(..length)?,
                         offset + indent,
                         true,
                         false,
