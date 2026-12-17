@@ -1730,6 +1730,10 @@ fn byte_preview_view(
 }
 
 fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> impl IntoElement {
+    let stops = computed({
+        let shell = shell.clone();
+        move || Some(shell.tab_display_width())
+    });
     let owner = shell.owner;
     let id = doc.id;
     let reference = doc.reference;
@@ -2252,6 +2256,7 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                     // Byte seeks do not resolve a global line number.
                     .line_numbers(true)
                     .line_number_padding(4u32)
+                    .tab_display_width(move || stops.get())
                     .fold_marker_width(Some(px(12.0)))
                     .font_size(px(14.0))
                     .line_height(px(24.0))

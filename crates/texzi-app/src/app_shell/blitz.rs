@@ -19,7 +19,7 @@ use nsh_base::{
 use nsh_core::element::{create_root, desktop::register_global_shortcut};
 use nsh_core::{
     EllipsizeMode,
-    desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
+    desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind},
     element::{
         ClipboardWrite, KeyOptions, SignalEquals, blocking,
         desktop::{WindowRef, current_window, displays, open_window, window},
@@ -35,7 +35,15 @@ use sha2::{Digest, Sha256};
 use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
 
 #[cfg(windows)]
+mod delivery;
+mod motion;
+mod placement;
+#[cfg(windows)]
+mod probe;
+#[cfg(windows)]
 mod shortcut;
+#[cfg(windows)]
+mod submit_keys;
 #[cfg(windows)]
 mod windows;
 
@@ -53,15 +61,31 @@ pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
 const LAST_DISPLAY_KEY: &str = "texzi.blitz.lastDisplay";
 const RETRY_SHORTCUT_INTERVAL: Duration = Duration::from_secs(3);
 const FOCUS_SETTLE_INTERVAL: Duration = Duration::from_millis(24);
-const FOCUS_SETTLE_STEPS: u8 = 8;
-const TARGET_CHANGED: &str = "原输入焦点已变更，未自动插入；草稿已完整保留，可手动复制。";
-const RESTORE_FAILED: &str = "未能恢复原输入框焦点，草稿已保留，可手动复制。";
-const INSERT_REFUSED: &str = "原输入框已恢复，但未能安全插入，草稿已保留，可手动复制。";
-const TARGET_UNAVAILABLE: &str = "无法确认原光标可安全回写；草稿已完整保留，可手动复制。";
+#[cfg(test)]
+const FOCUS_SETTLE_STEPS: u8 = 9;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftWarning {
+    Changed,
+    RestoreFailed,
+    Refused,
+    Unavailable,
+    Unknown,
+}
+
+// Only fixed internal stage codes are accepted. Never format window,
+// control, COM, clipboard, input, or document objects into diagnostics.
 #[cfg(windows)]
-const WRITEBACK_UNCONFIRMED: &str =
-    "回写结果未确认。请检查原输入框，可手动复制草稿。若要另起草稿，请从内部入口清空。";
-const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
+fn trace(stage: &'static str, outcome: &'static str) {
+    if cfg!(debug_assertions)
+        && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "blitz stage={stage} outcome={outcome}"
+        );
+    }
+}
 const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，请检查占用。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,10 +173,11 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 }
 
 pub(super) struct Blitz {
+    motion: motion::Motion,
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
     invocation: Signal<Option<Invocation>>,
-    warning: Signal<Option<&'static str>>,
+    warning: Signal<Option<DraftWarning>>,
     #[cfg(windows)]
     unconfirmed_drafts: Signal<UnconfirmedDrafts>,
     #[cfg(windows)]
@@ -161,6 +186,16 @@ pub(super) struct Blitz {
     copy_request: Cell<u64>,
     show_safety: Signal<bool>,
     sending: Signal<bool>,
+    #[cfg(windows)]
+    ticket: RefCell<Option<delivery::Permit>>,
+    #[cfg(windows)]
+    pending: RefCell<Option<delivery::Attempt>>,
+    #[cfg(windows)]
+    submit_keys: submit_keys::Keys,
+    #[cfg(windows)]
+    generation: Cell<u64>,
+    #[cfg(windows)]
+    draft_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     editor_generation: Signal<u64>,
     registration: Signal<Option<ShortcutRegistration>>,
     opened_once: Cell<bool>,
@@ -201,6 +236,7 @@ impl Blitz {
             })
         };
         Rc::new(Self {
+            motion: motion::Motion::new(),
             source,
             gate,
             invocation: signal_with(None, SignalEquals::Never),
@@ -213,6 +249,16 @@ impl Blitz {
             copy_request: Cell::new(0),
             show_safety: signal(false),
             sending: signal(false),
+            #[cfg(windows)]
+            ticket: RefCell::default(),
+            #[cfg(windows)]
+            pending: RefCell::default(),
+            #[cfg(windows)]
+            submit_keys: submit_keys::Keys::default(),
+            #[cfg(windows)]
+            generation: Cell::default(),
+            #[cfg(windows)]
+            draft_open: Default::default(),
             editor_generation: signal(0),
             registration: signal(None),
             opened_once: Cell::new(false),
@@ -272,6 +318,8 @@ impl Blitz {
         observe_shortcut(
             shortcut,
             move || {
+                #[cfg(windows)]
+                disabled.revoke();
                 disabled
                     .registration
                     .set(Some(ShortcutRegistration::Cleared));
@@ -350,7 +398,12 @@ impl Blitz {
     }
 
     pub(super) fn open_internal(self: &Rc<Self>) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.window.borrow().is_some() && !self.sending.get_untracked() {
+            #[cfg(windows)]
+            self.revoke();
             self.invocation.set(Some(Invocation::Internal));
             self.warning.set(None);
             self.feedback.set(self.shortcut_feedback());
@@ -362,12 +415,21 @@ impl Blitz {
     }
 
     fn focus_window(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if let Some(window) = self.window.borrow().clone() {
             window.focus();
         }
     }
 
     fn open(self: &Rc<Self>, invocation: Invocation) {
+        self.open_at(invocation, None);
+    }
+    fn open_at(self: &Rc<Self>, invocation: Invocation, anchor: Option<placement::Anchor>) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.window.borrow().is_some() {
             self.focus_window();
             return;
@@ -377,6 +439,20 @@ impl Blitz {
         }
         #[cfg(windows)]
         self.external_activation_attempted.set(false);
+        #[cfg(windows)]
+        self.submit_keys.reset();
+        #[cfg(windows)]
+        {
+            self.draft_open
+                .store(true, std::sync::atomic::Ordering::Release);
+            let generation = self.generation.get().wrapping_add(1);
+            self.generation.set(generation);
+            self.ticket.replace(
+                invocation
+                    .can_write_back()
+                    .then_some(delivery::Permit { generation }),
+            );
+        }
         let internal = !invocation.external();
         let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
             .and_then(|raw| raw.parse().ok())
@@ -400,7 +476,7 @@ impl Blitz {
                 invocation,
                 Invocation::Unavailable(_) | Invocation::UnverifiedHost(..)
             )
-            .then_some(TARGET_UNAVAILABLE),
+            .then_some(DraftWarning::Unavailable),
         );
         self.feedback.set(if internal {
             self.shortcut_feedback()
@@ -410,12 +486,15 @@ impl Blitz {
         self.show_safety.set(false);
         self.invocation.set(Some(invocation));
 
+        let initial_size = size(px(440.), px(214.));
+        let plan = placement::plan(anchor, &connected, display, saved_display, initial_size);
+        self.motion.prepare(plan.anchor, plan.center);
         let mut attributes = crate::origami::VisualPreferences::window_attributes();
         let mut title = TitleBarOptions::default();
         title.style = TitleBarStyle::Hidden;
-        title.height = Some(px(38.0));
+        title.height = Some(px(36.0));
         attributes.title_bar = Some(title);
-        attributes.min_size = Some(Some(size(px(360.0), px(260.0))));
+        attributes.min_size = Some(Some(size(px(360.0), px(214.0))));
         attributes.close_on_press = Some(false);
         attributes.close_on_escape = Some(false);
         attributes.maximizable = Some(false);
@@ -432,8 +511,8 @@ impl Blitz {
             .kind(WindowKind::Normal)
             .title(self.native_title.get())
             .attributes(attributes)
-            .default_size(size(px(560.0), px(420.0)))
-            .default_position(WindowPosition::Center)
+            .default_size(initial_size)
+            .default_position(plan.position)
             .restore_bounds(true)
             .on_close_press(move |_| close.close_draft())
             .on_open_change(move |_| {
@@ -442,7 +521,7 @@ impl Blitz {
                 }
             })
             .content(move || content.clone().view());
-        if let Some(display) = display {
+        if let Some(display) = plan.display {
             window = window.display(display);
         }
         if internal {
@@ -454,6 +533,15 @@ impl Blitz {
             // show only when the saved monitor actually disconnected.
             window.center(Some(recovered_display));
         }
+        #[cfg(windows)]
+        trace(
+            "open",
+            if opened.is_some() {
+                "created"
+            } else {
+                "failed"
+            },
+        );
         if opened.is_none() {
             self.closed();
         }
@@ -461,6 +549,14 @@ impl Blitz {
     }
 
     fn close_draft(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
+        #[cfg(windows)]
+        if self.sending.get_untracked() {
+            self.revoke();
+            return;
+        }
         if !self.sending.get_untracked() {
             let window = self.window.borrow().clone();
             if let Some(window) = window {
@@ -474,7 +570,15 @@ impl Blitz {
     }
 
     fn closed(&self) {
+        #[cfg(windows)]
+        {
+            self.draft_open
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.revoke();
+            self.generation.set(self.generation.get().wrapping_add(1));
+        }
         self.window.take();
+        let _ = self.motion.folding.try_set(false);
         let _ = self.invocation.try_set(None);
         let _ = self.sending.try_set(false);
         let _ = self.feedback.try_set(None);
@@ -485,6 +589,9 @@ impl Blitz {
     }
 
     fn set_mode(&self, rich: bool) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.sending.get_untracked() {
             return;
         }
@@ -528,6 +635,9 @@ impl Blitz {
     }
 
     fn clear(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.gate.busy() || self.sending.get_untracked() {
             return;
         }
@@ -571,6 +681,9 @@ impl Blitz {
     }
 
     fn copy(&self) {
+        if self.motion.folding.get_untracked() {
+            return;
+        }
         if self.gate.busy() || self.sending.get_untracked() {
             return;
         }
@@ -593,6 +706,9 @@ impl Blitz {
     }
 
     fn footer_status(&self) -> String {
+        if self.sending.get() {
+            return crate::i18n::text("blitz.inserting").into();
+        }
         let edit_status = self.gate.status.get();
         match self.feedback.get() {
             Some(Feedback::Copy(result)) => {
@@ -614,10 +730,15 @@ impl Blitz {
                 crate::i18n::registry_text("blitz.unregistered", SHORTCUT_UNAVAILABLE).into()
             }
             Some(Feedback::CopyPending(_)) => crate::i18n::text("blitz.copyingDraft").into(),
-            None if self.external() => {
-                crate::i18n::text("blitz.ctrlShiftCCopyCtrlEnterInsert").into()
-            }
-            None => crate::i18n::text("blitz.ctrlShiftCCopyEscClose").into(),
+            None => crate::i18n::text(match self.draft_warning() {
+                Some(DraftWarning::Unknown) => "blitz.unknownStatus",
+                Some(
+                    DraftWarning::Changed | DraftWarning::Refused | DraftWarning::RestoreFailed,
+                ) => "blitz.refusedStatus",
+                _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
+                _ => "blitz.unboundStatus",
+            })
+            .into(),
         }
     }
 
@@ -626,20 +747,31 @@ impl Blitz {
             .with(|mode| mode.as_ref().is_some_and(Invocation::external))
     }
 
-    fn draft_warning(&self) -> Option<&'static str> {
+    fn draft_warning(&self) -> Option<DraftWarning> {
         #[cfg(windows)]
         if self.blocked_draft.get() {
-            return Some(WRITEBACK_UNCONFIRMED);
+            return Some(DraftWarning::Unknown);
         }
         self.warning.get()
     }
 
-    fn can_send(&self) -> bool {
+    fn show_insert(&self) -> bool {
         #[cfg(windows)]
         {
             self.invocation
                 .with(|mode| mode.as_ref().is_some_and(Invocation::can_write_back))
                 && self.draft_warning().is_none()
+                && (self.sending.get() || self.ticket.borrow().is_some())
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn can_send(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.show_insert()
+                && !self.motion.folding()
                 && !self.sending.get()
                 && !self.gate.busy()
                 && self.has_draft()
@@ -648,7 +780,9 @@ impl Blitz {
         false
     }
 
-    fn send(self: &Rc<Self>) {
+    fn send(self: &Rc<Self>, shortcut: bool) {
+        #[cfg(not(windows))]
+        let _ = shortcut;
         #[cfg(windows)]
         {
             if !self.can_send() {
@@ -660,19 +794,34 @@ impl Blitz {
             let Ok(snapshot) = self.source.snapshot() else {
                 return;
             };
-            let fingerprint = draft_fingerprint(&snapshot);
+            let Some(permit) = self.ticket.take() else {
+                return;
+            };
+            if permit.generation != self.generation.get() {
+                return;
+            }
+            let attempt =
+                delivery::Attempt::new(permit, snapshot.revision, draft_fingerprint(&snapshot));
+            self.pending.replace(Some(attempt.clone()));
+            self.feedback.set(None);
+            self.sending.set(true);
             let text = snapshot.rope.to_string();
             #[cfg(test)]
             if let Invocation::WritebackProbe(probe) = invocation {
-                self.sending.set(true);
                 let blitz = self.clone();
                 spawn(async move {
+                    let guard = blitz.clone();
+                    let check = attempt.clone();
                     let request = probe.clone();
                     let observed = probe.clone();
+                    let prewrite = blitz.clone();
+                    let writing = attempt.clone();
                     let result = send_when_target_is_ready(
                         async move {
                             timer(Duration::from_millis(1)).await;
-                            request.restore_focus()
+                            guard.current_attempt(&check)
+                                && check.start_restore()
+                                && request.restore_focus()
                         },
                         move || match observed.focus.get() {
                             tests::ProbeFocus::Waiting => windows::TargetFocus::Waiting,
@@ -680,12 +829,15 @@ impl Blitz {
                             tests::ProbeFocus::Changed => windows::TargetFocus::Changed,
                         },
                         move || async move {
+                            if !prewrite.current_attempt(&writing) || !writing.begin() {
+                                return Err(windows::InsertError::NotDelivered);
+                            }
                             probe.insertions.borrow_mut().push(text);
                             probe.delivery
                         },
                     )
                     .await;
-                    blitz.finish_writeback(result, fingerprint);
+                    blitz.finish_writeback(result, &attempt, None);
                 });
                 return;
             }
@@ -693,50 +845,175 @@ impl Blitz {
                 return;
             };
             let Some(origin) = windows::active_blitz(self.native_title.get()) else {
-                self.warning.set(Some(TARGET_CHANGED));
+                self.revoke();
                 return;
             };
+            if !self.submit_keys.begin(shortcut) {
+                self.revoke();
+                return;
+            }
             // Keep the window and source bytes in place until the target
             // confirms the full insert. A failed or uncertain delivery can
             // never turn into a second attempt against the same ticket.
-            self.sending.set(true);
             let blitz = self.clone();
             spawn(async move {
+                if !delivery::wait_release(|| {
+                    if !blitz.current_attempt(&attempt)
+                        || !windows::active_blitz(blitz.native_title.get())
+                            .is_some_and(|o| o == origin)
+                    {
+                        return None;
+                    }
+                    blitz.submit_keys.released()
+                })
+                .await
+                {
+                    trace("release", "timeout_or_changed");
+                    blitz.finish_writeback(Err(windows::InsertError::NotDelivered), &attempt, None);
+                    return;
+                }
+                let cue = windows::landing::Cue::new(&target, &text);
                 let activate = target.clone();
                 let observed = target.clone();
+                let prewrite = blitz.clone();
+                let writing = attempt.clone();
+                let alive = attempt.clone();
+                let deadline = std::time::Instant::now() + Duration::from_millis(200);
                 let result = send_when_target_is_ready(
                     async move {
-                        run_on_main_thread(move || activate.request_focus(origin))
-                            .await
-                            .unwrap_or(false)
+                        run_on_main_thread(move || {
+                            alive.live()
+                                && std::time::Instant::now() < deadline
+                                && delivery::released()
+                                && alive.start_restore()
+                                && activate.request_focus(origin)
+                        })
+                        .await
+                        .unwrap_or(false)
                     },
                     move || observed.focus_state(Some(origin)),
                     move || async move {
-                        blocking(move || target.insert(origin, &text))
-                            .await
-                            .unwrap_or(Err(windows::InsertError::Unconfirmed))
+                        if !prewrite.current_attempt(&writing)
+                            || !target.revalidate(deadline).await
+                            || !prewrite.current_attempt(&writing)
+                        {
+                            return Err(windows::InsertError::NotDelivered);
+                        }
+                        let original = target.clone();
+                        let delta =
+                            blocking(move || target.insert(origin, &text, &writing, deadline))
+                                .await
+                                .unwrap_or(Err(windows::InsertError::Unconfirmed))?;
+                        original.confirm_delta(delta).await
                     },
                 )
                 .await;
-                blitz.finish_writeback(result, fingerprint);
+                blitz.finish_writeback(result, &attempt, cue);
             });
         }
     }
 
     #[cfg(windows)]
-    fn finish_writeback(&self, result: Result<(), windows::InsertError>, fingerprint: [u8; 32]) {
+    fn current_attempt(&self, attempt: &delivery::Attempt) -> bool {
+        attempt.live()
+            && self.generation.get() == attempt.generation
+            && !self.gate.busy()
+            && self
+                .source
+                .snapshot()
+                .is_ok_and(|s| s.revision == attempt.revision)
+    }
+
+    #[cfg(windows)]
+    fn focus_changed(&self, acquired: &Cell<bool>, focused: bool) {
+        if focused {
+            acquired.set(true);
+        } else if acquired.get()
+            && (self.ticket.borrow().is_some()
+                || self
+                    .pending
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|a| !a.restoring()))
+        {
+            self.revoke();
+        }
+    }
+
+    #[cfg(windows)]
+    fn revoke(&self) {
+        let armed = self.ticket.take().is_some();
+        if let Some(attempt) = self.pending.take() {
+            if !attempt.cancel() {
+                trace("cancel", "already_dispatched");
+                self.remember_unknown(attempt.fingerprint);
+            } else {
+                let _ = self.warning.try_set(Some(DraftWarning::Changed));
+            }
+            let _ = self.sending.try_set(false);
+        } else if armed {
+            let _ = self.warning.try_set(Some(DraftWarning::Changed));
+        }
+    }
+
+    #[cfg(windows)]
+    fn finish_writeback(
+        self: &Rc<Self>,
+        result: Result<(), windows::InsertError>,
+        attempt: &delivery::Attempt,
+        cue: Option<windows::landing::Cue>,
+    ) {
+        if self.generation.get() != attempt.generation || self.pending.take().is_none() {
+            return;
+        }
         if !self.sending.try_set(false) {
             return;
         }
         match result {
-            Ok(()) => self.close_draft(),
-            Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),
-            Err(windows::InsertError::NotDelivered) => self.warning.set(Some(INSERT_REFUSED)),
-            Err(windows::InsertError::Unconfirmed) => self.unconfirmed_drafts.update(|drafts| {
-                drafts.retained = true;
-                // Clear starts a different draft; Undo can still restore these exact bytes.
-                drafts.fingerprints.insert(fingerprint);
-            }),
+            Ok(())
+                if self
+                    .source
+                    .snapshot()
+                    .is_ok_and(|s| s.revision == attempt.revision) =>
+            {
+                trace("verify", "full_range_confirmed");
+                self.verified_close(attempt.revision);
+                if let Some(cue) = cue {
+                    cue.present();
+                }
+            }
+            Ok(()) => self.warning.set(Some(DraftWarning::Changed)),
+            Err(windows::InsertError::FocusFailed) => {
+                self.warning.set(Some(DraftWarning::RestoreFailed))
+            }
+            Err(windows::InsertError::NotDelivered) => {
+                trace("dispatch", "rejected_prewrite");
+                self.warning.set(Some(DraftWarning::Refused))
+            }
+            Err(windows::InsertError::Unconfirmed) => {
+                trace("verify", "unconfirmed");
+                self.remember_unknown(attempt.fingerprint)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn remember_unknown(&self, fingerprint: [u8; 32]) {
+        self.unconfirmed_drafts.update(|drafts| {
+            drafts.retained = true;
+            // Clear starts a different draft; Undo can still restore these exact bytes.
+            drafts.fingerprints.insert(fingerprint);
+        });
+    }
+
+    #[cfg(windows)]
+    fn submit_edge(&self, event: &nsh_core::KeyEvent, down: bool) {
+        let waiting = self.sending.get_untracked();
+        self.submit_keys
+            .edge(event, down, self.gate.busy(), waiting);
+        if waiting && self.submit_keys.released().is_none() {
+            // Also rescind a queued restore before the main thread claims it.
+            self.revoke();
         }
     }
 
@@ -756,14 +1033,14 @@ impl Blitz {
         // Keep the editor's own IME/Enter routing for an in-progress
         // composition and keep normal Ctrl+Enter in the internal editor.
         effect(move || {
-            if !send.gate.busy() && !send.sending.get() {
+            if !send.gate.busy() {
                 let dismiss = dismiss.clone();
                 on_key_with("escape", options, move |_| dismiss.close_draft());
-                if send.external() {
+                if !send.sending.get() && send.show_insert() {
                     let send = send.clone();
                     // Sending drops this binding. The pending insert belongs to the draft.
                     on_key_with("ctrl+enter", options, move |_| {
-                        draft_owner.run(|| send.send())
+                        draft_owner.run(|| send.send(true))
                     });
                 }
             }
@@ -772,6 +1049,24 @@ impl Blitz {
 
     fn view(self: Rc<Self>) -> impl IntoElement {
         self.bind_shortcuts();
+        #[cfg(windows)]
+        {
+            let draft = self.clone();
+            effect(move || {
+                if draft.sending.get() {
+                    draft.source.track();
+                    let stale = draft.pending.borrow().as_ref().is_some_and(|a| {
+                        !draft
+                            .source
+                            .snapshot()
+                            .is_ok_and(|s| s.revision == a.revision)
+                    });
+                    if stale || draft.gate.busy() {
+                        draft.revoke()
+                    }
+                }
+            });
+        }
         let window = current_window();
         #[cfg(windows)]
         if matches!(
@@ -794,6 +1089,42 @@ impl Blitz {
                 }
             });
         }
+        #[cfg(windows)]
+        {
+            // Once the draft has acquired focus, leaving it outside our one
+            // restore request invalidates the old binding even if focus returns.
+            let draft = window.clone();
+            let owner = self.clone();
+            // First presentation can precede the activation reply. Bound this
+            // handoff as well: a much later click cannot revive an old ticket.
+            let acquired = Rc::new(Cell::new(false));
+            let generation = self.generation.get();
+            let until = nsh_core::time::now() + Duration::from_millis(200);
+            if self.ticket.borrow().is_some() {
+                let activated = acquired.clone();
+                let weak = Rc::downgrade(&self);
+                spawn(async move {
+                    timer(until.saturating_duration_since(nsh_core::time::now())).await;
+                    if !activated.get()
+                        && let Some(owner) = weak.upgrade()
+                        && owner.generation.get() == generation
+                        && owner.ticket.borrow().is_some()
+                    {
+                        owner.revoke();
+                    }
+                });
+            }
+            effect(move || {
+                let focused = draft.state().is_some_and(|s| s.visible && s.focused);
+                if owner.generation.get() != generation {
+                    return;
+                }
+                if !acquired.get() && focused && nsh_core::time::now() >= until {
+                    owner.revoke();
+                }
+                owner.focus_changed(&acquired, focused);
+            });
+        }
         let display = computed(move || window.state().and_then(|state| state.display));
         effect(move || {
             if let Some(display) = display.get() {
@@ -802,18 +1133,18 @@ impl Blitz {
         });
         let header = self.clone();
         let editor_ui = self.clone();
-        let blocked = self.clone();
         let generation = self.editor_generation;
         let rich_mode = self.gate.rich_mode;
         let safety = self.show_safety;
         let safety_window = self.clone();
+        let opening = signal(!nsh_core::element::reduce_motion());
+        let footer = self.clone();
         provide_context(self.source.buffer());
 
-        view()
+        let sheet = view()
             .test_id("texzi.blitz")
-            .size_full()
-            .bg(move || color("paper"))
             .child(crate::i18n::chrome(move || header.header()))
+            .child(motion::ribbon(opening, self.sending))
             .child(when(
                 move || safety_window.external() && safety.get(),
                 || {
@@ -828,28 +1159,6 @@ impl Blitz {
                     .flex_shrink_0()
                 },
             ))
-            .child(dynamic(move || {
-                let warning = blocked
-                    .draft_warning()
-                    .or_else(|| (blocked.external() && blocked.gate.busy()).then_some(COMPOSING));
-                warning.map(|message| {
-                    text(match message {
-                        TARGET_CHANGED => crate::i18n::text("blitz.targetChanged"),
-                        RESTORE_FAILED => crate::i18n::text("blitz.restoreFailed"),
-                        INSERT_REFUSED => crate::i18n::text("blitz.insertRefused"),
-                        TARGET_UNAVAILABLE => crate::i18n::text("blitz.targetUnavailable"),
-                        WRITEBACK_UNCONFIRMED => crate::i18n::text("blitz.deliveryUnknown"),
-                        COMPOSING => crate::i18n::text("blitz.composing"),
-                        _ => message,
-                    })
-                    .test_id("texzi.blitz.warning")
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(move || color("warning-fg"))
-                    .flex_shrink_0()
-                })
-            }))
             .child(
                 view()
                     .flex_1()
@@ -875,7 +1184,8 @@ impl Blitz {
                                 .auto_focus(true)
                                 .editable({
                                     let sending = editor_ui.sending;
-                                    move || !sending.get()
+                                    let folding = editor_ui.motion.folding;
+                                    move || !sending.get() && !folding.get()
                                 })
                                 .flex_1()
                                 .min_w(px(0.0))
@@ -884,6 +1194,7 @@ impl Blitz {
                         } else {
                             editor_ui.gate.source_mounted();
                             let sending = editor_ui.sending;
+                            let folding = editor_ui.motion.folding;
                             let editor = editor();
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
@@ -895,7 +1206,7 @@ impl Blitz {
                                 .line_height(px(24.0))
                                 .line_numbers(false)
                                 .auto_focus(true)
-                                .read_only(move || sending.get())
+                                .read_only(move || sending.get() || folding.get())
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .min_h(px(0.0))
@@ -903,141 +1214,192 @@ impl Blitz {
                         }
                     })),
             )
-            .child(crate::i18n::chrome(move || self.actions()))
+            .child(crate::i18n::chrome(move || footer.actions()));
+        #[cfg(windows)]
+        let sheet = {
+            let down = self.clone();
+            let up = self.clone();
+            sheet
+                .on_key_down(move |event: &nsh_core::KeyEvent| down.submit_edge(event, true))
+                .on_key_up(move |event: &nsh_core::KeyEvent| up.submit_edge(event, false))
+        };
+        self.origami_sheet(sheet, opening)
     }
 
     fn header(self: &Rc<Self>) -> impl IntoElement + use<> {
         let safety = self.show_safety;
         let close = self.clone();
         let title = self.clone();
+        let clear = self.clone();
+        let folding = self.motion.folding;
         view()
-                    .window_drag(true)
-                    .h(px(38.0))
-                    .px(px(10.0))
-                    .flex_shrink_0()
+            .window_drag(true)
+            .h(px(36.))
+            .pl(px(12.))
+            .pr(px(10.))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .border_b(px(1.))
+            .border_color(|| color("seam"))
+            .child(crate::origami_icons::duotone_glyph("blitz-bolt", 17.))
+            .child(text(crate::i18n::text("framecontext.blitz")).text_size(px(13.)).text_color(|| color("ink-1")).app_class("font-semibold"))
+            .child(view().min_w(px(0.)).flex_1().child(dynamic(move || {
+                let mode = title.invocation.get();
+                let caption = mode.as_ref().map(Invocation::caption).unwrap_or_default();
+                let compact = matches!(mode.as_ref(), Some(Invocation::Internal))
+                    && crate::i18n::current() == crate::i18n::Language::English;
+                let badge = text(if compact {
+                    crate::i18n::text("blitz.internalDraftShort").to_owned()
+                } else {
+                    caption.clone()
+                })
+                    .text_color(|| color("muted-readable"))
+                    .text_size(px(11.5))
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail);
+                if mode.as_ref().is_some_and(Invocation::external) {
+                    button()
+                        .test_id("texzi.blitz.origin")
+                        .accessibility_label(caption)
+                        .accessibility_hint(crate::i18n::text("blitz.aboutSafeInsertion"))
+                        .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
+                        .on_press(move |_: &()| safety.update(|expanded| *expanded = !*expanded))
+                        .child(badge)
+                        .into_element()
+                } else {
+                    let clear = clear.clone();
+                    let enabled = clear.clone();
+                    let badge = if compact {
+                        badge.role(nsh_core::AccessibilityRole::Text)
+                            .accessible(true)
+                            .label(caption.clone())
+                            .tooltip(nsh_base::tooltip().child(text(caption).max_w(px(300.))))
+                            .into_element()
+                    } else {
+                        badge.into_element()
+                    };
+                    view().flex_row().items_center().gap(px(4.))
+                        .child(view().min_w(px(0.)).flex_1().child(badge))
+                        .child(button()
+                            .test_id("texzi.blitz.clear")
+                            .accessibility_label(crate::i18n::text("blitz.clear"))
+                            .h(px(24.)).px(px(4.)).flex_shrink_0().justify_center()
+                            .app_class("rounded hover:bg-(--pill-hover) disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)")
+                            .disabled(move || !enabled.has_clearable_draft() || enabled.gate.busy())
+                            .on_press(move |_: &()| clear.clear())
+                            .child(text(crate::i18n::text("blitz.clear")).text_size(px(11.)).text_color(||color("ink-2"))))
+                        .into_element()
+                }
+            })))
+            .child(
+                view()
+                    .test_id("texzi.blitz.mode")
+                    .h(px(24.))
+                    .p(px(2.))
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .border_b(px(1.0))
-                    .border_color(move || color("seam"))
-                    .child(crate::origami_icons::duotone_glyph("blitz-bolt", 17.0))
-                    .child(text(crate::i18n::text("framecontext.blitz")).text_color(move || color("ink-1")).app_class("font-semibold"))
-                    .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
-                        let mode = title.invocation.get();
-                        let caption = mode.as_ref().map(Invocation::caption).unwrap_or_default();
-                        let badge = text(caption.clone())
-                            .text_color(move || color("muted-readable"))
-                            .text_size(px(11.0))
-                            .number_of_lines(1)
-                            .text_overflow(EllipsizeMode::Tail);
-                        if mode.as_ref().is_some_and(Invocation::external) {
-                            button()
-                                .test_id("texzi.blitz.origin")
-                                .accessibility_label(caption)
-                                .accessibility_hint(crate::i18n::text("blitz.aboutSafeInsertion"))
-                                .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
-                                .on_press(move |_: &()| safety.update(|expanded| *expanded = !*expanded))
-                                .child(badge)
-                                .into_element()
-                        } else {
-                            badge.into_element()
-                        }
-                    })))
-                    .child(
-                        view()
-                            .test_id("texzi.blitz.mode")
-                            .h(px(28.0))
-                            .p(px(2.0))
-                            .flex_row()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap(px(2.0))
-                            .bg(move || color("surface-recessed"))
-                            .border(px(1.0))
-                            .border_color(move || color("seam-strong"))
-                            .rounded(px(8.0))
-                            .child(mode_button(self.clone(), crate::i18n::text("shell.richText"), true))
-                            .child(mode_button(self.clone(), crate::i18n::text("shell.plainText"), false)),
-                    )
-                    .child(
-                        button()
-                            .test_id(CLOSE_CONTROL_ID)
-                            .accessibility_label(crate::i18n::text("blitz.closeBlitz"))
-                            .w(px(27.0))
-                            .h(px(27.0))
-                            .items_center()
-                            .justify_center()
-                            .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
-                            .on_press(move |_: &()| close.close_draft())
-                            .child(text("×").text_size(px(17.0))),
-                    )
+                    .flex_shrink_0()
+                    .gap(px(2.))
+                    .bg(|| color("surface-recessed"))
+                    .border(px(1.))
+                    .border_color(|| color("seam-strong"))
+                    .rounded(px(7.))
+                    .child(mode_button(self.clone(), crate::i18n::text("shell.richText"), true))
+                    .child(mode_button(self.clone(), crate::i18n::text("shell.plainText"), false)),
+            )
+            .child(
+                button()
+                    .test_id(CLOSE_CONTROL_ID)
+                    .accessibility_label(crate::i18n::text("blitz.closeBlitz"))
+                    .w(px(24.)).h(px(24.)).flex_shrink_0()
+                    .items_center().justify_center()
+                    .text_color(|| color("ink-2"))
+                    .disabled(move ||folding.get())
+                    .app_class("rounded hover:bg-(--pill-hover) hover:text-(--ink-1) focus-visible:ring-2 focus-visible:ring-(--iris)")
+                    .on_press(move |_: &()| close.close_draft())
+                    .child(crate::origami_icons::glyph("close",14.)),
+            )
     }
 
     fn actions(self: &Rc<Self>) -> impl IntoElement + use<> {
         let copy = self.clone();
         let send = self.clone();
-        let clear = self.clone();
         let status = self.clone();
-        let busy = self.clone();
+        let message = computed(move || status.footer_status());
+        let tone = self.clone();
         let empty = self.clone();
-        let external = self.clone();
         let actions = self.clone();
+        let insert = computed(move || actions.show_insert());
         view()
             .test_id("texzi.blitz.actions")
-            .h(px(40.0))
-            .px(px(10.0))
+            .h(px(38.))
+            .px(px(12.))
             .flex_shrink_0()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .border_t(px(1.0))
-            .border_color(move || color("seam"))
+            .gap(px(6.))
+            .border_t(px(1.))
+            .border_color(|| color("seam"))
             .child(
-                text(move || status.footer_status())
+                text(move || message.get())
                     .test_id("texzi.blitz.status")
-                    .text_color(move || color("muted-readable"))
-                    .text_size(px(11.0))
-                    .min_w(px(0.0))
+                    .role(nsh_core::AccessibilityRole::Text)
+                    .accessible(true)
+                    .label(move || message.get())
+                    .text_color(move || color(tone.footer_ink()))
+                    .text_size(px(11.5))
+                    .min_w(px(0.))
                     .number_of_lines(1)
                     .text_overflow(EllipsizeMode::Tail)
-                    .flex_1(),
+                    .flex_1()
+                    .tooltip(
+                        nsh_base::tooltip().child(text(move || message.get()).max_w(px(300.))),
+                    ),
             )
-            .child(when(
-                move || !external.external(),
-                move || {
-                    let clear = clear.clone();
-                    let enabled = clear.clone();
-                    action_button(
-                        "texzi.blitz.clear",
-                        crate::i18n::text("blitz.clear"),
-                        move || !enabled.has_clearable_draft() || enabled.gate.busy(),
-                        false,
-                        move || clear.clear(),
-                    )
-                },
-            ))
             .child(action_button(
                 "texzi.blitz.copy",
                 crate::i18n::text("blitz.copy"),
-                move || !empty.has_draft() || empty.gate.busy() || empty.sending.get(),
-                !self.external(),
+                move || {
+                    !empty.has_draft()
+                        || empty.gate.busy()
+                        || empty.sending.get()
+                        || empty.motion.folding()
+                },
+                move || !insert.get(),
                 move || copy.copy(),
             ))
             .child(when(
-                move || actions.external(),
+                move || insert.get(),
                 move || {
                     let send = send.clone();
                     let availability = send.clone();
-                    let running = busy.sending;
                     action_button(
                         "texzi.blitz.send",
                         crate::i18n::text("blitz.insert"),
-                        move || running.get() || !availability.can_send(),
-                        true,
-                        move || send.send(),
+                        move || !availability.can_send() || availability.motion.folding(),
+                        || true,
+                        move || send.send(false),
                     )
                 },
             ))
+    }
+
+    fn footer_ink(&self) -> &'static str {
+        let warning = self.draft_warning();
+        #[cfg(windows)]
+        if warning == Some(DraftWarning::Unknown) {
+            return "error-fg";
+        }
+        if warning.is_some_and(|message| message != DraftWarning::Unavailable) {
+            return "warning-fg";
+        }
+        match self.feedback.get() {
+            Some(Feedback::Copy(ClipboardWrite::Written)) => "success-fg",
+            Some(Feedback::Copy(ClipboardWrite::Failed)) => "error-fg",
+            _ => "muted-readable",
+        }
     }
 }
 
@@ -1045,7 +1407,7 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
     let active = blitz.gate.rich_mode;
     let unavailable = {
         let blitz = blitz.clone();
-        move || blitz.gate.busy() || blitz.sending.get()
+        move || blitz.gate.busy() || blitz.sending.get() || blitz.motion.folding()
     };
     button()
         .test_id(if rich {
@@ -1054,13 +1416,13 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
             "texzi.blitz.source"
         })
         .accessibility_label(label)
-        .h(px(22.0))
-        .px(px(10.0))
+        .h(px(18.0))
+        .px(px(7.0))
         .flex_row()
         .gap(px(4.0))
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(5.0))
         .border(px(1.0))
         .border_color(AdaptiveColor::TRANSPARENT)
         .selected(move || active.get() == rich)
@@ -1130,13 +1492,13 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
             style.opacity(0.45).cursor(nsh_core::Cursor::NotAllowed)
         })
         .on_press(move |_: &()| blitz.set_mode(rich))
-        .child(crate::origami_icons::glyph(
+        .child(crate::origami_icons::control_glyph(
             if rich { "rich-mode" } else { "source-mode" },
             12.0,
         ))
         .child(
             text(label)
-                .text_size(px(11.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .style_when(
                     move || active.get() == rich,
@@ -1181,44 +1543,76 @@ async fn send_when_target_is_ready<F>(
 where
     F: std::future::Future<Output = Result<(), windows::InsertError>>,
 {
+    use nsh_core::time::now;
+    let until = now() + Duration::from_millis(200);
     if !request.await {
+        trace("restore", "foreground_denied");
         return Err(windows::InsertError::FocusFailed);
     }
-    for _ in 0..FOCUS_SETTLE_STEPS {
-        match focus() {
-            windows::TargetFocus::Ready => return insert().await,
-            windows::TargetFocus::Changed => return Err(windows::InsertError::FocusFailed),
-            windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL).await,
+    loop {
+        let state = focus();
+        let remaining = until.saturating_duration_since(now());
+        if remaining.is_zero() {
+            trace("restore", "focus_timeout");
+            return Err(windows::InsertError::FocusFailed);
+        }
+        match state {
+            windows::TargetFocus::Ready => {
+                trace("restore", "focused");
+                return insert().await;
+            }
+            windows::TargetFocus::Changed => {
+                trace("restore", "target_changed");
+                return Err(windows::InsertError::FocusFailed);
+            }
+            windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL.min(remaining)).await,
         }
     }
-    Err(windows::InsertError::FocusFailed)
 }
 
 fn action_button(
     id: &'static str,
     label: &'static str,
     disabled: impl Fn() -> bool + 'static,
-    primary: bool,
+    primary: impl Fn() -> bool + Copy + 'static,
     action: impl Fn() + 'static,
 ) -> impl IntoElement {
+    // The primary surface owns its ink, even in the colored icon edition.
+    let art = if id == "texzi.blitz.copy" {
+        "copy"
+    } else {
+        "check-confirm"
+    };
     button()
         .test_id(id)
         .accessibility_label(label)
-        .h(px(26.0))
-        .px(px(12.0))
+        .h(px(26.))
+        .px(px(10.))
+        .flex_shrink_0()
+        .flex_row()
+        .gap(px(5.))
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
-        .app_class(if primary {
-            "bg-(--iris) hover:opacity-90 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)"
-        } else {
-            "hover:bg-(--pill-hover) disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)"
+        .rounded(px(7.))
+        .text_color(move || color(if primary() { "on-primary" } else { "ink-1" }))
+        .bg(move || {
+            color(if primary() {
+                "iris"
+            } else {
+                "surface-recessed"
+            })
         })
+        .hover(move |style| style.bg(move || color(if primary() { "iris" } else { "pill-hover" })))
+        .app_class("disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)")
         .disabled(disabled)
         .on_press(move |_: &()| action())
-        .child(text(label).text_size(px(12.0)).text_color(move || {
-            color(if primary { "on-primary" } else { "ink-1" })
-        }))
+        .child(crate::origami_icons::control_glyph(art, 14.))
+        .child(
+            text(label)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .style_when(primary, |style| style.font_weight(FontWeight::BOLD)),
+        )
 }
 
 #[cfg(test)]
@@ -1334,8 +1728,14 @@ mod tests {
         };
         let size = Size::new(px(120.0), px(48.0));
         for rich in [true, false] {
-            for (selected, contrast) in [(true, false), (false, false), (true, true), (false, true)]
-            {
+            for (selected, contrast, edition) in [
+                (true, false, 1.),
+                (false, false, 1.),
+                (true, false, 2.),
+                (false, false, 2.),
+                (true, true, 2.),
+                (false, true, 2.),
+            ] {
                 let mut core = Core::new(ApproxTextEngine, size);
                 core.set_environment(Environment {
                     window: size,
@@ -1349,6 +1749,7 @@ mod tests {
                     ..Default::default()
                 });
                 let mut tokens = nsh_base::tokens_of(None).unwrap();
+                tokens.set_number("origami-edition", edition);
                 for (name, value) in [
                     ("selected-text", 0xe9edf6ff),
                     ("ink-1", 0xf1f2f3ff),
@@ -1716,11 +2117,11 @@ mod tests {
                 assert_eq!(opened.options.id, WINDOW_ID);
                 assert_eq!(
                     opened.options.default_size,
-                    Some(size(px(560.0), px(420.0)))
+                    Some(size(px(440.0), px(214.0)))
                 );
                 assert_eq!(
                     opened.options.attributes.min_size,
-                    Some(Some(size(px(360.0), px(260.0)))),
+                    Some(Some(size(px(360.0), px(214.0)))),
                 );
                 Some(*id)
             })
@@ -1733,7 +2134,7 @@ mod tests {
             !opened
                 .items
                 .iter()
-                .any(|item| label(item, "回写").is_some())
+                .any(|item| label(item, "回填").is_some())
         );
         let close = opened
             .items
@@ -1949,7 +2350,6 @@ mod tests {
             launcher: NodeId,
             controls: HashMap<String, (NodeId, bool)>,
             input: Option<NodeId>,
-            warning: Option<NodeId>,
             keys: Option<Arc<Keymap>>,
             window: Option<NodeId>,
             closed: usize,
@@ -1963,6 +2363,13 @@ mod tests {
             }
 
             fn with_draft(probe: Option<Rc<WritebackProbe>>, draft: &'static str) -> Self {
+                Self::with_motion(probe, draft, false)
+            }
+            fn with_motion(
+                probe: Option<Rc<WritebackProbe>>,
+                draft: &'static str,
+                reduce_motion: bool,
+            ) -> Self {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1973,6 +2380,7 @@ mod tests {
                 core.set_environment(Environment {
                     os: Os::Windows,
                     window: dimensions,
+                    reduce_motion,
                     clipboard_write_result: true,
                     ..Default::default()
                 });
@@ -1992,7 +2400,6 @@ mod tests {
                     launcher,
                     controls: HashMap::new(),
                     input: None,
-                    warning: None,
                     keys: None,
                     window: None,
                     closed: 0,
@@ -2024,7 +2431,7 @@ mod tests {
                 self.pump();
             }
 
-            fn draft_and_warning(&mut self) -> (String, Option<&'static str>) {
+            fn draft_and_warning(&mut self) -> (String, Option<DraftWarning>) {
                 let blitz = self.blitz.clone();
                 inspect(&mut self.core, move || {
                     (blitz.draft().unwrap(), blitz.draft_warning())
@@ -2076,7 +2483,7 @@ mod tests {
                             if let Some(label) = props.accessibility.label.as_deref()
                                 && matches!(
                                     label,
-                                    "关闭闪写" | "富文本" | "纯文本" | "清空" | "复制" | "回写"
+                                    "关闭闪写" | "富文本" | "纯文本" | "清空" | "复制" | "回填"
                                 )
                             {
                                 self.controls.insert(
@@ -2086,7 +2493,9 @@ mod tests {
                             }
                             match props.test_id.as_deref() {
                                 Some(BLITZ_KEYBOARD_INPUT_ID) => self.input = Some(id),
-                                Some("texzi.blitz.warning") => self.warning = Some(id),
+                                Some("texzi.blitz") => {
+                                    self.controls.insert("sheet".to_owned(), (id, false));
+                                }
                                 _ => {}
                             }
                         }
@@ -2103,14 +2512,10 @@ mod tests {
                                 self.closed += 1;
                                 self.controls.clear();
                                 self.input = None;
-                                self.warning = None;
                             } else {
                                 self.controls.retain(|_, (control, _)| *control != id);
                                 if self.input == Some(id) {
                                     self.input = None;
-                                }
-                                if self.warning == Some(id) {
-                                    self.warning = None;
                                 }
                             }
                         }
@@ -2149,6 +2554,164 @@ mod tests {
         }
 
         #[test]
+        fn window_only_evidence_does_not_offer_or_bind_insert() {
+            let mut mounted = MountedWriteback::new(None);
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                blitz
+                    .invocation
+                    .set(Some(Invocation::UnverifiedHost(None, "Notepad")));
+            });
+            mounted.pump();
+            let window = mounted.window.unwrap();
+            let bound = mounted.ctrl_enter(window);
+            assert_eq!(
+                (mounted.footer(), bound),
+                ("未锁定原输入框，可手动复制", false)
+            );
+            assert_eq!(mounted.draft_and_warning().0, DRAFT);
+        }
+
+        fn inject_edit(mounted: &mut MountedWriteback) {
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                let before = blitz.source.snapshot().unwrap();
+                blitz
+                    .source
+                    .edit_scoped(
+                        before.revision,
+                        before.view_epoch,
+                        vec![(0..0, "X".into())],
+                        ExternalSelections {
+                            ranges: vec![(1, 1)],
+                            primary: 0,
+                        },
+                        texzi_document::InputKind::Structural,
+                    )
+                    .unwrap();
+            });
+        }
+
+        #[test]
+        fn late_edit_during_fold_stays_open_without_a_second_write() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let window = mounted.window.unwrap();
+            assert!(mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*target.insertions.borrow(), &[DRAFT]);
+            assert!(!mounted.ctrl_enter(window));
+            inject_edit(&mut mounted);
+            clock.advance_to(now() + Duration::from_millis(260));
+            mounted.pump();
+            assert_eq!(mounted.window, Some(window));
+            assert_eq!(mounted.draft_and_warning().0, format!("X{DRAFT}"));
+            assert!(!mounted.ctrl_enter(window));
+            assert_eq!(target.insertions.borrow().len(), 1);
+        }
+
+        #[test]
+        fn reduced_motion_closes_on_verified_receipt_without_a_fold_delay() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::with_motion(Some(target.clone()), DRAFT, true);
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*target.insertions.borrow(), &[DRAFT]);
+            assert_eq!(mounted.closed, 1);
+        }
+
+        fn draft_focus(mounted: &mut MountedWriteback, focused: bool) {
+            use nsh_core::desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState};
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(440.), px(214.)));
+            let mut state =
+                WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+            state.visible = true;
+            state.focused = focused;
+            mounted.core.component_event(
+                mounted.window.unwrap(),
+                EventKind::Window,
+                &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+            );
+            mounted.pump();
+        }
+
+        #[test]
+        fn only_prompt_first_activation_can_keep_the_original_ticket() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for late in [true, false] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                draft_focus(&mut mounted, false);
+                if !late {
+                    draft_focus(&mut mounted, true);
+                }
+                clock.advance_to(now() + Duration::from_secs(1));
+                mounted.pump();
+                if late {
+                    assert_eq!(
+                        mounted.draft_and_warning(),
+                        (DRAFT.into(), Some(DraftWarning::Changed))
+                    );
+                    draft_focus(&mut mounted, true);
+                }
+                let window = mounted.window.unwrap();
+                assert_eq!(mounted.ctrl_enter(window), !late);
+                clock.advance_to(now() + Duration::from_millis(10));
+                mounted.pump();
+                assert_eq!(target.insertions.borrow().len(), usize::from(!late));
+            }
+        }
+
+        #[test]
+        fn loss_before_restore_consumes_even_an_unchanged_empty_target_ticket() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for waiting in [false, true] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                let window = mounted.window.unwrap();
+                draft_focus(&mut mounted, false);
+                draft_focus(&mut mounted, true);
+                if waiting {
+                    assert!(mounted.ctrl_enter(window));
+                }
+                draft_focus(&mut mounted, false);
+                draft_focus(&mut mounted, true);
+                clock.advance_to(now() + Duration::from_millis(40));
+                mounted.pump();
+                assert!(!mounted.ctrl_enter(window));
+                assert_eq!(target.focus_attempts.get(), 0);
+                assert!(target.insertions.borrow().is_empty());
+                assert_eq!(
+                    mounted.draft_and_warning(),
+                    (DRAFT.into(), Some(DraftWarning::Changed))
+                );
+            }
+        }
+
+        #[test]
+        fn draft_revision_change_while_waiting_prevents_dispatch_and_close() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let window = mounted.window.unwrap();
+            assert!(mounted.ctrl_enter(window));
+            inject_edit(&mut mounted);
+            clock.advance_to(now() + Duration::from_millis(25));
+            mounted.pump();
+            assert_eq!((target.insertions.borrow().len(), mounted.closed), (0, 0));
+            assert_eq!(mounted.draft_and_warning().0, format!("X{DRAFT}"));
+        }
+
+        #[test]
         fn ctrl_enter_closes_after_confirmed_writeback_to_the_restored_edit() {
             let clock = Clock::manual(SystemTime::UNIX_EPOCH);
             let _clock = clock.enter();
@@ -2177,9 +2740,69 @@ mod tests {
             mounted.pump();
             assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
             assert_eq!(probe.focus_attempts.get(), 1);
+            assert_eq!(mounted.closed, 0);
+            assert!(!mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(250));
+            mounted.pump();
             assert_eq!(mounted.closed, 1, "confirmed insert must close the draft");
             assert!(!mounted.ctrl_enter(window));
             assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+        }
+
+        #[test]
+        fn submit_edges_reach_the_mounted_sheet_without_editing_the_document() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let mut mounted = MountedWriteback::new(Some(probe(Ok(()), true)));
+            let sheet = mounted.controls["sheet"].0;
+            let mut edge = |code: &'static str, kind, ctrl| {
+                let mut e = nsh_core::KeyEvent::default();
+                e.code = code.into();
+                e.modifiers.ctrl = ctrl;
+                assert!(
+                    mounted
+                        .core
+                        .component_event(sheet, kind, &EventPayload::Key(e))
+                );
+            };
+            edge("ControlRight", EventKind::KeyDown, true);
+            edge("NumpadEnter", EventKind::KeyDown, true);
+            assert!(mounted.blitz.submit_keys.begin(true));
+            edge("ControlRight", EventKind::KeyUp, false);
+            assert_eq!(mounted.blitz.submit_keys.released(), Some(false));
+            edge("NumpadEnter", EventKind::KeyUp, false);
+            assert_eq!(mounted.blitz.submit_keys.released(), Some(true));
+            assert_eq!(mounted.draft_and_warning().0, DRAFT);
+        }
+
+        #[test]
+        fn ctrl_enter_observes_late_focus_but_never_writes_at_or_after_deadline() {
+            for (ready_ms, expected) in [(180, 1), (200, 0), (201, 0)] {
+                let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+                let _clock = clock.enter();
+                let probe = probe(Ok(()), true);
+                probe.focus.set(ProbeFocus::Waiting);
+                let mut mounted = MountedWriteback::new(Some(probe.clone()));
+                let window = mounted.window.unwrap();
+                let start = now();
+                assert!(mounted.ctrl_enter(window));
+                for ms in [1, 25, 49, 73, 97, 121, 145, 169] {
+                    clock.advance_to(start + Duration::from_millis(ms));
+                    mounted.pump();
+                }
+                clock.advance_to(start + Duration::from_millis(ready_ms));
+                probe.focus.set(ProbeFocus::Ready);
+                if ready_ms < 193 {
+                    clock.advance_to(start + Duration::from_millis(193));
+                }
+                mounted.pump();
+                assert_eq!(probe.insertions.borrow().len(), expected);
+                assert_eq!(probe.focus_attempts.get(), 1);
+                if expected == 0 {
+                    assert_eq!(mounted.window, Some(window));
+                    assert_eq!(mounted.closed, 0);
+                }
+            }
         }
 
         #[test]
@@ -2209,7 +2832,7 @@ mod tests {
                     (blitz.draft().unwrap(), blitz.draft_warning())
                 });
                 assert_eq!(draft, DRAFT);
-                assert_eq!(warning, Some(RESTORE_FAILED));
+                assert_eq!(warning, Some(DraftWarning::RestoreFailed));
                 assert_eq!(mounted.window, Some(window));
                 assert_eq!(mounted.closed, 0);
                 assert_eq!(probe.focus_attempts.get(), 1);
@@ -2239,9 +2862,9 @@ mod tests {
                 assert_eq!(
                     warning,
                     Some(if error == InsertError::NotDelivered {
-                        INSERT_REFUSED
+                        DraftWarning::Refused
                     } else {
-                        WRITEBACK_UNCONFIRMED
+                        DraftWarning::Unknown
                     })
                 );
                 assert_eq!(probe.focus_attempts.get(), 1);
@@ -2250,6 +2873,28 @@ mod tests {
                 mounted.ctrl_enter(window);
                 assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
             }
+        }
+
+        #[test]
+        fn english_internal_header_keeps_the_full_accessible_explanation() {
+            let mut mounted = MountedWriteback::new(None);
+            let items = {
+                inspect(&mut mounted.core, || {
+                    nsh_core::prelude::global::<crate::i18n::Language>()
+                        .set(crate::i18n::Language::English);
+                });
+                mounted.settle()
+            };
+            let id = items
+                .iter()
+                .find_map(|item| label(item, "Internal draft · Current document unchanged"))
+                .expect("full draft description");
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Text { id: node, text, .. }
+                if *node == id && text.visible_text() == "Internal draft"))
+            );
         }
 
         #[test]
@@ -2267,9 +2912,19 @@ mod tests {
             let mut mounted = MountedWriteback::with_draft(None, COPY_DRAFT);
 
             for (switch, rich, written, readback) in [
-                (None, true, true, "已复制草稿"),
-                (Some("纯文本"), false, true, "已复制草稿"),
-                (Some("富文本"), true, false, "无法访问剪贴板，草稿仍在"),
+                (None, true, true, "已复制，将替换当前剪贴板（不会代粘贴）"),
+                (
+                    Some("纯文本"),
+                    false,
+                    true,
+                    "已复制，将替换当前剪贴板（不会代粘贴）",
+                ),
+                (
+                    Some("富文本"),
+                    true,
+                    false,
+                    "无法访问剪贴板，草稿已完整保留",
+                ),
             ] {
                 if let Some(mode) = switch {
                     mounted.press(mode);
@@ -2344,9 +2999,10 @@ mod tests {
                 );
                 assert_eq!(mounted.footer(), "正在复制草稿…");
             }
-            for (written, expected) in
-                [(true, "正在复制草稿…"), (false, "无法访问剪贴板，草稿仍在")]
-            {
+            for (written, expected) in [
+                (true, "正在复制草稿…"),
+                (false, "无法访问剪贴板，草稿已完整保留"),
+            ] {
                 assert!(mounted.core.component_event(
                     ROOT_ID,
                     EventKind::ClipboardWrite,
@@ -2403,11 +3059,8 @@ mod tests {
             assert_eq!(mounted.window, Some(window));
             assert_eq!(mounted.closed, 1);
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(
-                mounted.warning.is_some(),
-                "the reopened window shows the warning"
-            );
-            assert!(mounted.controls["回写"].1, "writeback is disabled");
+            assert_eq!(mounted.footer(), crate::i18n::text("blitz.unknownStatus"));
+            assert!(!mounted.controls.contains_key("回填"));
             assert!(!mounted.controls["复制"].1, "manual copy is available");
 
             assert_eq!(
@@ -2416,7 +3069,7 @@ mod tests {
                 "internal entry keeps the same window"
             );
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(!mounted.controls.contains_key("回写"));
+            assert!(!mounted.controls.contains_key("回填"));
             assert!(!mounted.controls["复制"].1);
         }
 
@@ -2434,7 +3087,7 @@ mod tests {
             assert!(refused.insertions.borrow().is_empty());
             assert_eq!(
                 mounted.draft_and_warning(),
-                (DRAFT.to_owned(), Some(RESTORE_FAILED))
+                (DRAFT.to_owned(), Some(DraftWarning::RestoreFailed))
             );
             mounted.ctrl_enter(window);
             assert_eq!(
@@ -2448,11 +3101,13 @@ mod tests {
             let next = probe(Ok(()), true);
             let window = mounted.open(Some(next.clone()));
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), None));
-            assert!(!mounted.controls["回写"].1);
+            assert!(!mounted.controls["回填"].1);
             assert!(mounted.ctrl_enter(window));
             clock.advance_to(now() + Duration::from_millis(1));
             mounted.pump();
             assert_eq!(&*next.insertions.borrow(), &[DRAFT]);
+            clock.advance_to(now() + Duration::from_millis(250));
+            mounted.pump();
             assert_eq!(mounted.closed, 2);
             assert_eq!(mounted.window, None);
         }
@@ -2482,11 +3137,13 @@ mod tests {
 
             let next = probe(Ok(()), true);
             let window = mounted.open(Some(next.clone()));
-            assert!(!mounted.controls["回写"].1);
+            assert!(!mounted.controls["回填"].1);
             assert!(mounted.ctrl_enter(window));
             clock.advance_to(now() + Duration::from_millis(1));
             mounted.pump();
             assert_eq!(&*next.insertions.borrow(), &[NEW_DRAFT]);
+            clock.advance_to(now() + Duration::from_millis(250));
+            mounted.pump();
             assert_eq!(mounted.closed, 2);
             assert_eq!(mounted.window, None);
         }
@@ -2531,7 +3188,7 @@ mod tests {
             );
             assert_eq!(next.focus_attempts.get(), 0);
             assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(mounted.controls["回写"].1);
+            assert!(!mounted.controls.contains_key("回填"));
             assert!(!mounted.controls["复制"].1);
             assert_eq!(mounted.window, Some(window));
         }

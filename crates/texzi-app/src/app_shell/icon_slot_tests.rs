@@ -450,22 +450,103 @@ fn ink(drawing: &Drawing) -> Vec<&CanvasOp> {
 }
 
 #[test]
+fn modern_title_empty_scroll_viewport_does_not_steal_the_caption() {
+    // The 4 DIP margin next to + is a different hit. Start inside the
+    // actual scroll viewport, well past the last tab and before that margin.
+    let mut app = Workbench::new(960.0);
+    let strip = app.shell.tab_drag.strip;
+    let viewport = inspect(&mut app.core, move || strip.node().unwrap());
+    let title = app
+        .props
+        .iter()
+        .find_map(|(&id, p)| (p.test_id.as_deref() == Some("texzi.frame.title")).then_some(id))
+        .unwrap();
+    // Shell::new already adds an untitled tab. Select the close button
+    // by the last document's actual drag anchor, not by label alone.
+    let shell = app.shell.clone();
+    let target = tab_actions::Target::Document(app.doc.id);
+    let tab = inspect(&mut app.core, move || {
+        tab_drag::mounted_anchor(&shell, target).node().unwrap()
+    });
+    let close = app
+        .props
+        .iter()
+        .find_map(|(&id, props)| {
+            (app.under(id, tab)
+                && props.accessibility.role == AccessibilityRole::Button
+                && props.accessibility.label.as_deref() == Some("关闭此标签"))
+            .then_some(id)
+        })
+        .unwrap();
+    let plus = app.named(AccessibilityRole::Button, "新建标签");
+    let overlay = std::iter::successors(Some(plus), |id| app.parents.get(id).copied())
+        .find(|&id| app.under(viewport, id))
+        .unwrap();
+    let frame = |node| {
+        let rect = app.core.measure(node).unwrap();
+        Bounds::new(rect.page, rect.frame.size)
+    };
+    let row = frame(viewport);
+    let last = frame(tab);
+    let left = last.origin.x + last.size.width + px(24.0);
+    let right = row.origin.x + row.size.width - px(24.0);
+    assert!(right > left + px(100.0), "viewport={row:?} tab={last:?}");
+    assert!(app.under(close, viewport) && app.core.listens(close, EventKind::Press));
+    assert_eq!(app.props[&close].pointer_events, PointerEvents::Auto);
+    assert_eq!(app.props[&title].window_drag, Some(true));
+    assert!(app.core.listens(title, EventKind::ContextMenu));
+    for x in [left, (left + right) * 0.5, right] {
+        let p = Point::new(x, row.origin.y + row.size.height * 0.5);
+        assert!(row.contains(&p) && frame(title).contains(&p));
+        // A default View has no ViewProps mount record and is still a
+        // pointer target. Check the full ancestry, not only explicit props.
+        for id in std::iter::successors(Some(viewport), |id| app.parents.get(id).copied()) {
+            let events = app
+                .props
+                .get(&id)
+                .map_or(PointerEvents::Auto, |v| v.pointer_events);
+            assert_eq!(
+                events,
+                PointerEvents::BoxNone,
+                "node {id:?} blocks title at {p:?}, viewport={row:?}"
+            );
+            if id == overlay {
+                break;
+            }
+        }
+        for (&id, props) in &app.props {
+            if app.under(id, overlay)
+                && app
+                    .core
+                    .measure(id)
+                    .is_some_and(|m| Bounds::new(m.page, m.frame.size).contains(&p))
+            {
+                assert!(
+                    matches!(
+                        props.pointer_events,
+                        PointerEvents::BoxNone | PointerEvents::None
+                    ),
+                    "unexpected foreground target {id:?} at {p:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
-    let controls = |app: &Workbench| {
+    let controls = |app: &mut Workbench| {
         let plus = app.named(AccessibilityRole::Button, "新建标签");
-        let (&track, _) = app
-            .props
-            .iter()
-            .find(|(_, props)| props.test_id.as_deref() == Some("texzi.frame.tabs"))
-            .unwrap();
+        let strip = app.shell.tab_drag.strip;
+        let track = inspect(&mut app.core, move || strip.node().unwrap());
         let overlay = std::iter::successors(Some(plus), |node| app.parents.get(node).copied())
             .find(|&node| app.under(track, node))
             .unwrap();
         (plus, track, overlay)
     };
 
-    let app = Workbench::new(960.0);
-    let (plus, track, overlay) = controls(&app);
+    let mut app = Workbench::new(960.0);
+    let (plus, track, overlay) = controls(&mut app);
     let (&title, _) = app
         .props
         .iter()
@@ -505,8 +586,7 @@ fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
             );
         }
     }
-    assert_eq!(app.props[&track].pointer_events, PointerEvents::Auto);
-    assert!(app.core.listens(track, EventKind::ContextMenu));
+    assert_eq!(app.props[&track].pointer_events, PointerEvents::BoxNone);
     assert_eq!(app.props[&plus].pointer_events, PointerEvents::Auto);
     assert_eq!(app.props[&plus].hit_slop.left, px(0.0));
     assert!(app.core.listens(plus, EventKind::Press));
@@ -517,8 +597,8 @@ fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
     let reserved = Point::new((overlay_right + title_right) * 0.5, y);
     assert!(title_frame.contains(&reserved) && !overlay_frame.contains(&reserved));
 
-    let compact = Workbench::new(335.0);
-    let (_, _, compact_bar) = controls(&compact);
+    let mut compact = Workbench::new(335.0);
+    let (_, _, compact_bar) = controls(&mut compact);
     assert_eq!(
         compact.props[&compact_bar].pointer_events,
         PointerEvents::Auto

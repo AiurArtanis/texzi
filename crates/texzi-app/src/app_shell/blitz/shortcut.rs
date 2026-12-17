@@ -1,6 +1,15 @@
 //! A Windows hot key binds to the source observed by the native dispatch.
 
-use std::{future::Future, rc::Rc, sync::Arc};
+use super::{probe, trace};
+use std::{
+    future::Future,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use nsh_core::{
     desktop::{DisplayId, Shortcut},
@@ -22,10 +31,15 @@ pub(super) fn install(
 ) {
     let parsed = Shortcut::parse(keystroke, false).ok();
     let owner = Arc::new(NativeShortcutOwner::default());
+    let open = blitz.draft_open.clone();
+    let revoke = Rc::downgrade(&blitz);
     cleanup({
         let owner = owner.clone();
         move || {
             owner.revoke();
+            if let Some(b) = revoke.upgrade() {
+                b.revoke();
+            }
             let native = owner.clone();
             drop(run_on_main_thread(move || {
                 unregister_native_shortcut(&native)
@@ -35,31 +49,65 @@ pub(super) fn install(
 
     spawn(async move {
         let active = || owner.is_active() && untracked(&still_current);
-        let Some((registration, mut queued)) =
-            acquire_registration(
-                retry,
-                &active,
-                |available| blitz.registration.try_set(available),
-                || {
-                    let owner = owner.clone();
-                    let shortcut = parsed;
-                    async move {
-                        register(owner, shortcut.ok_or(NativeShortcutError::Unavailable)?).await
-                    }
-                },
-            )
-            .await
+        let Some((registration, mut queued)) = acquire_registration(
+            retry,
+            &active,
+            |available| blitz.registration.try_set(available),
+            || {
+                let owner = owner.clone();
+                let shortcut = parsed;
+                let open = open.clone();
+                async move {
+                    register(
+                        owner,
+                        open,
+                        shortcut.ok_or(NativeShortcutError::Unavailable)?,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
         else {
             return;
         };
         if untracked(|| blitz.feedback.try_get()).flatten() == Some(Feedback::ShortcutUnavailable) {
             let _ = blitz.feedback.try_set(None);
         }
-        while let Some(notice) = queued.recv().await {
+        while let Some(mut notice) = queued.recv().await {
             if !active() {
                 return;
             }
+            if blitz.window.borrow().is_none()
+                && let Capture::Bound(source) = &mut notice.source
+            {
+                if !source.identity.is_current() {
+                    continue;
+                }
+                let generation = blitz.generation.get();
+                let (evidence, target) = probe::preflight(&source.identity, source.until).await;
+                if !active() || generation != blitz.generation.get() {
+                    continue;
+                }
+                source.target = target.map(|t| t.on_display(source.display));
+                if cfg!(debug_assertions)
+                    && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "blitz stage=probe evidence={evidence:?} permit={} elapsed_ms={}",
+                        source.target.is_some(),
+                        source.started.elapsed().as_millis()
+                    );
+                }
+            }
             let draft_open = blitz.window.borrow().is_some();
+            let anchor = match &notice.source {
+                Capture::Bound(source) if !draft_open => super::placement::sample(&source.identity),
+                _ => None,
+            };
             let action = notice.consume(
                 &owner,
                 registration,
@@ -72,7 +120,7 @@ pub(super) fn install(
             }
             match action {
                 Some(Action::FocusDraft) => blitz.focus_window(),
-                Some(Action::Open(invocation)) => blitz.open(invocation),
+                Some(Action::Open(invocation)) => blitz.open_at(invocation, anchor),
                 None => {}
             }
         }
@@ -97,6 +145,14 @@ where
             }
             Err(NativeShortcutError::Unavailable) => ShortcutRegistration::Failed(None),
         };
+        trace(
+            "registration",
+            if registration.is_ok() {
+                "registered"
+            } else {
+                "denied"
+            },
+        );
         if !active() || !publish(Some(state)) {
             return None;
         }
@@ -110,6 +166,7 @@ where
 
 async fn register(
     owner: Arc<NativeShortcutOwner>,
+    open: Arc<AtomicBool>,
     shortcut: Shortcut,
 ) -> Result<
     (
@@ -121,7 +178,24 @@ async fn register(
     let (transmit, queued) = mpsc::channel(1);
     let result = run_on_main_thread(move || {
         register_native_shortcut(owner.clone(), &shortcut, move |registration| {
-            Notice::enqueue(&transmit, &owner, registration, Source::capture);
+            // SAFETY: only the current WM_HOTKEY message timestamp is queried.
+            let age = unsafe {
+                windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(
+                    windows_sys::Win32::UI::WindowsAndMessaging::GetMessageTime() as u32,
+                )
+            };
+            if age >= probe::BUDGET.as_millis() as u32 {
+                trace("hotkey", "expired");
+                return;
+            }
+            Notice::enqueue(&transmit, &owner, registration, || {
+                if open.load(Ordering::Acquire) {
+                    // Consume as FocusDraft only. If closed in the meantime, discard it.
+                    Capture::Changed
+                } else {
+                    Source::capture(probe::BUDGET - Duration::from_millis(age.into()))
+                }
+            });
         })
     })
     .await
@@ -130,13 +204,16 @@ async fn register(
 }
 
 struct Source {
+    started: Instant,
+    until: Instant,
     identity: windows::ShortcutSource,
     target: Option<windows::Target>,
     display: Option<DisplayId>,
 }
 
 impl Source {
-    fn capture() -> Capture<Self> {
+    fn capture(budget: Duration) -> Capture<Self> {
+        let started = Instant::now();
         let Some(window) = windows::foreground_window() else {
             return Capture::CopyOnly {
                 window: None,
@@ -160,12 +237,14 @@ impl Source {
         if !identity.is_current() {
             return Capture::Changed;
         }
-        let target = identity.target();
+
         let display = display_for_window(window);
         if identity.is_current() {
             Capture::Bound(Self {
                 identity,
-                target: target.map(|target| target.on_display(display)),
+                target: None,
+                started,
+                until: started + budget,
                 display,
             })
         } else {
@@ -178,8 +257,10 @@ impl Source {
             return None;
         }
         let invocation = match self.target {
-            Some(target) => Invocation::External(target.confirm_shortcut()?),
-            None => match self.identity.known_host() {
+            Some(target) if Instant::now() < self.until && target.has_focus() => {
+                Invocation::External(target)
+            }
+            _ => match self.identity.known_host() {
                 Some(name) => Invocation::UnverifiedHost(self.display, name),
                 None => Invocation::Unavailable(self.display),
             },
@@ -220,8 +301,10 @@ impl<I: Eq, S> Notice<I, S> {
         }
         // Never query another control just to drop its result behind a pending notice.
         let Ok(permit) = transmit.try_reserve() else {
+            trace("hotkey", "queue_full");
             return;
         };
+        trace("hotkey", "accepted");
         let source = capture();
         if owner.is_active() {
             permit.send(Self {

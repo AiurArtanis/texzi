@@ -1,6 +1,8 @@
 use super::*;
 #[path = "heading_gutter.rs"]
 mod heading_gutter;
+#[path = "source_edits.rs"]
+mod source_edits;
 use crate::{app_shell::session_recovery::EditorView, rich_projection::Projection};
 use nsh_core::element::{RustCall, RustOp, ToJs};
 use std::{

@@ -140,6 +140,7 @@ struct Mounted {
     inputs: BTreeSet<NodeId>,
     reading_columns: BTreeSet<NodeId>,
     native_view_events: bool,
+    scroll_content: BTreeMap<NodeId, Size<nsh_core::geometry::Points>>,
 }
 
 impl Mounted {
@@ -185,6 +186,7 @@ impl Mounted {
             inputs: BTreeSet::new(),
             reading_columns: BTreeSet::new(),
             native_view_events,
+            scroll_content: BTreeMap::new(),
         };
         this.pump();
         this
@@ -201,6 +203,7 @@ impl Mounted {
                 self.core.run_frame(Instant::now());
             }
             if let Some(batch) = self.core.commit() {
+                let mut scrolls = Vec::new();
                 for item in batch.items {
                     match item {
                         MountItem::Create {
@@ -254,7 +257,20 @@ impl Mounted {
                             self.dialog_grouping.remove(&id);
                             self.inputs.remove(&id);
                             self.reading_columns.remove(&id);
+                            self.scroll_content.remove(&id);
                         }
+                        MountItem::ScrollContent { id, size } => {
+                            self.scroll_content.insert(id, size);
+                        }
+                        MountItem::Command {
+                            id,
+                            command:
+                                Command::ScrollTo {
+                                    x,
+                                    y,
+                                    animated: false,
+                                },
+                        } if x.0 > 0. => scrolls.push((id, point(x, y))),
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::Command {
                             id,
@@ -265,6 +281,40 @@ impl Mounted {
                         }
                         _ => {}
                     }
+                }
+                // Native horizontal scrolling clamps the position after layout,
+                // before the editor receives the actual offset.
+                for (id, requested) in scrolls {
+                    let Some(&content) = self.scroll_content.get(&id) else {
+                        continue;
+                    };
+                    let Some(view) = self.core.measure(id) else {
+                        continue;
+                    };
+                    let size = view.frame.size;
+                    let offset = point(
+                        px(requested
+                            .x
+                            .0
+                            .clamp(0., (content.width - size.width).0.max(0.))),
+                        px(requested
+                            .y
+                            .0
+                            .clamp(0., (content.height - size.height).0.max(0.))),
+                    );
+                    eprintln!(
+                        "scroll {id:?}: requested {requested:?}, applied {offset:?}, view {size:?}, content {content:?}"
+                    );
+                    self.core.set_scroll_offset(id, offset, u32::MAX);
+                    self.core.component_event(
+                        id,
+                        EventKind::Scroll,
+                        &EventPayload::Map(vec![
+                            ("offset", PayloadValue::Point(offset)),
+                            ("contentSize", PayloadValue::Size(content)),
+                            ("size", PayloadValue::Size(size)),
+                        ]),
+                    );
                 }
             }
             if self.native_view_events {

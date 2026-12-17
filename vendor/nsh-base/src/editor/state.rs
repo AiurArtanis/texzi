@@ -1408,82 +1408,70 @@ impl State {
         out
     }
 
-    /// The indent guides on `rows`: their x and the rows they span (one
-    /// guide per level of the lines' indentation, blank lines taking the
-    /// next line's).
+    /// A guide per input indentation level, positioned at its actual display
+    /// column. Changing visual tab stops must not subdivide runs of spaces.
     pub(crate) fn indent_guides(&self, rows: Range<usize>) -> Vec<(Points, Range<usize>)> {
-        let tab = self.options.tab_size.max(1) as usize;
+        let unit = self.options.tab_size.max(1) as usize;
+        let stops = self.display.tab_size().max(1) as usize;
         let space = self.display.space_width();
-        let mut columns: Vec<Option<usize>> = Vec::new();
+        let mut out = Vec::new();
+        let mut open = Vec::<(usize, usize)>::new(); // (visual column, first row)
+        let mut guides = Vec::new();
+        let mut blank = None;
         for row in rows.clone() {
             if row >= self.display.row_count() {
-                columns.push(Some(0));
-                continue;
+                blank.get_or_insert(row);
+                break;
             }
             let info = self.display.row(row);
             if !info.first {
-                columns.push(None);
                 continue;
             }
-            columns.push(Some(self.indent_columns(info.line)));
-        }
-        // Blank lines take the indentation around them.
-        for i in 0..columns.len() {
-            if columns[i] == Some(usize::MAX) {
-                let next = columns[i..]
-                    .iter()
-                    .flatten()
-                    .find(|c| **c != usize::MAX)
-                    .copied()
-                    .unwrap_or(0);
-                let prev = columns[..i]
-                    .iter()
-                    .rev()
-                    .flatten()
-                    .find(|c| **c != usize::MAX)
-                    .copied()
-                    .unwrap_or(0);
-                columns[i] = Some(next.min(prev));
+            guides.clear();
+            let (mut input, mut visual, mut start) = (0, 0, 0);
+            let mut empty = true;
+            for ch in self.buffer.chars_at(self.buffer.line_start(info.line)) {
+                match ch {
+                    ' ' => {
+                        input += 1;
+                        visual += 1;
+                    }
+                    '\t' => {
+                        input = (input / unit + 1) * unit;
+                        visual = (visual / stops + 1) * stops;
+                    }
+                    '\n' => break,
+                    _ => {
+                        empty = false;
+                        break;
+                    }
+                }
+                if input % unit == 0 {
+                    guides.push(start);
+                    start = visual;
+                }
             }
-        }
-        let mut out: Vec<(Points, Range<usize>)> = Vec::new();
-        let mut open: Vec<(usize, usize)> = Vec::new(); // (level, first row)
-        let mut last_indent = 0usize;
-        for (i, row) in rows.clone().enumerate() {
-            let indent = match columns.get(i).copied().flatten() {
-                Some(c) => c,
-                None => last_indent,
-            };
-            last_indent = indent;
-            let levels = indent / tab;
-            while open.len() > levels {
-                let (level, first) = open.pop().unwrap_or_default();
-                out.push((space * (level * tab) as f32, first..row));
+            if empty {
+                blank.get_or_insert(row);
+                continue;
             }
-            while open.len() < levels {
-                open.push((open.len(), row));
+            // Blank lines bridge only the common guides on both sides.
+            let end = blank.take().unwrap_or(row);
+            let shared = open
+                .iter()
+                .zip(&guides)
+                .take_while(|((x, _), y)| x == *y)
+                .count();
+            for (x, first) in open.drain(shared..) {
+                out.push((space * x as f32, first..end));
             }
+            open.extend(guides[shared..].iter().map(|&x| (x, row)));
         }
-        for (level, first) in open {
-            out.push((space * (level * tab) as f32, first..rows.end));
+        let end = blank.unwrap_or(rows.end);
+        for (x, first) in open {
+            out.push((space * x as f32, first..end));
         }
-        out.retain(|(_, r)| !r.is_empty());
         out
-    }
-
-    /// The columns of `line`'s indentation, `usize::MAX` for a blank line.
-    fn indent_columns(&self, line: usize) -> usize {
-        let tab = self.options.tab_size.max(1) as usize;
-        let mut columns = 0;
-        for ch in self.buffer.chars_at(self.buffer.line_start(line)) {
-            match ch {
-                ' ' => columns += 1,
-                '\t' => columns = (columns / tab + 1) * tab,
-                '\n' => return usize::MAX,
-                _ => return columns,
-            }
-        }
-        usize::MAX
     }
 
     /// The text offsets rows `rows` cover.
@@ -1713,6 +1701,27 @@ mod tests {
             font,
             measure,
         )
+    }
+
+    #[test]
+    fn tab_display_width_preserves_space_levels_and_one_arrow_per_tab() {
+        let mut st = state("\t\tA\n        B\n \tC");
+        for stops in [4, 2, 1, 4] {
+            st.display.set_tab_size(stops);
+            st.display.rebuild(&st.buffer);
+            let guides = |row| {
+                st.indent_guides(row..row + 1)
+                    .into_iter()
+                    .map(|(x, _)| x.0)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(guides(0), [0.0, stops as f32 * 8.0]);
+            assert_eq!(guides(1), [0.0, 32.0]);
+            assert_eq!(guides(2), [0.0]);
+            let marks = st.whitespace_marks(0..3);
+            assert_eq!(marks.iter().filter(|(_, text)| text == "→").count(), 3);
+            assert_eq!(marks[0].0.size.width.0, stops as f32 * 8.0);
+        }
     }
 
     #[test]

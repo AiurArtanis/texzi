@@ -82,12 +82,24 @@ fn presentation(source: impl IntoReactive<ImageSrc>, size: f32) -> Svg {
         .accessible(false)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Ink {
+    Standard,
+    Duotone,
+    Control,
+}
+
+/// Use the selected edition's tracks, keeping strokes on the button's own ink.
+pub(crate) fn control_glyph(id: &str, size: f32) -> Svg {
+    icon(id, size, Ink::Control, || false)
+}
+
 pub(crate) fn glyph(id: &str, size: f32) -> Svg {
-    icon(id, size, false, || false)
+    icon(id, size, Ink::Standard, || false)
 }
 
 pub(crate) fn duotone_glyph(id: &str, size: f32) -> Svg {
-    icon(id, size, true, || false)
+    icon(id, size, Ink::Duotone, || false)
 }
 
 pub(crate) fn theme_switch_glyph(size: f32) -> Svg {
@@ -95,7 +107,7 @@ pub(crate) fn theme_switch_glyph(size: f32) -> Svg {
 }
 
 pub(crate) fn state_glyph(id: &str, size: f32, active: impl Fn() -> bool + Clone + 'static) -> Svg {
-    icon(id, size, false, active)
+    icon(id, size, Ink::Standard, active)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,14 +220,28 @@ pub(crate) fn hover_duration(id: &str) -> impl Fn() -> u64 + use<> {
     }
 }
 
-fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 'static) -> Svg {
+// Resolve generated color slots only. Leave black/white mask geometry intact.
+fn control_markup(svg: &str) -> String {
+    let mut markup = svg
+        .replace(r##"stroke="#010203""##, r#"stroke="currentColor""#)
+        .replace(r##"fill="#010204""##, r#"fill="none""#);
+    while let Some(at) = markup.find('@') {
+        let end = at + markup[at..].find(';').expect("generated fluid slot") + 1;
+        let stroke = markup[..at].ends_with("stroke=\"");
+        markup.replace_range(at..end, if stroke { "currentColor" } else { "none" });
+    }
+    markup
+}
+
+fn icon(id: &str, size: f32, ink: Ink, active: impl Fn() -> bool + Clone + 'static) -> Svg {
+    let duotone = ink == Ink::Duotone;
     let (outline, colored) = assets(id);
     let motion_index = motion::MOTION
         .binary_search_by_key(&id, |(name, _, _)| *name)
         .expect("indexed Origami track");
     let fluid = fluid::EDITIONS[motion_index].1.map(fluid::Player::new);
     // These controls own every stroke's ink, including disabled and pressed states.
-    let inherited = matches!(
+    let fixed_outline = matches!(
         id,
         "trash"
             | "rich-mode"
@@ -226,6 +252,7 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
             | "inline-code"
             | "link"
     );
+    let inherited = fixed_outline && ink != Ink::Control;
     let use_fluid = move || fluid.filter(|_| !inherited && edition(duotone) == Edition::Fluid);
     let use_duotone = move || !inherited && edition(duotone) != Edition::Outline;
     let (_, outline_motion, color_motion) = motion::MOTION[motion_index];
@@ -310,7 +337,11 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
         move || {
             let selected = active();
             if let Some(player) = use_fluid() {
-                return player.paint(size);
+                return if ink == Ink::Control {
+                    ImageSrc::svg_markup(&control_markup(player.frame(size)))
+                } else {
+                    player.paint(size)
+                };
             }
             let frame = showing
                 .get()
@@ -320,7 +351,12 @@ fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 
                     .map(Strip::settled)
                     .unwrap_or_else(|| if use_duotone() { colored } else { outline })
             };
-            paint(frame.unwrap_or_else(rest))
+            let art = frame.unwrap_or_else(rest);
+            if ink == Ink::Control && use_duotone() {
+                ImageSrc::svg_markup(&control_markup(art))
+            } else {
+                paint(art)
+            }
         },
         size,
     )
@@ -483,6 +519,50 @@ mod tests {
         let lifted = info.frame(Duration::from_millis(180));
         assert!(ink(lifted, 10, 5, 14, 7) > ink(info.settled(), 10, 5, 14, 7));
         assert!(ink(lifted, 10, 11, 14, 13) < ink(info.settled(), 10, 11, 14, 13));
+    }
+
+    #[component]
+    fn BlitzCopyFixture() -> impl IntoElement {
+        control_glyph("copy", 14.0)
+    }
+
+    #[test]
+    fn blitz_copy_uses_distinct_fluid_art_and_reduced_hover_stays_still() {
+        use nsh_core::{EventKind, EventPayload, MouseEvent};
+
+        let size = Size::new(px(48.), px(32.));
+        let art = |edition| {
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                window: size,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            let mut tokens = nsh_base::tokens_of(None).unwrap();
+            tokens.set_number("origami-edition", edition);
+            core.set_tokens(tokens);
+            core.mount_root(&Root::new::<BlitzCopyFixture>(|| ()));
+            core.run_component_tasks();
+            let (node, drawing) = core
+                .commit()
+                .unwrap()
+                .items
+                .into_iter()
+                .find_map(|item| match item {
+                    MountItem::Canvas { id, drawing } => Some((id, drawing)),
+                    _ => None,
+                })
+                .expect("mounted copy");
+            assert!(core.component_event(
+                node,
+                EventKind::MouseEnter,
+                &EventPayload::Mouse(MouseEvent::default())
+            ));
+            core.run_component_tasks();
+            assert!(!core.wants_frame());
+            drawing
+        };
+        assert!(art(1.0) != art(2.0));
     }
 
     #[component]

@@ -261,13 +261,20 @@ fn open(harness: &mut Harness, region: &str) -> NodeId {
 }
 
 #[test]
+fn modern_second_row_tab_background_keeps_the_frame_menu() {
+    let mut harness = Harness::new_at(Size::new(px(490.0), px(640.0)));
+    harness.with_shell(|shell| shell.close_panel());
+    let menu = open(&mut harness, "texzi.frame.tabs");
+    close_frame_menu(&mut harness, menu, false);
+}
+
+#[test]
 fn mounted_frame_menu_opens_from_chrome_and_runs_the_real_layout_command() {
     let mut harness = Harness::new();
     harness.with_shell(|shell| shell.close_panel());
     for region in [
         "texzi.frame.title",
         "texzi.frame.activity",
-        "texzi.frame.tabs",
         "texzi.frame.status",
     ] {
         let menu = open(&mut harness, region);

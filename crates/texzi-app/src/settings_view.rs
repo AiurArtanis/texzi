@@ -730,10 +730,11 @@ fn control(
     if id == settings::PALETTE {
         return palette_choices(settings, state, root).into_element();
     }
-    if id == settings::DEFAULT_ENCODING {
+    if matches!(id, settings::DEFAULT_ENCODING | settings::TAB_DISPLAY_WIDTH) {
         return dynamic(move || {
             let scope = selected_root(&state, root);
-            Some(encoding_picker(
+            Some(dropdown_picker(
+                id,
                 settings.clone(),
                 state.clone(),
                 root,
@@ -898,23 +899,31 @@ fn control(
         .into_element()
 }
 
-fn encoding_picker(
+fn dropdown_picker(
+    id: &'static str,
     prefs: Rc<settings::Settings>,
     state: Rc<SettingsView>,
     root: Signal<Option<PathBuf>>,
     scope: Option<PathBuf>,
 ) -> impl IntoElement {
-    let definition = settings::definition(settings::DEFAULT_ENCODING);
+    let definition = settings::definition(id);
+    let key = |option: &'static serde_json::Value| match &option["value"] {
+        serde_json::Value::String(value) => value.clone(),
+        serde_json::Value::Number(value) => value.to_string(),
+        _ => unreachable!("dropdown registry accepts only string and numeric values"),
+    };
     let options = definition["options"].as_array().unwrap();
     let read = prefs.clone();
     let read_scope = scope.clone();
     let selected = computed(move || {
-        let value = read
-            .effective(settings::DEFAULT_ENCODING, read_scope.as_deref())
-            .0;
-        SharedString::from(value.as_str().unwrap_or("utf-8").to_owned())
+        let value = read.effective(id, read_scope.as_deref()).0;
+        let option = options
+            .iter()
+            .find(|option| option["value"] == value)
+            .expect("validated dropdown value");
+        SharedString::from(key(option))
     });
-    let choose = Rc::new(move |encoding: &str| {
+    let choose = Rc::new(move |choice: &str| {
         if !state.can_apply(root) {
             return;
         }
@@ -924,11 +933,9 @@ fn encoding_picker(
                 .set(Some(i18n::text("settings.choiceChanged").into()));
             return;
         }
-        prefs.apply(
-            settings::DEFAULT_ENCODING,
-            scope.as_deref(),
-            Some(encoding.into()),
-        );
+        if let Some(option) = options.iter().find(|option| key(option) == choice) {
+            prefs.apply(id, scope.as_deref(), Some(option["value"].clone()));
+        }
     });
     let choose_from_picker = choose.clone();
     view()
@@ -943,13 +950,17 @@ fn encoding_picker(
                         .iter()
                         .map(|option| {
                             nsh_base::SelectItem::new(
-                                option["value"].as_str().unwrap(),
-                                option_label(settings::DEFAULT_ENCODING, option),
+                                key(option),
+                                option_label(id, option),
                             )
                         })
                         .collect::<Vec<_>>(),
                 )
-                .accessibility_label(i18n::text("settings.encoding"))
+                .accessibility_label(if id == settings::DEFAULT_ENCODING {
+                    i18n::text("settings.encoding")
+                } else {
+                    setting_name(id)
+                })
                 .value(move || nsh_base::SelectValue::from(selected.get()))
                 .offset(px(4.0))
                 .margin(px(8.0))
@@ -983,8 +994,8 @@ fn encoding_picker(
                                 let value = selected.get();
                                 options
                                     .iter()
-                                    .find(|option| option["value"] == value.as_ref())
-                                    .map(|option| option_label(settings::DEFAULT_ENCODING, option))
+                                    .find(|option| key(option) == value.as_ref())
+                                    .map(|option| option_label(id, option))
                                     .unwrap_or_default()
                             })
                             .text_size(px(12.0))
@@ -1005,6 +1016,7 @@ fn encoding_picker(
                 ("utf-16le", "UTF-16 LE"),
             ]
             .into_iter()
+            .filter(move |_| id == settings::DEFAULT_ENCODING)
             .map(move |(value, label)| {
                 let choose = choose.clone();
                 choice_control(move || selected.get().as_ref() == value)
@@ -2741,21 +2753,37 @@ mod tests {
     }
 
     #[component]
-    fn DefaultEncodingFixture(props: SettingsLayoutProps) -> impl IntoElement {
+    fn DropdownFixture(props: AppearanceLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
         let view = Rc::new(SettingsView::new());
-        view.locate(settings::DEFAULT_ENCODING);
+        view.locate(if props.setting == settings::TAB_DISPLAY_WIDTH {
+            settings::TAB_DISPLAY_WIDTH
+        } else {
+            settings::DEFAULT_ENCODING
+        });
         content(settings, view, signal(None), signal(props.narrow), None)
     }
 
     #[test]
     fn default_encoding_combobox_contains_all_seven_real_encodings() {
         for (width, narrow) in [(800.0, false), (335.0, true)] {
-            assert_default_encoding_options(width, narrow);
+            assert_dropdown_options(width, narrow, settings::DEFAULT_ENCODING, "新文件默认编码");
         }
     }
 
-    fn assert_default_encoding_options(width: f32, narrow: bool) {
+    #[test]
+    fn tab_display_width_combobox_contains_only_display_stops() {
+        for (width, narrow) in [(800.0, false), (335.0, true)] {
+            assert_dropdown_options(width, narrow, settings::TAB_DISPLAY_WIDTH, "Tab 显示宽度");
+        }
+    }
+
+    fn assert_dropdown_options(
+        width: f32,
+        narrow: bool,
+        setting: &'static str,
+        name: &'static str,
+    ) {
         use nsh_core::{
             ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Size,
             element::{Environment, Root},
@@ -2767,8 +2795,11 @@ mod tests {
         environment.os = Os::Windows;
         environment.window = size;
         core.set_environment(environment);
-        core.mount_root(&Root::new::<DefaultEncodingFixture>(move || {
-            SettingsLayoutProps { narrow }
+        core.mount_root(&Root::new::<DropdownFixture>(move || {
+            AppearanceLayoutProps {
+                narrow,
+                setting: setting.to_owned(),
+            }
         }));
         let mut trigger = None;
         let mut description = None;
@@ -2779,13 +2810,12 @@ mod tests {
                     match item {
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Combobox
-                                && props.accessibility.label.as_deref()
-                                    == Some("新文件默认编码") =>
+                                && props.accessibility.label.as_deref() == Some(name) =>
                         {
                             trigger = Some(id);
                         }
                         MountItem::Text { id, text, .. }
-                            if text.text == setting_description(settings::DEFAULT_ENCODING) =>
+                            if text.text == setting_description(setting) =>
                         {
                             description = Some(id);
                         }
@@ -2831,10 +2861,17 @@ mod tests {
                 }
             }
         }
-        let expected = settings::definition(settings::DEFAULT_ENCODING)["options"]
-            .as_array()
-            .unwrap();
-        assert_eq!(expected.len(), 7);
+        let expected = settings::definition(setting)["options"].as_array().unwrap();
+        if setting == settings::TAB_DISPLAY_WIDTH {
+            let stops = labels
+                .iter()
+                .filter_map(|label| label.parse::<usize>().ok())
+                .collect::<Vec<_>>();
+            assert_eq!(stops, [1, 2, 4]);
+            assert_eq!(expected.len(), 3);
+        } else {
+            assert_eq!(expected.len(), 7);
+        }
         for expected in expected {
             let label = expected["label"].as_str().unwrap();
             assert!(

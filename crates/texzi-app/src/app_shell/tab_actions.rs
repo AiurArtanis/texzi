@@ -35,20 +35,40 @@ pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl In
         )
 }
 
-pub(super) fn modern_tab_strip(strip: ElementRef, tabs: impl IntoElement) -> impl IntoElement {
+pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl IntoElement {
+    let strip = shell.tab_drag.strip;
+    let layout = shell.clone();
     view()
         .relative()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
+        .pointer_events(PointerEvents::BoxNone)
+        // In the title row, empty track space belongs to the caption
+        // underneath (including its right-click menu). Only the second
+        // row needs a separate backdrop. Keep tabs mounted across resizes.
+        .child(when(
+            move || layout.modern_tabs_second_row(),
+            move || {
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .child(frame_context::region(
+                        shell.clone(),
+                        view().size_full().test_id("texzi.frame.tabs"),
+                    ))
+            },
+        ))
         .child(
             scroll()
                 .element_ref(&strip)
                 .horizontal()
                 .scrollbar(false)
                 .size_full()
+                .pointer_events(PointerEvents::BoxNone)
                 .child(
                     view()
+                        .pointer_events(PointerEvents::BoxNone)
                         .flex_row()
                         .items_center()
                         .h(px(metric("tabTrack")))

@@ -1493,6 +1493,78 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
     wheel_input(surface, x, y, dx, dy, event.time * 1000.0, kind);
 }
 
+// The editor sink is an Input, deliberately excluded from keyboard::key_target.
+// Report only these edges to an explicitly listening Blitz sheet before its
+// one-shot shortcut consumes the down. Never send text or invoke editor handlers.
+fn blitz_edge(vk: u16, extended: bool) -> Option<&'static str> {
+    match vk {
+        0x11 if extended => Some("ControlRight"),
+        0x11 | 0xa2 => Some("ControlLeft"),
+        0xa3 => Some("ControlRight"),
+        0x0d if extended => Some("NumpadEnter"),
+        0x0d => Some("Enter"),
+        k if MODIFIER_KEYS.contains(&k) => Some("Modifier"),
+        _ => None,
+    }
+}
+
+fn report_blitz_edge(surface: &Surface, event: &KeyEvent) {
+    const SINK: &str = "texzi.blitz.keyboard-input";
+    if surface.uia_keyboard_sink_id.get() != Some(SINK) {
+        return;
+    }
+    let Some(code) = blitz_edge(event.vk, event.extended) else {
+        return;
+    };
+    let window = surface.input_root().id();
+    if window == ROOT_ID || crate::system::dialog_shown(surface) {
+        return;
+    }
+    let Some(field) = crate::text_input::focused(surface) else {
+        return;
+    };
+    if field.state().kind != ViewKind::Input
+        || field.state().props.test_id.as_deref() != Some(SINK)
+        || crate::app_window::window_of(surface, &field) != window
+    {
+        return;
+    }
+    let kind = if event.down {
+        EventKind::KeyDown
+    } else {
+        EventKind::KeyUp
+    };
+    let mut ancestor = field.parent_view();
+    while let Some(view) = ancestor {
+        if view.state().props.test_id.as_deref() == Some("texzi.blitz")
+            && view.state().events.contains(kind)
+            && crate::app_window::window_of(surface, &view) == window
+        {
+            let mut key = nsh_core::KeyEvent::default();
+            key.code = code.into();
+            key.modifiers = event.modifiers.core();
+            key.repeat = event.down && event.repeat;
+            surface.event(view.id(), kind, EventPayload::Key(key));
+            break;
+        }
+        if view.id() == window {
+            break;
+        }
+        ancestor = view.parent_view();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn blitz_release_codes_keep_the_extended_bit_and_exclude_text() {
+    assert_eq!(blitz_edge(0x11, false), Some("ControlLeft"));
+    assert_eq!(blitz_edge(0x11, true), Some("ControlRight"));
+    assert_eq!(blitz_edge(0x0d, false), Some("Enter"));
+    assert_eq!(blitz_edge(0x0d, true), Some("NumpadEnter"));
+    assert_eq!(blitz_edge(0x41, false), None);
+    assert_eq!(blitz_edge(0xe7, false), None);
+}
+
 /// A key from the window; true when handled.
 ///
 /// A key down goes, in order, to the window's shortcuts, the dialogs the
@@ -1507,6 +1579,7 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
 /// is reported to the focused custom view (or heard for Alt's release)
 /// and runs nothing else.
 pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
+    report_blitz_edge(surface, &event);
     dispatch_key(surface, event, false)
 }
 

@@ -542,6 +542,7 @@ pub(super) fn render(
     s: Rc<Session>,
 ) -> impl IntoElement {
     provide_context(s.source.buffer());
+    let stops = shell.clone();
     let busy = file.writing;
     let focus = shell.second_active;
     let input = signal((s.n + 1).to_string());
@@ -572,6 +573,7 @@ pub(super) fn render(
                 .accessibility_label(|| Some(SharedString::from(crate::i18n::text("paging.body"))))
                 .line_numbers(true)
                 .line_number_padding(4u32)
+                .tab_display_width(move || Some(stops.tab_display_width()))
                 .soft_wrap(false)
                 .font_size(px(14.0))
                 .line_height(px(24.0))

@@ -7,6 +7,19 @@ fn replay(case: serde_json::Value) {
 }
 
 #[test]
+fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
+    for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
+        .into_iter()
+        .enumerate()
+    {
+        replay(json!({"id":format!("Q-CODE-MIXED-{spaces}"),
+            "source":format!("{prefix}\t中|邻\n\nEND\n"),
+            "steps":[{"key":"enter","path":"doc/codeBlock","textContent":"\t中\n\t邻","ownUndo":true}],
+            "final":format!("{prefix}\t中\n{prefix}\t邻\n\nEND\n")}));
+    }
+}
+
+#[test]
 fn indented_code_enter_preserves_fence_spelling() {
     replay(
         json!({"id":"Q-CODE-INDENT","source":"~~~RuSt   meta\n\t  中|邻\n~~~~  \n\nEND\n",

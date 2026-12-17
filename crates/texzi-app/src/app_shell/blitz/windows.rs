@@ -1,5 +1,7 @@
-//! Write-back to a captured Unicode Edit or RichEdit control. No synthetic keys
+//! Guarded insertion into a verified single-document native Edit. No synthetic keys
 //! or clipboard writes are used. Other providers can keep the draft for Copy.
+
+pub(super) mod landing;
 
 use std::{
     mem::{MaybeUninit, size_of},
@@ -10,11 +12,13 @@ use std::{
 };
 
 use nsh_core::desktop::DisplayId;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETTEXT;
 use windows_sys::Win32::{
     Foundation::{FILETIME, HANDLE, HWND, WAIT_TIMEOUT},
     Security::{
-        Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
     },
@@ -31,7 +35,7 @@ use windows_sys::Win32::{
             GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
             GetWindowTextW, GetWindowThreadProcessId, IsWindowUnicode, IsWindowVisible,
             SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW,
-            SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH, WS_DISABLED,
+            SetForegroundWindow, WM_GETTEXTLENGTH, WS_DISABLED,
         },
     },
 };
@@ -57,7 +61,7 @@ impl WindowIdentity {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FocusIdentity {
     root: WindowIdentity,
     focus: Option<WindowIdentity>,
@@ -102,12 +106,14 @@ impl FocusIdentity {
     }
 }
 
+#[derive(Clone)]
 struct ProcessIdentity {
     pid: u32,
     handle: Arc<OwnedHandle>,
     created: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct ShortcutSource {
     focus: FocusIdentity,
     processes: Vec<ProcessIdentity>,
@@ -152,8 +158,26 @@ impl ShortcutSource {
         host_label(&process_name(&process.handle)?)
     }
 
-    pub(super) fn target(&self) -> Option<Target> {
-        Target::capture(self, Instant::now() + SHORTCUT_READ_BUDGET)
+    pub(super) fn ordinary_peer(&self) -> bool {
+        let medium = Some(0x2000);
+        self.focus.root.pid != std::process::id() &&
+        // SAFETY: the pseudo handle is borrowed.
+        integrity(unsafe{GetCurrentProcess()})==medium && self.processes.iter().all(|p|integrity_of(&p.handle)==medium)
+    }
+
+    pub(super) fn owns(&self, hwnd: usize, pid: u32) -> bool {
+        let root = self.focus.root;
+        (root.hwnd == hwnd && root.pid == pid) || self.exact_leaf(hwnd, pid)
+    }
+
+    pub(super) fn exact_leaf(&self, hwnd: usize, pid: u32) -> bool {
+        self.focus
+            .focus
+            .is_some_and(|f| f.hwnd == hwnd && f.pid == pid)
+    }
+
+    pub(super) fn target(&self, until: Instant) -> Option<Target> {
+        Target::capture(self, until.min(Instant::now() + SHORTCUT_READ_BUDGET))
     }
 }
 
@@ -167,16 +191,40 @@ fn host_label(stem: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) struct ObservedDelta(String);
+pub(super) const MAX_RECEIPT_BYTES: usize = 32768;
+
+// Bound the CRLF-expanded UTF-8 needle separately from native UTF-16 capacity.
+fn receipt_text(text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > MAX_RECEIPT_BYTES || text.contains(['\r', '\0']) {
+        return None;
+    }
+    let bytes = text.len() + text.bytes().filter(|&b| b == b'\n').count();
+    (bytes <= MAX_RECEIPT_BYTES).then(|| text.replace('\n', "\r\n"))
+}
+
+#[test]
+fn receipt_budget_checks_expanded_bytes_before_any_native_write() {
+    let near = "中".repeat(10922);
+    assert_eq!(near.len(), 32766);
+    let exact = receipt_text(&format!("{near}\n")).unwrap();
+    assert_eq!(exact.len(), 32768);
+    assert!(exact.ends_with("\r\n"));
+    assert!(receipt_text(&format!("{near}。")).is_none());
+    assert!(receipt_text(&format!("{near}a\n")).is_none());
+    assert!(receipt_text(&format!("{near}\r")).is_none());
+}
+
 #[derive(Clone)]
 pub(super) struct Target {
+    pub(super) token: Arc<()>,
     window: usize,
     edit: usize,
     thread: u32,
     pid: u32,
     process: Arc<OwnedHandle>,
     kind: EditKind,
-    anchor: EditAnchor,
-    salt: [u8; 32],
+    anchor: EmptyDocument,
     integrity: u32,
     source_name: Option<Arc<str>>,
     display: Option<DisplayId>,
@@ -277,21 +325,12 @@ impl Target {
         if integrity_of(&process)? != integrity {
             return None;
         }
-        let mut salt = [0u8; 32];
-        // SAFETY: the buffer is writable, and the system RNG takes a null handle.
-        if unsafe {
-            BCryptGenRandom(
-                null_mut(),
-                salt.as_mut_ptr(),
-                salt.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        } != 0
-        {
+        if !classic_notepad(&process, window, edit, kind) {
             return None;
         }
-        let anchor = edit_anchor_before(edit, &salt, deadline)?;
+        let anchor = empty_document(edit, deadline)?;
         Some(Self {
+            token: Arc::new(()),
             window: window as usize,
             edit: edit as usize,
             thread,
@@ -299,7 +338,6 @@ impl Target {
             process,
             kind,
             anchor,
-            salt,
             integrity,
             source_name: None,
             display: None,
@@ -309,21 +347,6 @@ impl Target {
     pub(super) fn on_display(mut self, display: Option<DisplayId>) -> Self {
         self.display = display;
         self
-    }
-
-    pub(super) fn confirm_shortcut(mut self) -> Option<Self> {
-        let edit = self.edit as HWND;
-        let deadline = Instant::now() + SHORTCUT_READ_BUDGET;
-        if !self.has_focus()
-            || edit_anchor_before(edit, &self.salt, deadline).as_ref() != Some(&self.anchor)
-            || !self.has_focus()
-        {
-            return None;
-        }
-        if let Some(name) = process_name(&self.process) {
-            self.source_name = Some(name.into());
-        }
-        Some(self)
     }
 
     pub(super) fn caption(&self) -> String {
@@ -337,25 +360,83 @@ impl Target {
         self.display
     }
 
-    pub(super) fn insert(&self, origin: Origin, text: &str) -> Result<(), InsertError> {
+    pub(super) async fn revalidate(&self, deadline: Instant) -> bool {
+        if !self.has_focus() {
+            return false;
+        }
+        let Some(source) = ShortcutSource::capture(self.window) else {
+            return false;
+        };
+        if !source.exact_leaf(self.edit, self.pid) {
+            return false;
+        }
+        let fresh = super::probe::recheck(
+            &source,
+            deadline.min(Instant::now() + super::probe::BUDGET),
+            self.token.clone(),
+        )
+        .await;
+        fresh.is_some_and(|t| {
+            t.edit == self.edit
+                && t.window == self.window
+                && t.thread == self.thread
+                && t.pid == self.pid
+                && t.anchor == self.anchor
+                && source.is_current()
+                && self.has_focus()
+        })
+    }
+
+    pub(super) async fn confirm_delta(&self, delta: ObservedDelta) -> Result<(), InsertError> {
+        let missing = InsertError::Unconfirmed;
+        if !self.has_focus() {
+            return Err(missing);
+        }
+        let source = ShortcutSource::capture(self.window).ok_or(missing)?;
+        if !source.exact_leaf(self.edit, self.pid)
+            || !super::probe::confirmed(&source, self.clone(), delta.0).await
+            || !source.is_current()
+            || !self.has_focus()
+        {
+            return Err(missing);
+        }
+        Ok(())
+    }
+
+    pub(super) fn insert(
+        &self,
+        origin: Origin,
+        text: &str,
+        attempt: &super::delivery::Attempt,
+        until: Instant,
+    ) -> Result<ObservedDelta, InsertError> {
         let edit = self.edit as HWND;
         let not_sent = InsertError::NotDelivered;
         if !is_blitz(origin.hwnd as HWND, origin.title) || !self.has_focus() {
             return Err(not_sent);
         }
+        let expected = receipt_text(text).ok_or(not_sent)?;
         let payload = replacement(text, self.anchor.facts).ok_or(not_sent)?;
-        let deadline = Instant::now() + Duration::from_millis(TIMEOUT_MS.into());
+        let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
         self.anchor.dispatch(
-            edit_anchor_before(edit, &self.salt, deadline),
-            || self.has_focus(),
+            empty_document(edit, deadline),
+            || {
+                self.has_focus()
+                    && super::delivery::released()
+                    && Instant::now() < until
+                    && attempt.begin()
+            },
             // EM_REPLACESEL is a system-range message. User32 marshals its
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
-            || message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize),
+            || {
+                super::trace("dispatch", "single_replace_selection");
+                message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize)
+            },
         )?;
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
         let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;
-        if !self.verify_identity()
+        if !self.has_focus()
             || !self.kind.confirms(
                 self.anchor.facts,
                 &payload[..payload.len() - 1],
@@ -365,7 +446,8 @@ impl Target {
         {
             return Err(InsertError::Unconfirmed);
         }
-        Ok(())
+        super::trace("verify", "observed_delta");
+        Ok(ObservedDelta(expected))
     }
 
     pub(super) fn request_focus(&self, origin: Origin) -> bool {
@@ -408,6 +490,12 @@ impl Target {
 
     fn verify_identity(&self) -> bool {
         process_alive(&self.process)
+            && classic_notepad(
+                &self.process,
+                self.window as HWND,
+                self.edit as HWND,
+                self.kind,
+            )
             && integrity_of(&self.process) == Some(self.integrity)
             && verify_window(
                 self.window as HWND,
@@ -451,7 +539,7 @@ fn classify_edit_focus(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Origin {
     hwnd: usize,
     title: &'static str,
@@ -530,16 +618,82 @@ fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<Edit
     EditKind::from_class(&class[..count as usize])
 }
 
-// Bound work in the native shortcut callback. Never fall back to a partial
-// digest for an oversized, stale, inaccessible, or malformed control value.
+// A length/selection pair cannot prove a non-empty revision. Only the classic
+// inbox Notepad's direct, single-document Edit can use this empty-state proof.
+// A tabbed RichEdit, a Find box, or an arbitrary HWND with the same class fails.
+fn classic_notepad(process: &OwnedHandle, window: HWND, edit: HWND, kind: EditKind) -> bool {
+    use windows_sys::Win32::{
+        System::SystemInformation::GetSystemDirectoryW,
+        UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent},
+    };
+    if kind != EditKind::Standard {
+        return false;
+    }
+    let mut system = [0u16; 512];
+    let mut class = [0u16; 32];
+    // SAFETY: both buffers have explicit bounds and the handles are borrowed.
+    unsafe {
+        let n = GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) as usize;
+        if n == 0 || n >= system.len() || GetParent(edit) != window || GetDlgCtrlID(edit) != 15 {
+            return false;
+        }
+        let Some(path) = process_path(process) else {
+            return false;
+        };
+        let class_len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
+        class_len > 0
+            && String::from_utf16_lossy(&class[..class_len as usize])
+                .eq_ignore_ascii_case("Notepad")
+            && path.eq_ignore_ascii_case(&format!(
+                r"{}\notepad.exe",
+                String::from_utf16_lossy(&system[..n])
+            ))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct EmptyDocument {
+    facts: EditFacts,
+}
+
+impl EmptyDocument {
+    fn prove(facts: EditFacts) -> Option<Self> {
+        (facts.multiline && facts.caret == 0 && facts.length == 0 && facts.capacity > 0)
+            .then_some(Self { facts })
+    }
+    fn dispatch(
+        &self,
+        current: Option<Self>,
+        commit: impl FnOnce() -> bool,
+        write: impl FnOnce() -> Option<usize>,
+    ) -> Result<(), InsertError> {
+        if current.as_ref() != Some(self) || !commit() {
+            return Err(InsertError::NotDelivered);
+        }
+        write().map(|_| ()).ok_or(InsertError::Unconfirmed)
+    }
+}
+
+fn empty_document(edit: HWND, deadline: Instant) -> Option<EmptyDocument> {
+    let query = |msg, w, l| {
+        message_with_timeout(edit, msg, w, l, message_budget(deadline, Instant::now())?)
+    };
+    let anchor = EmptyDocument::prove(edit_facts_with(edit, query)?)?;
+    (edit_facts_with(edit, query)? == anchor.facts && Instant::now() < deadline).then_some(anchor)
+}
+
+// Historical comparison only, used with private HWND_MESSAGE controls.
+#[cfg(test)]
 const MAX_ANCHOR_UNITS: usize = 32 * 1024;
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq)]
 struct EditAnchor {
     facts: EditFacts,
     digest: [u8; 32],
 }
 
+#[cfg(test)]
 impl EditAnchor {
     fn dispatch(
         &self,
@@ -554,6 +708,7 @@ impl EditAnchor {
     }
 }
 
+#[cfg(test)]
 fn edit_anchor_before(edit: HWND, salt: &[u8; 32], deadline: Instant) -> Option<EditAnchor> {
     let query = |msg, wparam, lparam| {
         let remaining = message_budget(deadline, Instant::now())?;
@@ -568,6 +723,7 @@ fn edit_anchor_before(edit: HWND, salt: &[u8; 32], deadline: Instant) -> Option<
     (edit_facts_with(edit, query)? == facts && Instant::now() <= deadline).then_some(anchor)
 }
 
+#[cfg(test)]
 fn read_anchor(
     facts: EditFacts,
     salt: &[u8; 32],
@@ -663,6 +819,9 @@ fn replacement(text: &str, field: EditFacts) -> Option<Vec<u16>> {
     }
     // Native multiline Edit requests use CRLF, while the Store's rope
     // contains logical LF. Refuse before dispatch if the full insert cannot fit.
+    if text.contains('\r') {
+        return None;
+    }
     let mut payload: Vec<_> = text.replace('\n', "\r\n").encode_utf16().collect();
     if payload.len() > field.capacity.checked_sub(field.length)? {
         return None;
@@ -735,7 +894,7 @@ fn process_creation(process: &OwnedHandle) -> Option<u64> {
         .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-fn process_name(process: &OwnedHandle) -> Option<String> {
+fn process_path(process: &OwnedHandle) -> Option<String> {
     let mut buffer = [0u16; 32768];
     let mut length = buffer.len() as u32;
     // SAFETY: The handle and writable, bounded UTF-16 buffer are held
@@ -746,7 +905,11 @@ fn process_name(process: &OwnedHandle) -> Option<String> {
     {
         return None;
     }
-    let path = String::from_utf16(&buffer[..length as usize]).ok()?;
+    String::from_utf16(&buffer[..length as usize]).ok()
+}
+
+fn process_name(process: &OwnedHandle) -> Option<String> {
+    let path = process_path(process)?;
     let name = std::path::Path::new(&path)
         .file_stem()?
         .to_str()?
@@ -913,7 +1076,22 @@ mod tests {
             assert_eq!(anchor.facts.length, text.encode_utf16().count());
             anchor
         };
+        let empty = empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET)
+            .expect("empty synthetic control");
+        let initial = replacement("甲\n😀", empty.facts).unwrap();
+        empty
+            .dispatch(
+                empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET),
+                || true,
+                || message(edit, EM_REPLACESEL, 1, initial.as_ptr() as isize),
+            )
+            .unwrap();
+        assert_eq!(read(), "甲\r\n😀");
+        assert!(empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET).is_none());
+        assert_ne!(message(edit, EM_UNDO, 0, 0).unwrap(), 0);
+        assert_eq!(read(), "");
         let before = seed("左尾");
+        assert!(empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET).is_none());
         let payload = replacement("甲\n😀", before.facts).unwrap();
         let writes = std::cell::Cell::new(0);
         let dispatch = || {
@@ -1211,6 +1389,7 @@ mod tests {
             Some("甲\r\n".encode_utf16().collect()),
         );
         assert!(replacement("甲\0乙", field).is_none());
+        assert!(replacement("甲\r乙", field).is_none());
         assert!(
             replacement(
                 "甲\n",

@@ -159,6 +159,9 @@ pub struct EditorProps {
     /// The columns of a tab and of an indentation level (default the
     /// language's: 4, 2 for web languages).
     pub tab_size: Prop<Option<u32>>,
+    /// Optional distance between visual tab stops, independent of editing rules.
+    #[prop(default)]
+    pub tab_display_width: Prop<Option<u32>>,
     /// Indents with tabs (default the language's: Go and Makefiles do).
     pub hard_tabs: Prop<Option<bool>>,
     /// Lines indented under a line fold away with the gutter's markers

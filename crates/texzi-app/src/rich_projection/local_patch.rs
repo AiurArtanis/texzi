@@ -172,7 +172,7 @@ pub(super) fn text_step(
             }
         }
     }
-    fenced_line_start(p, next, step, &text)
+    code_line_start(p, next, step, &text)
 }
 
 // The full parse above remains authoritative. Only transfer already computed
@@ -246,7 +246,7 @@ fn reuse_list_offsets(
 /// A code line may have less indentation than its opening fence. Typing a
 /// leading space there first needs the missing syntax indentation. The usual
 /// literal edit already ran and the entire proposed document must still match.
-fn fenced_line_start(
+fn code_line_start(
     p: &Projection,
     next: &Node,
     step: &ReplaceStep,
@@ -262,10 +262,33 @@ fn fenced_line_start(
     }
     let indent = super::top_level_fence_indent(&p.source, block.source.start);
     let at = p.source_position(step.from)?;
-    if indent == 0 {
-        return None;
-    }
-    let replacement = if let Some(whitespace) = text.strip_prefix('\n') {
+    let replacement = if indent == 0 {
+        use super::text_map::indented_code_prefix;
+        // Both the block and the current line must own indentation.
+        // An unindented fence can also have a line starting with a tab.
+        let opening = indented_code_prefix(p.source.get(block.source.clone())?)?;
+        let mut lines = p.source.get(block.source.start..at)?.rsplit('\n');
+        let line = lines.next()?;
+        if let Some(rest) = text.strip_prefix('\n') {
+            if !rest.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+                return None;
+            }
+            format!("\n{}{rest}", indented_code_prefix(line)?)
+        } else if line.is_empty()
+            && p.source.get(at..block.source.end)?.starts_with('\n')
+            && !text.contains('\n')
+        {
+            format!(
+                "{}{text}",
+                lines
+                    .next()
+                    .and_then(indented_code_prefix)
+                    .unwrap_or(opening)
+            )
+        } else {
+            return None;
+        }
+    } else if let Some(whitespace) = text.strip_prefix('\n') {
         if !whitespace.bytes().all(|b| matches!(b, b' ' | b'\t')) {
             return None;
         }

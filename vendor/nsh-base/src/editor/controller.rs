@@ -373,12 +373,22 @@ impl Ed {
             );
             let mut st = ed.st.borrow_mut();
             let options = options_of(&ed.props, st.language);
-            let relayout = options.tab_size != st.options.tab_size;
+            let indent_changed = options.tab_size != st.options.tab_size;
             st.options = options;
-            if relayout {
-                let offset = ed.reflow_position(&mut st, false, |st| {
-                    st.display.set_tab_size(st.options.tab_size);
-                    st.relayout();
+            let stops = ed
+                .props
+                .tab_display_width
+                .get()
+                .unwrap_or(st.options.tab_size)
+                .clamp(1, 16);
+            if indent_changed || stops != st.display.tab_size() {
+                let offset = ed.reflow_position(&mut st, true, |st| {
+                    st.display.set_tab_size(stops);
+                    if indent_changed {
+                        st.relayout();
+                    } else {
+                        st.display.rebuild(&st.buffer);
+                    }
                 });
                 drop(st);
                 ed.finish_reflow(offset);

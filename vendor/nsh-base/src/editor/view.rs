@@ -209,8 +209,25 @@ fn gutter(ed: Ed, layer: Layer, pointer: GutterPointer) -> impl IntoElement {
         move || width.get()
     };
     let shown = move || props.line_numbers.get() || props.folding.get() || strip_width() > px(0.0);
-    // Memos: every row reads them, and an edit would measure the digit
-    // again for each.
+    // Regular zero can be narrower than active semibold digits. Measure both
+    // weights once per font change, not on each selection or text revision.
+    let digit_width = computed(move || {
+        use super::controller::{drawn_font, font_family, text_width};
+        let css = drawn_font(
+            font_family(props.font_family.get()),
+            props.font_size.get(),
+            props.line_height.get(),
+        )
+        .css();
+        let active = format!("600 {css}");
+        let mut widest = px(0.0);
+        for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            widest = widest
+                .max(text_width(&css, digit))
+                .max(text_width(&active, digit));
+        }
+        widest
+    });
     let number_width = {
         let ed = ed.clone();
         let width = computed(move || {
@@ -220,12 +237,9 @@ fn gutter(ed: Ed, layer: Layer, pointer: GutterPointer) -> impl IntoElement {
             }
             let st = ed.st.borrow();
             let digits = st.buffer.line_count().max(1).ilog10() as usize + 1;
-            let zero = super::controller::text_width(&st.font.css(), "0");
-            // Whole points: the text engines of AppKit, UIKit and Win32 round
-            // a measured width up, so a number laid out in the exact width
-            // of its digits is a fraction too wide and shows as "…".
             let digits = digits.max(2).max(props.line_number_padding.get() as usize);
-            (zero * digits as f32).ceil()
+            // Leave a point for independently rounded layout edges.
+            (digit_width.get() * digits as f32).ceil() + px(1.0)
         });
         move || width.get()
     };
@@ -619,8 +633,11 @@ fn gutter_row(
                 let active = computed(move || info.get().active);
                 dynamic(move || {
                     let active = active.get();
+                    let number_width = number_width.clone();
                     let el = text(number)
-                        .w(Length::from(number_width()))
+                        .w(move || Length::from(number_width()))
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_right()
                         .text_color(move || {
                             if active {
@@ -1354,10 +1371,20 @@ fn row_view(
             .absolute()
             .top_0()
             .left(move || Length::from(indent()))
-            // A row is one line: a text the platform draws a little wider
-            // than measured is cut where the content ends, never wrapped
-            // over the next row.
-            .number_of_lines(1u32)
+            // DisplayMap already wrapped this row. A one-line clamp lets
+            // DirectWrite wrap it again and discard trailing clusters when
+            // the final box rounds down. Core only uses no_wrap without a
+            // clamp. Keep the clamp for embedded mandatory line separators.
+            .whitespace_nowrap()
+            .number_of_lines(move || {
+                content.with(|row| {
+                    u32::from(row.spans.iter().any(|span| {
+                        span.text.contains(|ch| {
+                            matches!(ch, '\r' | '\n') || super::buffer::is_other_break(ch)
+                        })
+                    }))
+                })
+            })
             .text_overflow(nsh_core::EllipsizeMode::Clip)
             // Only a folded row's text takes presses (its placeholder
             // unfolds): over the scroll views, any other row's glyphs would
