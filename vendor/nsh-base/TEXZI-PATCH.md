@@ -4,6 +4,8 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 
 ## Source editor
 
+- Both source gutter layers reserve the widest regular or semibold digit at the active font scale, with a whole-point rounding allowance. Number cells follow the live width, never wrap or shrink, and keep the fold slot separate (#174).
+
 - The optional `preserve_small_han_strokes` property marks visible document
   row text with a unique native ID for the Windows painter. The document
   body keeps this role across Save As. Accessibility IDs and the selection,
