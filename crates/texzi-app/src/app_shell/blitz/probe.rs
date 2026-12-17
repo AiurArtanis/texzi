@@ -32,6 +32,8 @@ pub(super) enum Evidence {
     Unrelated,
     ReadOnly,
     NativeEdit,
+    SelectionConflict,
+    Composing,
     FocusedEdit,
     FocusedDocument,
     Unsupported,
@@ -154,6 +156,8 @@ fn observe(
             UIA_IsOffscreenPropertyId,
             UIA_IsPasswordPropertyId,
             UIA_IsTextPatternAvailablePropertyId,
+            UIA_IsTextPattern2AvailablePropertyId,
+            UIA_IsTextEditPatternAvailablePropertyId,
             UIA_IsValuePatternAvailablePropertyId,
         ] {
             cache.AddProperty(property).ok()?;
@@ -244,7 +248,51 @@ fn observe(
         if kind == Evidence::FocusedEdit
             && flag(UIA_IsValuePatternAvailablePropertyId) == Some(true)
         {
-            Some(Evidence::NativeEdit)
+            // UIA never grants an insertion by itself. Reject contradictory
+            // provider state even for the native adapter. Only compare
+            // endpoints; never read content, enclosing ranges or names.
+            if flag(UIA_IsTextPatternAvailablePropertyId) == Some(true) {
+                let pattern: IUIAutomationTextPattern =
+                    leaf.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+                let ranges = pattern.GetSelection().ok()?;
+                if ranges.Length().ok()? != 1 || !current() {
+                    return Some(Evidence::SelectionConflict);
+                }
+                let range = ranges.GetElement(0).ok()?;
+                let start = TextPatternRangeEndpoint_Start;
+                let end = TextPatternRangeEndpoint_End;
+                if range.CompareEndpoints(start, &range, end).ok()? != 0 {
+                    return Some(Evidence::SelectionConflict);
+                }
+                if flag(UIA_IsTextPattern2AvailablePropertyId) == Some(true) {
+                    let p: IUIAutomationTextPattern2 =
+                        leaf.GetCurrentPatternAs(UIA_TextPattern2Id).ok()?;
+                    let mut active = Default::default();
+                    let caret = p.GetCaretRange(&mut active).ok()?;
+                    if !active.as_bool()
+                        || range.CompareEndpoints(start, &caret, start).ok()? != 0
+                        || range.CompareEndpoints(end, &caret, end).ok()? != 0
+                    {
+                        return Some(Evidence::SelectionConflict);
+                    }
+                }
+            }
+            if flag(UIA_IsTextEditPatternAvailablePropertyId) == Some(true) && current() {
+                let edit: IUIAutomationTextEditPattern =
+                    leaf.GetCurrentPatternAs(UIA_TextEditPatternId).ok()?;
+                // GetActiveComposition returns S_OK + null for no composition.
+                // Preserve that distinction from errors at the COM boundary.
+                let mut ptr = std::ptr::null_mut();
+                let hr = (edit.vtable().GetActiveComposition)(edit.as_raw(), &mut ptr);
+                if !ptr.is_null() {
+                    drop(IUIAutomationTextRange::from_raw(ptr));
+                    return Some(Evidence::Composing);
+                }
+                if hr.0 != 0 {
+                    return None;
+                }
+            }
+            current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)
         }

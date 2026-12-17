@@ -59,7 +59,8 @@ pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
 const LAST_DISPLAY_KEY: &str = "texzi.blitz.lastDisplay";
 const RETRY_SHORTCUT_INTERVAL: Duration = Duration::from_secs(3);
 const FOCUS_SETTLE_INTERVAL: Duration = Duration::from_millis(24);
-const FOCUS_SETTLE_STEPS: u8 = 8;
+#[cfg(test)]
+const FOCUS_SETTLE_STEPS: u8 = 9;
 const TARGET_CHANGED: &str = "原输入焦点已变更，未自动插入；草稿已完整保留，可手动复制。";
 const RESTORE_FAILED: &str = "未能恢复原输入框焦点，草稿已保留，可手动复制。";
 const INSERT_REFUSED: &str = "原输入框已恢复，但未能安全插入，草稿已保留，可手动复制。";
@@ -67,7 +68,20 @@ const TARGET_UNAVAILABLE: &str = "无法确认原光标可安全回写；草稿�
 #[cfg(windows)]
 const WRITEBACK_UNCONFIRMED: &str =
     "回写结果未确认。请检查原输入框，可手动复制草稿。若要另起草稿，请从内部入口清空。";
-const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
+// Only fixed internal stage codes are accepted. Never format window,
+// control, COM, clipboard, input, or document objects into diagnostics.
+#[cfg(windows)]
+fn trace(stage: &'static str, outcome: &'static str) {
+    if cfg!(debug_assertions)
+        && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "blitz stage={stage} outcome={outcome}"
+        );
+    }
+}
 const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，请检查占用。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,6 +523,15 @@ impl Blitz {
             // show only when the saved monitor actually disconnected.
             window.center(Some(recovered_display));
         }
+        #[cfg(windows)]
+        trace(
+            "open",
+            if opened.is_some() {
+                "created"
+            } else {
+                "failed"
+            },
+        );
         if opened.is_none() {
             self.closed();
         }
@@ -821,6 +844,7 @@ impl Blitz {
                 })
                 .await
                 {
+                    trace("release", "timeout_or_changed");
                     blitz.finish_writeback(Err(windows::InsertError::NotDelivered), &attempt, None);
                     return;
                 }
@@ -876,6 +900,7 @@ impl Blitz {
         let armed = self.ticket.take().is_some();
         if let Some(attempt) = self.pending.take() {
             if !attempt.cancel() {
+                trace("cancel", "already_dispatched");
                 self.remember_unknown(attempt.fingerprint);
             } else {
                 let _ = self.warning.try_set(Some(TARGET_CHANGED));
@@ -906,6 +931,7 @@ impl Blitz {
                     .snapshot()
                     .is_ok_and(|s| s.revision == attempt.revision) =>
             {
+                trace("verify", "native_delta_confirmed");
                 self.verified_close(attempt.revision);
                 if let Some(cue) = cue {
                     cue.present();
@@ -913,8 +939,14 @@ impl Blitz {
             }
             Ok(()) => self.warning.set(Some(TARGET_CHANGED)),
             Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),
-            Err(windows::InsertError::NotDelivered) => self.warning.set(Some(INSERT_REFUSED)),
-            Err(windows::InsertError::Unconfirmed) => self.remember_unknown(attempt.fingerprint),
+            Err(windows::InsertError::NotDelivered) => {
+                trace("dispatch", "rejected_prewrite");
+                self.warning.set(Some(INSERT_REFUSED))
+            }
+            Err(windows::InsertError::Unconfirmed) => {
+                trace("verify", "unconfirmed");
+                self.remember_unknown(attempt.fingerprint)
+            }
         }
     }
 
@@ -996,6 +1028,21 @@ impl Blitz {
                     && target.has_focus()
                 {
                     draft.focus();
+                }
+            });
+        }
+        #[cfg(windows)]
+        {
+            // Once the draft has acquired focus, leaving it outside our one
+            // restore request invalidates the old binding even if focus returns.
+            let draft = window.clone();
+            let owner = self.clone();
+            let acquired = Cell::new(false);
+            effect(move || {
+                if draft.state().is_some_and(|s| s.focused) {
+                    acquired.set(true);
+                } else if acquired.get() && owner.ticket.borrow().is_some() {
+                    owner.revoke();
                 }
             });
         }
@@ -1387,17 +1434,31 @@ async fn send_when_target_is_ready<F>(
 where
     F: std::future::Future<Output = Result<(), windows::InsertError>>,
 {
+    use nsh_core::time::now;
+    let until = now() + Duration::from_millis(200);
     if !request.await {
+        trace("restore", "foreground_denied");
         return Err(windows::InsertError::FocusFailed);
     }
-    for _ in 0..FOCUS_SETTLE_STEPS {
-        match focus() {
-            windows::TargetFocus::Ready => return insert().await,
-            windows::TargetFocus::Changed => return Err(windows::InsertError::FocusFailed),
-            windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL).await,
+    loop {
+        let state = focus();
+        let remaining = until.saturating_duration_since(now());
+        if remaining.is_zero() {
+            trace("restore", "focus_timeout");
+            return Err(windows::InsertError::FocusFailed);
+        }
+        match state {
+            windows::TargetFocus::Ready => {
+                trace("restore", "focused");
+                return insert().await;
+            }
+            windows::TargetFocus::Changed => {
+                trace("restore", "target_changed");
+                return Err(windows::InsertError::FocusFailed);
+            }
+            windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL.min(remaining)).await,
         }
     }
-    Err(windows::InsertError::FocusFailed)
 }
 
 fn action_button(

@@ -383,7 +383,10 @@ impl Target {
             // EM_REPLACESEL is a system-range message. User32 marshals its
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
-            || message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize),
+            || {
+                super::trace("dispatch", "single_replace_selection");
+                message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize)
+            },
         )?;
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
         let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;

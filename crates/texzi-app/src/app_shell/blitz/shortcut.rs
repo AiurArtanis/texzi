@@ -1,6 +1,6 @@
 //! A Windows hot key binds to the source observed by the native dispatch.
 
-use super::probe;
+use super::{probe, trace};
 use std::{
     future::Future,
     rc::Rc,
@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
@@ -90,10 +90,13 @@ pub(super) fn install(
                     continue;
                 }
                 source.target = target.map(|t| t.on_display(source.display));
-                if std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
-                    == Some(std::ffi::OsStr::new("1"))
+                if cfg!(debug_assertions)
+                    && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
                 {
-                    eprintln!(
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
                         "blitz stage=probe evidence={evidence:?} permit={} elapsed_ms={}",
                         source.target.is_some(),
                         source.started.elapsed().as_millis()
@@ -142,6 +145,14 @@ where
             }
             Err(NativeShortcutError::Unavailable) => ShortcutRegistration::Failed(None),
         };
+        trace(
+            "registration",
+            if registration.is_ok() {
+                "registered"
+            } else {
+                "denied"
+            },
+        );
         if !active() || !publish(Some(state)) {
             return None;
         }
@@ -174,6 +185,7 @@ async fn register(
                 )
             };
             if age >= probe::BUDGET.as_millis() as u32 {
+                trace("hotkey", "expired");
                 return;
             }
             Notice::enqueue(&transmit, &owner, registration, || {
@@ -181,7 +193,7 @@ async fn register(
                     // Consume as FocusDraft only. If closed in the meantime, discard it.
                     Capture::Changed
                 } else {
-                    Source::capture()
+                    Source::capture(probe::BUDGET - Duration::from_millis(age.into()))
                 }
             });
         })
@@ -200,7 +212,7 @@ struct Source {
 }
 
 impl Source {
-    fn capture() -> Capture<Self> {
+    fn capture(budget: Duration) -> Capture<Self> {
         let started = Instant::now();
         let Some(window) = windows::foreground_window() else {
             return Capture::CopyOnly {
@@ -232,7 +244,7 @@ impl Source {
                 identity,
                 target: None,
                 started,
-                until: started + probe::BUDGET,
+                until: started + budget,
                 display,
             })
         } else {
@@ -289,8 +301,10 @@ impl<I: Eq, S> Notice<I, S> {
         }
         // Never query another control just to drop its result behind a pending notice.
         let Ok(permit) = transmit.try_reserve() else {
+            trace("hotkey", "queue_full");
             return;
         };
+        trace("hotkey", "accepted");
         let source = capture();
         if owner.is_active() {
             permit.send(Self {
