@@ -255,6 +255,24 @@ impl Mounted {
                             self.inputs.remove(&id);
                             self.reading_columns.remove(&id);
                         }
+                        // Match the native host before measuring page coordinates.
+                        // A long unwrapped row has a horizontal Scroll separate
+                        // from the editor's own logical offset.
+                        MountItem::Command {
+                            id,
+                            command:
+                                Command::ScrollTo {
+                                    x,
+                                    y,
+                                    animated: false,
+                                },
+                        } if x.0 > 0. => {
+                            self.core.set_scroll_offset(
+                                id,
+                                nsh_core::geometry::point(x, y),
+                                u32::MAX,
+                            );
+                        }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::Command {
                             id,
