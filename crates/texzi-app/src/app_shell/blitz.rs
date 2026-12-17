@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
 
+mod motion;
 #[cfg(windows)]
 mod delivery;
 #[cfg(windows)]
@@ -151,6 +152,7 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 }
 
 pub(super) struct Blitz {
+    motion: motion::Motion,
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
     invocation: Signal<Option<Invocation>>,
@@ -211,6 +213,7 @@ impl Blitz {
             })
         };
         Rc::new(Self {
+            motion: motion::Motion::new(),
             source,
             gate,
             invocation: signal_with(None, SignalEquals::Never),
@@ -959,18 +962,18 @@ impl Blitz {
         });
         let header = self.clone();
         let editor_ui = self.clone();
-        let blocked = self.clone();
         let generation = self.editor_generation;
         let rich_mode = self.gate.rich_mode;
         let safety = self.show_safety;
         let safety_window = self.clone();
+        let opening = signal(!nsh_core::element::reduce_motion());
+        let footer = self.clone();
         provide_context(self.source.buffer());
 
-        view()
+        let sheet = view()
             .test_id("texzi.blitz")
-            .size_full()
-            .bg(move || color("paper"))
             .child(crate::i18n::chrome(move || header.header()))
+            .child(motion::ribbon(opening, self.sending))
             .child(when(
                 move || safety_window.external() && safety.get(),
                 || {
@@ -985,28 +988,6 @@ impl Blitz {
                     .flex_shrink_0()
                 },
             ))
-            .child(dynamic(move || {
-                let warning = blocked
-                    .draft_warning()
-                    .or_else(|| (blocked.external() && blocked.gate.busy()).then_some(COMPOSING));
-                warning.map(|message| {
-                    text(match message {
-                        TARGET_CHANGED => crate::i18n::text("blitz.targetChanged"),
-                        RESTORE_FAILED => crate::i18n::text("blitz.restoreFailed"),
-                        INSERT_REFUSED => crate::i18n::text("blitz.insertRefused"),
-                        TARGET_UNAVAILABLE => crate::i18n::text("blitz.targetUnavailable"),
-                        WRITEBACK_UNCONFIRMED => crate::i18n::text("blitz.deliveryUnknown"),
-                        COMPOSING => crate::i18n::text("blitz.composing"),
-                        _ => message,
-                    })
-                    .test_id("texzi.blitz.warning")
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(move || color("warning-fg"))
-                    .flex_shrink_0()
-                })
-            }))
             .child(
                 view()
                     .flex_1()
@@ -1032,7 +1013,8 @@ impl Blitz {
                                 .auto_focus(true)
                                 .editable({
                                     let sending = editor_ui.sending;
-                                    move || !sending.get()
+                                    let folding = editor_ui.motion.folding;
+                                    move || !sending.get() && !folding.get()
                                 })
                                 .flex_1()
                                 .min_w(px(0.0))
@@ -1041,6 +1023,7 @@ impl Blitz {
                         } else {
                             editor_ui.gate.source_mounted();
                             let sending = editor_ui.sending;
+                            let folding = editor_ui.motion.folding;
                             let editor = editor();
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
@@ -1052,7 +1035,7 @@ impl Blitz {
                                 .line_height(px(24.0))
                                 .line_numbers(false)
                                 .auto_focus(true)
-                                .read_only(move || sending.get())
+                                .read_only(move || sending.get() || folding.get())
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .min_h(px(0.0))
@@ -1060,141 +1043,162 @@ impl Blitz {
                         }
                     })),
             )
-            .child(crate::i18n::chrome(move || self.actions()))
+            .child(crate::i18n::chrome(move || footer.actions()));
+        self.origami_sheet(sheet, opening)
     }
 
     fn header(self: &Rc<Self>) -> impl IntoElement + use<> {
         let safety = self.show_safety;
         let close = self.clone();
         let title = self.clone();
+        let clear = self.clone();
+        let folding = self.motion.folding;
         view()
-                    .window_drag(true)
-                    .h(px(38.0))
-                    .px(px(10.0))
-                    .flex_shrink_0()
+            .window_drag(true)
+            .h(px(36.))
+            .pl(px(12.))
+            .pr(px(10.))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .border_b(px(1.))
+            .border_color(|| color("seam"))
+            .child(crate::origami_icons::duotone_glyph("blitz-bolt", 17.))
+            .child(text(crate::i18n::text("framecontext.blitz")).text_size(px(13.)).text_color(|| color("ink-1")).app_class("font-semibold"))
+            .child(view().min_w(px(0.)).flex_1().child(dynamic(move || {
+                let mode = title.invocation.get();
+                let caption = mode.as_ref().map(Invocation::caption).unwrap_or_default();
+                let badge = text(caption.clone())
+                    .text_color(|| color("muted-readable"))
+                    .text_size(px(11.5))
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail);
+                if mode.as_ref().is_some_and(Invocation::external) {
+                    button()
+                        .test_id("texzi.blitz.origin")
+                        .accessibility_label(caption)
+                        .accessibility_hint(crate::i18n::text("blitz.aboutSafeInsertion"))
+                        .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
+                        .on_press(move |_: &()| safety.update(|expanded| *expanded = !*expanded))
+                        .child(badge)
+                        .into_element()
+                } else {
+                    let clear = clear.clone();
+                    let enabled = clear.clone();
+                    view().flex_row().items_center().gap(px(4.))
+                        .child(view().min_w(px(0.)).flex_1().child(badge))
+                        .child(button()
+                            .test_id("texzi.blitz.clear")
+                            .accessibility_label(crate::i18n::text("blitz.clear"))
+                            .h(px(24.)).px(px(4.)).flex_shrink_0().justify_center()
+                            .app_class("rounded hover:bg-(--pill-hover) disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)")
+                            .disabled(move || !enabled.has_clearable_draft() || enabled.gate.busy())
+                            .on_press(move |_: &()| clear.clear())
+                            .child(text(crate::i18n::text("blitz.clear")).text_size(px(11.)).text_color(||color("ink-2"))))
+                        .into_element()
+                }
+            })))
+            .child(
+                view()
+                    .test_id("texzi.blitz.mode")
+                    .h(px(24.))
+                    .p(px(2.))
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .border_b(px(1.0))
-                    .border_color(move || color("seam"))
-                    .child(crate::origami_icons::duotone_glyph("blitz-bolt", 17.0))
-                    .child(text(crate::i18n::text("framecontext.blitz")).text_color(move || color("ink-1")).app_class("font-semibold"))
-                    .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
-                        let mode = title.invocation.get();
-                        let caption = mode.as_ref().map(Invocation::caption).unwrap_or_default();
-                        let badge = text(caption.clone())
-                            .text_color(move || color("muted-readable"))
-                            .text_size(px(11.0))
-                            .number_of_lines(1)
-                            .text_overflow(EllipsizeMode::Tail);
-                        if mode.as_ref().is_some_and(Invocation::external) {
-                            button()
-                                .test_id("texzi.blitz.origin")
-                                .accessibility_label(caption)
-                                .accessibility_hint(crate::i18n::text("blitz.aboutSafeInsertion"))
-                                .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
-                                .on_press(move |_: &()| safety.update(|expanded| *expanded = !*expanded))
-                                .child(badge)
-                                .into_element()
-                        } else {
-                            badge.into_element()
-                        }
-                    })))
-                    .child(
-                        view()
-                            .test_id("texzi.blitz.mode")
-                            .h(px(28.0))
-                            .p(px(2.0))
-                            .flex_row()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap(px(2.0))
-                            .bg(move || color("surface-recessed"))
-                            .border(px(1.0))
-                            .border_color(move || color("seam-strong"))
-                            .rounded(px(8.0))
-                            .child(mode_button(self.clone(), crate::i18n::text("shell.richText"), true))
-                            .child(mode_button(self.clone(), crate::i18n::text("shell.plainText"), false)),
-                    )
-                    .child(
-                        button()
-                            .test_id(CLOSE_CONTROL_ID)
-                            .accessibility_label(crate::i18n::text("blitz.closeBlitz"))
-                            .w(px(27.0))
-                            .h(px(27.0))
-                            .items_center()
-                            .justify_center()
-                            .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
-                            .on_press(move |_: &()| close.close_draft())
-                            .child(text("×").text_size(px(17.0))),
-                    )
+                    .flex_shrink_0()
+                    .gap(px(2.))
+                    .bg(|| color("surface-recessed"))
+                    .border(px(1.))
+                    .border_color(|| color("seam-strong"))
+                    .rounded(px(7.))
+                    .child(mode_button(self.clone(), crate::i18n::text("shell.richText"), true))
+                    .child(mode_button(self.clone(), crate::i18n::text("shell.plainText"), false)),
+            )
+            .child(
+                button()
+                    .test_id(CLOSE_CONTROL_ID)
+                    .accessibility_label(crate::i18n::text("blitz.closeBlitz"))
+                    .w(px(24.)).h(px(24.)).flex_shrink_0()
+                    .items_center().justify_center()
+                    .text_color(|| color("ink-2"))
+                    .disabled(move ||folding.get())
+                    .app_class("rounded hover:bg-(--pill-hover) hover:text-(--ink-1) focus-visible:ring-2 focus-visible:ring-(--iris)")
+                    .on_press(move |_: &()| close.close_draft())
+                    .child(crate::origami_icons::glyph("close",14.)),
+            )
     }
 
     fn actions(self: &Rc<Self>) -> impl IntoElement + use<> {
         let copy = self.clone();
         let send = self.clone();
-        let clear = self.clone();
         let status = self.clone();
-        let busy = self.clone();
+        let tone = self.clone();
         let empty = self.clone();
-        let external = self.clone();
         let actions = self.clone();
+        let insert = computed(move || actions.show_insert());
         view()
             .test_id("texzi.blitz.actions")
-            .h(px(40.0))
-            .px(px(10.0))
+            .h(px(38.))
+            .px(px(12.))
             .flex_shrink_0()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .border_t(px(1.0))
-            .border_color(move || color("seam"))
+            .gap(px(6.))
+            .border_t(px(1.))
+            .border_color(|| color("seam"))
             .child(
                 text(move || status.footer_status())
                     .test_id("texzi.blitz.status")
-                    .text_color(move || color("muted-readable"))
-                    .text_size(px(11.0))
-                    .min_w(px(0.0))
+                    .text_color(move || color(tone.footer_ink()))
+                    .text_size(px(11.5))
+                    .min_w(px(0.))
                     .number_of_lines(1)
                     .text_overflow(EllipsizeMode::Tail)
                     .flex_1(),
             )
-            .child(when(
-                move || !external.external(),
-                move || {
-                    let clear = clear.clone();
-                    let enabled = clear.clone();
-                    action_button(
-                        "texzi.blitz.clear",
-                        crate::i18n::text("blitz.clear"),
-                        move || !enabled.has_clearable_draft() || enabled.gate.busy(),
-                        false,
-                        move || clear.clear(),
-                    )
-                },
-            ))
             .child(action_button(
                 "texzi.blitz.copy",
                 crate::i18n::text("blitz.copy"),
-                move || !empty.has_draft() || empty.gate.busy() || empty.sending.get(),
-                !self.show_insert(),
+                move || {
+                    !empty.has_draft()
+                        || empty.gate.busy()
+                        || empty.sending.get()
+                        || empty.motion.folding()
+                },
+                move || !insert.get(),
                 move || copy.copy(),
             ))
             .child(when(
-                move || actions.show_insert(),
+                move || insert.get(),
                 move || {
                     let send = send.clone();
                     let availability = send.clone();
-                    let running = busy.sending;
                     action_button(
                         "texzi.blitz.send",
                         crate::i18n::text("blitz.insert"),
-                        move || running.get() || !availability.can_send(),
-                        true,
+                        move || !availability.can_send() || availability.motion.folding(),
+                        || true,
                         move || send.send(),
                     )
                 },
             ))
+    }
+
+    fn footer_ink(&self) -> &'static str {
+        let warning = self.draft_warning();
+        #[cfg(windows)]
+        if warning == Some(WRITEBACK_UNCONFIRMED) {
+            return "error-fg";
+        }
+        if warning.is_some_and(|message| message != TARGET_UNAVAILABLE) {
+            return "warning-fg";
+        }
+        match self.feedback.get() {
+            Some(Feedback::Copy(ClipboardWrite::Written)) => "success-fg",
+            Some(Feedback::Copy(ClipboardWrite::Failed)) => "error-fg",
+            _ => "muted-readable",
+        }
     }
 }
 
@@ -1202,7 +1206,7 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
     let active = blitz.gate.rich_mode;
     let unavailable = {
         let blitz = blitz.clone();
-        move || blitz.gate.busy() || blitz.sending.get()
+        move || blitz.gate.busy() || blitz.sending.get() || blitz.motion.folding()
     };
     button()
         .test_id(if rich {
@@ -1211,13 +1215,13 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
             "texzi.blitz.source"
         })
         .accessibility_label(label)
-        .h(px(22.0))
-        .px(px(10.0))
+        .h(px(18.0))
+        .px(px(7.0))
         .flex_row()
         .gap(px(4.0))
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(5.0))
         .border(px(1.0))
         .border_color(AdaptiveColor::TRANSPARENT)
         .selected(move || active.get() == rich)
@@ -1293,7 +1297,7 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
         ))
         .child(
             text(label)
-                .text_size(px(11.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .style_when(
                     move || active.get() == rich,
@@ -1355,27 +1359,50 @@ fn action_button(
     id: &'static str,
     label: &'static str,
     disabled: impl Fn() -> bool + 'static,
-    primary: bool,
+    primary: impl Fn() -> bool + Copy + 'static,
     action: impl Fn() + 'static,
 ) -> impl IntoElement {
+    // The primary surface owns its ink, even in the colored icon edition.
+    let art = if id == "texzi.blitz.copy" {
+        include_str!("../../assets/origami-icons/outline/copy.svg")
+    } else {
+        include_str!("../../assets/origami-icons/outline/check-confirm.svg")
+    };
     button()
         .test_id(id)
         .accessibility_label(label)
-        .h(px(26.0))
-        .px(px(12.0))
+        .h(px(26.))
+        .px(px(10.))
+        .flex_shrink_0()
+        .flex_row()
+        .gap(px(5.))
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
-        .app_class(if primary {
-            "bg-(--iris) hover:opacity-90 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)"
-        } else {
-            "hover:bg-(--pill-hover) disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)"
+        .rounded(px(7.))
+        .text_color(move || color(if primary() { "on-primary" } else { "ink-1" }))
+        .bg(move || {
+            color(if primary() {
+                "iris"
+            } else {
+                "surface-recessed"
+            })
         })
+        .hover(move |style| style.bg(move || color(if primary() { "iris" } else { "pill-hover" })))
+        .app_class("disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)")
         .disabled(disabled)
         .on_press(move |_: &()| action())
-        .child(text(label).text_size(px(12.0)).text_color(move || {
-            color(if primary { "on-primary" } else { "ink-1" })
-        }))
+        .child(
+            svg(nsh_core::element::ImageSrc::svg_markup(art))
+                .w(px(14.))
+                .h(px(14.))
+                .accessible(false),
+        )
+        .child(
+            text(label)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .style_when(primary, |style| style.font_weight(FontWeight::BOLD)),
+        )
 }
 
 #[cfg(test)]
@@ -1873,11 +1900,11 @@ mod tests {
                 assert_eq!(opened.options.id, WINDOW_ID);
                 assert_eq!(
                     opened.options.default_size,
-                    Some(size(px(560.0), px(420.0)))
+                    Some(size(px(440.0), px(214.0)))
                 );
                 assert_eq!(
                     opened.options.attributes.min_size,
-                    Some(Some(size(px(360.0), px(260.0)))),
+                    Some(Some(size(px(360.0), px(214.0)))),
                 );
                 Some(*id)
             })
