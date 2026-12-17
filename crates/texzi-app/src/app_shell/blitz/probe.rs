@@ -135,6 +135,7 @@ pub(super) async fn preflight(
     (Evidence::Timeout, None)
 }
 
+#[allow(non_upper_case_globals)] // Windows SDK control type IDs in patterns
 fn observe(
     client: &IUIAutomation,
     source: &ShortcutSource,

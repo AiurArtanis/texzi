@@ -835,7 +835,10 @@ impl Blitz {
                     },
                     move || observed.focus_state(Some(origin)),
                     move || async move {
-                        if !prewrite.current_attempt(&writing) {
+                        if !prewrite.current_attempt(&writing)
+                            || !target.revalidate(deadline).await
+                            || !prewrite.current_attempt(&writing)
+                        {
                             return Err(windows::InsertError::NotDelivered);
                         }
                         blocking(move || target.insert(origin, &text, &writing, deadline))
@@ -894,7 +897,7 @@ impl Blitz {
                     .snapshot()
                     .is_ok_and(|s| s.revision == attempt.revision) =>
             {
-                self.verified_close()
+                self.verified_close(attempt.revision)
             }
             Ok(()) => self.warning.set(Some(TARGET_CHANGED)),
             Err(windows::InsertError::FocusFailed) => self.warning.set(Some(RESTORE_FAILED)),
@@ -2176,6 +2179,13 @@ mod tests {
             }
 
             fn with_draft(probe: Option<Rc<WritebackProbe>>, draft: &'static str) -> Self {
+                Self::with_motion(probe, draft, false)
+            }
+            fn with_motion(
+                probe: Option<Rc<WritebackProbe>>,
+                draft: &'static str,
+                reduce_motion: bool,
+            ) -> Self {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -2186,6 +2196,7 @@ mod tests {
                 core.set_environment(Environment {
                     os: Os::Windows,
                     window: dimensions,
+                    reduce_motion,
                     clipboard_write_result: true,
                     ..Default::default()
                 });
@@ -2374,14 +2385,7 @@ mod tests {
             assert_eq!(mounted.draft_and_warning().0, DRAFT);
         }
 
-        #[test]
-        fn draft_revision_change_while_waiting_prevents_dispatch_and_close() {
-            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
-            let _clock = clock.enter();
-            let target = probe(Ok(()), true);
-            let mut mounted = MountedWriteback::new(Some(target.clone()));
-            let window = mounted.window.unwrap();
-            assert!(mounted.ctrl_enter(window));
+        fn inject_edit(mounted: &mut MountedWriteback) {
             let blitz = mounted.blitz.clone();
             inspect(&mut mounted.core, move || {
                 let before = blitz.source.snapshot().unwrap();
@@ -2399,6 +2403,51 @@ mod tests {
                     )
                     .unwrap();
             });
+        }
+
+        #[test]
+        fn late_edit_during_fold_stays_open_without_a_second_write() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let window = mounted.window.unwrap();
+            assert!(mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*target.insertions.borrow(), &[DRAFT]);
+            assert!(!mounted.ctrl_enter(window));
+            inject_edit(&mut mounted);
+            clock.advance_to(now() + Duration::from_millis(260));
+            mounted.pump();
+            assert_eq!(mounted.window, Some(window));
+            assert_eq!(mounted.draft_and_warning().0, format!("X{DRAFT}"));
+            assert!(!mounted.ctrl_enter(window));
+            assert_eq!(target.insertions.borrow().len(), 1);
+        }
+
+        #[test]
+        fn reduced_motion_closes_on_verified_receipt_without_a_fold_delay() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::with_motion(Some(target.clone()), DRAFT, true);
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*target.insertions.borrow(), &[DRAFT]);
+            assert_eq!(mounted.closed, 1);
+        }
+
+        #[test]
+        fn draft_revision_change_while_waiting_prevents_dispatch_and_close() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let window = mounted.window.unwrap();
+            assert!(mounted.ctrl_enter(window));
+            inject_edit(&mut mounted);
             clock.advance_to(now() + Duration::from_millis(25));
             mounted.pump();
             assert_eq!((target.insertions.borrow().len(), mounted.closed), (0, 0));

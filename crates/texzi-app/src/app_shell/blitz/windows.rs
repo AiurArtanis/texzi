@@ -1,4 +1,4 @@
-//! Write-back to a captured Unicode Edit or RichEdit control. No synthetic keys
+//! Guarded insertion into a verified single-document native Edit. No synthetic keys
 //! or clipboard writes are used. Other providers can keep the draft for Copy.
 
 use std::{
@@ -332,6 +332,30 @@ impl Target {
         self.display
     }
 
+    pub(super) async fn revalidate(&self, deadline: Instant) -> bool {
+        if !self.has_focus() {
+            return false;
+        }
+        let Some(source) = ShortcutSource::capture(self.window) else {
+            return false;
+        };
+        if !source.exact_leaf(self.edit, self.pid) {
+            return false;
+        }
+        let (_, fresh) =
+            super::probe::preflight(&source, deadline.min(Instant::now() + super::probe::BUDGET))
+                .await;
+        fresh.is_some_and(|t| {
+            t.edit == self.edit
+                && t.window == self.window
+                && t.thread == self.thread
+                && t.pid == self.pid
+                && t.anchor == self.anchor
+                && source.is_current()
+                && self.has_focus()
+        })
+    }
+
     pub(super) fn insert(
         &self,
         origin: Origin,
@@ -348,7 +372,12 @@ impl Target {
         let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
         self.anchor.dispatch(
             empty_document(edit, deadline),
-            || self.has_focus() && Instant::now() < until && attempt.begin(),
+            || {
+                self.has_focus()
+                    && super::delivery::released()
+                    && Instant::now() < until
+                    && attempt.begin()
+            },
             // EM_REPLACESEL is a system-range message. User32 marshals its
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
@@ -356,7 +385,7 @@ impl Target {
         )?;
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
         let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;
-        if !self.verify_identity()
+        if !self.has_focus()
             || !self.kind.confirms(
                 self.anchor.facts,
                 &payload[..payload.len() - 1],
@@ -738,6 +767,9 @@ fn replacement(text: &str, field: EditFacts) -> Option<Vec<u16>> {
     }
     // Native multiline Edit requests use CRLF, while the Store's rope
     // contains logical LF. Refuse before dispatch if the full insert cannot fit.
+    if text.contains('\r') {
+        return None;
+    }
     let mut payload: Vec<_> = text.replace('\n', "\r\n").encode_utf16().collect();
     if payload.len() > field.capacity.checked_sub(field.length)? {
         return None;
@@ -1305,6 +1337,7 @@ mod tests {
             Some("甲\r\n".encode_utf16().collect()),
         );
         assert!(replacement("甲\0乙", field).is_none());
+        assert!(replacement("甲\r乙", field).is_none());
         assert!(
             replacement(
                 "甲\n",

@@ -14,6 +14,7 @@ use nsh_core::{
 
 pub(super) struct Motion {
     axis: Cell<Axis>,
+    closing_revision: Cell<u64>,
     pub(super) folding: Signal<bool>,
 }
 
@@ -21,6 +22,7 @@ impl Motion {
     pub(super) fn new() -> Self {
         Self {
             axis: Cell::new(Axis::default()),
+            closing_revision: Cell::new(0),
             folding: signal(false),
         }
     }
@@ -49,7 +51,8 @@ fn surface() -> Surface {
 impl Blitz {
     // The writer calls this only once an insert was positively acknowledged.
     #[cfg(windows)]
-    pub(super) fn verified_close(self: &Rc<Self>) {
+    pub(super) fn verified_close(self: &Rc<Self>, revision: u64) {
+        self.motion.closing_revision.set(revision);
         self.motion.folding.set(true);
     }
 
@@ -77,7 +80,19 @@ impl Blitz {
                         && blitz.motion.folding.get_untracked()
                     {
                         blitz.motion.folding.set(false);
-                        blitz.close_draft();
+                        // A queued IME/owner transaction can land after the positive
+                        // reply even with the visible editor already read-only.
+                        if !blitz.gate.busy()
+                            && blitz
+                                .source
+                                .snapshot()
+                                .is_ok_and(|s| s.revision == blitz.motion.closing_revision.get())
+                        {
+                            blitz.close_draft();
+                        } else {
+                            p.set(1.);
+                            blitz.warning.set(Some(TARGET_CHANGED));
+                        }
                     }
                 });
             } else if !opening.get_untracked() {

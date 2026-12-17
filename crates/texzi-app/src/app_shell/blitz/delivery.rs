@@ -50,14 +50,17 @@ impl Attempt {
 }
 
 // Observe the high bit only. Never replay the chord or synthesize input.
+pub(super) fn released() -> bool {
+    // SAFETY: these virtual-key state queries take no pointers.
+    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RETURN]
+        .into_iter()
+        .all(|key| unsafe { GetAsyncKeyState(key.into()) } >= 0)
+}
+
 pub(super) async fn wait_release(current: impl Fn() -> bool) -> bool {
     let until = Instant::now() + Duration::from_millis(1500);
     while current() && Instant::now() < until {
-        // SAFETY: these virtual-key state queries take no pointers.
-        if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RETURN]
-            .into_iter()
-            .all(|key| unsafe { GetAsyncKeyState(key.into()) } >= 0)
-        {
+        if released() {
             return true;
         }
         nsh_core::element::timer(Duration::from_millis(20)).await;
