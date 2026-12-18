@@ -116,9 +116,24 @@ fn text_edit_available(leaf: &IUIAutomationElement, cached: Option<bool>) -> Opt
         if !ptr.is_null() {
             drop(windows::core::IUnknown::from_raw(ptr));
         }
-        (hr.0 == 0).then_some(!ptr.is_null())
+        direct_pattern(hr.0, !ptr.is_null())
     }
 }
+fn direct_pattern(hr: i32, present: bool) -> Option<bool> {
+    (hr == 0).then_some(present)
+}
+
+#[test]
+fn only_s_ok_null_confirms_a_missing_pattern() {
+    assert_eq!(direct_pattern(0, false), Some(false));
+    assert_eq!(direct_pattern(0, true), Some(true));
+    for result in [1, 0x80004005u32 as i32] {
+        for returned in [false, true] {
+            assert_eq!(direct_pattern(result, returned), None)
+        }
+    }
+}
+
 enum Check {
     Bind,
     Recheck(Arc<()>),
@@ -472,13 +487,15 @@ fn observe(
         if !current() {
             return None;
         }
-        if flag(UIA_IsValuePatternAvailablePropertyId) == Some(true) {
+        let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
+        let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
+        if value_available == Some(true) {
             let value: IUIAutomationValuePattern =
                 leaf.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
             if value.CurrentIsReadOnly().ok()?.as_bool() {
                 return Some(Evidence::ReadOnly);
             }
-        } else if flag(UIA_IsTextPatternAvailablePropertyId) != Some(true) {
+        } else if text_available != Some(true) {
             return Some(Evidence::Unsupported);
         }
         if !current()
@@ -494,8 +511,6 @@ fn observe(
         if !source.exact_leaf(native(&leaf)?, pid(&leaf)?) {
             return Some(Evidence::FocusedDocument);
         }
-        let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
-        let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
         if kind == Evidence::FocusedEdit
             && text_available == Some(true)
             && value_available.is_some()

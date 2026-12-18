@@ -187,8 +187,8 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 
 pub(super) struct Blitz {
     binding: workbench::Binding,
-    draft_plain: ComponentRef<nsh_base::editor::Editor>,
-    draft_rich: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
+    draft_plain: Cell<Option<ComponentRef<nsh_base::editor::Editor>>>,
+    draft_rich: Cell<Option<ComponentRef<nsh_base::rich_editor::view::RichEditor>>>,
     motion: motion::Motion,
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
@@ -253,8 +253,8 @@ impl Blitz {
         };
         Rc::new(Self {
             binding: Default::default(),
-            draft_plain: component_ref(),
-            draft_rich: component_ref(),
+            draft_plain: Cell::new(None),
+            draft_rich: Cell::new(None),
             motion: motion::Motion::new(),
             source,
             gate,
@@ -1226,6 +1226,10 @@ impl Blitz {
             }
         });
         let header = self.clone();
+        let draft_plain = component_ref();
+        let draft_rich = component_ref();
+        self.draft_plain.set(Some(draft_plain));
+        self.draft_rich.set(Some(draft_rich));
         let editor_ui = self.clone();
         let generation = self.editor_generation;
         let rich_mode = self.gate.rich_mode;
@@ -1261,7 +1265,7 @@ impl Blitz {
                     .child(dynamic(move || {
                         generation.get();
                         if rich_mode.get() {
-                            let editor = rich_editor().component_ref(&editor_ui.draft_rich);
+                            let editor = rich_editor().component_ref(&draft_rich);
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
                                 BLITZ_KEYBOARD_INPUT_ID,
@@ -1289,7 +1293,7 @@ impl Blitz {
                             editor_ui.gate.source_mounted();
                             let sending = editor_ui.sending;
                             let folding = editor_ui.motion.folding;
-                            let editor = editor().component_ref(&editor_ui.draft_plain);
+                            let editor = editor().component_ref(&draft_plain);
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
                                 BLITZ_KEYBOARD_INPUT_ID,

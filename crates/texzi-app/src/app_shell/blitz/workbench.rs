@@ -140,6 +140,7 @@ pub(super) struct Binding {
     pub(super) serial: std::sync::Arc<std::sync::atomic::AtomicU64>,
     current: std::cell::RefCell<Option<Rc<Origin>>>,
     pressed: std::cell::RefCell<Option<Option<Rc<Origin>>>>,
+    gesture: std::cell::Cell<u64>,
     shell: std::cell::RefCell<Weak<Shell>>,
 }
 
@@ -182,21 +183,18 @@ impl Blitz {
         Origin::capture(&self.binding.shell.borrow().upgrade()?)
     }
     pub(in crate::app_shell) fn press_editor(&self) {
+        self.binding
+            .gesture
+            .set(self.binding.gesture.get().wrapping_add(1));
         self.binding.pressed.replace(Some(self.capture_editor()));
     }
     pub(in crate::app_shell) fn release_editor(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        let saved = self.binding.pressed.borrow().clone();
+        let gesture = self.binding.gesture.get();
         spawn(async move {
             let _ = next_frame().await;
             if let Some(b) = weak.upgrade()
-                && let Some(Some(o)) = saved
-                && b.binding
-                    .pressed
-                    .borrow()
-                    .as_ref()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|a| Rc::ptr_eq(a, &o))
+                && b.binding.gesture.get() == gesture
             {
                 b.binding.pressed.take();
             }
@@ -277,10 +275,14 @@ impl Blitz {
             use nsh_core::element::run_on_main_thread;
             let draft_input = if self.gate.rich_mode.get() {
                 self.draft_rich
+                    .get()
+                    .ok_or(FocusFailed)?
                     .api::<RichEditorApi>()
                     .and_then(|api| api.input_node())
             } else {
                 self.draft_plain
+                    .get()
+                    .ok_or(FocusFailed)?
                     .api::<EditorApi>()
                     .and_then(|api| api.input_node())
             }
