@@ -1,4 +1,6 @@
 //! The rendered workbench's real Command keymap and controlled query.
+#[cfg(windows)]
+mod blitz_origin;
 mod custom_shortcuts;
 mod frame_menu;
 mod list_indent;
