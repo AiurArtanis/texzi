@@ -62,11 +62,17 @@ pub(super) fn node(schema: &Schema, raw: &str) -> Result<Node, String> {
         .map_err(super::message)
 }
 
-pub(super) fn read(source: &str) -> Option<Header> {
-    let (first, mut offset) = line_at(source, 0)?;
-    if !is_fence(first) {
+pub(super) fn opening_end(source: &str) -> Option<usize> {
+    // Most documents cannot start a header. Avoid scanning a whole long line.
+    if !source.starts_with("---") {
         return None;
     }
+    let (first, offset) = line_at(source, 0)?;
+    is_fence(first).then_some(offset)
+}
+
+pub(super) fn read(source: &str) -> Option<Header> {
+    let mut offset = opening_end(source)?;
     let mut fields = Vec::<Field<'_>>::new();
     let mut current = None;
     let mut raw_only = false;

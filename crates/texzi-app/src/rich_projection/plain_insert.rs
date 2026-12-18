@@ -22,6 +22,14 @@ pub(super) fn project(
     {
         return None;
     }
+    // An apparent leading rule may become YAML when a later line crosses the
+    // property reader's byte limit. Only a recognized, immutable header can
+    // be carried unchanged past a body edit without a fresh document parse.
+    if current.blocks.first()?.frontmatter.is_none()
+        && super::frontmatter::opening_end(&current.source).is_some()
+    {
+        return None;
+    }
     let text = match step.slice.content.child_count() {
         0 => "",
         1 if step.slice.content.child(0).marks().is_empty() => {

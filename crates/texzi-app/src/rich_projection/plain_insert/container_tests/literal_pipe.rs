@@ -77,6 +77,36 @@ fn a_word_insertion_cannot_turn_a_leading_rule_into_hidden_frontmatter_on_reopen
 }
 
 #[test]
+fn only_a_settled_header_can_be_reused_across_a_body_insert() {
+    let schema = manager().schema().clone();
+    for (prefix, local) in [
+        ("---\nk: value\n---\n\n", true),
+        ("--- \t\nunsettled\n\n", false),
+        ("---\nk: open\n\n", false),
+        ("----\n\n", true),
+    ] {
+        for body in ["ab | cd", "ab z cd"] {
+            let mut raw = format!("{prefix}{body}\n\ntail");
+            let at = prefix.len() + 1;
+            let p = Projection::parse(&schema, raw.clone()).unwrap();
+            let state =
+                EditorState::create(EditorStateConfig::new(schema.clone()).doc(p.doc.clone()))
+                    .unwrap();
+            let pos = p.rich_position(at).unwrap();
+            let mut tr = state.tr();
+            tr.insert_text("X", Some(pos), Some(pos));
+            let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+            let candidate = project(&p, tr.doc(), step);
+            assert_eq!(candidate.is_some(), local, "{raw}");
+            if let Some((_, actual)) = candidate {
+                raw.insert(at, 'X');
+                compare(&actual, &Projection::parse(&schema, raw).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn word_inside_a_literal_pipe_line_preserves_every_mapping_and_history_step() {
     let runtime = nsh_core::element::Runtime::default();
     let _entered = runtime.enter();
@@ -146,8 +176,12 @@ fn blank_tail_blocks_do_not_turn_a_full_line_import_into_a_local_hit() {
             let session = gate.session();
             let state = session.state();
             assert_eq!(state.doc().child_count(), 1 + terminal / 2);
-            let mut tr = state.tr();
-            tr.insert_text("X", Some(2), Some(2));
+            let mut select = state.tr();
+            select.set_selection(TextSelection::create(state.doc(), 2, Some(2)));
+            session.dispatch(select).unwrap();
+            seeded::check(&gate, &raw, (1, 1));
+            let mut tr = session.state().tr();
+            tr.insert_text("X", None, None);
             tr.set_origin(TransactionOrigin::Input);
             let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
             let rev = source.snapshot().unwrap().revision;
