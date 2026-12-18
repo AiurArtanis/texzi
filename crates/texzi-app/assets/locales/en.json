@@ -6,6 +6,8 @@
   "blitz.refusedStatus": "Original field changed · Draft kept, copy manually",
   "blitz.unknownStatus": "Insertion unconfirmed · Check original field first",
   "blitz.fieldDetected": "Original field detected",
+  "blitz.identifiedHost": "{name} field detected",
+  "blitz.notInserted": "Not inserted · Draft kept · Copy manually",
   "blitz.noAdapter": "Field detected · No precise insert · Copy manually",
   "blitz.restoreFailed": "Could not restore focus · Draft kept · Copy manually",
   "blitz.unboundStatus": "Original field not locked · Copy manually",
@@ -1640,8 +1642,7 @@
   "external.end": "(End of file)",
   "blitz.clearShortcut": "Clear shortcut",
   "blitz.shortcutCleared": "Shortcut cleared. Open Blitz from the window menu.",
-  "blitz.restoreFailed": "Could not restore focus to the original field. Your draft was kept for manual copying.",
-  "blitz.insertRefused": "Focus was restored, but insertion was unsafe. Your draft was kept for manual copying.",
+  "blitz.insertRefused": "Focus restored · Insert blocked · Copy manually",
   "blitz.unverifiedHost": "Detected {name} window. The original input could not be verified.",
   "external.next": "Next",
   "external.previous": "Previous"

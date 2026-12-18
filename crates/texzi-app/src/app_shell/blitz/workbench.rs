@@ -266,10 +266,10 @@ impl Blitz {
             || !self.current_attempt(attempt)
             || !attempt.start_restore()
         {
-            return Err(NotDelivered);
+            return Err(BeforeRestore);
         }
         let shell = o.shell.upgrade().ok_or(FocusFailed)?;
-        let doc = o.live().ok_or(NotDelivered)?;
+        let doc = o.live().ok_or(BeforeRestore)?;
         #[cfg(not(test))]
         let final_guard = {
             use nsh_core::element::run_on_main_thread;

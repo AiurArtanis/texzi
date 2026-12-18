@@ -69,6 +69,7 @@ enum DraftWarning {
     Changed,
     RestoreFailed,
     Refused,
+    InsertRefused,
     Unavailable,
     Unknown,
 }
@@ -131,7 +132,7 @@ impl Invocation {
                 crate::i18n::format("blitz.unverifiedHost", &[("name", name)])
             }
             Self::NoAdapter(_, Some(name)) => {
-                crate::i18n::format("blitz.unverifiedHost", &[("name", name)])
+                crate::i18n::format("blitz.identifiedHost", &[("name", name)])
             }
             Self::NoAdapter(_, None) => crate::i18n::text("blitz.fieldDetected").into(),
             Self::Unavailable(_) => crate::i18n::text("blitz.writebackTargetUnavailable").into(),
@@ -754,7 +755,9 @@ impl Blitz {
             None => crate::i18n::text(match self.draft_warning() {
                 Some(DraftWarning::Unknown) => "blitz.unknownStatus",
                 Some(DraftWarning::RestoreFailed) => "blitz.restoreFailed",
-                Some(DraftWarning::Changed | DraftWarning::Refused) => "blitz.refusedStatus",
+                Some(DraftWarning::Changed) => "blitz.refusedStatus",
+                Some(DraftWarning::Refused) => "blitz.notInserted",
+                Some(DraftWarning::InsertRefused) => "blitz.insertRefused",
                 _ if self
                     .invocation
                     .with(|mode| matches!(mode, Some(Invocation::NoAdapter(..)))) =>
@@ -782,12 +785,23 @@ impl Blitz {
     }
 
     #[cfg(test)]
-    pub(super) fn test_refused(&self, text: &str) -> bool {
+    pub(super) fn test_refused(&self, text: &str, after_focus: bool) -> bool {
         self.window.borrow().is_some()
             && !self.show_insert()
             && !self.sending.get()
             && self.draft().as_deref() == Ok(text)
-            && self.draft_warning() == Some(DraftWarning::Refused)
+            && self.draft_warning()
+                == Some(if after_focus {
+                    DraftWarning::InsertRefused
+                } else {
+                    DraftWarning::Refused
+                })
+            && self.footer_status()
+                == crate::i18n::text(if after_focus {
+                    "blitz.insertRefused"
+                } else {
+                    "blitz.notInserted"
+                })
     }
     fn show_insert(&self) -> bool {
         #[cfg(windows)]
@@ -915,7 +929,11 @@ impl Blitz {
                 .await
                 {
                     trace("release", "timeout_or_changed");
-                    blitz.finish_writeback(Err(windows::InsertError::NotDelivered), &attempt, None);
+                    blitz.finish_writeback(
+                        Err(windows::InsertError::BeforeRestore),
+                        &attempt,
+                        None,
+                    );
                     return;
                 }
                 let cue = windows::landing::Cue::new(&target, &text);
@@ -1030,12 +1048,15 @@ impl Blitz {
                 }
             }
             Ok(()) => self.warning.set(Some(DraftWarning::Changed)),
+            Err(windows::InsertError::BeforeRestore) => {
+                self.warning.set(Some(DraftWarning::Refused))
+            }
             Err(windows::InsertError::FocusFailed) => {
                 self.warning.set(Some(DraftWarning::RestoreFailed))
             }
             Err(windows::InsertError::NotDelivered) => {
                 trace("dispatch", "rejected_prewrite");
-                self.warning.set(Some(DraftWarning::Refused))
+                self.warning.set(Some(DraftWarning::InsertRefused))
             }
             Err(windows::InsertError::Unconfirmed) => {
                 trace("verify", "unconfirmed");
@@ -2671,6 +2692,60 @@ mod tests {
         }
 
         #[test]
+        fn blitz_external_evidence_matches_the_header_and_copy_only_status_in_both_languages() {
+            use crate::i18n::Language::{Chinese, English};
+            for language in [Chinese, English] {
+                let english = language == English;
+                for (mode, header, status) in [
+                    (
+                        Invocation::UnverifiedHost(None, "Notepad"),
+                        if english {
+                            "Detected Notepad window. The original input could not be verified."
+                        } else {
+                            "已识别 Notepad 窗口，无法确认原输入控件"
+                        },
+                        "blitz.unboundStatus",
+                    ),
+                    (
+                        Invocation::NoAdapter(None, Some("Notepad")),
+                        if english {
+                            "Notepad field detected"
+                        } else {
+                            "已识别 Notepad 输入框"
+                        },
+                        "blitz.noAdapter",
+                    ),
+                    (
+                        Invocation::Unavailable(None),
+                        if english {
+                            "Writeback target unavailable"
+                        } else {
+                            "回填目标不可用"
+                        },
+                        "blitz.unboundStatus",
+                    ),
+                ] {
+                    let mut mounted = MountedWriteback::new(None);
+                    let blitz = mounted.blitz.clone();
+                    let expected = inspect(&mut mounted.core, move || {
+                        nsh_core::prelude::global::<crate::i18n::Language>().set(language);
+                        blitz.invocation.set(Some(mode));
+                        crate::i18n::text(status)
+                    });
+                    let items = mounted.settle();
+                    assert!(
+                        items.iter().any(|item| label(item, header).is_some()),
+                        "{header}"
+                    );
+                    assert!(items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.visible_text() == header)), "{header}");
+                    assert_eq!(mounted.footer(), expected);
+                    assert!(!mounted.ctrl_enter(mounted.window.unwrap()));
+                    assert_eq!(mounted.draft_and_warning().0, DRAFT);
+                }
+            }
+        }
+
+        #[test]
         fn detected_field_without_adapter_keeps_copy_only() {
             let mut mounted = MountedWriteback::new(None);
             let blitz = mounted.blitz.clone();
@@ -2945,6 +3020,7 @@ mod tests {
                 });
                 assert_eq!(draft, DRAFT);
                 assert_eq!(warning, Some(DraftWarning::RestoreFailed));
+                assert_eq!(mounted.footer(), crate::i18n::text("blitz.restoreFailed"));
                 assert_eq!(mounted.window, Some(window));
                 assert_eq!(mounted.closed, 0);
                 assert_eq!(probe.focus_attempts.get(), 1);
@@ -2974,9 +3050,17 @@ mod tests {
                 assert_eq!(
                     warning,
                     Some(if error == InsertError::NotDelivered {
-                        DraftWarning::Refused
+                        DraftWarning::InsertRefused
                     } else {
                         DraftWarning::Unknown
+                    })
+                );
+                assert_eq!(
+                    mounted.footer(),
+                    crate::i18n::text(if error == InsertError::NotDelivered {
+                        "blitz.insertRefused"
+                    } else {
+                        "blitz.unknownStatus"
                     })
                 );
                 assert_eq!(probe.focus_attempts.get(), 1);

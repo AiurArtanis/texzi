@@ -230,7 +230,7 @@ fn run(rich: bool, shortcut: bool, right: bool, stale: bool, invoke: bool) {
                 assert!(end.view_epoch > 1);
             }
             assert_eq!(v.can_history(), (false, false));
-            assert!(s.blitz.test_refused("星A😀"));
+            assert!(s.blitz.test_refused("星A😀", rich));
             return;
         }
         assert_eq!(end.rope.to_string(), "左🧭星A😀右乙");
