@@ -1378,6 +1378,8 @@ fn dwrite_align(config: &InputConfig) -> DWRITE_TEXT_ALIGNMENT {
 /// A surface's focused field, and whether its window is active.
 #[derive(Default)]
 struct Focus {
+    // Lazily allocated only when the workbench requests a focus witness.
+    witness: Option<std::sync::Arc<()>>,
     view: Option<NshView>,
     inactive: bool,
 }
@@ -1454,6 +1456,24 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     view.changed();
 }
 
+/// This weak witness expires on the native thread before Blur is queued.
+/// Focusing the same field again cannot revive an earlier witness.
+pub(crate) fn focus_witness(
+    surface: &Surface,
+    id: nsh_core::NodeId,
+) -> Option<std::sync::Weak<()>> {
+    if focused(surface)?.id() != id {
+        return None;
+    }
+    FOCUS.with(|f| {
+        let mut all = f.borrow_mut();
+        let focus = all.get_mut(&surface.key())?;
+        Some(std::sync::Arc::downgrade(
+            focus.witness.get_or_insert_with(Default::default),
+        ))
+    })
+}
+
 /// The field that has the keyboard focus.
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let view = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))?;
@@ -1485,6 +1505,7 @@ fn drop_quietly(surface: &Surface, field: &NshView) {
     }
     FOCUS.with(|f| {
         if let Some(f) = f.borrow_mut().get_mut(&surface.key()) {
+            f.witness = None;
             f.view = None;
         }
     });
@@ -1520,9 +1541,10 @@ pub(crate) fn trace_composition(surface: &Surface, hwnd: HWND) -> (bool, bool) {
 /// whose destruction order is undefined (#1767).
 pub(crate) fn stopped(surface: &Surface) {
     let view = FOCUS.with(|f| {
-        f.borrow_mut()
-            .get_mut(&surface.key())
-            .and_then(|f| f.view.take())
+        f.borrow_mut().get_mut(&surface.key()).and_then(|f| {
+            f.witness = None;
+            f.view.take()
+        })
     });
     if let Some(input) = view.as_ref().and_then(input_of) {
         input.focused.set(false);
@@ -1549,6 +1571,11 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     if old.as_ref() == view {
         return;
     }
+    FOCUS.with(|f| {
+        if let Some(focus) = f.borrow_mut().get_mut(&surface.key()) {
+            focus.witness = None;
+        }
+    });
     if let Some(view) = view {
         // A custom view of this window gives its keyboard focus to the
         // field, as the field's gives way to the view's
@@ -3168,6 +3195,33 @@ mod tests {
             }
             assert_eq!(text(), "aaaaa", "multiline {multiline}");
         }
+    }
+
+    #[test]
+    fn blitz_focus_witness_expires_before_engine_blur_even_if_receiver_returns() {
+        let surface = Surface::new(Default::default());
+        let field = |id| {
+            let v = NshView::new(id, nsh_core::ViewKind::Input);
+            v.insert_before(&surface.root, None);
+            let state = InputState::new(&surface, &v);
+            v.state_mut().input = Some(state);
+            v
+        };
+        let original = field(51);
+        let other = field(52);
+        set_focus(&surface, Some(&original));
+        let ticket = focus_witness(&surface, 51).unwrap();
+        assert!(focus_witness(&surface, 52).is_none());
+        set_focus(&surface, Some(&original));
+        assert!(ticket.upgrade().is_some());
+        set_focus(&surface, Some(&other));
+        assert!(ticket.upgrade().is_none());
+        set_focus(&surface, Some(&original));
+        assert!(ticket.upgrade().is_none());
+        let next = focus_witness(&surface, 51).unwrap();
+        stopped(&surface);
+        assert!(next.upgrade().is_none());
+        destroyed(&surface);
     }
 
     #[test]

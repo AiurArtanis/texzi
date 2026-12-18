@@ -2537,6 +2537,12 @@ impl TextMenuTarget {
         }
         None
     }
+    /// Capture only after resume_editor has verified this exact receiver.
+    pub fn editor_focus_witness(input: nsh_core::NodeId) -> Option<std::sync::Weak<()>> {
+        let surface = crate::surface::task_surface()?;
+        crate::text_input::focus_witness(&surface, input)
+    }
+
     /// None means a conflicting control or stale window. Never steal its focus.
     pub fn resume_editor(
         body: nsh_core::NodeId,

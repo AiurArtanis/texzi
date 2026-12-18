@@ -305,7 +305,7 @@ impl Blitz {
                 return Err(FocusFailed);
             };
             let mut restore = true;
-            loop {
+            let witness = loop {
                 if !self.current_attempt(attempt)
                     || o.live().is_none()
                     || Instant::now() >= deadline
@@ -321,29 +321,36 @@ impl Blitz {
                     {
                         return None;
                     }
-                    nsh_platform_windows::TextMenuTarget::resume_editor(
+                    let ready = nsh_platform_windows::TextMenuTarget::resume_editor(
                         body,
                         input,
                         restore.then_some((active.handle(), draft_input)),
-                    )
+                    )?;
+                    if !ready {
+                        return Some(None);
+                    }
+                    Some(Some(
+                        nsh_platform_windows::TextMenuTarget::editor_focus_witness(input)?,
+                    ))
                 })
                 .await
                 .ok()
                 .flatten()
                 .ok_or(FocusFailed)?;
                 restore = false;
-                if focused
+                if let Some(witness) = focused
                     && doc.editing_focus.get() == Some(o.rich)
                     && shell.window.state().is_some_and(|s| s.focused)
                 {
-                    break;
+                    break witness;
                 }
                 nsh_core::element::timer(Duration::from_millis(8)).await;
-            }
+            };
             move || {
                 Instant::now() < deadline
                     && super::windows::foreground_is(hwnd)
                     && super::delivery::released()
+                    && witness.strong_count() != 0
             }
         };
         #[cfg(test)]

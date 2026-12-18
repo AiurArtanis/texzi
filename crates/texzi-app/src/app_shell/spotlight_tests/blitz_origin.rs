@@ -9,6 +9,13 @@ fn exercise(rich: bool, shortcut: bool, right: bool) {
     scenario(rich, shortcut, right, false)
 }
 fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
+    run(rich, shortcut, right, stale, false)
+}
+#[test]
+fn cancelled_unfocused_blitz_press_does_not_shadow_semantic_invoke() {
+    run(false, false, false, false, true)
+}
+fn run(rich: bool, shortcut: bool, right: bool, stale: bool, invoke: bool) {
     use nsh_core::{
         desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState},
         prelude::*,
@@ -74,6 +81,15 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
             .expect("rail")
             .0;
         assert_eq!(h.frame_regions["texzi.blitz.launch"], button);
+        if invoke {
+            h.core.set_states(id, 0);
+            h.core
+                .component_event(id, EventKind::Blur, &EventPayload::None);
+            h.settle();
+            checked(&mut h, |s| {
+                assert_eq!(s.current().unwrap().editing_focus.get(), None)
+            });
+        }
         for kind in [EventKind::PressDown, EventKind::PressUp] {
             assert!(h.core.component_event(button, kind, &EventPayload::None));
             h.settle();
@@ -84,8 +100,15 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
             !h.frame_regions.contains_key("blitz-window"),
             "cancel never opens"
         );
-        for kind in [EventKind::PressDown, EventKind::PressUp] {
-            assert!(h.core.component_event(button, kind, &EventPayload::None));
+        if invoke {
+            h.core.set_states(id, nsh_core::tailwind::state::FOCUSED);
+            h.core
+                .component_event(id, EventKind::Focus, &EventPayload::None);
+            h.settle();
+        } else {
+            for kind in [EventKind::PressDown, EventKind::PressUp] {
+                assert!(h.core.component_event(button, kind, &EventPayload::None));
+            }
         }
         assert!(
             h.core
