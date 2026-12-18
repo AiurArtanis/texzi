@@ -60,6 +60,65 @@ fn word_inside_a_literal_pipe_line_preserves_every_mapping_and_history_step() {
 }
 
 #[test]
+fn blank_tail_blocks_do_not_turn_a_full_line_import_into_a_local_hit() {
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    for eol in ["\n", "\r\n"] {
+        for terminal in [0, 1, 2, 4] {
+            let raw = format!("ab | cd{}", eol.repeat(terminal));
+            let source = NativeView::fixture(&raw);
+            let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+            gate.to_rich();
+            let session = gate.session();
+            let state = session.state();
+            assert_eq!(state.doc().child_count(), 1 + terminal / 2);
+            let mut tr = state.tr();
+            tr.insert_text("X", Some(2), Some(2));
+            tr.set_origin(TransactionOrigin::Input);
+            let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+            let rev = source.snapshot().unwrap().revision;
+            gate.with_visible_projection(rev, |p| {
+                assert_eq!(p.blocks[0].source, 0..7);
+                assert!(project(p, tr.doc(), step).is_none());
+            })
+            .unwrap();
+            let count = FULL_PARSE_COUNT.get();
+            session.dispatch(tr).unwrap();
+            assert!(FULL_PARSE_COUNT.get() > count, "{raw:?}");
+            seeded::check(&gate, &raw.replace("ab", "aXb"), (2, 2));
+        }
+    }
+}
+
+#[test]
+fn a_valid_literal_insertion_rejects_stale_or_styled_block_witnesses() {
+    let schema = manager().schema().clone();
+    let mut p = Projection::parse(&schema, "abc | word\n\ntail".into()).unwrap();
+    let state =
+        EditorState::create(EditorStateConfig::new(schema.clone()).doc(p.doc.clone())).unwrap();
+    let mut tr = state.tr();
+    tr.insert_text("X", Some(2), Some(2));
+    let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+    assert!(project(&p, tr.doc(), step).is_some());
+    // Keep the raw bytes, map, old doc and transaction identical. Replace only
+    // the block witness with an equal-sized but inconsistent cached paragraph.
+    let size = p.blocks[0].node.node_size();
+    for (stale, leaves, marked) in [
+        ("abc | worX", 1, false),
+        ("**abc | word**", 1, true),
+        ("ab**c** | word", 3, false),
+    ] {
+        let doc = Projection::parse(&schema, stale.into()).unwrap();
+        let node = doc.doc.child(0);
+        assert_eq!(node.node_size(), size);
+        assert_eq!(node.child_count(), leaves);
+        assert_eq!(!node.child(0).marks().is_empty(), marked);
+        p.blocks[0].node = node.clone();
+        assert!(project(&p, tr.doc(), step).is_none(), "{stale}");
+    }
+}
+
+#[test]
 fn a_literal_pipe_does_not_allow_splitting_a_grapheme_or_a_marked_leaf() {
     let schema = manager().schema().clone();
     for line in ["ab\u{345}c | other", "**abc** | other", "ab | [cd][id]"] {

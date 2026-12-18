@@ -128,9 +128,9 @@ impl<'a> BlockEdit<'a> {
         if !ordinary
             && (kind != BlockKind::Paragraph
                 || !removed.is_empty()
-                // Reimporting the entire document here would save no work.
-                || (before.is_empty() && matches!(after, "" | "\n" | "\r\n"))
-                || !literal_pipe_insert(raw, left, right, inserted))
+                || !literal_pipe_insert(raw, left, right, inserted)
+                // Projected blank paragraphs alone are no saving over a full import.
+                || (before.trim().is_empty() && after.trim().is_empty()))
         {
             return Err(Fallback::Syntax);
         }
@@ -259,6 +259,15 @@ mod tests {
         let plan = |s: &str| BlockEdit::plan(BlockKind::Paragraph, s, 0..7, 1..1, "x").err();
         assert_eq!(plan("ab | cd\n---|---"), Some(Fallback::SharedBoundary));
         assert_eq!(plan("ab | cd"), Some(Fallback::Syntax));
+        for pad in ["\n\n", "\r\n\r\n", "\r\n\n  \n\n"] {
+            let raw = format!("{pad}ab | cd{pad}");
+            let start = pad.len();
+            let at = start + 1;
+            assert_eq!(
+                BlockEdit::plan(BlockKind::Paragraph, &raw, start..start + 7, at..at, "x").err(),
+                Some(Fallback::Syntax)
+            );
+        }
     }
 
     #[test]
