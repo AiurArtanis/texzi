@@ -267,7 +267,7 @@ impl Harness {
                             }
                         }
                         if let Some(area) = props.test_id.as_deref().filter(|id| {
-                            id == "texzi.blitz"
+                            *id == "texzi.blitz"
                                 || id.starts_with("texzi.blitz.")
                                 || id.starts_with("texzi.frame.")
                                 || id.starts_with("texzi.spotlight.")
