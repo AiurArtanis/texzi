@@ -13,15 +13,13 @@ from windows_performance_fixtures import corpus
 
 
 def trace():
-    return dict(schema=2, id="one", os="10.0", device="lab-a", cpu="test", processors=8,
+    return dict(schema=3, measureIdle=False, switchRequest=780, sourceAnchor="start", id="one", os="10.0", device="lab-a", cpu="test", processors=8,
                 zip="A"*64, exe="B"*64, frequency=1000, launch=500, window=560, readable=620,
                 provider=650, source=800, sourceSaved=1150, plain=1200, plainSaved=1350, dpi=120, hz=60, mode="rich",
-                markdown=perf.digest(perf.MARKDOWN), large=perf.digest(perf.LARGE_ROW * 163840),
+                markdown=perf.digest(perf.MARKDOWN), large=perf.large_hash(),
                 result="passed", phase="exit", events=[
                     "TEXZI_PERF1 body 0 600", "TEXZI_PERF1 change 804 804", "TEXZI_PERF1 change_source 804 820",
-                    "TEXZI_PERF1 change 1204 1204", "TEXZI_PERF1 change_large 1204 1230", "TEXZI_PERF1 wheel 0 1400",
-                    "TEXZI_PERF1 scroll 0 1410", "TEXZI_PERF1 scroll 0 1426",
-                    "TEXZI_PERF1 scroll 0 1442"])
+                    "TEXZI_PERF1 change 1204 1204", "TEXZI_PERF1 change_large 1204 1230"])
 
 
 def report(t):
@@ -30,20 +28,18 @@ def report(t):
 
 
 class Contract(unittest.TestCase):
-    def test_delay_and_slow_frame(self):
+    def test_delayed_body(self):
         t = trace()
         baseline = report(t)
         t.update(readable=720, provider=755)
         t["events"][0] = "TEXZI_PERF1 body 0 700"
-        t["events"][-1] = "TEXZI_PERF1 scroll 0 1526"
         changed = report(t)
         self.assertEqual(baseline["window"]["p95"], changed["window"]["p95"])
         for key in ("body", "readable"):
             self.assertEqual(changed[key]["p95"] - baseline[key]["p95"], 100)
         self.assertEqual(changed["provider"]["p95"], 255)
         self.assertEqual(changed["editable"]["p95"], 320)
-        self.assertEqual(baseline["scroll"]["p95"], 16)
-        self.assertEqual(changed["scroll"]["p95"], 100)
+        self.assertIsNone(changed["scroll"]["p95"])
         self.assertEqual(changed["change_source"]["p95"], 16)
         self.assertEqual(changed["change_large"]["p95"], 26)
         self.assertIsNone(changed["ime_source"]["p95"])
@@ -52,16 +48,33 @@ class Contract(unittest.TestCase):
         t = trace()
         t.pop("provider")
         t["events"][0:3] = ["TEXZI_PERF1 change 804 804", "TEXZI_PERF1 superseded 804 815"]
-        t["events"].extend(["TEXZI_PERF1 wheel 0 5000", "TEXZI_PERF1 scroll 0 5010"])
         result = report(t)
         self.assertIsNone(result["editable"]["p95"])
         self.assertIsNone(result["body"]["p50"])
         self.assertIsNone(result["change_source"]["p99"])
         self.assertIsNone(result["scroll"]["max"])
         self.assertEqual(result["window"]["skipped"], 1)
+
+    def test_synthetic_slow_frame_only_within_burst(self):
+        events = [("wheel", 0, 1400), ("scroll", 0, 1410), ("scroll", 0, 1426),
+                  ("scroll", 0, 1526), ("wheel", 0, 5000), ("scroll", 0, 5010)]
+        self.assertEqual(perf.scroll_intervals(events, 1000), [16, 100])
+
+    def test_wheel_events_are_retained_as_failed_trials(self):
+        for wheel, scroll, reason in ((999, 999, "timestamp"), (999, 0, "timestamp"),
+                                      (0, 999, "timestamp"), (0, 0, "unexpected wheel")):
+            with self.subTest(wheel=wheel, scroll=scroll):
+                t = trace()
+                t["events"].extend([f"TEXZI_PERF1 wheel {wheel} 1500",
+                                    f"TEXZI_PERF1 scroll {scroll} 1510",
+                                    f"TEXZI_PERF1 scroll {scroll} 1540"])
+                samples = list(perf.rows(t, dict(zip=t["zip"], exe=t["exe"])))
+                self.assertTrue(all(r["result"] == "failed" and reason in r["reason"] for r in samples))
+                self.assertEqual(report(t)["window"]["skipped"], 1)
+                self.assertIsNone(report(t)["scroll"]["max"])
         t = trace()
-        t["events"].extend(["TEXZI_PERF1 wheel 0 5000", "TEXZI_PERF1 scroll 0 5010"])
-        self.assertEqual(report(t)["scroll"]["max"], 16)
+        t["events"].append("TEXZI_PERF1 scroll 0 1510")
+        self.assertEqual(report(t)["window"]["skipped"], 1)
 
     def test_empty_and_unverified_are_not_successes(self):
         for key in ("events", "sourceSaved", "plainSaved"):
@@ -89,6 +102,38 @@ class Contract(unittest.TestCase):
                 result = report(t)
                 self.assertEqual(result["window"]["skipped"], 1)
                 self.assertIsNone(result["change_source"]["p95"])
+
+    def test_switch_and_saved_anchor_are_hard_boundaries(self):
+        t = trace()
+        for end in (780, 799):
+            t["events"][0] = f"TEXZI_PERF1 body 0 {end}"
+            self.assertEqual(report(t)["body"]["n"], 0)
+        t = trace()
+        t["events"][2] = "TEXZI_PERF1 change_heading 804 820"
+        self.assertEqual(report(t)["change_source"]["n"], 0)
+        t["sourceAnchor"] = "heading"
+        self.assertEqual(report(t)["change_source"]["n"], 1)
+        t.pop("switchRequest")
+        self.assertEqual(report(t)["window"]["skipped"], 1)
+
+    def test_separate_idle_measurement(self):
+        t = trace()
+        t.update(peakWorkingSet=500, startupSample=670, startupPeak=300)
+        self.assertEqual(report(t)["startup_peak"]["max"], 300)
+        self.assertIsNone(report(t)["idle"]["max"])
+        t.update(measureIdle=True, idleStart=680, idleSample=750, idleWorkingSet=200)
+        self.assertEqual(report(t)["peak"]["n"], 0)
+        for key in ("switchRequest", "source", "sourceSaved", "plain", "plainSaved"):
+            t[key] += 2000
+        t["events"][1:] = ["TEXZI_PERF1 change 2804 2804", "TEXZI_PERF1 change_source 2804 2820",
+                           "TEXZI_PERF1 change 3204 3204", "TEXZI_PERF1 change_large 3204 3230"]
+        self.assertIsNone(report(t)["idle"]["max"])
+        t["idleSample"] = 2700
+        result = report(t)
+        self.assertEqual(result["idle"]["max"], 200)
+        self.assertEqual(result["peak"]["max"], 500)
+        self.assertIsNone(result["editable"]["max"])
+        self.assertEqual(result["idle"]["scenario"], "restore-idle-and-edit")
 
     def test_wrong_revision(self):
         t = trace()
@@ -158,7 +203,22 @@ class Contract(unittest.TestCase):
             edit = next(g for g in groups if g["metric"] == "editable")
             self.assertEqual((edit["n"], edit["p50"], edit["p95"]), (10, 324, 329))
             with (Path(d) / "samples.csv").open(encoding="utf-8") as samples:
-                self.assertEqual(len(list(csv.DictReader(samples))), 120)
+                rows = list(csv.DictReader(samples))
+                self.assertEqual(len(rows), 130)
+                inactive = [r for r in rows if r["metric"] in ("scroll", "ime_source", "ime_large")]
+                self.assertEqual(len(inactive), 30)
+                self.assertTrue(all(r["value"] == "" for r in inactive))
+            t["events"].extend(["TEXZI_PERF1 wheel 999 1500", "TEXZI_PERF1 scroll 999 1510",
+                                "TEXZI_PERF1 scroll 999 1540"])
+            path.write_text(json.dumps(t), encoding="utf-8")
+            rejected = Path(d)/"rejected"
+            self.assertNotEqual(subprocess.run(args[:-1] + [str(rejected)], capture_output=True).returncode, 0)
+            groups = json.loads((rejected/"summary.json").read_text())["groups"]
+            self.assertEqual(next(g for g in groups if g["metric"] == "editable")["n"], 9)
+            with (rejected/"samples.csv").open(encoding="utf-8") as samples:
+                bad = [r for r in csv.DictReader(samples) if r["id"] == "9"]
+                self.assertEqual(len(bad), 13)
+                self.assertTrue(all("timestamp" in r["reason"] and r["result"] == "failed" for r in bad))
             self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
             self.assertEqual(summary.read_bytes(), original)
             exe.write_bytes(b"other")

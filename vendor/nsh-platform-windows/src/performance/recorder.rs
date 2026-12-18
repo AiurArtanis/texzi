@@ -25,19 +25,11 @@ impl Frame {
         }
         let text = text.trim_matches('\u{200b}');
         self.body |= text == "TEXZI-STARTUP-BODY";
-        if !text.contains('~') {
-            return;
-        }
-        let original = text.replacen('~', "", 1);
-        if original == "# TEXZI-STARTUP-HEADING" || original == "TEXZI-STARTUP-BODY" {
-            self.row = Some("source");
-        } else if text.starts_with("~TEXZI-LARGE-BODY")
-            && original.len() <= 127
-            && original
-                .strip_prefix("TEXZI-LARGE-BODY")
-                .is_some_and(|s| s.bytes().all(|b| b == b'.'))
-        {
-            self.row = Some("large");
+        match text {
+            "~# TEXZI-STARTUP-HEADING" => self.row = Some("source"),
+            "# ~TEXZI-STARTUP-HEADING" => self.row = Some("heading"),
+            "~TEXZI-LARGE-BODY...." => self.row = Some("large"),
+            _ => {}
         }
     }
 }
@@ -113,6 +105,26 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_marker_rows_match() {
+        let mut frame = Frame::default();
+        for wrong in [
+            "# TEXZI~STARTUP-HEADING",
+            "# TEXZI-STARTUP-HEADING~",
+            "~TEXZI-STARTUP-BODY",
+            "~TEXZI-LARGE-BODY",
+            "~TEXZI-LARGE-BODY...",
+            "~TEXZI-LARGE-BODY.....",
+        ] {
+            frame.painted(wrong);
+            assert_eq!(frame.row, None);
+        }
+        frame.painted("# ~TEXZI-STARTUP-HEADING");
+        assert_eq!(frame.row, Some("heading"));
+        frame.painted("~TEXZI-LARGE-BODY....");
+        assert_eq!(frame.row, Some("large"));
+    }
 
     #[test]
     fn stale_failed_and_other_surface_frames_cannot_finish_the_edit() {
