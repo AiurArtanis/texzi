@@ -42,6 +42,13 @@ fn inspect(hwnd: HWND) -> windows::core::Result<()> {
                     .map_err(|e| e.code())
             );
         }
+        let mut ptr = std::ptr::null_mut();
+        let hr =
+            (field.vtable().GetCurrentPattern)(field.as_raw(), UIA_TextEditPatternId, &mut ptr);
+        eprintln!("TextEdit query hr={hr:?} null={}", ptr.is_null());
+        if !ptr.is_null() {
+            drop(windows::core::IUnknown::from_raw(ptr));
+        }
         let p: IUIAutomationTextPattern = field.GetCurrentPatternAs(UIA_TextPatternId)?;
         let selection = p.GetSelection()?;
         let count = selection.Length()?;

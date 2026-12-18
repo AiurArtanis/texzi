@@ -24,8 +24,11 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
         );
     });
     if right {
-        checked(&mut h, |shell| {
-            shell.mount_split(&shell.current().unwrap(), false).unwrap();
+        checked(&mut h, move |shell| {
+            let second = shell.mount_split(&shell.current().unwrap(), false).unwrap();
+            if rich {
+                second.gate.to_rich();
+            }
             shell.second_active.set(true);
         });
     }
@@ -70,6 +73,20 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
             .find(|(id, label)| label.as_str() == "闪写" && h.core.listens(**id, EventKind::Press))
             .expect("rail")
             .0;
+        assert_eq!(h.frame_regions["texzi.blitz.launch"], button);
+        for kind in [EventKind::PressDown, EventKind::PressUp] {
+            assert!(h.core.component_event(button, kind, &EventPayload::None));
+            h.settle();
+        }
+        h.core.run_frame(Instant::now());
+        h.settle();
+        assert!(
+            !h.frame_regions.contains_key("blitz-window"),
+            "cancel never opens"
+        );
+        for kind in [EventKind::PressDown, EventKind::PressUp] {
+            assert!(h.core.component_event(button, kind, &EventPayload::None));
+        }
         assert!(
             h.core
                 .component_event(button, EventKind::Press, &EventPayload::None)
@@ -113,17 +130,59 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
             }
         });
     }
-    let insert = *h
-        .control_labels
-        .iter()
-        .find(|(id, l)| l.as_str() == "回填" && h.core.listens(**id, EventKind::Press))
-        .unwrap()
-        .0;
-    assert!(
-        h.core
-            .component_event(insert, EventKind::Press, &EventPayload::None)
-    );
-    h.settle();
+    if shortcut {
+        use nsh_core::{PayloadValue, ROOT_ID, keymap::Keystroke};
+        let sheet = h.frame_regions["texzi.blitz"];
+        let edge = |h: &mut Harness, code: &'static str, kind, ctrl| {
+            let mut e = nsh_core::KeyEvent::default();
+            e.code = code.into();
+            e.modifiers.ctrl = ctrl;
+            assert!(h.core.component_event(sheet, kind, &EventPayload::Key(e)));
+            h.settle();
+        };
+        edge(&mut h, "ControlLeft", EventKind::KeyDown, true);
+        edge(&mut h, "Enter", EventKind::KeyDown, true);
+        let key = Keystroke::parse_with("ctrl+enter", false).unwrap();
+        let action = h
+            .keys
+            .as_ref()
+            .unwrap()
+            .find_in(h.frame_regions["blitz-window"], key, true, false)
+            .fired()
+            .expect("bound Ctrl+Enter");
+        assert!(h.core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(action as f64))
+        ));
+        h.settle();
+        edge(&mut h, "Enter", EventKind::KeyUp, true);
+        checked(&mut h, |s| {
+            assert_eq!(
+                s.current()
+                    .unwrap()
+                    .gate
+                    .selection_view()
+                    .snapshot()
+                    .unwrap()
+                    .revision,
+                0
+            )
+        });
+        edge(&mut h, "ControlLeft", EventKind::KeyUp, false);
+    } else {
+        let insert = *h
+            .control_labels
+            .iter()
+            .find(|(id, l)| l.as_str() == "回填" && h.core.listens(**id, EventKind::Press))
+            .unwrap()
+            .0;
+        assert!(
+            h.core
+                .component_event(insert, EventKind::Press, &EventPayload::None)
+        );
+        h.settle();
+    }
     for _ in 0..5 {
         std::thread::sleep(std::time::Duration::from_millis(10));
         h.core.run_frame(Instant::now());
@@ -134,6 +193,10 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
         let d = s.current().unwrap();
         let v = d.gate.selection_view();
         let end = v.snapshot().unwrap();
+        assert!(
+            d.gate.capture_focus_selection().is_some(),
+            "rendered projection agrees with Store"
+        );
         if stale {
             assert_eq!(end.rope.to_string(), "左🧭右乙");
             assert_eq!(end.revision, 0);

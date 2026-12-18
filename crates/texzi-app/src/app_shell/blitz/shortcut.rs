@@ -123,12 +123,13 @@ pub(super) fn install(
                 return;
             }
             match action {
-                Some(Action::Local(serial, input)) => {
+                Some(Action::Local(serial, input, until)) => {
                     if run_on_main_thread(move || registration.foreground_input())
                         .await
                         .ok()
                         == Some(Some(input))
                         && active()
+                        && Instant::now() < until
                     {
                         blitz.open(blitz.local_invocation(serial, input));
                     }
@@ -313,7 +314,7 @@ struct Notice<I, S> {
 }
 
 enum Action {
-    Local(u64, Option<nsh_core::NodeId>),
+    Local(u64, Option<nsh_core::NodeId>, Instant),
     FocusDraft,
     Open(Invocation),
 }
@@ -363,7 +364,7 @@ impl<I: Eq, S> Notice<I, S> {
         }
         let invocation = match self.source {
             Capture::Local(serial, input, until) => {
-                return (Instant::now() < until).then_some(Action::Local(serial, input));
+                return (Instant::now() < until).then_some(Action::Local(serial, input, until));
             }
             Capture::Bound(source) => confirm(source)?,
             Capture::CopyOnly { window, display } => {
@@ -392,7 +393,7 @@ impl Blitz {
                 Instant::now() + probe::BUDGET,
             )
         });
-        let Some(Action::Local(serial, receiver)) =
+        let Some(Action::Local(serial, receiver, _)) =
             rx.try_recv()
                 .unwrap()
                 .consume(&owner, 1, false, |_| false, |_| None)
