@@ -13,6 +13,7 @@ fn rail(rich:bool) {
     h.focus_request=None;
     checked(&mut h, |shell|shell.focus_active_page());
     let id=h.focus_request.expect("focused document");
+    h.core.set_states(id,nsh_core::tailwind::state::FOCUSED);
     h.core.component_event(id,EventKind::Focus,&EventPayload::None);
     h.settle();
     checked(&mut h,move |shell|{
