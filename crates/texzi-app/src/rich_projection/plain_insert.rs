@@ -71,6 +71,25 @@ pub(super) fn project(
     let to = block.unique_text_source(end)?;
     let plan = BlockEdit::plan(kind, &current.source, span.clone(), at..to, text).ok()?;
     let paragraph = plan.replacement();
+    if kind != BlockKind::Paragraph && (!text.is_ascii() || !current.source.get(at..to)?.is_ascii())
+    {
+        // Some combining marks are themselves alphabetic. A scalar word
+        // check cannot prove that a seam is outside a neighbouring cluster.
+        let boundary = |s: &str, byte| {
+            unicode_segmentation::GraphemeCursor::new(byte, s.len(), true)
+                .is_boundary(s, 0)
+                .unwrap_or(false)
+        };
+        let old = current.source.get(span.clone())?;
+        let start = at - span.start;
+        if !boundary(old, start)
+            || !boundary(old, to - span.start)
+            || !boundary(paragraph, start)
+            || !boundary(paragraph, plan.caret())
+        {
+            return None;
+        }
+    }
     let ast = super::import_format()
         .parse_mdast(paragraph, &parse_options())
         .ok()?;
