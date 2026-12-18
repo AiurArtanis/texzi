@@ -4,7 +4,7 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
 
 ## Blitz editor identity
 
-The native hotkey callback checks the registered foreground surface and captures its input identity. Pointer activation of texzi.blitz.launch retains the field until Press. TextMenuTarget verifies root, ancestry and receiver before restoring from the exact draft input, leaving ordinary menu restoration unchanged. A weak native focus witness expires before Blur is queued, on detach or on stop. The workbench checks it again after projection, even if the same receiver has since regained focus. See spotlight_tests::blitz_origin, the Blitz dispatch tests and the separate Surface focus check.
+The native hotkey callback checks the registered foreground surface and captures its input identity. Pointer activation of texzi.blitz.launch retains the field until Press. TextMenuTarget verifies root, ancestry and receiver before restoring from the exact draft input, leaving ordinary menu restoration unchanged. A weak native focus witness expires before Blur is queued, on window focus loss, on detach or on stop. Inactive windows cannot issue a witness. The workbench checks it again after projection, even if the same receiver has since regained focus. See spotlight_tests::blitz_origin, the Blitz dispatch tests and the separate Surface focus check.
 
 ## Text drawing
 

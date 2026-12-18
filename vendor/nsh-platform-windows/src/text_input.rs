@@ -1468,6 +1468,9 @@ pub(crate) fn focus_witness(
     FOCUS.with(|f| {
         let mut all = f.borrow_mut();
         let focus = all.get_mut(&surface.key())?;
+        if focus.inactive {
+            return None;
+        }
         Some(std::sync::Arc::downgrade(
             focus.witness.get_or_insert_with(Default::default),
         ))
@@ -2319,7 +2322,15 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
 /// The window got (or lost) the keyboard focus: the focused field keeps
 /// the focus (an app in the background keeps its field), without a caret.
 pub(crate) fn window_focus(surface: &Rc<Surface>, focused_window: bool) {
-    FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().inactive = !focused_window);
+    FOCUS.with(|f| {
+        let mut all = f.borrow_mut();
+        let focus = all.entry(surface.key()).or_default();
+        focus.inactive = !focused_window;
+        if focus.inactive {
+            // A retained field can survive a window switch, its handoff cannot.
+            focus.witness = None;
+        }
+    });
     if let Some(view) = focused(surface)
         && let Some(input) = input_of(&view)
     {
@@ -3218,6 +3229,11 @@ mod tests {
         assert!(ticket.upgrade().is_none());
         set_focus(&surface, Some(&original));
         assert!(ticket.upgrade().is_none());
+        let active = focus_witness(&surface, 51).unwrap();
+        window_focus(&surface, false);
+        assert!(focus_witness(&surface, 51).is_none());
+        window_focus(&surface, true);
+        assert!(active.upgrade().is_none());
         let next = focus_witness(&surface, 51).unwrap();
         stopped(&surface);
         assert!(next.upgrade().is_none());
