@@ -317,6 +317,7 @@ try {
         if ($sourceBefore -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))) {
             throw 'Source fixture changed before wheel interval.'
         }
+        $capture.wheelFixture = $before
         $capture.wheelStart = [Diagnostics.Stopwatch]::GetTimestamp()
         Write-Host 'Wheel down over the large document now. Stop within 8 seconds.'
         Start-Sleep -Seconds 10

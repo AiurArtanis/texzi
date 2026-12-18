@@ -58,7 +58,8 @@ class Contract(unittest.TestCase):
     @staticmethod
     def manual():
         t = trace()
-        t.update(manualWheel=True, wheelStart=1400, wheelEnd=11400, wheelVerified=True)
+        t.update(manualWheel=True, wheelStart=1400, wheelEnd=11400, wheelVerified=True,
+                 wheelFixture=perf.large_hash(edited=True))
         t["events"].extend(f"TEXZI_PERF1 {kind} 0 {end}" for kind, end in [
             ("bound", 1230), ("wheel", 1500), ("motion", 1501), ("scroll", 1510),
             ("motion", 1520), ("scroll", 1526), ("notch", 1530), ("motion", 1531),
@@ -71,15 +72,32 @@ class Contract(unittest.TestCase):
         group = report(t)["scroll"]
         self.assertEqual((group["n"], group["p50"], group["max"]), (3, 16, 100))
         self.assertEqual((group["scenario"], group["mode"]), ("manual-wheel", "plain"))
-        self.assertEqual(group["fixture_sha256"], perf.large_hash())
+        self.assertNotEqual(group["fixture_sha256"], perf.large_hash())
+        self.assertEqual(group["fixture_sha256"], perf.large_hash(edited=True))
         self.assertIsNone(report(trace())["scroll"]["p95"])
         t["zip"] = "foreign"
         with self.assertRaises(ValueError):
             report(t)
 
+    def test_delayed_frame_is_not_absorbed_by_the_latest_offset(self):
+        t = self.manual()
+        t["events"].insert(10, "TEXZI_PERF1 scroll_more 0 1522")
+        self.assertEqual(report(t)["scroll"]["n"], 4)
+        t["events"][10] = "TEXZI_PERF1 unmatched 0 1522"
+        self.assertEqual(report(t)["scroll"]["n"], 0)
+        t = self.manual()
+        t["events"][-1] = "TEXZI_PERF1 scroll_more 0 5026"
+        self.assertEqual(report(t)["scroll"]["n"], 0)
+        for delta, kind in ((249, "notch"), (250, "wheel"), (251, "wheel")):
+            t = self.manual()
+            t["events"][14:] = [f"TEXZI_PERF1 {event} 0 {1530 + delta + gap}" for event, gap in
+                                [(kind, 0), ("motion", 2), ("scroll", 10), ("motion", 12), ("scroll", 26)]]
+            self.assertEqual(report(t)["scroll"]["n"], 4 if delta == 249 else 3)
+
     def test_manual_rejects_incomplete_or_foreign_scroll(self):
         for key, value in (("wheelVerified", False), ("wheelStart", 1200), ("wheelStart", 1501),
-                           ("wheelEnd", 5100), ("measureIdle", True), ("manualWheel", False)):
+                           ("wheelEnd", 5100), ("wheelFixture", perf.large_hash()),
+                           ("wheelFixture", None), ("measureIdle", True), ("manualWheel", False)):
             t = self.manual()
             t[key] = value
             with self.subTest(key=key, value=value):

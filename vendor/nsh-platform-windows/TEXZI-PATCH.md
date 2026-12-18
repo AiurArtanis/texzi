@@ -120,3 +120,9 @@ qualifies. Weak references do not retain the editor. Neither gestures nor
 rendering are driven by this observer. See `scripts/windows-performance.md`
 for the opt-in procedure and `src/performance/recorder.rs` for the
 standalone generation and stale-frame tests.
+
+Downward notches and frame deadlines use the same QPC samples as the
+report. A bounded queue distinguishes delayed paints from coalesced
+requests. Unmatched offsets, interrupted bursts and known competing scroll
+routes reject the trial. The active sample uses the edited fixture digest.
+The trace cannot establish exclusive physical input or continuous focus.

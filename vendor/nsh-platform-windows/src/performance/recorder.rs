@@ -1,6 +1,6 @@
 //! The recorder belongs to one Surface. Only a successful main-window draw
 //! returns its Frame to the swap-chain submission path.
-use std::time::{Duration, Instant};
+use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(crate) struct Recorder {
@@ -77,62 +77,88 @@ impl Recorder {
     }
 }
 
-/// One real mouse-wheel burst on the bound editor. A movement can be
-/// coalesced, but only a frame sampled after the latest move can consume it.
+/// Pending host offsets in one direction. The editor can paint an older
+/// offset after the hit layer has moved again, or coalesce several requests.
 #[derive(Default)]
 pub(crate) struct Motion {
-    last: Option<Instant>,
-    generation: u64,
-    pending: Option<f32>,
+    last: Option<i64>,
+    pending: VecDeque<f32>,
     shown: f32,
+    requested: f32,
 }
 
 impl Motion {
-    fn active(&self, now: Instant) -> bool {
-        self.last
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+    pub(crate) fn requested(&self) -> f32 {
+        self.requested
     }
 
-    pub(crate) fn notch(&mut self, now: Instant) -> &'static str {
-        let continuing = self.active(now);
-        // A later notch cannot authorize a movement observed before it.
-        self.pending = None;
-        self.last = Some(now);
-        self.generation += 1;
+    fn active(&self, tick: i64, frequency: i64) -> bool {
+        self.last
+            .is_some_and(|last| tick >= last && (tick - last).saturating_mul(4) < frequency)
+    }
+
+    pub(crate) fn notch(&mut self, tick: i64, frequency: i64) -> &'static str {
+        let continuing = self.active(tick, frequency);
+        if !self.pending.is_empty() {
+            return "interrupted";
+        }
+        self.last = Some(tick);
         if continuing { "notch" } else { "wheel" }
     }
 
-    pub(crate) fn moved(&mut self, y: f32, now: Instant) -> bool {
-        if !self.active(now) || !y.is_finite() {
-            return false;
-        }
-        self.generation += 1;
-        self.pending.replace(y).is_none()
-    }
-
-    pub(crate) fn sample(&self) -> Option<u64> {
-        self.pending.map(|_| self.generation)
-    }
-
-    pub(crate) fn submit(&mut self, generation: u64, painted: f32, now: Instant) -> bool {
-        let Some(y) = self.pending else { return false };
-        if !self.active(now)
-            || self.generation != generation
-            || !painted.is_finite()
-            || (painted - y).abs() > 1.0
-            || painted == self.shown
+    pub(crate) fn moved(&mut self, y: f32, tick: i64, frequency: i64) -> Option<&'static str> {
+        if !self.active(tick, frequency)
+            || !y.is_finite()
+            || y <= self.requested
+            || self.pending.len() >= 256
         {
-            return false;
+            return Some("foreign");
         }
-        self.pending = None;
+        self.requested = y;
+        self.pending.push_back(y);
+        (self.pending.len() == 1).then_some("motion")
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        painted: f32,
+        tick: i64,
+        frequency: i64,
+    ) -> Option<&'static str> {
+        if painted == self.shown {
+            return None; // A repaint cannot consume a pending move.
+        }
+        if !self.active(tick, frequency) || !painted.is_finite() || painted < self.shown {
+            return Some("unmatched");
+        }
+        // A layout is rounded to device pixels. Prefer an exact match;
+        // refuse ambiguous neighbours instead of guessing which was drawn.
+        let index = self.pending.iter().position(|&v| v == painted).or_else(|| {
+            let mut near = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| (**v - painted).abs() <= 1.);
+            let (i, _) = near.next()?;
+            near.next().is_none().then_some(i)
+        });
+        let Some(index) = index else {
+            return Some("unmatched");
+        };
+        self.pending.drain(..=index);
         self.shown = painted;
-        true
+        Some(if self.pending.is_empty() {
+            "scroll"
+        } else {
+            "scroll_more"
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn only_complete_marker_rows_match() {
@@ -199,44 +225,51 @@ mod tests {
         frame.painted("TEXZI-STARTUP-BODY");
         r.presented(frame, now(), &mut collect);
         let mut motion = Motion::default();
-        assert_eq!(motion.notch(Instant::now()), "wheel");
-        assert!(motion.moved(8., Instant::now()));
-        let frame = motion.sample().unwrap();
-        assert!(motion.submit(frame, 8., Instant::now()));
+        assert_eq!(motion.notch(now(), 1000), "wheel");
+        assert_eq!(motion.moved(8., now(), 1000), Some("motion"));
+        assert_eq!(motion.submit(8., now(), 1000), Some("scroll"));
         let first = now();
-        assert!(motion.moved(18., Instant::now()));
-        let frame = motion.sample().unwrap();
+        assert_eq!(motion.moved(18., now(), 1000), Some("motion"));
         std::thread::sleep(Duration::from_millis(45));
-        assert!(motion.submit(frame, 18., Instant::now()));
+        assert_eq!(motion.submit(18., now(), 1000), Some("scroll"));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "body");
         assert!(events[0].1 >= 40 && now() - first >= 40);
     }
 
     #[test]
-    fn motion_requires_current_changed_paint_and_cannot_reuse_a_commit() {
+    fn delayed_paint_is_counted_but_coalesced_requests_and_repaints_are_not() {
+        for delayed in [true, false] {
+            let mut m = Motion::default();
+            assert_eq!(m.notch(100, 1000), "wheel");
+            assert_eq!(m.moved(8., 101, 1000), Some("motion"));
+            assert_eq!(m.submit(8., 102, 1000), Some("scroll"));
+            assert_eq!(m.moved(16., 103, 1000), Some("motion"));
+            assert_eq!(m.moved(32., 104, 1000), None);
+            assert_eq!(m.requested(), 32.);
+            assert_eq!(m.submit(8., 105, 1000), None);
+            if delayed {
+                assert_eq!(m.submit(16., 106, 1000), Some("scroll_more"));
+                assert_eq!(m.submit(16., 107, 1000), None);
+            }
+            assert_eq!(m.submit(32., 108, 1000), Some("scroll"));
+            assert_eq!(m.submit(32., 109, 1000), None);
+            assert_eq!(m.submit(16., 110, 1000), Some("unmatched"));
+        }
+    }
+
+    #[test]
+    fn reject_unarmed_reverse_stale_or_ambiguous_offsets() {
         let mut m = Motion::default();
-        let t = Instant::now();
-        assert!(!m.moved(1., t));
-        assert_eq!(m.notch(t), "wheel");
-        assert!(m.moved(5., t));
-        let stale = m.sample().unwrap();
-        assert!(!m.moved(12., t));
-        assert!(!m.submit(stale, 12., t));
-        let current = m.sample().unwrap();
-        assert!(!m.submit(current, 5., t));
-        assert!(m.submit(current, 12., t));
-        assert!(!m.submit(current, 12., t));
-        assert!(m.moved(14., t));
-        let interrupted = m.sample().unwrap();
-        assert_eq!(m.notch(t), "notch");
-        assert_eq!(m.sample(), None);
-        assert!(!m.submit(interrupted, 14., t));
-        assert!(m.moved(12., t));
-        assert!(!m.submit(m.sample().unwrap(), 12., t));
-        let later = t + Duration::from_millis(250);
-        assert!(!m.submit(m.sample().unwrap(), 13., later));
-        assert_eq!(m.notch(later), "wheel");
-        assert_eq!(m.sample(), None);
+        assert_eq!(m.moved(1., 1, 1000), Some("foreign"));
+        assert_eq!(m.notch(100, 1000), "wheel");
+        assert_eq!(m.notch(349, 1000), "notch");
+        assert_eq!(m.notch(600, 1000), "wheel");
+        assert_eq!(m.moved(4., 601, 1000), Some("motion"));
+        assert_eq!(m.moved(3., 602, 1000), Some("foreign"));
+        assert_eq!(m.moved(5., 603, 1000), None);
+        assert_eq!(m.submit(4.5, 604, 1000), Some("unmatched"));
+        assert_eq!(m.notch(605, 1000), "interrupted");
+        assert_eq!(m.submit(5., 850, 1000), Some("unmatched"));
     }
 }

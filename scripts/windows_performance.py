@@ -19,8 +19,8 @@ def digest(data):
 
 
 @functools.cache
-def large_hash():
-    h = hashlib.sha256()
+def large_hash(edited=False):
+    h = hashlib.sha256(b"~" if edited else b"")
     chunk = LARGE_ROW * 512
     h.update(chunk[:20] + b"\n" + chunk[21:])
     for _ in range(319):
@@ -63,7 +63,7 @@ def percentiles(values):
 
 
 def scroll_intervals(events, frequency, start, end):
-    """A notch opens a burst. Each submitted offset consumes one motion."""
+    """A notch opens a burst. A motion can have several queued paint offsets."""
     previous = start
     notch = last = None
     pending = False
@@ -89,10 +89,10 @@ def scroll_intervals(events, frequency, start, end):
             raise ValueError("unarmed or stale scroll")
         elif kind == "motion" and not pending:
             pending = True
-        elif kind == "scroll" and pending:
+        elif kind in ("scroll", "scroll_more") and pending:
             if last is not None:
                 gaps.append((b - last) * 1000 / frequency)
-            pending = False
+            pending = kind == "scroll_more"
             frames += 1
             last = b
         else:
@@ -179,9 +179,9 @@ def rows(raw, package):
                 interval("body", start, b)
         elif kind == "bound":
             bindings.append((a, b))
-        elif kind in ("unbound", "foreign", "overflow"):
+        elif kind in ("unbound", "foreign", "overflow", "interrupted", "unmatched"):
             anomalies.add(kind)
-        elif kind in ("wheel", "notch", "motion", "scroll"):
+        elif kind in ("wheel", "notch", "motion", "scroll", "scroll_more"):
             motion.append((kind, a, b))
         elif kind in ("change_source", "change_heading", "change_large", "ime_source", "ime_heading", "ime_large"):
             stage = "plain" if kind.endswith("_large") else "source"
@@ -203,6 +203,8 @@ def rows(raw, package):
         else:
             raise ValueError("unrecognized or unarmed trace event")
     if manual:
+        if raw.get("wheelFixture") != large_hash(edited=True):
+            anomalies.add("unverified edited wheel fixture")
         begin, end = raw.get("wheelStart", 0), raw.get("wheelEnd", 0)
         if (idle or not raw.get("plainSaved") or not raw["plainSaved"] < begin < end
                 or end - begin < 10 * frequency
@@ -215,7 +217,7 @@ def rows(raw, package):
         else:
             if not anomalies:
                 samples["scroll"].extend(gaps)
-    elif motion or bindings or any(k in raw for k in ("wheelStart", "wheelEnd", "wheelVerified")):
+    elif motion or bindings or any(k in raw for k in ("wheelStart", "wheelEnd", "wheelVerified", "wheelFixture")):
         if any(a for _, a, _ in motion):
             anomalies.add("invalid wheel/scroll timestamp")
         else:
@@ -245,13 +247,13 @@ def rows(raw, package):
         ("provider", raw["mode"], "markdown"), ("editable", "source", "markdown"), ("body", raw["mode"], "markdown"),
         ("change_source", "source", "markdown"), ("change_large", "plain", "large"),
         ("ime_source", "source", "markdown"), ("ime_large", "plain", "large"),
-        ("scroll", "plain", "large") if manual else ("scroll", "unknown", None), ("peak", "session", None),
+        ("scroll", "plain", "wheelFixture") if manual else ("scroll", "unknown", None), ("peak", "session", None),
         ("startup_peak", "rich", "markdown"), ("idle", "rich", "markdown"),
     ):
         for index, value in enumerate(samples[metric] or [None]):
             yield dict(base, metric=metric, mode=mode,
                        scenario="manual-wheel" if manual else "restore-idle-and-edit" if idle else "restore-and-edit",
-                       fixture=fixture, fixture_sha256=raw[fixture] if fixture else None,
+                       fixture=fixture, fixture_sha256=raw.get(fixture) if fixture else None,
                        sample=index, value=value, unit="bytes" if metric in memory else "ms",
                        missing=value is None)
 

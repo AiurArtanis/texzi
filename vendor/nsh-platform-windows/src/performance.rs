@@ -3,9 +3,8 @@
 use std::{
     cell::{Cell, RefCell},
     io::Write,
-    time::Instant,
 };
-use windows::Win32::System::Performance::QueryPerformanceCounter;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 mod recorder;
 use crate::view::{NshView, WeakView};
 use recorder::{Motion, Recorder};
@@ -56,14 +55,24 @@ impl Binding {
         let editor = self.editor.upgrade()?;
         let scroll = self.scroll.upgrade()?;
         let layer = self.layer.upgrade()?;
-        if scroll.parent_view()? != editor || layer.parent_view()?.parent_view()? != editor {
+        if !editor.attached()
+            || scroll.parent_view()? != editor
+            || layer.parent_view()?.parent_view()? != editor
+        {
             return None;
         }
         let painted = -layer.try_state()?.frame.origin.y.0;
         let state = scroll.try_state()?;
         let hit = state.scroll.as_ref()?;
-        // Core rounds layout to device pixels; the scroll host uses DIPs.
-        (!hit.horizontal && (hit.origin().y.0 - painted).abs() <= 1.).then_some(painted)
+        // The hit offset may already be ahead. Compare against the queue
+        // of observed offsets at Present, never just the latest one.
+        (!hit.horizontal).then_some(painted)
+    }
+
+    fn at_start(&self) -> Option<bool> {
+        let scroll = self.scroll.upgrade()?;
+        let state = scroll.try_state()?;
+        Some(state.scroll.as_ref()?.origin().y.0 == 0. && self.position()? == 0.)
     }
 
     fn contains(&self, row: &NshView) -> bool {
@@ -85,8 +94,8 @@ pub(crate) struct Frame {
     inner: recorder::Frame,
     manual: bool,
     binding: Option<Binding>,
-    movement: Option<u64>,
     painted_y: Option<f32>,
+    requested: f32,
 }
 
 impl Frame {
@@ -95,7 +104,7 @@ impl Frame {
         if !self.manual || !document {
             return;
         }
-        if self.movement.is_none() {
+        if self.binding.is_none() {
             if text.trim_matches('\u{200b}') == "~TEXZI-LARGE-BODY...." {
                 self.binding = Binding::capture(row);
             }
@@ -103,7 +112,7 @@ impl Frame {
             && let Some(bound) = &self.binding
             && bound.contains(row)
         {
-            self.painted_y = bound.position();
+            self.painted_y = Some(bound.position().unwrap_or(f32::NAN));
         }
     }
 }
@@ -115,6 +124,8 @@ pub(crate) struct Trace {
     manual: bool,
     binding: RefCell<Option<Binding>>,
     motion: RefCell<Motion>,
+    frequency: i64,
+    forwarding: Cell<Option<(f32, f32)>>,
 }
 
 fn same_dir(left: &std::path::Path, right: &std::path::Path) -> bool {
@@ -147,7 +158,11 @@ fn tick() -> i64 {
 impl Trace {
     pub(crate) fn new() -> Option<Box<Self>> {
         enabled().then(|| {
+            let mut frequency = 0;
+            // SAFETY: the output points to a live i64; zero fails closed.
+            let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
             Box::new(Self {
+                frequency,
                 manual: std::env::var_os("TEXZI_SYNTHETIC_WHEEL").as_deref()
                     == Some(std::ffi::OsStr::new("1")),
                 ..Self::default()
@@ -185,37 +200,61 @@ impl Trace {
     }
 
     pub(crate) fn wheel(&self, view: &NshView, vertical_notch: bool) {
+        let now = tick();
         let kind = if !self.manual {
             "wheel"
-        } else if !vertical_notch || !self.bound(view) {
+        } else if !vertical_notch || !self.bound(view) || self.frequency <= 0 {
             "foreign"
         } else {
-            self.motion.borrow_mut().notch(Instant::now())
+            self.motion.borrow_mut().notch(now, self.frequency)
         };
-        self.event(kind, 0, tick());
+        self.event(kind, 0, now);
     }
 
-    pub(crate) fn forwarded(&self) {
-        // The active trial counts the notch once, before any glide routing.
-        if !self.manual {
-            self.event("wheel", 0, tick());
+    pub(crate) fn interrupt(&self, view: &NshView) {
+        if self.manual && self.bound(view) {
+            self.event("foreign", 0, tick());
         }
     }
 
-    pub(crate) fn moved(&self, view: &NshView, y: f32) {
-        if self.manual && self.bound(view) && self.motion.borrow_mut().moved(y, Instant::now()) {
-            self.event("motion", 0, tick());
+    // A non-smooth notch is forwarded synchronously by Input. The same
+    // wheel entry also serves selection auto-scroll and touchpad deltas.
+    pub(crate) fn expect_forward(&self, view: &NshView, dx: f32, dy: f32) {
+        if self.manual && self.bound(view) {
+            self.forwarding.set(Some((dx, dy)));
+        }
+    }
+
+    pub(crate) fn forwarded(&self, view: &NshView, dx: f32, dy: f32) {
+        // The active trial counts the notch once, before any glide routing.
+        if !self.manual {
+            self.event("wheel", 0, tick());
+        } else if !self.bound(view) || self.forwarding.take() != Some((dx, dy)) {
+            self.event("foreign", 0, tick());
+        }
+    }
+
+    pub(crate) fn moved(&self, view: &NshView, y: f32, wheel_or_frame: bool) {
+        if self.manual && self.bound(view) {
+            let now = tick();
+            let event = if wheel_or_frame {
+                self.motion.borrow_mut().moved(y, now, self.frequency)
+            } else {
+                Some("foreign")
+            };
+            if let Some(kind) = event {
+                self.event(kind, 0, now);
+            }
         }
     }
 
     pub(crate) fn frame(&self) -> Frame {
-        let movement = self.motion.borrow().sample();
         Frame {
             inner: self.state.borrow().frame(),
             manual: self.manual,
-            binding: movement.and_then(|_| self.binding.borrow().clone()),
-            movement,
+            binding: self.binding.borrow().clone(),
             painted_y: None,
+            requested: self.motion.borrow().requested(),
         }
     }
 
@@ -232,20 +271,20 @@ impl Trace {
             return;
         }
         if large {
-            if frame.binding.as_ref().and_then(Binding::position) == Some(0.) {
+            if frame.binding.as_ref().and_then(Binding::at_start) == Some(true) {
                 self.binding.replace(frame.binding);
                 self.event("bound", 0, end);
             } else {
                 self.event("unbound", 0, end);
             }
-        } else if let (Some(generation), Some(y)) = (frame.movement, frame.painted_y)
-            && self.binding.borrow().as_ref().and_then(Binding::position) == Some(y)
-            && self
-                .motion
-                .borrow_mut()
-                .submit(generation, y, Instant::now())
-        {
-            self.event("scroll", 0, end);
+        } else if let Some(y) = frame.painted_y {
+            if self.binding.borrow().as_ref().and_then(Binding::position) != Some(y)
+                || frame.requested != self.motion.borrow().requested()
+            {
+                self.event("unmatched", 0, end);
+            } else if let Some(kind) = self.motion.borrow_mut().submit(y, end, self.frequency) {
+                self.event(kind, 0, end);
+            }
         }
     }
 }
