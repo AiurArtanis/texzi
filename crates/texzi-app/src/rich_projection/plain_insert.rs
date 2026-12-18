@@ -7,6 +7,14 @@ use texzi_markdown::{
     mapping::shifted_range,
 };
 
+mod table_word;
+
+fn boundary(s: &str, byte: usize) -> bool {
+    unicode_segmentation::GraphemeCursor::new(byte, s.len(), true)
+        .is_boundary(s, 0)
+        .unwrap_or(false)
+}
+
 /// Reimport a complete isolated block. A container edit must keep the same
 /// literal word in the same unmarked text leaf, with no global dependencies.
 pub(super) fn project(
@@ -67,6 +75,9 @@ pub(super) fn project(
             || !parent.child(0).is_text()
             || !parent.child(0).marks().is_empty()
         {
+            if kind == BlockKind::Table && step.from == step.to && parent.child_count() > 1 {
+                return table_word::insert(current, next, &start, text);
+            }
             return None;
         }
     }
@@ -85,11 +96,6 @@ pub(super) fn project(
     {
         // Some combining marks are themselves alphabetic. A scalar word
         // check cannot prove that a seam is outside a neighbouring cluster.
-        let boundary = |s: &str, byte| {
-            unicode_segmentation::GraphemeCursor::new(byte, s.len(), true)
-                .is_boundary(s, 0)
-                .unwrap_or(false)
-        };
         let old = current.source.get(span.clone())?;
         if plan.requires_literal_paragraph()
             && (block.node.child_count() != 1
@@ -188,18 +194,27 @@ pub(super) fn project(
     }
     Some((
         (at..to, text.into()),
-        Projection {
-            source,
-            doc: next.clone(),
-            blocks,
-            handle_siblings: Default::default(),
-            footnote_index: Default::default(),
-            resources: Default::default(),
-            authored_resources: Default::default(),
-            literal_footnotes,
-            generated_spaces: Default::default(),
-        },
+        rebuilt(next, source, blocks, literal_footnotes),
     ))
+}
+
+fn rebuilt(
+    next: &Node,
+    source: String,
+    blocks: Vec<super::Block>,
+    literal_footnotes: Vec<usize>,
+) -> Projection {
+    Projection {
+        source,
+        doc: next.clone(),
+        blocks,
+        handle_siblings: Default::default(),
+        footnote_index: Default::default(),
+        resources: Default::default(),
+        authored_resources: Default::default(),
+        literal_footnotes,
+        generated_spaces: Default::default(),
+    }
 }
 
 impl Projection {

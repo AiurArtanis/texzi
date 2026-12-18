@@ -4,6 +4,7 @@ use nsh_base::rich_editor::state::{EditorState, EditorStateConfig, TransactionOr
 
 mod literal_pipe;
 mod seeded;
+mod table_word;
 
 const CASES: &[(&str, &str, &str)] = &[
     (
