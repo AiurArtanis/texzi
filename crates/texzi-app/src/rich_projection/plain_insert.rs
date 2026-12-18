@@ -71,7 +71,9 @@ pub(super) fn project(
     let to = block.unique_text_source(end)?;
     let plan = BlockEdit::plan(kind, &current.source, span.clone(), at..to, text).ok()?;
     let paragraph = plan.replacement();
-    if kind != BlockKind::Paragraph && (!text.is_ascii() || !current.source.get(at..to)?.is_ascii())
+    if plan.requires_literal_paragraph()
+        || kind != BlockKind::Paragraph
+            && (!text.is_ascii() || !current.source.get(at..to)?.is_ascii())
     {
         // Some combining marks are themselves alphabetic. A scalar word
         // check cannot prove that a seam is outside a neighbouring cluster.
@@ -81,6 +83,13 @@ pub(super) fn project(
                 .unwrap_or(false)
         };
         let old = current.source.get(span.clone())?;
+        if plan.requires_literal_paragraph()
+            && (block.node.child_count() != 1
+                || block.node.child(0).text() != Some(old)
+                || !block.node.child(0).marks().is_empty())
+        {
+            return None;
+        }
         let start = at - span.start;
         if !boundary(old, start)
             || !boundary(old, to - span.start)

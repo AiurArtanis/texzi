@@ -42,6 +42,7 @@ pub struct BlockEdit<'a> {
     block: Range<usize>,
     replacement: String,
     caret: usize,
+    literal_paragraph: bool,
 }
 
 fn strip_eol(text: &str) -> Option<&str> {
@@ -53,6 +54,10 @@ fn literal(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control())
 }
 
+fn diacritic(ch: char) -> bool {
+    matches!(ch, '\u{0300}'..='\u{034e}' | '\u{0350}'..='\u{036f}')
+}
+
 // Keep the existing word run (including the empty side of an edit). Also
 // admit one decomposed Latin letter with combining diacritics, excluding
 // the combining grapheme joiner. Never normalize the author's spelling.
@@ -62,8 +67,21 @@ fn container_word(text: &str) -> bool {
         return true;
     }
     let mut chars = text.chars();
-    chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
-        && chars.all(|ch| matches!(ch, '\u{0300}'..='\u{034e}' | '\u{0350}'..='\u{036f}'))
+    chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) && chars.all(diacritic)
+}
+
+// An isolated single line cannot gain a GFM delimiter row from an insertion
+// inside a word. Require the pipes and both flanking spaces to survive verbatim.
+fn literal_pipe_insert(raw: &str, left: &str, right: &str, inserted: &str) -> bool {
+    container_word(inserted)
+        && left
+            .trim_end_matches(diacritic)
+            .ends_with(char::is_alphanumeric)
+        && right.starts_with(char::is_alphanumeric)
+        && raw.contains(" | ")
+        && raw.split(" | ").all(|part| {
+            !part.trim().is_empty() && part.chars().all(|ch| BlockKind::Paragraph.allows(ch))
+        })
 }
 
 impl<'a> BlockEdit<'a> {
@@ -96,17 +114,26 @@ impl<'a> BlockEdit<'a> {
             && !inserted
                 .chars()
                 .all(|ch| literal(ch) && !ch.is_whitespace())
-            || !raw.split('\n').all(|line| {
-                line.strip_suffix('\r')
-                    .unwrap_or(line)
-                    .chars()
-                    .all(|ch| kind.allows(ch))
-            })
         {
             return Err(Fallback::Syntax);
         }
         let left = &source[block.start..range.start];
         let right = &source[range.end..block.end];
+        let ordinary = raw.split('\n').all(|line| {
+            line.strip_suffix('\r')
+                .unwrap_or(line)
+                .chars()
+                .all(|ch| kind.allows(ch))
+        });
+        if !ordinary
+            && (kind != BlockKind::Paragraph
+                || !removed.is_empty()
+                // Reimporting the entire document here would save no work.
+                || (before.is_empty() && matches!(after, "" | "\n" | "\r\n"))
+                || !literal_pipe_insert(raw, left, right, inserted))
+        {
+            return Err(Fallback::Syntax);
+        }
         if kind != BlockKind::Paragraph
             && (!container_word(inserted)
                 || !container_word(removed)
@@ -146,7 +173,14 @@ impl<'a> BlockEdit<'a> {
             block,
             replacement,
             caret,
+            literal_paragraph: !ordinary,
         })
+    }
+
+    /// Require a single unmarked leaf matching the old source verbatim, and
+    /// grapheme boundaries at both the old and the new insertion seams.
+    pub fn requires_literal_paragraph(&self) -> bool {
+        self.literal_paragraph
     }
 
     pub fn replacement(&self) -> &str {
@@ -174,6 +208,58 @@ impl<'a> BlockEdit<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_pipes_require_an_isolated_unchanged_line_and_a_word_insertion() {
+        for s in ["ab | cd", "ab | cd | ef", "中文 😃 | ab"] {
+            let source = format!("pre\r\n\r\n{s}\r\n\r\nnext");
+            let start = source.find(s).unwrap();
+            let at = source.find("ab").unwrap() + 1;
+            let block = start..start + s.len();
+            let plan = BlockEdit::plan(BlockKind::Paragraph, &source, block.clone(), at..at, "中")
+                .unwrap();
+            assert!(plan.requires_literal_paragraph());
+            assert_eq!(plan.materialize(), source.replace("ab", "a中b"));
+            let pipe = source.find('|').unwrap();
+            for (cut, add) in [
+                (at..at, " "),
+                (at..at, "|"),
+                (at..at, "\n"),
+                (at..at, "\u{301}"),
+                (pipe..pipe, "x"),
+                (pipe + 1..pipe + 1, "x"),
+                (pipe..pipe + 1, ""),
+                (pipe - 1..pipe, "x"),
+                (at..at + 1, "x"),
+            ] {
+                assert!(
+                    BlockEdit::plan(BlockKind::Paragraph, &source, block.clone(), cut, add)
+                        .is_err()
+                );
+            }
+        }
+        for s in [
+            "ab|cd",
+            "ab | ",
+            "ab \\| cd",
+            "ab | cd\nnext",
+            "ab | cd\r\n---|---",
+            "ab | [id]",
+            "ab | **bold**",
+            "ab | `code`",
+            "ab | &amp;",
+            "ab | #",
+        ] {
+            let source = format!("{s}\n\ntail");
+            assert!(
+                BlockEdit::plan(BlockKind::Paragraph, &source, 0..s.len(), 1..1, "z").is_err(),
+                "{s:?}"
+            );
+        }
+        let plan = |s: &str| BlockEdit::plan(BlockKind::Paragraph, s, 0..7, 1..1, "x").err();
+        assert_eq!(plan("ab | cd\n---|---"), Some(Fallback::SharedBoundary));
+        assert_eq!(plan("ab | cd"), Some(Fallback::Syntax));
+    }
 
     #[test]
     fn container_changes_need_isolated_word_interiors_and_known_syntax() {
