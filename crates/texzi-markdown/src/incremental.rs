@@ -1,7 +1,10 @@
-//! Bounded edit plans for isolated blocks. The adapter must still import
-//! the entire replacement block, prove that it occupies the whole span,
+//! Bounded edit plans for isolated blocks and independent table rows.
+//! The adapter must import the entire chosen scope, verify source ownership
 //! and compare the resulting document to the actual editor transaction.
 use std::ops::Range;
+
+mod table_row;
+pub use table_row::TableRow;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fallback {
