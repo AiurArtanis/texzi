@@ -93,7 +93,7 @@ impl ScrollHost for Host<'_> {
 
     fn moved(&self, offset: Point<Points>) {
         if let Some(trace) = &self.surface.performance {
-            trace.moved(self.view.id());
+            trace.moved(self.view, offset.y.0);
         }
         outline::clamp_moving(self.view);
         overlay::activity(self.surface, self.view);
@@ -579,7 +579,7 @@ fn draw_spinner(cx: &mut DrawCx<'_>, x: f32, y: f32, progress: Percentage, spin:
 /// ends with [`wheel_settle`]).
 pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.wheel(view, false);
     }
     outline::supersede(surface, view);
     shared::wheel_begin(&Host::new(surface, view));
@@ -589,7 +589,7 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.forwarded();
     }
     outline::supersede(surface, view);
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
@@ -607,7 +607,7 @@ pub(crate) fn wheel_notch(
     line: Point<Points>,
 ) -> Option<(f32, f32)> {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.wheel(view, dy != 0. && dx == 0.);
     }
     outline::supersede(surface, view);
     let host = Host::new(surface, view);
@@ -623,7 +623,7 @@ pub(crate) fn wheel_notch(
 /// later notches retarget.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.forwarded();
     }
     outline::supersede(surface, view);
     shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));

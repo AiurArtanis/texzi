@@ -55,10 +55,58 @@ class Contract(unittest.TestCase):
         self.assertIsNone(result["scroll"]["max"])
         self.assertEqual(result["window"]["skipped"], 1)
 
+    @staticmethod
+    def manual():
+        t = trace()
+        t.update(manualWheel=True, wheelStart=1400, wheelEnd=11400, wheelVerified=True)
+        t["events"].extend(f"TEXZI_PERF1 {kind} 0 {end}" for kind, end in [
+            ("bound", 1230), ("wheel", 1500), ("motion", 1501), ("scroll", 1510),
+            ("motion", 1520), ("scroll", 1526), ("notch", 1530), ("motion", 1531),
+            ("scroll", 1626), ("wheel", 5000), ("motion", 5001), ("scroll", 5010),
+            ("motion", 5012), ("scroll", 5026)])
+        return t
+
     def test_synthetic_slow_frame_only_within_burst(self):
-        events = [("wheel", 0, 1400), ("scroll", 0, 1410), ("scroll", 0, 1426),
-                  ("scroll", 0, 1526), ("wheel", 0, 5000), ("scroll", 0, 5010)]
-        self.assertEqual(perf.scroll_intervals(events, 1000), [16, 100])
+        t = self.manual()
+        group = report(t)["scroll"]
+        self.assertEqual((group["n"], group["p50"], group["max"]), (3, 16, 100))
+        self.assertEqual((group["scenario"], group["mode"]), ("manual-wheel", "plain"))
+        self.assertEqual(group["fixture_sha256"], perf.large_hash())
+        self.assertIsNone(report(trace())["scroll"]["p95"])
+        t["zip"] = "foreign"
+        with self.assertRaises(ValueError):
+            report(t)
+
+    def test_manual_rejects_incomplete_or_foreign_scroll(self):
+        for key, value in (("wheelVerified", False), ("wheelStart", 1200), ("wheelStart", 1501),
+                           ("wheelEnd", 5100), ("measureIdle", True), ("manualWheel", False)):
+            t = self.manual()
+            t[key] = value
+            with self.subTest(key=key, value=value):
+                self.assertEqual(report(t)["scroll"]["n"], 0)
+        for index, replacement in [
+            (5, []), (5, ["bound 0 1231"]), (5, ["bound 0 1230"] * 2),
+            (6, ["foreign 0 1500"]), (6, ["wheel 999 1500"]), (7, []),
+            (8, ["scroll 0 1510"] * 2), (8, ["scroll 100 1510"]),
+            (8, ["notch 0 1508", "scroll 0 1510"]),
+            (9, ["motion 0 1520"] * 2), (11, ["wheel 0 1530"]),
+            (14, ["notch 0 5000"]), (18, []), (18, ["scroll 0 5250"]),
+            (19, ["wheel 0 5500"]), (19, ["overflow 0 5500"]),
+        ]:
+            with self.subTest(index=index, replacement=replacement):
+                t = self.manual()
+                t["events"][index:index + 1] = ["TEXZI_PERF1 " + e for e in replacement]
+                self.assertEqual(report(t)["window"]["skipped"], 1)
+                self.assertIsNone(report(t)["scroll"]["p95"])
+        t = self.manual()
+        del t["events"][6:]
+        self.assertEqual(report(t)["window"]["skipped"], 1)
+        t = self.manual()
+        del t["events"][-2:]
+        self.assertEqual(report(t)["window"]["skipped"], 1)
+        t = self.manual()
+        t["events"][-1] = "TEXZI_PERF1 scroll 0 11300"
+        self.assertEqual(report(t)["window"]["skipped"], 1)
 
     def test_wheel_events_are_retained_as_failed_trials(self):
         for wheel, scroll, reason in ((999, 999, "timestamp"), (999, 0, "timestamp"),
@@ -221,6 +269,23 @@ class Contract(unittest.TestCase):
                 self.assertTrue(all("timestamp" in r["reason"] and r["result"] == "failed" for r in bad))
             self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
             self.assertEqual(summary.read_bytes(), original)
+            manual = self.manual()
+            manual.update(zip=sha, exe=perf.file_hash(exe))
+            path.write_text(json.dumps(manual), encoding="utf-8")
+            # Keep ordinary and active samples distinct, even for the same package.
+            mixed = Path(d)/"mixed"
+            subprocess.run(args[:-1] + [str(mixed)], check=True, capture_output=True)
+            groups = json.loads((mixed/"summary.json").read_text())["groups"]
+            self.assertEqual({g["scenario"]: g["n"] for g in groups if g["metric"] == "scroll"},
+                             {"manual-wheel": 3, "restore-and-edit": 0})
+            manual["events"].append("TEXZI_PERF1 foreign 0 6000")
+            path.write_text(json.dumps(manual), encoding="utf-8")
+            refused = Path(d)/"refused"
+            self.assertNotEqual(subprocess.run(args[:-1] + [str(refused)], capture_output=True).returncode, 0)
+            with (refused/"samples.csv").open(encoding="utf-8") as samples:
+                bad = next(r for r in csv.DictReader(samples) if r["scenario"] == "manual-wheel"
+                           and r["metric"] == "scroll")
+                self.assertEqual((bad["result"], bad["value"], bad["reason"]), ("failed", "", "foreign"))
             exe.write_bytes(b"other")
             with self.assertRaises(ValueError):
                 perf.candidate(archive, exe, sha)

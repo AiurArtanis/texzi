@@ -1,7 +1,10 @@
-param([Parameter(Mandatory)][string]$Exe, [string]$Trace, [string]$Archive, [string]$Device, [switch]$MeasureIdle)
+param([Parameter(Mandatory)][string]$Exe, [string]$Trace, [string]$Archive, [string]$Device, [switch]$MeasureIdle, [switch]$ManualWheel)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($MeasureIdle -and !$Trace) { throw 'Idle sampling requires a dedicated trace.' }
+if ($ManualWheel -and (!$Trace -or $MeasureIdle -or $env:CI)) {
+    throw 'Manual wheel measurement requires its own non-CI trace.'
+}
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System;
@@ -175,9 +178,11 @@ $start.RedirectStandardError = $true
 if ($Trace) {
     if (!$Archive -or $Device -notmatch '^[a-z0-9][a-z0-9._-]{0,95}$' -or (Test-Path -LiteralPath $Trace)) { throw 'Pass a ZIP, device alias and unused trace path.' }
     $start.Environment['TEXZI_SYNTHETIC_TRACE'] = $scratch
+    $start.Environment['TEXZI_SYNTHETIC_WHEEL'] = if ($ManualWheel) { '1' } else { '0' }
     $capture = [ordered]@{
         schema = 3
         measureIdle = [bool]$MeasureIdle
+        manualWheel = [bool]$ManualWheel
         id = [guid]::NewGuid().ToString()
         os = [Environment]::OSVersion.Version.ToString()
         device = $Device
@@ -299,6 +304,32 @@ try {
     Wait-For 'the saved large file tab to be visible and selected' {
         Find-SelectedItemPattern 'large.txt（已保存）' ([Windows.Automation.ControlType]::Button) $true
     } | Out-Null
+    if ($ManualWheel) {
+        $phase = 'manual vertical wheel'
+        $before = (Get-FileHash -LiteralPath $large).Hash
+        $check = [IO.File]::OpenRead($large)
+        try {
+            if ($check.ReadByte() -ne 126 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($check)) -ne $original) {
+                throw 'Large fixture changed before wheel interval.'
+            }
+        } finally { $check.Dispose() }
+        $sourceBefore = (Get-FileHash -LiteralPath $markdown).Hash
+        if ($sourceBefore -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))) {
+            throw 'Source fixture changed before wheel interval.'
+        }
+        $capture.wheelStart = [Diagnostics.Stopwatch]::GetTimestamp()
+        Write-Host 'Wheel down over the large document now. Stop within 8 seconds.'
+        Start-Sleep -Seconds 10
+        $capture.wheelEnd = [Diagnostics.Stopwatch]::GetTimestamp()
+        if ($proc.HasExited -or $workbench.Current.NativeWindowHandle -ne $handle.ToInt64() -or
+            $workbench.Current.ProcessId -ne $proc.Id -or ![TexziStartup]::Visible($handle) -or
+            !(Find-SelectedItemPattern 'large.txt（已保存）' ([Windows.Automation.ControlType]::Button) $true) -or
+            (Get-FileHash -LiteralPath $large).Hash -ne $before -or
+            (Get-FileHash -LiteralPath $markdown).Hash -ne $sourceBefore) {
+            throw 'Trial window, tab or files changed during wheel interval.'
+        }
+        $capture.wheelVerified = $true
+    }
     $phase = 'clean process exit'
     if ($Trace) {
         try {

@@ -4,8 +4,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Recorder {
-    wheel: Option<(u32, Instant)>,
-    moved: bool,
     readable: bool,
     pending: Option<(i64, &'static str)>,
     sequence: u64,
@@ -53,26 +51,6 @@ impl Recorder {
         }
     }
 
-    pub(crate) fn wheel(&mut self, id: u32, now: Instant) -> bool {
-        let begin = !self.wheel.is_some_and(|(old, last)| {
-            old == id && now.duration_since(last) < Duration::from_millis(250)
-        });
-        if begin {
-            self.moved = false;
-        }
-        self.wheel = Some((id, now));
-        begin
-    }
-
-    pub(crate) fn moved(&mut self, id: u32) {
-        if self
-            .wheel
-            .is_some_and(|(old, last)| old == id && last.elapsed() < Duration::from_millis(250))
-        {
-            self.moved = true;
-        }
-    }
-
     pub(crate) fn frame(&self) -> Frame {
         Frame {
             sequence: self.sequence,
@@ -96,9 +74,59 @@ impl Recorder {
         {
             emit(&format!("{kind}_{row}"), start, end);
         }
-        if std::mem::take(&mut self.moved) {
-            emit("scroll", 0, end);
+    }
+}
+
+/// One real mouse-wheel burst on the bound editor. A movement can be
+/// coalesced, but only a frame sampled after the latest move can consume it.
+#[derive(Default)]
+pub(crate) struct Motion {
+    last: Option<Instant>,
+    generation: u64,
+    pending: Option<f32>,
+    shown: f32,
+}
+
+impl Motion {
+    fn active(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+    }
+
+    pub(crate) fn notch(&mut self, now: Instant) -> &'static str {
+        let continuing = self.active(now);
+        // A later notch cannot authorize a movement observed before it.
+        self.pending = None;
+        self.last = Some(now);
+        self.generation += 1;
+        if continuing { "notch" } else { "wheel" }
+    }
+
+    pub(crate) fn moved(&mut self, y: f32, now: Instant) -> bool {
+        if !self.active(now) || !y.is_finite() {
+            return false;
         }
+        self.generation += 1;
+        self.pending.replace(y).is_none()
+    }
+
+    pub(crate) fn sample(&self) -> Option<u64> {
+        self.pending.map(|_| self.generation)
+    }
+
+    pub(crate) fn submit(&mut self, generation: u64, painted: f32, now: Instant) -> bool {
+        let Some(y) = self.pending else { return false };
+        if !self.active(now)
+            || self.generation != generation
+            || !painted.is_finite()
+            || (painted - y).abs() > 1.0
+            || painted == self.shown
+        {
+            return false;
+        }
+        self.pending = None;
+        self.shown = painted;
+        true
     }
 }
 
@@ -170,20 +198,45 @@ mod tests {
         let mut frame = r.frame();
         frame.painted("TEXZI-STARTUP-BODY");
         r.presented(frame, now(), &mut collect);
-        assert!(r.wheel(8, Instant::now()));
-        r.moved(9);
-        r.presented(r.frame(), now(), &mut collect);
-        r.moved(8);
-        r.presented(r.frame(), now(), &mut collect);
-        r.moved(8);
+        let mut motion = Motion::default();
+        assert_eq!(motion.notch(Instant::now()), "wheel");
+        assert!(motion.moved(8., Instant::now()));
+        let frame = motion.sample().unwrap();
+        assert!(motion.submit(frame, 8., Instant::now()));
+        let first = now();
+        assert!(motion.moved(18., Instant::now()));
+        let frame = motion.sample().unwrap();
         std::thread::sleep(Duration::from_millis(45));
-        r.presented(r.frame(), now(), &mut collect);
-        assert_eq!(events.len(), 3);
+        assert!(motion.submit(frame, 18., Instant::now()));
+        assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "body");
-        assert!(
-            events[0].1 >= 40 && events[2].1 - events[1].1 >= 40,
-            "{events:?}"
-        );
-        eprintln!("synthetic elapsed ms {events:?}");
+        assert!(events[0].1 >= 40 && now() - first >= 40);
+    }
+
+    #[test]
+    fn motion_requires_current_changed_paint_and_cannot_reuse_a_commit() {
+        let mut m = Motion::default();
+        let t = Instant::now();
+        assert!(!m.moved(1., t));
+        assert_eq!(m.notch(t), "wheel");
+        assert!(m.moved(5., t));
+        let stale = m.sample().unwrap();
+        assert!(!m.moved(12., t));
+        assert!(!m.submit(stale, 12., t));
+        let current = m.sample().unwrap();
+        assert!(!m.submit(current, 5., t));
+        assert!(m.submit(current, 12., t));
+        assert!(!m.submit(current, 12., t));
+        assert!(m.moved(14., t));
+        let interrupted = m.sample().unwrap();
+        assert_eq!(m.notch(t), "notch");
+        assert_eq!(m.sample(), None);
+        assert!(!m.submit(interrupted, 14., t));
+        assert!(m.moved(12., t));
+        assert!(!m.submit(m.sample().unwrap(), 12., t));
+        let later = t + Duration::from_millis(250);
+        assert!(!m.submit(m.sample().unwrap(), 13., later));
+        assert_eq!(m.notch(later), "wheel");
+        assert_eq!(m.sample(), None);
     }
 }
