@@ -79,7 +79,13 @@ impl Origin {
         Some(d)
     }
 
-    fn insert(&self, draft: &Blitz, attempt: &Attempt, text: &str) -> Result<(), InsertError> {
+    fn insert(
+        &self,
+        draft: &Blitz,
+        attempt: &Attempt,
+        text: &str,
+        final_guard: impl FnOnce() -> bool,
+    ) -> Result<(), InsertError> {
         use InsertError::{NotDelivered, Unconfirmed};
         let d = self.live().ok_or(NotDelivered)?;
         let native = d.gate.selection_view();
@@ -99,6 +105,7 @@ impl Origin {
             || !draft.current_attempt(attempt)
             || self.live().is_none()
             || d.editing_focus.get() != Some(self.rich)
+            || !final_guard()
             || !attempt.begin()
         {
             return Err(NotDelivered);
@@ -128,6 +135,8 @@ impl Origin {
 // A queued activation must match the original snapshot, including the view epoch.
 #[derive(Default)]
 pub(super) struct Binding {
+    #[cfg(test)]
+    deny_final: std::cell::Cell<bool>,
     pub(super) serial: std::sync::Arc<std::sync::atomic::AtomicU64>,
     current: std::cell::RefCell<Option<Rc<Origin>>>,
     pressed: std::cell::RefCell<Option<Option<Rc<Origin>>>>,
@@ -135,6 +144,10 @@ pub(super) struct Binding {
 }
 
 impl Blitz {
+    #[cfg(test)]
+    pub(in crate::app_shell) fn test_lose_foreground_after_projection(&self) {
+        self.binding.deny_final.set(true)
+    }
     pub(in crate::app_shell) fn bind_workbench(&self, shell: &Rc<Shell>) {
         self.binding.shell.replace(Rc::downgrade(shell));
         let weak = Rc::downgrade(shell);
@@ -203,7 +216,7 @@ impl Blitz {
             let started = std::time::Instant::now();
             spawn(async move {
                 let same = nsh_core::element::run_on_main_thread(move || {
-                    nsh_platform_windows::TextMenuTarget::resume_editor(body, input, false)
+                    nsh_platform_windows::TextMenuTarget::resume_editor(body, input, None)
                         == Some(true)
                 })
                 .await
@@ -260,8 +273,18 @@ impl Blitz {
         let shell = o.shell.upgrade().ok_or(FocusFailed)?;
         let doc = o.live().ok_or(NotDelivered)?;
         #[cfg(not(test))]
-        {
+        let final_guard = {
             use nsh_core::element::run_on_main_thread;
+            let draft_input = if self.gate.rich_mode.get() {
+                self.draft_rich
+                    .api::<RichEditorApi>()
+                    .and_then(|api| api.input_node())
+            } else {
+                self.draft_plain
+                    .api::<EditorApi>()
+                    .and_then(|api| api.input_node())
+            }
+            .ok_or(FocusFailed)?;
             use std::time::{Duration, Instant};
             let deadline = Instant::now() + Duration::from_millis(200);
             let body = o.body;
@@ -296,7 +319,11 @@ impl Blitz {
                     {
                         return None;
                     }
-                    nsh_platform_windows::TextMenuTarget::resume_editor(body, input, restore)
+                    nsh_platform_windows::TextMenuTarget::resume_editor(
+                        body,
+                        input,
+                        restore.then_some((active.handle(), draft_input)),
+                    )
                 })
                 .await
                 .ok()
@@ -311,13 +338,14 @@ impl Blitz {
                 }
                 nsh_core::element::timer(Duration::from_millis(8)).await;
             }
-            if Instant::now() >= deadline
-                || !super::windows::foreground_is(hwnd)
-                || !super::delivery::released()
-            {
-                return Err(FocusFailed);
+            move || {
+                Instant::now() < deadline
+                    && super::windows::foreground_is(hwnd)
+                    && super::delivery::released()
             }
-        }
+        };
+        #[cfg(test)]
+        let final_guard = || !self.binding.deny_final.replace(false);
         #[cfg(test)]
         {
             let _ = shell;
@@ -336,6 +364,6 @@ impl Blitz {
                 nsh_core::element::timer(std::time::Duration::from_millis(8)).await;
             }
         }
-        o.insert(self, attempt, text)
+        o.insert(self, attempt, text, final_guard)
     }
 }

@@ -103,6 +103,22 @@ fn boolean(value: &windows::Win32::System::Variant::VARIANT) -> Option<bool> {
 
 #[cfg(test)]
 mod own_provider;
+// Some classic controls omit the cached availability property. Only a
+// successful direct query distinguishes an unsupported pattern from an error.
+fn text_edit_available(leaf: &IUIAutomationElement, cached: Option<bool>) -> Option<bool> {
+    if cached.is_some() {
+        return cached;
+    }
+    // SAFETY: retain the COM result only long enough to inspect its presence.
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        let hr = (leaf.vtable().GetCurrentPattern)(leaf.as_raw(), UIA_TextEditPatternId, &mut ptr);
+        if !ptr.is_null() {
+            drop(windows::core::IUnknown::from_raw(ptr));
+        }
+        (hr.0 == 0).then_some(!ptr.is_null())
+    }
+}
 enum Check {
     Bind,
     Recheck(Arc<()>),
@@ -529,7 +545,7 @@ fn observe(
                 }
             }
             // A missing/unsupported property value is not an explicit false.
-            if flag(UIA_IsTextEditPatternAvailablePropertyId)? {
+            if text_edit_available(&leaf, flag(UIA_IsTextEditPatternAvailablePropertyId))? {
                 if !current() {
                     return None;
                 }

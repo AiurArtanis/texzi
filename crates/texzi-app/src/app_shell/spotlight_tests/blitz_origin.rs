@@ -121,7 +121,9 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
         },
     );
     h.settle();
-    if stale {
+    if stale && rich {
+        checked(&mut h, |s| s.blitz.test_lose_foreground_after_projection());
+    } else if stale {
         checked(&mut h, |s| {
             let d = s.current().unwrap();
             let api = d.reference.api::<EditorApi>().unwrap();
@@ -201,7 +203,9 @@ fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
             assert_eq!(end.rope.to_string(), "左🧭右乙");
             assert_eq!(end.revision, 0);
             assert_eq!(end.selections.ranges, [(7, 7)]);
-            assert!(end.view_epoch > 1);
+            if !rich {
+                assert!(end.view_epoch > 1);
+            }
             assert_eq!(v.can_history(), (false, false));
             assert!(s.blitz.test_refused("星A😀"));
             return;
@@ -236,6 +240,10 @@ fn rich_hotkey_blitz() {
 #[test]
 fn selection_roundtrip_invalidates_blitz() {
     scenario(false, true, false, true)
+}
+#[test]
+fn last_foreground_check_follows_rich_projection() {
+    scenario(true, true, false, true)
 }
 #[test]
 fn right_rich_group_blitz() {

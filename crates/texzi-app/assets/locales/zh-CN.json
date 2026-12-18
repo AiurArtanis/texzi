@@ -23,7 +23,7 @@
   "blitz.insert": "回填",
   "blitz.insertPlacesThisDraftInDraftManually": "回填只向起草前的输入框插入草稿，不会发送消息。无法确认原光标时，可复制草稿后手动粘贴。",
   "blitz.internalDraftShort": "内部起草",
-  "blitz.originalEditor": "插入原正文",
+  "blitz.originalEditor": "来自 Texzi 正文",
   "blitz.internalDraftCurrentDocumentUnchanged": "内部起草 · 不改动当前文档",
   "blitz.originalField": "回填目标：原输入框",
   "blitz.shortcutError": "Windows 拒绝注册当前快捷键（0x{code}）。",

@@ -2,6 +2,10 @@
 
 The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23a9c1c72605c7ee46204f57f3e8e6/crates/nsh-base). `UPSTREAM-MANIFEST.json` identifies each original file under `src` and `fonts` by SHA-256. `Cargo.upstream.toml` preserves the upstream manifest. `Cargo.toml` resolves workspace dependencies outside the NSH workspace and declares the MIT terms applicable to the rich-editor ports alongside Apache-2.0. The KaTeX fonts carry their own SIL OFL 1.1 license.
 
+## Blitz editor identity
+
+The Rust EditorApi and RichEditorApi expose only the mounted input NodeId for the Blitz handoff. The app tests both modes and sibling groups via spotlight_tests::blitz_origin.
+
 ## Source editor
 
 - Display rows already split by the source editor keep their natural single-line shape. An embedded mandatory line separator retains the line clamp. The viewport, scrolling, soft wrapping, input and document bytes are unchanged (#182).

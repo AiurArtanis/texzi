@@ -2498,6 +2498,25 @@ pub struct TextMenuTarget {
     receiver: nsh_core::NodeId,
 }
 
+// WM_KILLFOCUS deactivates an Input without dropping the Surface's field.
+// Only the exact originating draft input may yield to the saved editor.
+pub(crate) fn may_return_from_draft(
+    surface: &Surface,
+    (hwnd, id): (usize, nsh_core::NodeId),
+) -> bool {
+    if crate::keyboard::focused_in(surface, nsh_core::ROOT_ID).is_some() {
+        return false;
+    }
+    let Some(field) = crate::text_input::focused(surface) else {
+        return true;
+    };
+    let owner = crate::app_window::window_of(surface, &field);
+    owner != nsh_core::ROOT_ID
+        && field.id() == id
+        && field.state().props.test_id.as_deref() == Some("texzi.blitz.keyboard-input")
+        && crate::app_window::hwnd_of(surface, owner)
+            .is_some_and(|actual| actual.0 as usize == hwnd)
+}
 impl TextMenuTarget {
     /// Resolve only an attached input inside the original main-window editor.
     pub fn editor_window(body: nsh_core::NodeId, input: nsh_core::NodeId) -> Option<usize> {
@@ -2522,7 +2541,7 @@ impl TextMenuTarget {
     pub fn resume_editor(
         body: nsh_core::NodeId,
         input: nsh_core::NodeId,
-        restore: bool,
+        from: Option<(usize, nsh_core::NodeId)>,
     ) -> Option<bool> {
         let hwnd = Self::editor_window(body, input)?;
         if crate::window::foreground().0 as usize != hwnd {
@@ -2535,7 +2554,13 @@ impl TextMenuTarget {
         match focused_text_menu_target(body) {
             Some(t) if t == target => Some(true),
             Some(_) => None,
-            None if restore => Some(target.restore_saved_editor(body)),
+            None if from.is_some() => {
+                let surface = crate::surface::task_surface()?;
+                if !may_return_from_draft(&surface, from?) {
+                    return None;
+                }
+                Some(finish_text_menu(target, None))
+            }
             None => Some(false),
         }
     }

@@ -269,6 +269,33 @@ fn modern_second_row_tab_background_keeps_the_frame_menu() {
 }
 
 #[test]
+fn frame_menu_blitz_without_a_saved_receiver_is_copy_only() {
+    let mut h = Harness::new();
+    h.with_shell(|s| s.close_panel());
+    let menu = open(&mut h, "texzi.frame.activity");
+    let id = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.label.as_deref() == Some("闪写") && h.is_exposed_within(id, menu)).then_some(id)
+        })
+        .unwrap();
+    let rect = h.core.measure(id).unwrap();
+    assert!(h.core.component_event(
+        id,
+        EventKind::Press,
+        &EventPayload::Press(PressEvent {
+            position: Point::default(),
+            page_position: rect.page,
+            modifiers: Modifiers::default(),
+            clicks: 1
+        })
+    ));
+    h.settle();
+    assert!(h.frame_regions.contains_key("blitz-window"));
+    assert!(!h.control_labels.values().any(|s| s == "回填"));
+}
+#[test]
 fn mounted_frame_menu_opens_from_chrome_and_runs_the_real_layout_command() {
     let mut harness = Harness::new();
     harness.with_shell(|shell| shell.close_panel());

@@ -546,6 +546,9 @@ pub(super) struct Origin {
 }
 
 impl Origin {
+    pub(super) fn handle(self) -> usize {
+        self.hwnd
+    }
     pub(super) fn activate_workbench(self, hwnd: usize) -> bool {
         // SAFETY: a live attached input supplied this process's main window.
         active_blitz(self.title) == Some(self) && unsafe { SetForegroundWindow(hwnd as HWND) != 0 }

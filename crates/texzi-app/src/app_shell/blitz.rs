@@ -187,6 +187,8 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 
 pub(super) struct Blitz {
     binding: workbench::Binding,
+    draft_plain: ComponentRef<nsh_base::editor::Editor>,
+    draft_rich: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
     motion: motion::Motion,
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
@@ -251,6 +253,8 @@ impl Blitz {
         };
         Rc::new(Self {
             binding: Default::default(),
+            draft_plain: component_ref(),
+            draft_rich: component_ref(),
             motion: motion::Motion::new(),
             source,
             gate,
@@ -978,6 +982,7 @@ impl Blitz {
                     .as_ref()
                     .is_some_and(|a| !a.restoring()))
         {
+            trace("activation", "lost_after_acquire");
             self.revoke();
         }
     }
@@ -1141,27 +1146,74 @@ impl Blitz {
             // handoff as well: a much later click cannot revive an old ticket.
             let acquired = Rc::new(Cell::new(false));
             let generation = self.generation.get();
-            let until = nsh_core::time::now() + Duration::from_millis(200);
+            let opened = nsh_core::time::now();
+            let local = matches!(
+                self.invocation.get_untracked(),
+                Some(Invocation::Workbench(_))
+            );
+            // Native first_show paints before reporting visible. Keep the original
+            // external bound. A local draft must both present promptly and then
+            // acquire within 200 ms of its first visible signal.
+            let until = Rc::new(Cell::new(
+                opened + Duration::from_millis(if local { 1500 } else { 200 }),
+            ));
+            let presented = Cell::new(false);
             if self.ticket.borrow().is_some() {
+                let cutoff = until.get();
                 let activated = acquired.clone();
                 let weak = Rc::downgrade(&self);
                 spawn(async move {
-                    timer(until.saturating_duration_since(nsh_core::time::now())).await;
+                    timer(cutoff.saturating_duration_since(nsh_core::time::now())).await;
                     if !activated.get()
                         && let Some(owner) = weak.upgrade()
                         && owner.generation.get() == generation
                         && owner.ticket.borrow().is_some()
                     {
+                        trace("activation", "presentation_timeout");
                         owner.revoke();
                     }
                 });
             }
             effect(move || {
-                let focused = draft.state().is_some_and(|s| s.visible && s.focused);
+                let state = draft.state();
+                let focused = state.as_ref().is_some_and(|s| s.visible && s.focused);
+                if state.is_some_and(|s| s.visible)
+                    && !presented.replace(true)
+                    && local
+                    && owner.generation.get() == generation
+                {
+                    trace(
+                        "activation",
+                        if focused {
+                            "visible_focused"
+                        } else {
+                            "visible_pending"
+                        },
+                    );
+                    until.set(
+                        until
+                            .get()
+                            .min(nsh_core::time::now() + Duration::from_millis(200)),
+                    );
+                    let weak = Rc::downgrade(&owner);
+                    let active = acquired.clone();
+                    spawn(async move {
+                        timer(Duration::from_millis(200)).await;
+                        if !active.get()
+                            && let Some(b) = weak.upgrade()
+                            && b.generation.get() == generation
+                            && b.ticket.borrow().is_some()
+                        {
+                            trace("activation", "visible_timeout");
+                            b.revoke();
+                        }
+                    });
+                }
                 if owner.generation.get() != generation {
                     return;
                 }
-                if !acquired.get() && focused && nsh_core::time::now() >= until {
+                if !acquired.get() && focused && nsh_core::time::now() >= until.get() {
+                    trace("activation", "late_focus");
                     owner.revoke();
                 }
                 owner.focus_changed(&acquired, focused);
@@ -1209,7 +1261,7 @@ impl Blitz {
                     .child(dynamic(move || {
                         generation.get();
                         if rich_mode.get() {
-                            let editor = rich_editor();
+                            let editor = rich_editor().component_ref(&editor_ui.draft_rich);
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
                                 BLITZ_KEYBOARD_INPUT_ID,
@@ -1237,7 +1289,7 @@ impl Blitz {
                             editor_ui.gate.source_mounted();
                             let sending = editor_ui.sending;
                             let folding = editor_ui.motion.folding;
-                            let editor = editor();
+                            let editor = editor().component_ref(&editor_ui.draft_plain);
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
                                 BLITZ_KEYBOARD_INPUT_ID,

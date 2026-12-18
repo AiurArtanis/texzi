@@ -49,6 +49,9 @@ fn inspect(hwnd: HWND) -> windows::core::Result<()> {
         if !ptr.is_null() {
             drop(windows::core::IUnknown::from_raw(ptr));
         }
+        if text_edit.is_none() && hr.0 == 0 {
+            assert_eq!(text_edit_available(&field, text_edit), Some(!ptr.is_null()));
+        }
         let p: IUIAutomationTextPattern = field.GetCurrentPatternAs(UIA_TextPatternId)?;
         let selection = p.GetSelection()?;
         let count = selection.Length()?;

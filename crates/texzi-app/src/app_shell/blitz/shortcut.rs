@@ -444,6 +444,20 @@ mod tests {
     };
 
     #[test]
+    fn expired_local_notice_does_not_acquire_a_later_editor() {
+        let owner = Arc::new(NativeShortcutOwner::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        Notice::<u8, ()>::enqueue(&tx, &owner, 1, || {
+            Capture::Local(1, Some(77), Instant::now())
+        });
+        assert!(
+            rx.try_recv()
+                .unwrap()
+                .consume(&owner, 1, false, |_| true, |_| panic!())
+                .is_none()
+        );
+    }
+    #[test]
     fn queued_blitz_shortcut_confirms_a_and_rejects_b_or_a_changed_caret() {
         let owner = Arc::new(NativeShortcutOwner::default());
         let (send, mut receive) = mpsc::channel(1);
