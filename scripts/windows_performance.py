@@ -102,6 +102,24 @@ def scroll_intervals(events, frequency, start, end):
     return gaps
 
 
+def manual_events(lines):
+    """Check sequence, FNV-1a of canonical LF records and native write status."""
+    if not isinstance(lines, list) or not 2 <= len(lines) <= 16385:
+        raise ValueError("missing or invalid manual stream")
+    checksum = 2166136261
+    events = []
+    for seq, line in enumerate(lines[:-1], 1):
+        if not isinstance(line, str) or not re.fullmatch(
+                rf"TEXZI_PERF2 {seq} [a-z_]+ [0-9]{{1,19}} [0-9]{{1,19}}", line):
+            raise ValueError("damaged or out of sequence manual stream")
+        for byte in (line + "\n").encode("ascii"):
+            checksum = ((checksum ^ byte) * 16777619) & 0xffffffff
+        events.append("TEXZI_PERF1 " + line.split(" ", 2)[2])
+    if lines[-1] != f"TEXZI_PERF2 end {len(events)} {checksum}":
+        raise ValueError("incomplete or corrupt manual stream")
+    return events
+
+
 def rows(raw, package):
     if raw["schema"] != 3 or any(raw[k] != package[k] for k in ("zip", "exe")):
         raise ValueError("mixed candidate or trace version")
@@ -155,8 +173,18 @@ def rows(raw, package):
     if not idle and ("idleStart" in raw or "idleSample" in raw or "idleWorkingSet" in raw):
         anomalies.add("unexpected idle interval")
     previous = start
-    for line in raw["events"]:
+    events = raw["events"]
+    if manual:
+        try:
+            events = manual_events(events)
+        except ValueError as error:
+            anomalies.add(str(error))
+            events = []
+    prior = None
+    for line in events:
+        previous_kind = prior
         prefix, kind, a, b = line.split()
+        prior = kind
         a, b = int(a), int(b)
         if prefix != "TEXZI_PERF1" or (not manual and b < previous):
             raise ValueError("invalid native event")
@@ -178,6 +206,8 @@ def rows(raw, package):
             else:
                 interval("body", start, b)
         elif kind == "bound":
+            if previous_kind != "change_large" or b != large_end:
+                anomalies.add("binding must immediately follow large commit")
             bindings.append((a, b))
         elif kind in ("unbound", "foreign", "overflow", "interrupted", "unmatched"):
             anomalies.add(kind)

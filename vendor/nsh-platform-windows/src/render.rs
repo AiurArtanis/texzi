@@ -2089,7 +2089,10 @@ fn draw_into(
     // painted is not the main window's.
     cx.records = !offscreen && window.is_none();
     if cx.records {
-        cx.performance = surface.performance.as_ref().map(|trace| trace.frame());
+        cx.performance = surface
+            .performance
+            .as_ref()
+            .map(|trace| trace.frame(surface.scale()));
     }
     // A see-through window (it clears to transparent) shows the system's
     // blur under its backdrop views.

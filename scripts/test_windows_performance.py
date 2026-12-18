@@ -22,7 +22,18 @@ def trace():
                     "TEXZI_PERF1 change 1204 1204", "TEXZI_PERF1 change_large 1204 1230"])
 
 
+def sealed(t):
+    lines = [f"TEXZI_PERF2 {i} " + line.removeprefix("TEXZI_PERF1 ")
+             for i, line in enumerate(t["events"], 1)]
+    checksum = 0x811c9dc5
+    for b in ("\n".join(lines) + "\n").encode("ascii"):
+        checksum = ((checksum ^ b) * 0x1000193) % (1 << 32)
+    return dict(t, events=lines + [f"TEXZI_PERF2 end {len(lines)} {checksum}"])
+
+
 def report(t):
+    if t.get("manualWheel") and t["events"] and t["events"][0].startswith("TEXZI_PERF1 "):
+        t = sealed(t)
     data = list(perf.rows(t, dict(zip="A"*64, exe="B"*64)))
     return {row["metric"]: row for row in perf.summarize(data)}
 
@@ -93,6 +104,22 @@ class Contract(unittest.TestCase):
             t["events"][14:] = [f"TEXZI_PERF1 {event} 0 {1530 + delta + gap}" for event, gap in
                                 [(kind, 0), ("motion", 2), ("scroll", 10), ("motion", 12), ("scroll", 26)]]
             self.assertEqual(report(t)["scroll"]["n"], 4 if delta == 249 else 3)
+
+    def test_manual_sequence_and_final_record(self):
+        t = self.manual()
+        t["events"].insert(10, "TEXZI_PERF1 scroll_more 0 1522")
+        lines = sealed(t)["events"]
+        self.assertEqual(report(sealed(t))["scroll"]["n"], 4)
+        for broken in [lines[:10] + lines[11:], lines[:-1], lines[:-2],
+                       lines[:9] + lines[9:11][::-1] + lines[11:],
+                       lines[:-1] + [lines[-1].replace("end", "failed")],
+                       lines[:10] + ["malformed"] + lines[11:],
+                       [x.replace("1522", "1523") for x in lines]]:
+            result = report(dict(t, events=broken))
+            self.assertEqual(result["scroll"]["n"], 0)
+            self.assertEqual(result["window"]["skipped"], 1)
+        t["events"][4:6] = t["events"][4:6][::-1]
+        self.assertEqual(report(sealed(t))["scroll"]["n"], 0)
 
     def test_manual_rejects_incomplete_or_foreign_scroll(self):
         for key, value in (("wheelVerified", False), ("wheelStart", 1200), ("wheelStart", 1501),
@@ -289,7 +316,7 @@ class Contract(unittest.TestCase):
             self.assertEqual(summary.read_bytes(), original)
             manual = self.manual()
             manual.update(zip=sha, exe=perf.file_hash(exe))
-            path.write_text(json.dumps(manual), encoding="utf-8")
+            path.write_text(json.dumps(sealed(manual)), encoding="utf-8")
             # Keep ordinary and active samples distinct, even for the same package.
             mixed = Path(d)/"mixed"
             subprocess.run(args[:-1] + [str(mixed)], check=True, capture_output=True)
@@ -297,7 +324,7 @@ class Contract(unittest.TestCase):
             self.assertEqual({g["scenario"]: g["n"] for g in groups if g["metric"] == "scroll"},
                              {"manual-wheel": 3, "restore-and-edit": 0})
             manual["events"].append("TEXZI_PERF1 foreign 0 6000")
-            path.write_text(json.dumps(manual), encoding="utf-8")
+            path.write_text(json.dumps(sealed(manual)), encoding="utf-8")
             refused = Path(d)/"refused"
             self.assertNotEqual(subprocess.run(args[:-1] + [str(refused)], capture_output=True).returncode, 0)
             with (refused/"samples.csv").open(encoding="utf-8") as samples:

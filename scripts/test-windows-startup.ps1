@@ -361,7 +361,18 @@ try {
         if ($capture.result -ne 'passed') { $capture.reason = $phase }
         if (!$stderr.IsCompletedSuccessfully) { [void]$stderr.Wait(2000) }
         if ($stderr.IsCompletedSuccessfully) {
-            $capture.events = @($stderr.Result -split '\r?\n' | Where-Object { $_ -cmatch '^TEXZI_PERF1 [a-z_]+ \d+ \d+$' })
+            if ($ManualWheel) {
+                # Keep probe records, including malformed ones. Never copy arbitrary stderr.
+                $capture.events = @($stderr.Result -split '\r?\n' | ForEach-Object {
+                    if ($_ -cmatch 'TEXZI_PERF') {
+                        if ($_ -cmatch '^TEXZI_PERF2 [a-z0-9_ ]{1,120}$') { $_ }
+                        else { 'malformed' }
+                    }
+                })
+                if ($stderr.Result -cmatch 'TEXZI_PERF[^\n]*\z') { $capture.events += 'truncated' }
+            } else {
+                $capture.events = @($stderr.Result -split '\r?\n' | Where-Object { $_ -cmatch '^TEXZI_PERF1 [a-z_]+ \d+ \d+$' })
+            }
         }
         $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Trace -Encoding utf8NoBOM
     }

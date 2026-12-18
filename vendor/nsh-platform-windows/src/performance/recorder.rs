@@ -84,10 +84,30 @@ pub(crate) struct Motion {
     last: Option<i64>,
     pending: VecDeque<f32>,
     shown: f32,
+    scale: f32,
     requested: f32,
 }
 
 impl Motion {
+    pub(crate) fn bind_scale(&mut self, scale: f32) -> bool {
+        self.scale = scale;
+        scale.is_finite() && scale > 0.
+    }
+
+    pub(crate) fn same_scale(&self, scale: f32) -> bool {
+        self.scale == scale
+    }
+
+    // NSH rounds each absolute edge to a device pixel. Without the
+    // unrounded parent origin only the two adjacent pixels are possible.
+    fn matches_pixel(&self, requested: f32, painted: f32) -> bool {
+        let scale = f64::from(self.scale);
+        let pixels = f64::from(requested) * scale;
+        [pixels.floor(), pixels.ceil()]
+            .into_iter()
+            .any(|px| (px / scale) as f32 == painted)
+    }
+
     pub(crate) fn requested(&self) -> f32 {
         self.requested
     }
@@ -115,6 +135,11 @@ impl Motion {
             return Some("foreign");
         }
         self.requested = y;
+        // The previous fractional request was already drawn at its
+        // integral destination. No new pixel or presentation is owed.
+        if self.pending.is_empty() && y == self.shown {
+            return None;
+        }
         self.pending.push_back(y);
         (self.pending.len() == 1).then_some("motion")
     }
@@ -138,7 +163,7 @@ impl Motion {
                 .pending
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| (**v - painted).abs() <= 1.);
+                .filter(|(_, v)| self.matches_pixel(**v, painted));
             let (i, _) = near.next()?;
             near.next().is_none().then_some(i)
         });
@@ -241,6 +266,7 @@ mod tests {
     fn delayed_paint_is_counted_but_coalesced_requests_and_repaints_are_not() {
         for delayed in [true, false] {
             let mut m = Motion::default();
+            assert!(m.bind_scale(1.));
             assert_eq!(m.notch(100, 1000), "wheel");
             assert_eq!(m.moved(8., 101, 1000), Some("motion"));
             assert_eq!(m.submit(8., 102, 1000), Some("scroll"));
@@ -261,15 +287,32 @@ mod tests {
     #[test]
     fn reject_unarmed_reverse_stale_or_ambiguous_offsets() {
         let mut m = Motion::default();
+        assert!(m.bind_scale(1.));
         assert_eq!(m.moved(1., 1, 1000), Some("foreign"));
         assert_eq!(m.notch(100, 1000), "wheel");
         assert_eq!(m.notch(349, 1000), "notch");
         assert_eq!(m.notch(600, 1000), "wheel");
-        assert_eq!(m.moved(4., 601, 1000), Some("motion"));
+        assert_eq!(m.moved(4.1, 601, 1000), Some("motion"));
         assert_eq!(m.moved(3., 602, 1000), Some("foreign"));
-        assert_eq!(m.moved(5., 603, 1000), None);
-        assert_eq!(m.submit(4.5, 604, 1000), Some("unmatched"));
+        assert_eq!(m.moved(4.8, 603, 1000), None);
+        assert_eq!(m.submit(5., 604, 1000), Some("unmatched"));
         assert_eq!(m.notch(605, 1000), "interrupted");
         assert_eq!(m.submit(5., 850, 1000), Some("unmatched"));
+    }
+
+    #[test]
+    fn fractional_tail_repaint_is_not_a_frame_or_unfinished_motion() {
+        for (scale, painted) in [(1., 48.), (4., 47.75)] {
+            let mut m = Motion::default();
+            assert!(m.bind_scale(scale));
+            assert_eq!(m.notch(10, 1000), "wheel");
+            assert_eq!(m.moved(47.8, 11, 1000), Some("motion"));
+            assert_eq!(m.submit(painted, 12, 1000), Some("scroll"));
+            let changed = painted != 48.;
+            assert_eq!(m.moved(48., 13, 1000), changed.then_some("motion"));
+            assert_eq!(m.submit(48., 14, 1000), changed.then_some("scroll"));
+            assert_eq!(m.notch(15, 1000), "notch");
+            assert!(!m.same_scale(scale + 1.));
+        }
     }
 }

@@ -96,6 +96,7 @@ pub(crate) struct Frame {
     binding: Option<Binding>,
     painted_y: Option<f32>,
     requested: f32,
+    scale: f32,
 }
 
 impl Frame {
@@ -121,6 +122,8 @@ impl Frame {
 pub(crate) struct Trace {
     state: RefCell<Recorder>,
     emitted: Cell<usize>,
+    checksum: Cell<u32>,
+    failed: Cell<bool>,
     manual: bool,
     binding: RefCell<Option<Binding>>,
     motion: RefCell<Motion>,
@@ -163,6 +166,7 @@ impl Trace {
             let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
             Box::new(Self {
                 frequency,
+                checksum: Cell::new(0x811c9dc5),
                 manual: std::env::var_os("TEXZI_SYNTHETIC_WHEEL").as_deref()
                     == Some(std::ffi::OsStr::new("1")),
                 ..Self::default()
@@ -172,11 +176,25 @@ impl Trace {
 
     fn event(&self, kind: &str, start: i64, end: i64) {
         let count = self.emitted.get();
-        if count == 16383 {
-            self.emitted.set(16384);
-            let _ = writeln!(std::io::stderr().lock(), "TEXZI_PERF1 overflow 0 {end}");
-        } else if count < 16383 {
-            self.emitted.set(count + 1);
+        if count >= 16384 {
+            return;
+        }
+        let (kind, start) = if count == 16383 {
+            ("overflow", 0)
+        } else {
+            (kind, start)
+        };
+        self.emitted.set(count + 1);
+        if self.manual {
+            let line = format!("TEXZI_PERF2 {} {kind} {start} {end}\n", count + 1);
+            self.checksum
+                .set(line.bytes().fold(self.checksum.get(), |h, b| {
+                    (h ^ u32::from(b)).wrapping_mul(16777619)
+                }));
+            if std::io::stderr().lock().write_all(line.as_bytes()).is_err() {
+                self.failed.set(true);
+            }
+        } else {
             let _ = writeln!(std::io::stderr().lock(), "TEXZI_PERF1 {kind} {start} {end}");
         }
     }
@@ -248,12 +266,13 @@ impl Trace {
         }
     }
 
-    pub(crate) fn frame(&self) -> Frame {
+    pub(crate) fn frame(&self, scale: f32) -> Frame {
         Frame {
             inner: self.state.borrow().frame(),
             manual: self.manual,
             binding: self.binding.borrow().clone(),
             painted_y: None,
+            scale,
             requested: self.motion.borrow().requested(),
         }
     }
@@ -271,12 +290,16 @@ impl Trace {
             return;
         }
         if large {
-            if frame.binding.as_ref().and_then(Binding::at_start) == Some(true) {
+            if frame.binding.as_ref().and_then(Binding::at_start) == Some(true)
+                && self.motion.borrow_mut().bind_scale(frame.scale)
+            {
                 self.binding.replace(frame.binding);
                 self.event("bound", 0, end);
             } else {
                 self.event("unbound", 0, end);
             }
+        } else if self.binding.borrow().is_some() && !self.motion.borrow().same_scale(frame.scale) {
+            self.event("unmatched", 0, end);
         } else if let Some(y) = frame.painted_y {
             if self.binding.borrow().as_ref().and_then(Binding::position) != Some(y)
                 || frame.requested != self.motion.borrow().requested()
@@ -285,6 +308,22 @@ impl Trace {
             } else if let Some(kind) = self.motion.borrow_mut().submit(y, end, self.frequency) {
                 self.event(kind, 0, end);
             }
+        }
+    }
+}
+
+// Only a complete trace from one surface is eligible. A lost trailer,
+// failed write, or a second emitting surface invalidates the whole run.
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if self.manual && self.emitted.get() != 0 {
+            let status = if self.failed.get() { "failed" } else { "end" };
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "TEXZI_PERF2 {status} {} {}",
+                self.emitted.get(),
+                self.checksum.get()
+            );
         }
     }
 }
