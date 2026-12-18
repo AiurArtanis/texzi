@@ -1,7 +1,7 @@
 //! Coordinates within a parser-identified block. Source ranges are logical
 //! UTF-8 bytes; rendered ranges are UTF-16 offsets from the view adapter.
 //! These coordinates belong to the snapshot used to construct the leaves.
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 mod shared;
 pub use shared::SharedUnits;
@@ -67,7 +67,7 @@ fn decoded_atom(
     let (mut a, mut b) = (0, 0);
     while a < raw.len() && b < expected.len() {
         let tail = &raw[a..];
-        let (length, value) = if table_code_pipe && tail.starts_with("\\|") {
+        let (length, value): (usize, Cow<'_, str>) = if table_code_pipe && tail.starts_with("\\|") {
             // GFM removes a pipe's escape before interpreting a code span in
             // a table cell. This exception does not apply to ordinary code.
             (2, "|".into())
@@ -75,21 +75,21 @@ fn decoded_atom(
             && tail.starts_with('\\')
             && tail.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation)
         {
-            (2, tail[1..2].to_owned())
+            (2, Cow::Borrowed(&tail[1..2]))
         } else if !code && tail.starts_with('&') {
             tail.as_bytes()
                 .iter()
                 .take(33)
                 .position(|&b| b == b';')
-                .and_then(|at| entity(&tail[..=at]).map(|v| (at + 1, v)))
+                .and_then(|at| entity(&tail[..=at]).map(|v| (at + 1, Cow::Owned(v))))
                 .unwrap_or_else(|| (1, "&".into()))
         } else if tail.starts_with("\r\n") && !expected[b..].starts_with("\r\n") {
             (2, "\n".into())
         } else {
-            let ch = tail.chars().next()?;
-            (ch.len_utf8(), ch.to_string())
+            let len = tail.chars().next()?.len_utf8();
+            (len, Cow::Borrowed(&tail[..len]))
         };
-        if expected[b..].starts_with(&value) {
+        if expected[b..].starts_with(value.as_ref()) {
             units.push((b..b + value.len(), start + a..start + a + length));
             b += value.len();
             a += length;
@@ -333,16 +333,20 @@ pub fn bind_text(
     {
         return None;
     }
-    let mut source_units = Vec::new();
-    let mut before = 0;
-    for atom in decoded {
-        for (r, source) in atom.units {
-            source_units.push((before + r.start..before + r.end, source));
-        }
-        before += atom.text.len();
-    }
-    let mut units = Vec::new();
-    let mut source_units = source_units.into_iter().peekable();
+    // Bind in order rather than allocating another document-sized list of
+    // byte ranges. A parser leaf can span several independently styled runs.
+    let mut units = Vec::with_capacity(decoded.iter().map(|atom| atom.units.len()).sum());
+    let mut decoded_byte = 0;
+    let mut source_units = decoded
+        .into_iter()
+        .flat_map(|atom| {
+            let base = decoded_byte;
+            decoded_byte += atom.text.len();
+            atom.units
+                .into_iter()
+                .map(move |(r, source)| (base + r.start..base + r.end, source))
+        })
+        .peekable();
     let mut before = 0;
     for (at, text) in leaves {
         let text = text.as_ref();
@@ -359,9 +363,15 @@ pub fn bind_text(
             }
             let start = r.start - before;
             let stop = r.end - before;
-            rich += text[byte..start].encode_utf16().count();
+            if start != byte {
+                rich += text[byte..start].encode_utf16().count();
+            }
             let rich_start = rich;
-            rich += text[start..stop].encode_utf16().count();
+            rich += if stop == start + 1 {
+                1 // One complete UTF-8 byte is an ASCII scalar.
+            } else {
+                text[start..stop].encode_utf16().count()
+            };
             units.push(Unit {
                 rich: rich_start..rich,
                 source,
@@ -561,6 +571,37 @@ mod tests {
         assert_eq!(
             edges.to_rich(9),
             Position::Unmappable(Unmapped::NoOwnedBoundary)
+        );
+    }
+
+    #[test]
+    fn streaming_binding_keeps_leaf_gaps_and_skips_a_split_multi_scalar_entity() {
+        let first = DecodedLeaf::prose("a\\*中😀&NotEqualTilde;", "a*中😀≂\u{338}", 10).unwrap();
+        let second = DecodedLeaf::prose("e\u{301}\r\nZ", "e\u{301}\nZ", 50).unwrap();
+        // The entity straddles two view leaves. Neither half owns a source
+        // edge. The second leaf still counts the unbound combining scalar.
+        let runs = [(1, "a*"), (8, "中😀≂"), (14, "\u{338}e\u{301}\nZ")];
+        let units = bind_text(&runs, vec![first, second]).unwrap();
+        let pairs: Vec<_> = units.into_iter().map(|u| (u.rich, u.source)).collect();
+        assert_eq!(
+            pairs,
+            [
+                (1..2, 10..11),
+                (2..3, 11..13),
+                (8..9, 13..16),
+                (9..11, 16..20),
+                (15..16, 50..51),
+                (16..17, 51..53),
+                (17..18, 53..55),
+                (18..19, 55..56),
+            ]
+        );
+        assert!(
+            bind_text(
+                &[(1, "wrong")],
+                vec![DecodedLeaf::literal("other", 0).unwrap()]
+            )
+            .is_none()
         );
     }
 

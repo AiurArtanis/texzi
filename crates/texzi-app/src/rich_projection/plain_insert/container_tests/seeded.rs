@@ -24,7 +24,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ("ordered", "09) 甲字母乙\r\n10) second\r\n\r\n正文\r\n"),
 ];
 
-fn check(gate: &ModeGate, raw: &str, expected: (usize, usize)) {
+pub(super) fn check(gate: &ModeGate, raw: &str, expected: (usize, usize)) {
     let view = gate.selection_view();
     let snapshot = view.snapshot().unwrap();
     assert_eq!(view.current_body().unwrap().to_utf8(), raw.as_bytes());
