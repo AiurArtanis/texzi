@@ -18,6 +18,10 @@ use std::sync::Arc;
 mod tests;
 
 #[cfg(all(test, windows))]
+#[path = "quiet_clipboard/tail_tests.rs"]
+mod tail_tests;
+
+#[cfg(all(test, windows))]
 #[path = "quiet_clipboard/matrix_tests.rs"]
 mod matrix_tests;
 
@@ -203,12 +207,9 @@ impl PluginSpec for QuietClipboard {
         let selection = state.selection();
         let from = selection.resolved_from();
         let parent = from.parent();
-        if selection.as_text().is_none() || !parent.is_textblock() {
-            return None;
-        }
-
+        let text_target = selection.as_text().is_some() && parent.is_textblock();
         if plain || parent.ty().spec().code {
-            if text.is_empty() {
+            if !text_target || text.is_empty() {
                 return None;
             }
             let literal = Block::new(
@@ -240,14 +241,33 @@ impl PluginSpec for QuietClipboard {
                 )
             })
         };
-        if table_cell(from) || table_cell(last) {
+        let native_target = !text_target || table_cell(from) || table_cell(last);
+        let compare_lines = !html.is_empty() && text.trim_end().contains(['\n', '\r']);
+        if native_target && !compare_lines {
             return None;
         }
         let blocks = if html.is_empty() {
             Vec::new()
         } else {
+            // None delegates native slices (including their private metadata).
             quiet_core::paste::external_html_to_blocks(html, 256)?
         };
+        if compare_lines && missing_plain_tail(&blocks, text) {
+            // None would let the native parser insert the same short fragment.
+            // Consume the paste without dispatching even a selection deletion.
+            if let Some(owner) = super::owner(self.owner) {
+                owner.status.set(
+                    crate::i18n::text(
+                        "richCommand.cannotPreserveTheOriginalSourceOriginalUnchanged",
+                    )
+                    .into(),
+                );
+            }
+            return Some(Slice::empty());
+        }
+        if native_target {
+            return None;
+        }
         // Pasting one URL onto selected text is the existing link command.
         // Its options and URI checks remain authoritative.
         if !selection.empty()
@@ -426,6 +446,52 @@ fn clipboard_core(blocks: Vec<Block>) -> Core {
     });
     core.sel = Selection::caret(Pos::new(first, 0));
     core
+}
+
+/// Clipboard representations need not agree. Only treat a matching nonempty
+/// sequence of visible characters followed by another plain line as truncation.
+/// Do not compare media labels or private slices as if they were visible text.
+fn missing_plain_tail(blocks: &[Block], text: &str) -> bool {
+    fn consume(blocks: &[Block], plain: &mut std::str::Chars<'_>) -> bool {
+        for block in blocks {
+            if matches!(block.kind, BlockKind::Image { .. }) {
+                return false;
+            }
+            // Inline objects use a placeholder, not comparable clipboard text.
+            if block.text.text.contains('\u{fffc}') {
+                return false;
+            }
+            for ch in block.text.text.chars().filter(|c| !c.is_whitespace()) {
+                if plain.find(|c| !c.is_whitespace()) != Some(ch) {
+                    return false;
+                }
+            }
+            if !consume(&block.children, plain) {
+                return false;
+            }
+            if let BlockKind::Table(table) = &block.kind {
+                for cell in table.rows.iter().flatten() {
+                    if !consume(&cell.blocks, plain) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    let mut plain = text.chars();
+    if !consume(blocks, &mut plain) || plain.as_str().len() == text.len() {
+        return false;
+    }
+    let mut newline = false;
+    for ch in plain {
+        if !ch.is_whitespace() {
+            return newline;
+        }
+        newline |= matches!(ch, '\r' | '\n');
+    }
+    false
 }
 
 fn html_restates_text(blocks: &[Block], text: &str) -> bool {
