@@ -22,7 +22,8 @@ def digest(data):
 def large_hash():
     h = hashlib.sha256()
     chunk = LARGE_ROW * 512
-    for _ in range(320):
+    h.update(chunk[:20] + b"\n" + chunk[21:])
+    for _ in range(319):
         h.update(chunk)
     return h.hexdigest().upper()
 
@@ -81,7 +82,7 @@ def scroll_intervals(events, frequency):
 
 
 def rows(raw, package):
-    if raw["schema"] != 2 or any(raw[k] != package[k] for k in ("zip", "exe")):
+    if raw["schema"] != 3 or any(raw[k] != package[k] for k in ("zip", "exe")):
         raise ValueError("mixed candidate or trace version")
     if raw["markdown"] != digest(MARKDOWN) or raw["large"] != large_hash():
         raise ValueError("fixture mismatch")
@@ -94,6 +95,9 @@ def rows(raw, package):
     base = {k: raw[k] for k in ("id", "os", "device", "cpu", "processors", "result", "phase")}
     base.update(package, dpi=raw.get("dpi") or None, hz=raw.get("hz") if (raw.get("hz") or 0) > 1 else None,
                 reason=raw.get("reason"), cache="process-restart")
+    idle = raw["measureIdle"]
+    if type(idle) is not bool:
+        raise ValueError("invalid idle scenario")
     start, frequency = raw["launch"], raw["frequency"]
     if frequency <= 0 or start <= 0:
         raise ValueError("invalid QPC clock")
@@ -109,7 +113,8 @@ def rows(raw, package):
         if key != "window" and (raw["mode"] != "rich" or raw.get("readable") is None):
             continue
         interval(key, start, raw.get(key))
-    observed = [raw[k] for k in ("window", "readable", "provider", "source", "sourceSaved", "plain", "plainSaved") if k in raw]
+    observed = [raw[k] for k in ("window", "readable", "provider", "startupSample", "idleStart", "idleSample", "switchRequest",
+                                   "source", "sourceSaved", "plain", "plainSaved") if k in raw]
     if observed != sorted(observed):
         raise ValueError("out of order milestones")
     motion = []
@@ -118,6 +123,11 @@ def rows(raw, package):
     # A repaint is not another input. The recorder emits body only once and
     # emits change/ime only for the synthetic marker, not ordinary refreshes.
     anomalies = set()
+    if idle and "switchRequest" in raw and (
+            "idleStart" not in raw or raw["switchRequest"] - raw["idleStart"] < 2 * frequency):
+        anomalies.add("missing idle interval")
+    if not idle and ("idleStart" in raw or "idleSample" in raw or "idleWorkingSet" in raw):
+        anomalies.add("unexpected idle interval")
     previous = start
     for line in raw["events"]:
         prefix, kind, a, b = line.split()
@@ -135,22 +145,24 @@ def rows(raw, package):
             pending = None
             anomalies.add("superseded marker")
         elif kind == "body":
-            if a != 0 or samples["body"] or b > raw.get("source", b):
+            if a != 0 or samples["body"] or b >= raw.get("switchRequest", 0):
                 anomalies.add("duplicate or misplaced body")
             else:
                 interval("body", start, b)
         elif kind in ("wheel", "scroll"):
             motion.append((kind, a, b))
-        elif kind in ("change_source", "change_large", "ime_source", "ime_large"):
-            stage = "source" if kind.endswith("_source") else "plain"
+        elif kind in ("change_source", "change_heading", "change_large", "ime_source", "ime_heading", "ime_large"):
+            stage = "plain" if kind.endswith("_large") else "source"
             if pending != (kind.split("_")[0], a):
                 raise ValueError("missing or superseded input")
             pending = None
             if kind.startswith("ime_"):
                 anomalies.add("unexpected IME marker in UIA trial")
+            elif stage == "source" and raw.get("sourceAnchor") != ("start" if kind == "change_source" else "heading"):
+                anomalies.add("displayed and saved source anchors differ")
             elif stage in raw and raw[stage] <= a <= b <= raw.get(stage + "Saved", -1):
-                interval(kind, a, b)
-                if kind == "change_source":
+                interval("change_source" if stage == "source" else kind, a, b)
+                if stage == "source" and not idle:
                     interval("editable", start, b)
             else:
                 anomalies.add("out-of-stage " + kind)
@@ -174,19 +186,30 @@ def rows(raw, package):
             anomalies.add("unpaired marker")
         if anomalies:
             base.update(result="failed", reason="; ".join(sorted(anomalies)))
-    if raw.get("peakWorkingSet"):
-        samples["peak"].append(raw["peakWorkingSet"])
+    memory = {"peak": "peakWorkingSet", "startup_peak": "startupPeak", "idle": "idleWorkingSet"}
+    for metric, field in memory.items():
+        value = raw.get(field)
+        if type(value) is not int or value <= 0:
+            continue
+        if metric == "startup_peak" and "startupSample" not in raw:
+            continue
+        if metric == "idle" and (not idle or "idleStart" not in raw or
+                                 raw.get("idleSample", 0) - raw["idleStart"] < 2 * frequency):
+            continue
+        samples[metric].append(value)
     for metric, mode, fixture in (
         ("window", "shell", "markdown"), ("readable", raw["mode"], "markdown"),
         ("provider", raw["mode"], "markdown"), ("editable", "source", "markdown"), ("body", raw["mode"], "markdown"),
         ("change_source", "source", "markdown"), ("change_large", "plain", "large"),
         ("ime_source", "source", "markdown"), ("ime_large", "plain", "large"),
         ("scroll", "unknown", None), ("peak", "session", None),
+        ("startup_peak", "rich", "markdown"), ("idle", "rich", "markdown"),
     ):
         for index, value in enumerate(samples[metric] or [None]):
-            yield dict(base, metric=metric, mode=mode, scenario="restore-and-edit",
+            yield dict(base, metric=metric, mode=mode,
+                       scenario="restore-idle-and-edit" if idle else "restore-and-edit",
                        fixture=fixture, fixture_sha256=raw[fixture] if fixture else None,
-                       sample=index, value=value, unit="bytes" if metric == "peak" else "ms",
+                       sample=index, value=value, unit="bytes" if metric in memory else "ms",
                        missing=value is None)
 
 

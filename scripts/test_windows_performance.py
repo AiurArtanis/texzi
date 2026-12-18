@@ -13,10 +13,10 @@ from windows_performance_fixtures import corpus
 
 
 def trace():
-    return dict(schema=2, id="one", os="10.0", device="lab-a", cpu="test", processors=8,
+    return dict(schema=3, measureIdle=False, switchRequest=780, sourceAnchor="start", id="one", os="10.0", device="lab-a", cpu="test", processors=8,
                 zip="A"*64, exe="B"*64, frequency=1000, launch=500, window=560, readable=620,
                 provider=650, source=800, sourceSaved=1150, plain=1200, plainSaved=1350, dpi=120, hz=60, mode="rich",
-                markdown=perf.digest(perf.MARKDOWN), large=perf.digest(perf.LARGE_ROW * 163840),
+                markdown=perf.digest(perf.MARKDOWN), large=perf.large_hash(),
                 result="passed", phase="exit", events=[
                     "TEXZI_PERF1 body 0 600", "TEXZI_PERF1 change 804 804", "TEXZI_PERF1 change_source 804 820",
                     "TEXZI_PERF1 change 1204 1204", "TEXZI_PERF1 change_large 1204 1230"])
@@ -103,6 +103,38 @@ class Contract(unittest.TestCase):
                 self.assertEqual(result["window"]["skipped"], 1)
                 self.assertIsNone(result["change_source"]["p95"])
 
+    def test_switch_and_saved_anchor_are_hard_boundaries(self):
+        t = trace()
+        for end in (780, 799):
+            t["events"][0] = f"TEXZI_PERF1 body 0 {end}"
+            self.assertEqual(report(t)["body"]["n"], 0)
+        t = trace()
+        t["events"][2] = "TEXZI_PERF1 change_heading 804 820"
+        self.assertEqual(report(t)["change_source"]["n"], 0)
+        t["sourceAnchor"] = "heading"
+        self.assertEqual(report(t)["change_source"]["n"], 1)
+        t.pop("switchRequest")
+        self.assertEqual(report(t)["window"]["skipped"], 1)
+
+    def test_separate_idle_measurement(self):
+        t = trace()
+        t.update(peakWorkingSet=500, startupSample=670, startupPeak=300)
+        self.assertEqual(report(t)["startup_peak"]["max"], 300)
+        self.assertIsNone(report(t)["idle"]["max"])
+        t.update(measureIdle=True, idleStart=680, idleSample=750, idleWorkingSet=200)
+        self.assertEqual(report(t)["peak"]["n"], 0)
+        for key in ("switchRequest", "source", "sourceSaved", "plain", "plainSaved"):
+            t[key] += 2000
+        t["events"][1:] = ["TEXZI_PERF1 change 2804 2804", "TEXZI_PERF1 change_source 2804 2820",
+                           "TEXZI_PERF1 change 3204 3204", "TEXZI_PERF1 change_large 3204 3230"]
+        self.assertIsNone(report(t)["idle"]["max"])
+        t["idleSample"] = 2700
+        result = report(t)
+        self.assertEqual(result["idle"]["max"], 200)
+        self.assertEqual(result["peak"]["max"], 500)
+        self.assertIsNone(result["editable"]["max"])
+        self.assertEqual(result["idle"]["scenario"], "restore-idle-and-edit")
+
     def test_wrong_revision(self):
         t = trace()
         t["events"][2] = "TEXZI_PERF1 change_source 805 820"
@@ -172,7 +204,7 @@ class Contract(unittest.TestCase):
             self.assertEqual((edit["n"], edit["p50"], edit["p95"]), (10, 324, 329))
             with (Path(d) / "samples.csv").open(encoding="utf-8") as samples:
                 rows = list(csv.DictReader(samples))
-                self.assertEqual(len(rows), 110)
+                self.assertEqual(len(rows), 130)
                 inactive = [r for r in rows if r["metric"] in ("scroll", "ime_source", "ime_large")]
                 self.assertEqual(len(inactive), 30)
                 self.assertTrue(all(r["value"] == "" for r in inactive))
@@ -185,7 +217,7 @@ class Contract(unittest.TestCase):
             self.assertEqual(next(g for g in groups if g["metric"] == "editable")["n"], 9)
             with (rejected/"samples.csv").open(encoding="utf-8") as samples:
                 bad = [r for r in csv.DictReader(samples) if r["id"] == "9"]
-                self.assertEqual(len(bad), 11)
+                self.assertEqual(len(bad), 13)
                 self.assertTrue(all("timestamp" in r["reason"] and r["result"] == "failed" for r in bad))
             self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
             self.assertEqual(summary.read_bytes(), original)

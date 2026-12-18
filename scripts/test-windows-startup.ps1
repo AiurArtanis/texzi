@@ -1,6 +1,7 @@
-param([Parameter(Mandatory)][string]$Exe, [string]$Trace, [string]$Archive, [string]$Device)
+param([Parameter(Mandatory)][string]$Exe, [string]$Trace, [string]$Archive, [string]$Device, [switch]$MeasureIdle)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($MeasureIdle -and !$Trace) { throw 'Idle sampling requires a dedicated trace.' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System;
@@ -43,7 +44,12 @@ $large = Join-Path $folder 'large.txt'
 $block = [Text.Encoding]::ASCII.GetBytes((("TEXZI-LARGE-BODY".PadRight(127, '.') + "`n") * 512))
 $stream = [IO.File]::Open($large, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
 try {
-    for ($i = 0; $i -lt 320; $i++) { $stream.Write($block, 0, $block.Length) }
+    # A short first row fits the viewport even with wrapping. Keep the full
+    # 20 MiB and every subsequent 128-byte record unchanged.
+    if ($Trace) { $block[20] = 10 }
+    $stream.Write($block, 0, $block.Length)
+    $block[20] = 46
+    for ($i = 1; $i -lt 320; $i++) { $stream.Write($block, 0, $block.Length) }
 } finally { $stream.Dispose() }
 $original = (Get-FileHash -LiteralPath $large).Hash
 $tab = @{ id=1; path=[int[]]$markdown.ToCharArray(); view=@{rich=$true}; draft=$null; blank=$null }
@@ -170,7 +176,8 @@ if ($Trace) {
     if (!$Archive -or $Device -notmatch '^[a-z0-9][a-z0-9._-]{0,95}$' -or (Test-Path -LiteralPath $Trace)) { throw 'Pass a ZIP, device alias and unused trace path.' }
     $start.Environment['TEXZI_SYNTHETIC_TRACE'] = $scratch
     $capture = [ordered]@{
-        schema = 2
+        schema = 3
+        measureIdle = [bool]$MeasureIdle
         id = [guid]::NewGuid().ToString()
         os = [Environment]::OSVersion.Version.ToString()
         device = $Device
@@ -239,8 +246,23 @@ try {
         if (Find-OnlyEditor) { $capture.provider = [Diagnostics.Stopwatch]::GetTimestamp() }
         $capture.dpi = [TexziStartup]::GetDpiForWindow($handle)
         $capture.hz = [TexziStartup]::Refresh($handle)
+        try {
+            $proc.Refresh()
+            $capture.startupPeak = $proc.PeakWorkingSet64
+            $capture.startupSample = [Diagnostics.Stopwatch]::GetTimestamp()
+        } catch { } # Unavailable memory counters are not zero.
+        if ($MeasureIdle) {
+            $capture.idleStart = [Diagnostics.Stopwatch]::GetTimestamp()
+            Start-Sleep -Milliseconds 2000
+            try {
+                $proc.Refresh()
+                $capture.idleWorkingSet = $proc.WorkingSet64
+                $capture.idleSample = [Diagnostics.Stopwatch]::GetTimestamp()
+            } catch { }
+        }
     }
     $phase = 'Markdown source and autosave'
+    if ($Trace) { $capture.switchRequest = [Diagnostics.Stopwatch]::GetTimestamp() }
     Select-EditorMode '切换到纯文本' '纯文本模式'
     Wait-For 'Markdown source' { (Find-Named '切换到富文本') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
     Edit-AndWaitForSave $markdown
@@ -252,6 +274,8 @@ try {
         $bytes = [IO.File]::ReadAllBytes($markdown)
         $marker = [Array]::IndexOf($bytes, [byte][char]'~')
         if ($marker -lt 0 -or $bytes.Length -ne $markdownBody.Length + 1) { throw 'Unexpected Markdown marker or BOM.' }
+        if ($marker -notin @(0, 2)) { throw 'Unexpected synthetic heading insertion point.' }
+        $capture.sourceAnchor = if ($marker -eq 0) { 'start' } else { 'heading' }
         $capture.sourceSaved = [Diagnostics.Stopwatch]::GetTimestamp()
     }
     $phase = 'formatted Markdown'
@@ -277,8 +301,10 @@ try {
     } | Out-Null
     $phase = 'clean process exit'
     if ($Trace) {
-        $proc.Refresh()
-        $capture.peakWorkingSet = $proc.PeakWorkingSet64
+        try {
+            $proc.Refresh()
+            $capture.peakWorkingSet = $proc.PeakWorkingSet64
+        } catch { }
     }
     if (![TexziStartup]::Close($handle)) { throw 'Failed to request close on the workbench.' }
     if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'The workbench did not exit cleanly.' }
