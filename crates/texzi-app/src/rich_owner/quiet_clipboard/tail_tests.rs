@@ -14,6 +14,16 @@ const TEXT: &str = "标题\n链接\nx² + y\n第一\n第二\n列\n值\n唯一尾
 fn incomplete_external_html_cannot_replace_any_part_of_the_selection() {
     for (tag, html, plain) in [
         ("one", "<p><b>新</b></p>", "新\n唯一尾段"),
+        ("inline", "<p><b>新</b></p>", "新内容"),
+        ("cut-line", "<p><b>新</b></p>", "新内容\n唯一尾段"),
+        ("partial-word", "<p><em>Sam</em></p>", "Sample"),
+        ("inline-dashes", "<p>正文</p><hr>", "正文---"),
+        ("after-rule", "<p>正文</p><hr>", "正文\n---\n唯一尾段"),
+        (
+            "after-link",
+            r#"<a href="https://example.com">链接</a>"#,
+            "链接 (https://example.com)\n唯一尾段",
+        ),
         (
             "table",
             "<table><tr><td>甲</td><td>乙</td></tr></table>",
@@ -54,6 +64,55 @@ fn complete_fragment_plain_only_and_literal_destinations_keep_the_tail_in_one_ed
             TEXT,
             rich.as_str(),
             "A标题\n\n[链接](https://example.com)\n\nx² + y\n\n- 第一\n\n  - 第二\n\n| 列 |\n| --- |\n| 值 |\n\n唯一尾段B",
+        ),
+        (
+            "inline-complete",
+            "A‹old›B",
+            "新内容\n唯一尾段",
+            "<p><b>新内容</b></p><p>唯一尾段</p>",
+            "A**新内容**\n\n唯一尾段B",
+        ),
+        (
+            "rule",
+            "A‹old›B",
+            "正文\n---",
+            "<p>正文</p><hr>",
+            "A正文\n\n---\n\nB",
+        ),
+        (
+            "rule-middle",
+            "A‹old›B",
+            "正文\r\n* * *\r\n尾",
+            "<p>正文</p><hr><p>尾</p>",
+            "A正文\n\n---\n\n尾B",
+        ),
+        (
+            "rule-omitted",
+            "A‹old›B",
+            "正文",
+            "<p>正文</p><hr>",
+            "A正文\n\n---\n\nB",
+        ),
+        (
+            "link-address",
+            "A‹old›B",
+            "链接 (https://example.com)",
+            r#"<a href="https://example.com">链接</a>"#,
+            "A[链接](https://example.com)B",
+        ),
+        (
+            "link-address-line",
+            "A‹old›B",
+            "链接\nhttps://example.com",
+            r#"<a href="https://example.com">链接</a>"#,
+            "A[链接](https://example.com)B",
+        ),
+        (
+            "shared-start",
+            "A‹old›B",
+            "新甲内容",
+            "<p><b>新乙</b></p>",
+            "A**新乙**B",
         ),
         ("plain", "A‹old›B", TEXT, "", plain.as_str()),
         (
