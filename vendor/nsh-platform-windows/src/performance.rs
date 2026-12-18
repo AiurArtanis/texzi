@@ -1,54 +1,42 @@
 //! Opt-in synthetic benchmark only. Never emit text, paths, HWNDs or coordinates.
 //! QPC is shared with the launcher. A successful Present is not a scan-out.
-use nsh_core::NodeId;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::Write,
-    sync::OnceLock,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use windows::Win32::System::Performance::QueryPerformanceCounter;
+mod recorder;
+pub(crate) use recorder::Frame;
+use recorder::Recorder;
 
 #[derive(Default)]
-struct Trace {
-    wheel: Option<(NodeId, Instant)>,
-    moved: bool,
-    frame: bool,
-    body: bool,
-    readable: bool,
-    pending: Option<(i64, &'static str)>,
-    match_row: Option<&'static str>,
-    emitted: usize,
+pub(crate) struct Trace {
+    state: RefCell<Recorder>,
+    emitted: Cell<usize>,
 }
 
-thread_local! {
-    static TRACE: RefCell<Trace> = RefCell::new(Trace::default());
+fn same_dir(left: &std::path::Path, right: &std::path::Path) -> bool {
+    left == right || matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-#[inline]
-fn observe(f: impl FnOnce(&mut Trace)) {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if *ENABLED.get_or_init(|| {
-        let Some(root) = std::env::var_os("TEXZI_SYNTHETIC_TRACE").map(std::path::PathBuf::from)
-        else {
-            return false;
-        };
-        root.is_absolute()
-            && root
-                .file_name()
-                .and_then(|v| v.to_str())
-                .is_some_and(|v| v.starts_with("texzi-startup-"))
-            && root.parent() == Some(std::env::temp_dir().as_path())
-            && std::env::current_dir().ok().as_ref() == Some(&root.join("fixtures"))
-            && std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-                == Some(root.join("local"))
-            && std::env::var_os("APPDATA").map(std::path::PathBuf::from)
-                == Some(root.join("roaming"))
-    }) {
-        TRACE.with_borrow_mut(f);
-    }
+fn enabled() -> bool {
+    let Some(root) = std::env::var_os("TEXZI_SYNTHETIC_TRACE").map(std::path::PathBuf::from) else {
+        return false;
+    };
+    root.is_absolute()
+        && root
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.starts_with("texzi-startup-"))
+        && root
+            .parent()
+            .is_some_and(|dir| same_dir(dir, &std::env::temp_dir()))
+        && std::env::current_dir().is_ok_and(|dir| same_dir(&dir, &root.join("fixtures")))
+        && std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+            == Some(root.join("local"))
+        && std::env::var_os("APPDATA").map(std::path::PathBuf::from) == Some(root.join("roaming"))
 }
-
 fn tick() -> i64 {
     let mut t = 0;
     // SAFETY: the output points to a live i64.
@@ -56,102 +44,41 @@ fn tick() -> i64 {
 }
 
 impl Trace {
-    fn event(&mut self, kind: &str, start: i64, end: i64) {
-        if self.emitted < 16384 {
-            self.emitted += 1;
+    pub(crate) fn new() -> Option<Box<Self>> {
+        enabled().then(Box::default)
+    }
+
+    fn event(&self, kind: &str, start: i64, end: i64) {
+        let count = self.emitted.get();
+        if count < 16384 {
+            self.emitted.set(count + 1);
             let _ = writeln!(std::io::stderr().lock(), "TEXZI_PERF1 {kind} {start} {end}");
         }
     }
-}
 
-pub(crate) fn input(text: &str, ime: bool) {
-    observe(|t| {
-        if let Some((start, _)) = t.pending.take() {
-            t.event("superseded", start, tick());
-        }
-        if text == "~" {
-            let start = tick();
-            let kind = if ime { "ime" } else { "change" };
-            t.pending = Some((start, kind));
-            t.event(kind, start, start);
-        }
-    });
-}
+    pub(crate) fn input(&self, text: &str, ime: bool) {
+        self.state
+            .borrow_mut()
+            .input(text, ime, tick(), |k, a, b| self.event(k, a, b));
+    }
 
-pub(crate) fn wheel(id: NodeId) {
-    observe(|t| {
-        let now = Instant::now();
-        if !t.wheel.is_some_and(|(old, last)| {
-            old == id && now.duration_since(last) < Duration::from_millis(250)
-        }) {
-            t.event("wheel", 0, tick());
-            t.moved = false;
+    pub(crate) fn wheel(&self, id: nsh_core::NodeId) {
+        if self.state.borrow_mut().wheel(id, Instant::now()) {
+            self.event("wheel", 0, tick());
         }
-        t.wheel = Some((id, now));
-    });
-}
+    }
 
-pub(crate) fn moved(id: NodeId) {
-    observe(|t| {
-        if t.wheel
-            .is_some_and(|(old, last)| old == id && last.elapsed() < Duration::from_millis(250))
-        {
-            t.moved = true;
-        }
-    });
-}
+    pub(crate) fn moved(&self, id: nsh_core::NodeId) {
+        self.state.borrow_mut().moved(id);
+    }
 
-pub(crate) fn begin() {
-    observe(|t| {
-        t.frame = true;
-        t.body = false;
-        t.match_row = None;
-    });
-}
+    pub(crate) fn frame(&self) -> Frame {
+        self.state.borrow().frame()
+    }
 
-pub(crate) fn row(text: &str) {
-    observe(|t| {
-        if !t.frame || text.len() > 256 {
-            return;
-        }
-        t.body |= text == "TEXZI-STARTUP-BODY";
-        if t.pending.is_none() || !text.contains('~') {
-            return;
-        }
-        // The fixture has no '~'. Accept exactly one insertion on the actual
-        // synthetic row, never the input sink, a title or an unrelated repaint.
-        let original = text.replacen('~', "", 1);
-        if original == "# TEXZI-STARTUP-HEADING" || original == "TEXZI-STARTUP-BODY" {
-            t.match_row = Some("source");
-        } else if original.len() == 127
-            && original
-                .strip_prefix("TEXZI-LARGE-BODY")
-                .is_some_and(|s| s.bytes().all(|b| b == b'.'))
-        {
-            t.match_row = Some("large");
-        }
-    });
-}
-
-pub(crate) fn end_draw() {
-    observe(|t| t.frame = false);
-}
-
-pub(crate) fn presented() {
-    observe(|t| {
-        let end = tick();
-        t.frame = false;
-        if t.body && !t.readable {
-            t.readable = true;
-            t.event("body", 0, end);
-        }
-        if let Some(row) = t.match_row.take()
-            && let Some((start, kind)) = t.pending.take()
-        {
-            t.event(&format!("{kind}_{row}"), start, end);
-        }
-        if std::mem::take(&mut t.moved) {
-            t.event("scroll", 0, end);
-        }
-    });
+    pub(crate) fn presented(&self, frame: Frame) {
+        self.state
+            .borrow_mut()
+            .presented(frame, tick(), |k, a, b| self.event(k, a, b));
+    }
 }

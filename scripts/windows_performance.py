@@ -32,7 +32,7 @@ def file_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest().upper()
 
 
-def candidate(archive, exe, expected):
+def candidate(archive, exe, expected, commit=None, run=None, attempt=None):
     sha = file_hash(archive)
     if sha != expected.upper():
         raise ValueError("candidate ZIP mismatch")
@@ -43,6 +43,9 @@ def candidate(archive, exe, expected):
                         z.read("build-identity.txt").decode("ascii").splitlines())
         if not re.fullmatch("[a-f0-9]{40}", identity["commit"]) or not identity["version"]:
             raise ValueError("missing build identity")
+        for key, value in (("commit", commit), ("run", run), ("attempt", attempt)):
+            if value is not None and identity.get(key) != value:
+                raise ValueError(f"candidate {key} mismatch")
         if identity["target"] != "x86_64-pc-windows-msvc":
             raise ValueError("expected Windows MSVC release")
         with z.open("texzi-app.exe") as stream:
@@ -59,7 +62,7 @@ def percentiles(values):
 
 
 def rows(raw, package):
-    if raw["schema"] != 1 or any(raw[k] != package[k] for k in ("zip", "exe")):
+    if raw["schema"] != 2 or any(raw[k] != package[k] for k in ("zip", "exe")):
         raise ValueError("mixed candidate or trace version")
     if raw["markdown"] != digest(MARKDOWN) or raw["large"] != large_hash():
         raise ValueError("fixture mismatch")
@@ -67,8 +70,8 @@ def rows(raw, package):
         raise ValueError("require a non-identifying device alias")
     if raw["result"] not in ("passed", "failed", "timeout", "excluded"):
         raise ValueError("unknown result")
-    if raw["result"] == "excluded" and not raw.get("reason", "").strip():
-        raise ValueError("missing exclusion reason")
+    if raw["result"] != "passed" and not (raw.get("reason") or "").strip():
+        raise ValueError("missing failure or exclusion reason")
     base = {k: raw[k] for k in ("id", "os", "device", "cpu", "processors", "result", "phase")}
     base.update(package, dpi=raw.get("dpi") or None, hz=raw.get("hz") if (raw.get("hz") or 0) > 1 else None,
                 reason=raw.get("reason"), cache="process-restart")
@@ -83,11 +86,11 @@ def rows(raw, package):
                 raise ValueError("invalid event order")
             samples[name].append((b - a) * 1000 / frequency)
 
-    for key in ("window", "readable", "editable"):
+    for key in ("window", "readable", "provider"):
         if key != "window" and (raw["mode"] != "rich" or raw.get("readable") is None):
             continue
         interval(key, start, raw.get(key))
-    observed = [raw[k] for k in ("window", "readable", "editable", "source", "plain") if k in raw]
+    observed = [raw[k] for k in ("window", "readable", "provider", "source", "sourceSaved", "plain", "plainSaved") if k in raw]
     if observed != sorted(observed):
         raise ValueError("out of order milestones")
     last = None
@@ -101,8 +104,12 @@ def rows(raw, package):
             raise ValueError("invalid native event")
         previous = b
         if kind in ("change", "ime") and a == b:
+            if pending:
+                raise ValueError("uncancelled earlier input")
             pending = (kind, a)
         elif kind == "superseded":
+            if not pending or pending[1] != a:
+                raise ValueError("invalid superseded input")
             pending = None
         elif kind == "body":
             if not samples["body"] and b <= raw.get("source", b):
@@ -117,17 +124,22 @@ def rows(raw, package):
             if pending != (kind.split("_")[0], a):
                 raise ValueError("missing or superseded input")
             pending = None
-            if stage in raw and a >= raw[stage] and (stage == "plain" or b <= raw.get("plain", b)):
+            if stage in raw and raw[stage] <= a <= b <= raw.get(stage + "Saved", -1):
                 interval(kind, a, b)
+                if kind == "change_source":
+                    interval("editable", start, b)
         else:
             raise ValueError("unrecognized or unarmed trace event")
-    if raw["result"] == "passed" and not all(samples[k] for k in ("window", "readable")):
-        raise ValueError("missing successful startup observations")
+    if raw["result"] == "passed":
+        required = ("window", "readable", "body", "change_source", "change_large")
+        invalid = [k for k in required if len(samples[k]) != 1]
+        if invalid:
+            base.update(result="failed", reason="missing or duplicate: " + ",".join(invalid))
     if raw.get("peakWorkingSet"):
         samples["peak"].append(raw["peakWorkingSet"])
     for metric, mode, fixture in (
         ("window", "shell", "markdown"), ("readable", raw["mode"], "markdown"),
-        ("editable", raw["mode"], "markdown"), ("body", raw["mode"], "markdown"),
+        ("provider", raw["mode"], "markdown"), ("editable", "source", "markdown"), ("body", raw["mode"], "markdown"),
         ("change_source", "source", "markdown"), ("change_large", "plain", "large"),
         ("ime_source", "source", "markdown"), ("ime_large", "plain", "large"),
         ("scroll", "unknown", None), ("peak", "session", None),
@@ -156,10 +168,13 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("exe", type=Path)
     parser.add_argument("sha256")
+    parser.add_argument("--commit")
+    parser.add_argument("--run")
+    parser.add_argument("--attempt")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--trace", type=Path, action="append")
     args = parser.parse_args()
-    package = candidate(args.archive, args.exe, args.sha256)
+    package = candidate(args.archive, args.exe, args.sha256, args.commit, args.run, args.attempt)
     print(json.dumps(package))
     if not args.trace:
         return
@@ -170,13 +185,15 @@ def main():
         raise ValueError("duplicate run")
     records = [row for raw in traces for row in rows(raw, package)]
     args.out.mkdir(parents=True, exist_ok=True)
+    if (args.out / "summary.json").exists():
+        raise FileExistsError("use a fresh report directory")
     with (args.out / "samples.csv").open("x", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=records[0])
         writer.writeheader()
         writer.writerows(records)
-    (args.out / "summary.json").write_text(json.dumps(
-        dict(candidate=package, groups=list(summarize(records))), indent=2), encoding="utf-8")
-    if any(r["result"] != "passed" for r in traces):
+    with (args.out / "summary.json").open("x", encoding="utf-8") as f:
+        json.dump(dict(candidate=package, groups=list(summarize(records))), f, indent=2)
+    if any(r["result"] != "passed" for r in records):
         raise SystemExit("Incomplete trials retained in report")
 
 

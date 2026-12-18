@@ -170,7 +170,7 @@ if ($Trace) {
     if (!$Archive -or $Device -notmatch '^[a-z0-9][a-z0-9._-]{0,95}$' -or (Test-Path -LiteralPath $Trace)) { throw 'Pass a ZIP, device alias and unused trace path.' }
     $start.Environment['TEXZI_SYNTHETIC_TRACE'] = $scratch
     $capture = [ordered]@{
-        schema = 1
+        schema = 2
         id = [guid]::NewGuid().ToString()
         os = [Environment]::OSVersion.Version.ToString()
         device = $Device
@@ -182,12 +182,21 @@ if ($Trace) {
         large = $original
         frequency = [Diagnostics.Stopwatch]::Frequency
         result = 'failed'
+        reason = 'launch'
+        phase = 'launch'
         mode = 'unknown'
         events = @()
     }
     $capture.launch = [Diagnostics.Stopwatch]::GetTimestamp()
 }
-$proc = [Diagnostics.Process]::Start($start)
+try {
+    $proc = [Diagnostics.Process]::Start($start)
+} catch {
+    if ($Trace) {
+        $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Trace -Encoding utf8NoBOM
+    }
+    throw
+}
 $stdout = $proc.StandardOutput.ReadToEndAsync()
 $stderr = $proc.StandardError.ReadToEndAsync()
 $phase = 'visible workbench'
@@ -227,7 +236,7 @@ try {
         $capture.readable = [Diagnostics.Stopwatch]::GetTimestamp()
         # Some rich providers expose only a keyboard sink. Never infer a
         # writable provider from the later source-mode SetValue or autosave.
-        if (Find-OnlyEditor) { $capture.editable = [Diagnostics.Stopwatch]::GetTimestamp() }
+        if (Find-OnlyEditor) { $capture.provider = [Diagnostics.Stopwatch]::GetTimestamp() }
         $capture.dpi = [TexziStartup]::GetDpiForWindow($handle)
         $capture.hz = [TexziStartup]::Refresh($handle)
     }
@@ -238,6 +247,12 @@ try {
     $saved = [IO.File]::ReadAllText($markdown)
     if ($saved.Length -ne $markdownBody.Length + 1 -or $saved.Replace('~', '') -cne $markdownBody) {
         throw 'The Markdown source edit did not preserve the rest of the document.'
+    }
+    if ($Trace) {
+        $bytes = [IO.File]::ReadAllBytes($markdown)
+        $marker = [Array]::IndexOf($bytes, [byte][char]'~')
+        if ($marker -lt 0 -or $bytes.Length -ne $markdownBody.Length + 1) { throw 'Unexpected Markdown marker or BOM.' }
+        $capture.sourceSaved = [Diagnostics.Stopwatch]::GetTimestamp()
     }
     $phase = 'formatted Markdown'
     Select-EditorMode '切换到富文本' '富文本模式'
@@ -256,6 +271,7 @@ try {
             throw 'The 20 MiB edit did not add the expected byte and preserve the complete original text.'
         }
     } finally { $stream.Dispose() }
+    if ($Trace) { $capture.plainSaved = [Diagnostics.Stopwatch]::GetTimestamp() }
     Wait-For 'the saved large file tab to be visible and selected' {
         Find-SelectedItemPattern 'large.txt（已保存）' ([Windows.Automation.ControlType]::Button) $true
     } | Out-Null
@@ -268,7 +284,7 @@ try {
     if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'The workbench did not exit cleanly.' }
     if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) { throw 'Workbench diagnostics did not finish after exit.' }
     Assert-NoWorkbenchPanic $stdout.Result $stderr.Result
-    if ($Trace) { $capture.result = 'passed' }
+    if ($Trace) { $capture.result = 'passed'; $capture.reason = $null }
     Write-Host "Verified Windows workbench PID $($proc.Id), Markdown modes, on-disk edits to both fixtures and clean exit."
 } catch {
     if ($Trace -and $_.Exception.Message.StartsWith('Timed out waiting')) { $capture.result = 'timeout' }
@@ -284,6 +300,7 @@ try {
     if ($stderr.IsCompletedSuccessfully) { Write-Host $stderr.Result }
     if ($Trace) {
         $capture.phase = $phase
+        if ($capture.result -ne 'passed') { $capture.reason = $phase }
         if (!$stderr.IsCompletedSuccessfully) { [void]$stderr.Wait(2000) }
         if ($stderr.IsCompletedSuccessfully) {
             $capture.events = @($stderr.Result -split '\r?\n' | Where-Object { $_ -cmatch '^TEXZI_PERF1 [a-z_]+ \d+ \d+$' })

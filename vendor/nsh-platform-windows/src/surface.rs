@@ -192,6 +192,7 @@ pub fn node_presentation(id: NodeId, baseline: Option<u64>) -> Option<(u64, bool
 pub(crate) struct Surface {
     key: u64,
     pub(crate) presentation: Cell<u64>,
+    pub(crate) performance: Option<Box<crate::performance::Trace>>,
     /// The UI thread the surface was made on: where work that finishes
     /// elsewhere returns to.
     ui_thread: crate::window::UiThread,
@@ -347,6 +348,7 @@ impl Surface {
         let surface = Rc::new(Surface {
             key,
             presentation: Cell::new(0),
+            performance: crate::performance::Trace::new(),
             ui_thread: crate::window::UiThread::current(),
             root: root.clone(),
             dialog_family: RefCell::default(),

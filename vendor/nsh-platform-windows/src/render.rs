@@ -191,6 +191,7 @@ pub(crate) struct DrawCx<'a> {
     /// The pass draws the window's frame: views record where they were
     /// painted (not in snapshots, which leave the screen as it is).
     pub(crate) records: bool,
+    pub(crate) performance: Option<crate::performance::Frame>,
     /// True when the active target uses `D2D1_ALPHA_MODE_IGNORE` (an opaque
     /// window back buffer), so opaque geometric clip layers can initialize
     /// from the background and preserve ClearType subpixel antialiasing.
@@ -276,6 +277,7 @@ impl<'a> DrawCx<'a> {
             clip_skip: 0,
             group_area: None,
             records: false,
+            performance: None,
             opaque_target: false,
             translucent_layers: 0,
         })
@@ -1638,7 +1640,6 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
     });
     let fps = surface.fps();
     let started = fps.as_ref().map(|_| std::time::Instant::now());
-    crate::performance::begin();
     let drawn = draw_into(
         surface,
         &gfx,
@@ -1649,7 +1650,6 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         areas.as_deref(),
         None,
     );
-    crate::performance::end_draw();
     let painted = started.map(|s| s.elapsed());
     match drawn {
         Ok(drawn) => {
@@ -1668,7 +1668,9 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
                 device_lost(surface);
                 return false;
             }
-            crate::performance::presented();
+            if let (Some(trace), Some(frame)) = (&surface.performance, drawn.performance) {
+                trace.presented(frame);
+            }
             surface
                 .presentation
                 .set(surface.presentation.get().wrapping_add(1));
@@ -1868,6 +1870,7 @@ fn device_lost(surface: &Rc<Surface>) {
 
 /// What a pass drew besides pixels.
 struct Drawn {
+    performance: Option<crate::performance::Frame>,
     /// The hosted items drawn and their window rectangles.
     items: Vec<(Rc<dyn Hosted>, RECT)>,
     /// The composed items (web views) and where they go.
@@ -2085,6 +2088,9 @@ fn draw_into(
     // A window of the app's own draws its root alone; where its views were
     // painted is not the main window's.
     cx.records = !offscreen && window.is_none();
+    if cx.records {
+        cx.performance = surface.performance.as_ref().map(|trace| trace.frame());
+    }
     // A see-through window (it clears to transparent) shows the system's
     // blur under its backdrop views.
     if !offscreen && background.a <= 0.0 && crate::backdrop::supported() {
@@ -2159,6 +2165,7 @@ fn draw_into(
         .local_glass
         .take()
         .and_then(|budget| budget.pressure_allowed);
+    let performance = cx.performance.take();
     let local_glass_device_error = cx.local_glass_device_error.take();
     let (layers, error) = match cx.split.take() {
         Some(s) => (s.layers, s.error),
@@ -2175,6 +2182,7 @@ fn draw_into(
         return Err(err);
     }
     result.map(|()| Drawn {
+        performance,
         items,
         composed,
         layers,

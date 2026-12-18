@@ -92,7 +92,9 @@ impl ScrollHost for Host<'_> {
     }
 
     fn moved(&self, offset: Point<Points>) {
-        crate::performance::moved(self.view.id());
+        if let Some(trace) = &self.surface.performance {
+            trace.moved(self.view.id());
+        }
         outline::clamp_moving(self.view);
         overlay::activity(self.surface, self.view);
         self.view.moved();
@@ -576,7 +578,9 @@ fn draw_spinner(cx: &mut DrawCx<'_>, x: f32, y: f32, progress: Percentage, spin:
 /// A wheel or touchpad scroll starts on `view` (a touchpad gesture: it
 /// ends with [`wheel_settle`]).
 pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
-    crate::performance::wheel(view.id());
+    if let Some(trace) = &surface.performance {
+        trace.wheel(view.id());
+    }
     outline::supersede(surface, view);
     shared::wheel_begin(&Host::new(surface, view));
 }
@@ -584,7 +588,9 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// Scrolls `view` by `(dx, dy)` points (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    crate::performance::wheel(view.id());
+    if let Some(trace) = &surface.performance {
+        trace.wheel(view.id());
+    }
     outline::supersede(surface, view);
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
@@ -600,7 +606,9 @@ pub(crate) fn wheel_notch(
     dy: f32,
     line: Point<Points>,
 ) -> Option<(f32, f32)> {
-    crate::performance::wheel(view.id());
+    if let Some(trace) = &surface.performance {
+        trace.wheel(view.id());
+    }
     outline::supersede(surface, view);
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
@@ -614,7 +622,9 @@ pub(crate) fn wheel_notch(
 /// A mouse wheel's notch, `(dx, dy)` points: an animated scroll, which
 /// later notches retarget.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    crate::performance::wheel(view.id());
+    if let Some(trace) = &surface.performance {
+        trace.wheel(view.id());
+    }
     outline::supersede(surface, view);
     shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }

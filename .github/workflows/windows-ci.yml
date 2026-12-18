@@ -47,8 +47,10 @@ jobs:
           python scripts/verify-windows-identity.py --exe dist/unpacked/texzi-app.exe --cli-exe dist/unpacked/texzi.exe --ico crates/texzi-app/assets/app.ico --report windows-identity.json
           ./scripts/test-cli-powershell.ps1 -PackageDir dist/unpacked
           python scripts/test_windows_performance.py -v
+          rustc --edition 2024 --test vendor/nsh-platform-windows/src/performance/recorder.rs -o "$env:RUNNER_TEMP/recorder.exe"
+          & "$env:RUNNER_TEMP/recorder.exe" --nocapture
           $sha = ((Get-Content -LiteralPath dist/SHA256SUMS.txt -First 1) -split '\s+')[0]
-          $candidate = @($archives[0].FullName, 'dist/unpacked/texzi-app.exe', $sha)
+          $candidate = @($archives[0].FullName, 'dist/unpacked/texzi-app.exe', $sha, '--commit', $env:GITHUB_SHA, '--run', $env:GITHUB_RUN_ID, '--attempt', $env:GITHUB_RUN_ATTEMPT)
           python scripts/windows_performance.py @candidate
           New-Item -ItemType Directory -Path performance | Out-Null
           try {
@@ -63,7 +65,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-performance-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          path: performance/
+          path: |
+            performance/raw.json
+            performance/samples.csv
+            performance/summary.json
           retention-days: 14
       - name: Upload the verified Windows x64 candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

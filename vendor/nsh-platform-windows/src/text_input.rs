@@ -1925,7 +1925,9 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState, ime: bool)
     let count = input.count.get() + 1;
     input.count.set(count);
     input.reported_text.replace(text.clone());
-    crate::performance::input(&text, ime);
+    if let Some(trace) = &surface.performance {
+        trace.input(&text, ime);
+    }
     // Always reported: the engine keeps the text for layout and for
     // dropping stale values, whether JS listens or not.
     surface.event(
