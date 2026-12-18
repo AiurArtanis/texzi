@@ -120,6 +120,7 @@ impl Frame {
 
 #[derive(Default)]
 pub(crate) struct Trace {
+    workbench: std::cell::OnceCell<crate::view::WeakView>,
     state: RefCell<Recorder>,
     emitted: Cell<usize>,
     checksum: Cell<u32>,
@@ -159,6 +160,27 @@ fn tick() -> i64 {
 }
 
 impl Trace {
+    // Keep only the original instance. A reopened window can reuse both IDs.
+    pub(crate) fn opened(&self, id: &str, root: &crate::view::NshView) {
+        if id == "main" {
+            let _ = self.workbench.set(root.downgrade());
+        }
+    }
+
+    pub(crate) fn main_pass(&self, root: Option<&crate::view::NshView>, offscreen: bool) -> bool {
+        !offscreen
+            && root.is_some()
+            && self.workbench.get().and_then(|v| v.upgrade()).as_ref() == root
+    }
+
+    pub(crate) fn owns_input(&self, view: &crate::view::NshView) -> bool {
+        let mut root = view.clone();
+        while let Some(parent) = root.parent_view() {
+            root = parent;
+        }
+        self.main_pass(Some(&root), false)
+    }
+
     pub(crate) fn new() -> Option<Box<Self>> {
         enabled().then(|| {
             let mut frequency = 0;
@@ -325,5 +347,35 @@ impl Drop for Trace {
                 self.checksum.get()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod workbench_tests {
+    use super::Trace;
+    use crate::view::NshView;
+    use nsh_core::ViewKind;
+
+    #[test]
+    fn only_the_declared_workbench_can_pair_input_and_present() {
+        let trace = Trace::default();
+        let other = NshView::new(8, ViewKind::Modal);
+        let root = NshView::new(7, ViewKind::Modal);
+        let field = NshView::new(10, ViewKind::Input);
+        field.insert_before(&root, None);
+        trace.opened("texzi-blitz", &other);
+        assert!(!trace.owns_input(&field));
+        trace.opened("main", &root);
+        assert!(trace.owns_input(&field));
+        assert!(trace.main_pass(Some(&root), false));
+        assert!(!trace.main_pass(None, false));
+        assert!(!trace.main_pass(Some(&root), true));
+        assert!(!trace.main_pass(Some(&other), false));
+        let foreign = NshView::new(11, ViewKind::Input);
+        foreign.insert_before(&other, None);
+        assert!(!trace.owns_input(&foreign));
+        let reopened = NshView::new(7, ViewKind::Modal);
+        trace.opened("main", &reopened);
+        assert!(!trace.main_pass(Some(&reopened), false));
     }
 }
