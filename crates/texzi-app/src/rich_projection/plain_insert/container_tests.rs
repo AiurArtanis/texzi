@@ -2,6 +2,8 @@ use super::*;
 use crate::rich_projection::{FULL_PARSE_COUNT, manager};
 use nsh_base::rich_editor::state::{EditorState, EditorStateConfig, TransactionOrigin};
 
+mod seeded;
+
 const CASES: &[(&str, &str, &str)] = &[
     (
         "ordered",
