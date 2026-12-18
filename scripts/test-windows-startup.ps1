@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Exe)
+param([Parameter(Mandatory)][string]$Exe, [string]$Trace, [string]$Archive, [string]$Device)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -11,6 +11,15 @@ public static class TexziStartup {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int key, out int value, int size);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr dc, int index);
+    public static int Refresh(IntPtr window) {
+        var dc = GetDC(window);
+        if (dc == IntPtr.Zero) return 0;
+        try { return GetDeviceCaps(dc, 116); } finally { ReleaseDC(window, dc); }
+    }
     public static bool Visible(IntPtr window) =>
         IsWindowVisible(window) && GetClientRect(window, out var r) && r.right > r.left && r.bottom > r.top &&
         DwmGetWindowAttribute(window, 14, out var cloaked, 4) == 0 && cloaked == 0;
@@ -91,11 +100,15 @@ function Select-EditorMode([string]$Name, [string]$SelectedName) {
         Find-SelectedItemPattern $SelectedName ([Windows.Automation.ControlType]::RadioButton) $true
     } | Out-Null
 }
-function Has-Text([string]$Text) {
+function Has-Text([string]$Text, [switch]$Visible) {
     $nodes = $workbench.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
     foreach ($node in $nodes) {
         $name = $node.Current.Name
-        if ($name -and $name.Contains($Text)) { return $true }
+        if ($name -and $name.Contains($Text)) {
+            if (!$Visible) { return $true }
+            $bounds = $node.Current.BoundingRectangle
+            if (!$node.Current.IsOffscreen -and !$bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) { return $true }
+        }
     }
     return $false
 }
@@ -118,6 +131,10 @@ function Edit-AndWaitForSave([string]$Path) {
     # A write in the isolated fixture verifies which document the sink actually edits.
     $length = (Get-Item -LiteralPath $Path).Length
     $editor = Wait-For "the editable body of $Path" { Find-OnlyEditor }
+    if ($Trace) {
+        $key = if ($Path -eq $markdown) { 'source' } else { 'plain' }
+        $capture[$key] = [Diagnostics.Stopwatch]::GetTimestamp()
+    }
     $editor.SetValue('~')
     Wait-For "the edit saved to $Path" {
         try {
@@ -149,7 +166,37 @@ $start.Environment['APPDATA'] = $roaming
 $start.Environment['RUST_BACKTRACE'] = '1'
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
-$proc = [Diagnostics.Process]::Start($start)
+if ($Trace) {
+    if (!$Archive -or $Device -notmatch '^[a-z0-9][a-z0-9._-]{0,95}$' -or (Test-Path -LiteralPath $Trace)) { throw 'Pass a ZIP, device alias and unused trace path.' }
+    $start.Environment['TEXZI_SYNTHETIC_TRACE'] = $scratch
+    $capture = [ordered]@{
+        schema = 2
+        id = [guid]::NewGuid().ToString()
+        os = [Environment]::OSVersion.Version.ToString()
+        device = $Device
+        cpu = $env:PROCESSOR_IDENTIFIER
+        processors = [Environment]::ProcessorCount
+        zip = (Get-FileHash -LiteralPath $Archive).Hash
+        exe = (Get-FileHash -LiteralPath $Exe).Hash
+        markdown = (Get-FileHash -LiteralPath $markdown).Hash
+        large = $original
+        frequency = [Diagnostics.Stopwatch]::Frequency
+        result = 'failed'
+        reason = 'launch'
+        phase = 'launch'
+        mode = 'unknown'
+        events = @()
+    }
+    $capture.launch = [Diagnostics.Stopwatch]::GetTimestamp()
+}
+try {
+    $proc = [Diagnostics.Process]::Start($start)
+} catch {
+    if ($Trace) {
+        $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Trace -Encoding utf8NoBOM
+    }
+    throw
+}
 $stdout = $proc.StandardOutput.ReadToEndAsync()
 $stderr = $proc.StandardError.ReadToEndAsync()
 $phase = 'visible workbench'
@@ -161,6 +208,14 @@ try {
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button))
     $workbench = Wait-For 'a visible workbench' {
         $roots = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $mine)
+        if ($Trace -and !$capture.Contains('window')) {
+            foreach ($root in $roots) {
+                if ([TexziStartup]::Visible($root.Current.NativeWindowHandle)) {
+                    $capture.window = [Diagnostics.Stopwatch]::GetTimestamp()
+                    break
+                }
+            }
+        }
         $visible = @($roots | Where-Object {
             [TexziStartup]::Visible($_.Current.NativeWindowHandle) -and
             $_.FindFirst([Windows.Automation.TreeScope]::Descendants, $commandPanelButton)
@@ -171,6 +226,20 @@ try {
     Wait-For 'the workbench command panel button' {
         $workbench.FindFirst([Windows.Automation.TreeScope]::Descendants, $commandPanelButton)
     } | Out-Null
+    if ($Trace) {
+        $phase = 'restored rich document'
+        Wait-For 'the restored rich body' {
+            (Find-SelectedItemPattern '富文本模式' ([Windows.Automation.ControlType]::RadioButton) $true) -and
+                (Has-Text 'TEXZI-STARTUP-BODY' -Visible)
+        } | Out-Null
+        $capture.mode = 'rich'
+        $capture.readable = [Diagnostics.Stopwatch]::GetTimestamp()
+        # Some rich providers expose only a keyboard sink. Never infer a
+        # writable provider from the later source-mode SetValue or autosave.
+        if (Find-OnlyEditor) { $capture.provider = [Diagnostics.Stopwatch]::GetTimestamp() }
+        $capture.dpi = [TexziStartup]::GetDpiForWindow($handle)
+        $capture.hz = [TexziStartup]::Refresh($handle)
+    }
     $phase = 'Markdown source and autosave'
     Select-EditorMode '切换到纯文本' '纯文本模式'
     Wait-For 'Markdown source' { (Find-Named '切换到富文本') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
@@ -178,6 +247,12 @@ try {
     $saved = [IO.File]::ReadAllText($markdown)
     if ($saved.Length -ne $markdownBody.Length + 1 -or $saved.Replace('~', '') -cne $markdownBody) {
         throw 'The Markdown source edit did not preserve the rest of the document.'
+    }
+    if ($Trace) {
+        $bytes = [IO.File]::ReadAllBytes($markdown)
+        $marker = [Array]::IndexOf($bytes, [byte][char]'~')
+        if ($marker -lt 0 -or $bytes.Length -ne $markdownBody.Length + 1) { throw 'Unexpected Markdown marker or BOM.' }
+        $capture.sourceSaved = [Diagnostics.Stopwatch]::GetTimestamp()
     }
     $phase = 'formatted Markdown'
     Select-EditorMode '切换到富文本' '富文本模式'
@@ -196,16 +271,23 @@ try {
             throw 'The 20 MiB edit did not add the expected byte and preserve the complete original text.'
         }
     } finally { $stream.Dispose() }
+    if ($Trace) { $capture.plainSaved = [Diagnostics.Stopwatch]::GetTimestamp() }
     Wait-For 'the saved large file tab to be visible and selected' {
         Find-SelectedItemPattern 'large.txt（已保存）' ([Windows.Automation.ControlType]::Button) $true
     } | Out-Null
     $phase = 'clean process exit'
+    if ($Trace) {
+        $proc.Refresh()
+        $capture.peakWorkingSet = $proc.PeakWorkingSet64
+    }
     if (![TexziStartup]::Close($handle)) { throw 'Failed to request close on the workbench.' }
     if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'The workbench did not exit cleanly.' }
     if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) { throw 'Workbench diagnostics did not finish after exit.' }
     Assert-NoWorkbenchPanic $stdout.Result $stderr.Result
+    if ($Trace) { $capture.result = 'passed'; $capture.reason = $null }
     Write-Host "Verified Windows workbench PID $($proc.Id), Markdown modes, on-disk edits to both fixtures and clean exit."
 } catch {
+    if ($Trace -and $_.Exception.Message.StartsWith('Timed out waiting')) { $capture.result = 'timeout' }
     Write-Host "Startup check failed during $phase."
     Write-Host $_.ScriptStackTrace
     throw
@@ -216,6 +298,15 @@ try {
     }
     if ($stdout.IsCompletedSuccessfully) { Write-Host $stdout.Result }
     if ($stderr.IsCompletedSuccessfully) { Write-Host $stderr.Result }
+    if ($Trace) {
+        $capture.phase = $phase
+        if ($capture.result -ne 'passed') { $capture.reason = $phase }
+        if (!$stderr.IsCompletedSuccessfully) { [void]$stderr.Wait(2000) }
+        if ($stderr.IsCompletedSuccessfully) {
+            $capture.events = @($stderr.Result -split '\r?\n' | Where-Object { $_ -cmatch '^TEXZI_PERF1 [a-z_]+ \d+ \d+$' })
+        }
+        $capture | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Trace -Encoding utf8NoBOM
+    }
     $proc.Dispose()
 }
 $owned = Get-Item -LiteralPath $scratch

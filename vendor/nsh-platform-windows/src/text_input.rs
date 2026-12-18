@@ -1917,7 +1917,7 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
 
 /// Reports the committed text with a new edit count if it differs from what
 /// the engine has.
-fn report_text(surface: &Surface, view: &NshView, input: &InputState) -> bool {
+fn report_text(surface: &Surface, view: &NshView, input: &InputState, ime: bool) -> bool {
     let text = input.committed_text();
     if *input.reported_text.borrow() == text {
         return false;
@@ -1925,6 +1925,9 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     let count = input.count.get() + 1;
     input.count.set(count);
     input.reported_text.replace(text.clone());
+    if let Some(trace) = &surface.performance {
+        trace.input(&text, ime);
+    }
     // Always reported: the engine keeps the text for layout and for
     // dropping stale values, whether JS listens or not.
     surface.event(
@@ -1950,7 +1953,7 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         // The commit's `onChangeText`, then the composition's end; any
         // composition started since belongs to the next span, not the commit.
         input.composing.set(started);
-        changed = report_text(surface, view, input);
+        changed = report_text(surface, view, input, true);
         input.composing.set(None);
         report_composition(surface, view, input);
     }
@@ -1963,7 +1966,7 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         {
             report_composition(surface, view, input);
         } else if notes.changed && input.composing.get().is_none() {
-            changed |= report_text(surface, view, input);
+            changed |= report_text(surface, view, input, false);
         }
     }
     if input.composing.get().is_none() {
