@@ -22,8 +22,8 @@ impl TableRow {
         let right = table.get(at..)?;
         if !left
             .trim_end_matches(diacritic)
-            .ends_with(char::is_alphanumeric)
-            || !right.starts_with(char::is_alphanumeric)
+            .ends_with(char::is_alphabetic)
+            || !right.starts_with(char::is_alphabetic)
         {
             return None;
         }

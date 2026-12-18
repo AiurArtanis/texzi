@@ -13,8 +13,16 @@ fn table() -> String {
 fn repeated_table_rows_match_cold_projection_and_history_at_all_three_sites() {
     let runtime = nsh_core::element::Runtime::default();
     let _entered = runtime.enter();
-    for (site, eol) in [(0, "\n"), (3, "\r\n"), (7, "\n")] {
-        let mut raw = table().replace('\n', eol);
+    for (rows, site, eol) in [
+        (8, 0, "\n"),
+        (8, 3, "\r\n"),
+        (8, 7, "\n"),
+        (16, 0, "\n"),
+        (16, 7, "\r\n"),
+        (16, 15, "\n"),
+    ] {
+        let mut raw = format!("{HEADER}{}", format!("{ROW}\n").repeat(rows)).replace('\n', eol);
+        let mut local = 0;
         let source = NativeView::fixture(&raw);
         let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
         gate.to_rich();
@@ -46,11 +54,15 @@ fn repeated_table_rows_match_cold_projection_and_history_at_all_three_sites() {
             let count = FULL_PARSE_COUNT.get();
             session.dispatch(tr).unwrap();
             assert_eq!(view.snapshot().unwrap().revision, rev + 1);
+            // The original 8-row draft reaches the cost boundary on input 88.
+            // Keep typing through the transition, including across Undo/Redo.
+            let reimported = FULL_PARSE_COUNT.get() == count;
             assert_eq!(
-                FULL_PARSE_COUNT.get(),
-                count,
-                "row {site}, turn {turn}, {text:?}"
+                reimported,
+                rows == 16 || turn < 87,
+                "{rows} rows, row {site}, turn {turn}, {text:?}"
             );
+            local += usize::from(reimported);
             let mut next = raw.clone();
             next.insert_str(disk, text);
             let caret = byte + text.len();
@@ -64,7 +76,9 @@ fn repeated_table_rows_match_cold_projection_and_history_at_all_three_sites() {
             byte = caret;
             raw = next;
         }
-        eprintln!("TABLE_ROW site={site} edits=200 cold=600 undo=200 redo=200");
+        eprintln!(
+            "TABLE_ROW rows={rows} site={site} local={local} edits=200 cold=600 undo=200 redo=200"
+        );
     }
 }
 
@@ -158,8 +172,11 @@ fn a_table_edit_needing_more_context_still_takes_the_normal_import_path() {
         (format!("{raw}\nTail"), 1),
         (raw.replacen("xxxx", "x\u{345}xxx", 1), 1),
         (raw.replacen("中文", "[link](./next)", 1), 1),
+        (raw.replacen("xxxx", "12", 1), 1),
+        (raw.replacen("xxxx", "1x", 1), 1),
+        (raw.replacen("xxxx", "x2", 1), 1),
     ] {
-        let byte = doc.find("甲x").unwrap() + "甲".len() + offset;
+        let byte = doc.find("甲").unwrap() + "甲".len() + offset;
         let p = Projection::parse(&schema, doc).unwrap();
         let state =
             EditorState::create(EditorStateConfig::new(schema.clone()).doc(p.doc.clone())).unwrap();
@@ -178,4 +195,49 @@ fn a_table_edit_needing_more_context_still_takes_the_normal_import_path() {
         raw.insert(byte, 'X');
         compare(&actual.unwrap(), &Projection::parse(&schema, raw).unwrap());
     }
+}
+
+#[test]
+fn supplementary_letter_moves_the_next_identical_row_by_four_bytes_and_two_utf16_units() {
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let raw = table();
+    let byte = raw.find("xxxx").unwrap() + 1;
+    let later = raw.match_indices("xxxx").nth(1).unwrap().0 + 1;
+    let source = NativeView::fixture(&raw);
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.to_rich();
+    let view = gate.selection_view();
+    let session = gate.session();
+    let point = |at| {
+        gate.with_visible_projection(view.snapshot().unwrap().revision, |p| {
+            let pos = p.rich_position(at).unwrap();
+            assert_eq!(p.source_position(pos), Some(at));
+            pos
+        })
+        .unwrap()
+    };
+    let (before, after) = (point(byte), point(later));
+    let state = session.state();
+    let mut select = state.tr();
+    select.set_selection(TextSelection::create(state.doc(), before, Some(before)));
+    session.dispatch(select).unwrap();
+    view.fence();
+    let mut tr = session.state().tr();
+    tr.insert_text("𠀀", None, None);
+    tr.set_origin(TransactionOrigin::Input);
+    let count = FULL_PARSE_COUNT.get();
+    session.dispatch(tr).unwrap();
+    assert_eq!(FULL_PARSE_COUNT.get(), count);
+    view.fence();
+    let mut expected = raw.clone();
+    expected.insert(byte, '𠀀');
+    seeded::check(&gate, &expected, (byte + 4, byte + 4));
+    assert_eq!(point(later + 4), after + 2);
+    gate.shell_history(true).unwrap();
+    seeded::check(&gate, &raw, (byte, byte));
+    assert_eq!(point(later), after);
+    gate.shell_history(false).unwrap();
+    seeded::check(&gate, &expected, (byte + 4, byte + 4));
+    assert_eq!(point(later + 4), after + 2);
 }
