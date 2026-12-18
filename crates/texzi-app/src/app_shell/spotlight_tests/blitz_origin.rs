@@ -1,5 +1,5 @@
 use super::{Harness, rich_origin::checked};
-use crate::editor_owner::NativeView;
+use std::time::Instant;
 use nsh_base::{
     editor::{EditorApi, EditorPosition, EditorSelection, ExternalDocument},
     rich_editor::view::RichEditorApi,
@@ -16,7 +16,7 @@ fn exercise(rich: bool, shortcut: bool, right: bool) {
     h.pump_editor_layout = true;
     checked(&mut h, move |shell| {
         shell.add_with_mode(
-            NativeView::fixture("左🧭右乙"),
+            crate::editor_owner::NativeView::fixture("左🧭右乙"),
             Some("blitz-origin.md".into()),
             Some(rich),
         );
