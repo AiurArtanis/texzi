@@ -195,6 +195,35 @@ impl Blitz {
             .pressed
             .take()
             .unwrap_or_else(|| self.capture_editor());
+        #[cfg(not(test))]
+        if let Some(t) = target.as_ref() {
+            let (body, input) = (t.body, t.input);
+            let owner = self.clone();
+            let generation = self.generation.get();
+            let started = std::time::Instant::now();
+            spawn(async move {
+                let same = nsh_core::element::run_on_main_thread(move || {
+                    nsh_platform_windows::TextMenuTarget::resume_editor(body, input, false)
+                        == Some(true)
+                })
+                .await
+                .unwrap_or(false);
+                if generation == owner.generation.get() && started.elapsed() < super::probe::BUDGET
+                {
+                    owner.open(
+                        target
+                            .filter(|o| {
+                                same && o
+                                    .live()
+                                    .is_some_and(|d| d.editing_focus.get() == Some(o.rich))
+                            })
+                            .map(Invocation::Workbench)
+                            .unwrap_or(Invocation::Internal),
+                    );
+                }
+            });
+            return;
+        }
         self.open(
             target
                 .filter(|t| t.live().is_some())

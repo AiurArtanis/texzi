@@ -1,12 +1,14 @@
 use super::{Harness, rich_origin::checked};
-use std::time::Instant;
 use nsh_base::{
     editor::{EditorApi, EditorPosition, EditorSelection, ExternalDocument},
     rich_editor::view::RichEditorApi,
 };
-use nsh_core::{EventKind, EventPayload};
+use std::time::Instant;
 
 fn exercise(rich: bool, shortcut: bool, right: bool) {
+    scenario(rich, shortcut, right, false)
+}
+fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
     use nsh_core::{
         desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState},
         prelude::*,
@@ -102,6 +104,15 @@ fn exercise(rich: bool, shortcut: bool, right: bool) {
         },
     );
     h.settle();
+    if stale {
+        checked(&mut h, |s| {
+            let d = s.current().unwrap();
+            let api = d.reference.api::<EditorApi>().unwrap();
+            for n in [0, 3] {
+                api.set_selections(vec![EditorSelection::caret(EditorPosition::new(0, n))]);
+            }
+        });
+    }
     let insert = *h
         .control_labels
         .iter()
@@ -123,6 +134,15 @@ fn exercise(rich: bool, shortcut: bool, right: bool) {
         let d = s.current().unwrap();
         let v = d.gate.selection_view();
         let end = v.snapshot().unwrap();
+        if stale {
+            assert_eq!(end.rope.to_string(), "左🧭右乙");
+            assert_eq!(end.revision, 0);
+            assert_eq!(end.selections.ranges, [(7, 7)]);
+            assert!(end.view_epoch > 1);
+            assert_eq!(v.can_history(), (false, false));
+            assert!(s.blitz.test_refused("星A😀"));
+            return;
+        }
         assert_eq!(end.rope.to_string(), "左🧭星A😀右乙");
         assert_eq!(end.revision, 1);
         assert_eq!(end.selections.ranges, [(15, 15)]);
@@ -149,6 +169,14 @@ fn source_hotkey_blitz() {
 #[test]
 fn rich_hotkey_blitz() {
     exercise(true, true, false)
+}
+#[test]
+fn selection_roundtrip_invalidates_blitz() {
+    scenario(false, true, false, true)
+}
+#[test]
+fn right_rich_group_blitz() {
+    exercise(true, true, true)
 }
 #[test]
 fn right_group_blitz() {

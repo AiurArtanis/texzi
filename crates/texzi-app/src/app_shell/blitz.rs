@@ -108,6 +108,7 @@ enum Invocation {
     Workbench(Rc<workbench::Origin>),
     Internal,
     Unavailable(Option<DisplayId>),
+    NoAdapter(Option<DisplayId>, Option<&'static str>),
     UnverifiedHost(Option<DisplayId>, &'static str),
     #[cfg(windows)]
     External(windows::Target),
@@ -129,6 +130,10 @@ impl Invocation {
             Self::UnverifiedHost(_, name) => {
                 crate::i18n::format("blitz.unverifiedHost", &[("name", name)])
             }
+            Self::NoAdapter(_, Some(name)) => {
+                crate::i18n::format("blitz.unverifiedHost", &[("name", name)])
+            }
+            Self::NoAdapter(_, None) => crate::i18n::text("blitz.fieldDetected").into(),
             Self::Unavailable(_) => crate::i18n::text("blitz.writebackTargetUnavailable").into(),
             #[cfg(windows)]
             Self::External(target) => target.caption(),
@@ -140,7 +145,9 @@ impl Invocation {
     fn display(&self) -> Option<DisplayId> {
         match self {
             Self::Internal | Self::Workbench(_) => None,
-            Self::Unavailable(display) | Self::UnverifiedHost(display, _) => *display,
+            Self::NoAdapter(display, _)
+            | Self::Unavailable(display)
+            | Self::UnverifiedHost(display, _) => *display,
             #[cfg(windows)]
             Self::External(target) => target.display(),
             #[cfg(all(windows, test))]
@@ -154,7 +161,10 @@ impl Invocation {
             Self::External(_) | Self::Workbench(_) => true,
             #[cfg(test)]
             Self::WritebackProbe(_) => true,
-            Self::Internal | Self::Unavailable(_) | Self::UnverifiedHost(..) => false,
+            Self::NoAdapter(..)
+            | Self::Internal
+            | Self::Unavailable(_)
+            | Self::UnverifiedHost(..) => false,
         }
     }
 }
@@ -479,7 +489,9 @@ impl Blitz {
         self.warning.set(
             matches!(
                 invocation,
-                Invocation::Unavailable(_) | Invocation::UnverifiedHost(..)
+                Invocation::NoAdapter(..)
+                    | Invocation::Unavailable(_)
+                    | Invocation::UnverifiedHost(..)
             )
             .then_some(DraftWarning::Unavailable),
         );
@@ -737,9 +749,14 @@ impl Blitz {
             Some(Feedback::CopyPending(_)) => crate::i18n::text("blitz.copyingDraft").into(),
             None => crate::i18n::text(match self.draft_warning() {
                 Some(DraftWarning::Unknown) => "blitz.unknownStatus",
-                Some(
-                    DraftWarning::Changed | DraftWarning::Refused | DraftWarning::RestoreFailed,
-                ) => "blitz.refusedStatus",
+                Some(DraftWarning::RestoreFailed) => "blitz.restoreFailed",
+                Some(DraftWarning::Changed | DraftWarning::Refused) => "blitz.refusedStatus",
+                _ if self
+                    .invocation
+                    .with(|mode| matches!(mode, Some(Invocation::NoAdapter(..)))) =>
+                {
+                    "blitz.noAdapter"
+                }
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => "blitz.unboundStatus",
             })
@@ -760,6 +777,14 @@ impl Blitz {
         self.warning.get()
     }
 
+    #[cfg(test)]
+    pub(super) fn test_refused(&self, text: &str) -> bool {
+        self.window.borrow().is_some()
+            && !self.show_insert()
+            && !self.sending.get()
+            && self.draft().as_deref() == Ok(text)
+            && self.draft_warning() == Some(DraftWarning::Refused)
+    }
     fn show_insert(&self) -> bool {
         #[cfg(windows)]
         {
@@ -2589,6 +2614,20 @@ mod tests {
             assert_eq!(mounted.draft_and_warning().0, DRAFT);
         }
 
+        #[test]
+        fn detected_field_without_adapter_keeps_copy_only() {
+            let mut mounted = MountedWriteback::new(None);
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                blitz
+                    .invocation
+                    .set(Some(Invocation::NoAdapter(None, None)))
+            });
+            mounted.pump();
+            assert_eq!(mounted.footer(), crate::i18n::text("blitz.noAdapter"));
+            assert!(!mounted.ctrl_enter(mounted.window.unwrap()));
+            assert_eq!(mounted.draft_and_warning().0, DRAFT);
+        }
         fn inject_edit(mounted: &mut MountedWriteback) {
             let blitz = mounted.blitz.clone();
             inspect(&mut mounted.core, move || {

@@ -41,6 +41,68 @@ pub(super) enum Evidence {
     Unsupported,
 }
 
+impl Evidence {
+    pub(super) fn identified(self) -> bool {
+        matches!(
+            self,
+            Self::FocusedEdit
+                | Self::FocusedDocument
+                | Self::NativeEdit
+                | Self::NoReceipt
+                | Self::ReadOnly
+                | Self::SelectionConflict
+                | Self::Composing
+        )
+    }
+}
+
+fn can_witness(value: Option<bool>, text: Option<bool>, range_readonly: Option<bool>) -> bool {
+    text == Some(true)
+        && match value {
+            // The caller checked CurrentIsReadOnly on the live Value provider.
+            Some(true) => true,
+            Some(false) => range_readonly == Some(false),
+            None => false,
+        }
+}
+
+#[test]
+fn text_only_edit_requires_explicit_writable_range() {
+    assert!(can_witness(Some(false), Some(true), Some(false)));
+    for missing in [None, Some(true)] {
+        assert!(!can_witness(Some(false), Some(true), missing));
+    }
+    assert!(!can_witness(None, Some(true), Some(false)));
+    for missing in [None, Some(false)] {
+        assert!(!can_witness(Some(true), missing, Some(false)));
+        assert!(!can_witness(Some(false), missing, Some(false)));
+    }
+}
+
+const PROPERTIES: &[UIA_PROPERTY_ID] = &[
+    UIA_ControlTypePropertyId,
+    UIA_ProcessIdPropertyId,
+    UIA_NativeWindowHandlePropertyId,
+    UIA_HasKeyboardFocusPropertyId,
+    UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_IsTextPatternAvailablePropertyId,
+    UIA_IsTextPattern2AvailablePropertyId,
+    UIA_IsTextEditPatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId,
+];
+
+fn boolean(value: &windows::Win32::System::Variant::VARIANT) -> Option<bool> {
+    // SAFETY: read only the discriminant before converting a verified VT_BOOL.
+    if unsafe { value.Anonymous.Anonymous.vt } != windows::Win32::System::Variant::VT_BOOL {
+        return None;
+    }
+    bool::try_from(value).ok()
+}
+
+#[cfg(test)]
+mod own_provider;
 enum Check {
     Bind,
     Recheck(Arc<()>),
@@ -330,19 +392,7 @@ fn observe(
     unsafe {
         let cache = client.CreateCacheRequest().ok()?;
         cache.SetTreeScope(TreeScope_Element).ok()?;
-        for property in [
-            UIA_ControlTypePropertyId,
-            UIA_ProcessIdPropertyId,
-            UIA_NativeWindowHandlePropertyId,
-            UIA_HasKeyboardFocusPropertyId,
-            UIA_IsEnabledPropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_IsPasswordPropertyId,
-            UIA_IsTextPatternAvailablePropertyId,
-            UIA_IsTextPattern2AvailablePropertyId,
-            UIA_IsTextEditPatternAvailablePropertyId,
-            UIA_IsValuePatternAvailablePropertyId,
-        ] {
+        for &property in PROPERTIES {
             cache.AddProperty(property).ok()?;
         }
         if !current() {
@@ -353,7 +403,7 @@ fn observe(
             let value = node.GetCachedPropertyValueEx(property, true).ok()?;
             (!client.CheckNotSupported(&value).ok()?.as_bool()).then_some(value)
         };
-        let flag = |id| bool::try_from(&field(&leaf, id)?).ok();
+        let flag = |id| boolean(&field(&leaf, id)?);
         if flag(UIA_IsPasswordPropertyId) != Some(false)
             || flag(UIA_IsEnabledPropertyId) != Some(true)
             || flag(UIA_IsOffscreenPropertyId) != Some(false)
@@ -428,13 +478,16 @@ fn observe(
         if !source.exact_leaf(native(&leaf)?, pid(&leaf)?) {
             return Some(Evidence::FocusedDocument);
         }
+        let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
+        let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
         if kind == Evidence::FocusedEdit
-            && flag(UIA_IsValuePatternAvailablePropertyId) == Some(true)
+            && text_available == Some(true)
+            && value_available.is_some()
         {
             // UIA never grants an insertion by itself. Reject contradictory
             // provider state even for the native adapter. Only compare
             // endpoints; never read content, enclosing ranges or names.
-            if flag(UIA_IsTextPatternAvailablePropertyId) == Some(true) {
+            {
                 let pattern: IUIAutomationTextPattern =
                     leaf.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
                 let ranges = pattern.GetSelection().ok()?;
@@ -446,6 +499,21 @@ fn observe(
                 let end = TextPatternRangeEndpoint_End;
                 if range.CompareEndpoints(start, &range, end).ok()? != 0 {
                     return Some(Evidence::SelectionConflict);
+                }
+                let read_only = if value_available == Some(false) {
+                    range
+                        .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                        .ok()
+                        .and_then(|v| boolean(&v))
+                } else {
+                    None
+                };
+                if !can_witness(value_available, text_available, read_only) {
+                    return Some(if read_only == Some(true) {
+                        Evidence::ReadOnly
+                    } else {
+                        kind
+                    });
                 }
                 if flag(UIA_IsTextPattern2AvailablePropertyId) == Some(true) {
                     let p: IUIAutomationTextPattern2 =

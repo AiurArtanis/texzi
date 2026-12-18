@@ -5904,7 +5904,8 @@ fn activity_icon(
                 .when(capture.is_some(), |b| {
                     let down = capture.unwrap();
                     let up = down.clone();
-                    b.on_press_down(move |_: &()| down.press_editor())
+                    b.test_id("texzi.blitz.launch")
+                        .on_press_down(move |_: &()| down.press_editor())
                         .on_press_up(move |_: &()| up.release_editor())
                 })
                 .selected(selected.clone())

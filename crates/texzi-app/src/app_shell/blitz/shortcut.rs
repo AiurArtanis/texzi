@@ -92,6 +92,7 @@ pub(super) fn install(
                 if !active() || generation != blitz.generation.get() {
                     continue;
                 }
+                source.identified = evidence.identified();
                 source.target = target.map(|t| t.on_display(source.display));
                 if cfg!(debug_assertions)
                     && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
@@ -231,6 +232,7 @@ struct Source {
     until: Instant,
     identity: windows::ShortcutSource,
     target: Option<windows::Target>,
+    identified: bool,
     display: Option<DisplayId>,
 }
 
@@ -266,6 +268,7 @@ impl Source {
             Capture::Bound(Self {
                 identity,
                 target: None,
+                identified: false,
                 started,
                 until: started + budget,
                 display,
@@ -283,6 +286,7 @@ impl Source {
             Some(target) if Instant::now() < self.until && target.has_focus() => {
                 Invocation::External(target)
             }
+            _ if self.identified => Invocation::NoAdapter(self.display, self.identity.known_host()),
             _ => match self.identity.known_host() {
                 Some(name) => Invocation::UnverifiedHost(self.display, name),
                 None => Invocation::Unavailable(self.display),
