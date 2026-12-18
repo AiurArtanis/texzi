@@ -3,6 +3,80 @@ use crate::{editor_owner::NativeView, rich_owner::ModeGate};
 use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
 
 #[test]
+fn a_word_insertion_cannot_turn_a_leading_rule_into_hidden_frontmatter_on_reopen() {
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    for (line, padding) in [
+        ("ab | cd", 131055),
+        ("ab z cd", 131055),
+        ("ab | cd", 131054),
+    ] {
+        let raw = format!("---\nk: {}\n\n{line}\n\n---\n\nTail", "a".repeat(padding));
+        let at = raw.find(line).unwrap() + 1;
+        let crosses = padding == 131055;
+        assert_eq!(at, padding + 10);
+        let mut edited = raw.clone();
+        edited.insert(at, 'X');
+        let source = NativeView::fixture(&raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        let session = gate.session();
+        let view = gate.selection_view();
+        let state = session.state();
+        assert_ne!(state.doc().child(0).ty().name(), "yamlFrontmatter");
+        let cold = Projection::parse(state.schema(), edited.clone()).unwrap();
+        assert_eq!(cold.doc.child(0).ty().name() == "yamlFrontmatter", crosses);
+        let rev = view.snapshot().unwrap().revision;
+        let pos = gate
+            .with_visible_projection(rev, |p| p.rich_position(at).unwrap())
+            .unwrap();
+        let mut select = state.tr();
+        select.set_selection(TextSelection::create(state.doc(), pos, Some(pos)));
+        session.dispatch(select).unwrap();
+        view.fence();
+        let mut tr = session.state().tr();
+        tr.insert_text("X", None, None);
+        tr.set_origin(TransactionOrigin::Input);
+        let count = FULL_PARSE_COUNT.get();
+        let result = session.dispatch(tr);
+        let calls = FULL_PARSE_COUNT.get() - count;
+        let snap = view.snapshot().unwrap();
+        let live = session.state();
+        let depth =
+            view.inspect(|store, id| store.history_depth(store.view(id).unwrap().doc).unwrap());
+        eprintln!(
+            "HEADER_LIMIT line={line:?} at={at} full={calls} revision={} history={depth:?} live={} candidate={} status={}",
+            snap.revision,
+            live.doc().child(0).ty().name(),
+            cold.doc.child(0).ty().name(),
+            gate.status.get()
+        );
+        if crosses {
+            assert_eq!(snap.revision, rev);
+            assert_eq!(depth, (0, 0));
+            assert_eq!(snap.selections.ranges, [(at, at)]);
+            assert!(live.doc() == state.doc());
+            assert!(view.current_body().unwrap().to_utf8() == raw.as_bytes());
+            assert!(!gate.status.get().is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(snap.revision, rev + 1);
+            assert_eq!(depth, (1, 0));
+            assert_eq!(snap.selections.ranges, [(at + 1, at + 1)]);
+            assert!(live.doc() == &cold.doc);
+            assert!(view.current_body().unwrap().to_utf8() == edited.as_bytes());
+            view.fence();
+            gate.shell_history(true).unwrap();
+            assert!(view.current_body().unwrap().to_utf8() == raw.as_bytes());
+            assert_eq!(view.snapshot().unwrap().selections.ranges, [(at, at)]);
+            gate.shell_history(false).unwrap();
+            assert!(view.current_body().unwrap().to_utf8() == edited.as_bytes());
+            assert!(session.state().doc() == &cold.doc);
+        }
+    }
+}
+
+#[test]
 fn word_inside_a_literal_pipe_line_preserves_every_mapping_and_history_step() {
     let runtime = nsh_core::element::Runtime::default();
     let _entered = runtime.enter();
