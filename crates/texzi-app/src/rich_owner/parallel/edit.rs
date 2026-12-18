@@ -121,7 +121,7 @@ pub(in crate::rich_owner) fn prepare(
     next: &EditorState,
     applied: &[Transaction],
 ) -> Result<Batch, String> {
-    verified(p, old, next, applied).ok_or_else(|| UNMAPPED.into())
+    verified(p, old, next, applied).ok_or_else(|| unmapped().into())
 }
 
 fn verified(

@@ -16,8 +16,16 @@ use std::{ops::Range, sync::Arc};
 mod edit;
 pub(super) use edit::prepare;
 const INTENT: &str = "texziMultiText";
-const UNMAPPED: &str = "多光标中有位置不能安全编辑，所有位置均未写入";
 type Pair = (usize, usize);
+
+fn unmapped() -> &'static str {
+    match crate::i18n::current() {
+        crate::i18n::Language::Chinese => "多光标中有位置不能安全编辑，所有位置均未写入",
+        crate::i18n::Language::English => {
+            crate::i18n::text("richCommand.cannotMapThisChangeToOriginalUnchanged")
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Positions {
@@ -214,7 +222,7 @@ impl MultiInput {
         }
         match edit::transaction(state, text, action) {
             Some(tr) => dispatch(tr),
-            None => o.status.set(UNMAPPED.into()),
+            None => o.status.set(unmapped().into()),
         }
     }
 }
@@ -245,7 +253,7 @@ impl PluginSpec for MultiInput {
             tr.set_selection(sel).set_meta("pointer", true.into());
             dispatch(tr);
         } else {
-            o.status.set(UNMAPPED.into());
+            o.status.set(unmapped().into());
         }
         true
     }

@@ -200,6 +200,35 @@ fn overlapping_ranges_merge_once_and_adjacent_selection_is_retained() {
 }
 
 #[test]
+fn language_switch_does_not_let_one_caret_delete_while_another_is_at_a_block_edge() {
+    use crate::i18n::Language;
+    with_doc("abc\n\ndef\n", |w| {
+        let a = w.position("abc") + 1;
+        w.place(a, a);
+        let b = w.position("def");
+        click(w, b, false);
+        let old = state(w);
+        assert_eq!(old, (0, vec![(1, 1), (5, 5)], (0, 0)));
+        for (language, expected) in [
+            (
+                Language::English,
+                "Cannot map this change to the source. Original unchanged.",
+            ),
+            (
+                Language::Chinese,
+                "多光标中有位置不能安全编辑，所有位置均未写入",
+            ),
+        ] {
+            w.action(move |_| nsh_core::prelude::global::<Language>().set(language));
+            w.key("backspace");
+            assert_eq!(state(w), old);
+            w.action(move |(_, g)| assert_eq!(g[0].status.get_untracked(), expected));
+        }
+        assert_eq!(w.save(), b"abc\n\ndef\n");
+    });
+}
+
+#[test]
 fn unsafe_member_and_block_edge_cannot_commit_a_subset() {
     let original = "abc\n\ndef\n\nGHI\n";
     for event in ["backspace", "text"] {
