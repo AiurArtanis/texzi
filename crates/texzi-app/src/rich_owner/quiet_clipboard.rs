@@ -242,8 +242,8 @@ impl PluginSpec for QuietClipboard {
             })
         };
         let native_target = !text_target || table_cell(from) || table_cell(last);
-        let compare_lines = !html.is_empty() && text.trim_end().contains(['\n', '\r']);
-        if native_target && !compare_lines {
+        let compare_text = !html.is_empty() && !text.is_empty();
+        if native_target && !compare_text {
             return None;
         }
         let blocks = if html.is_empty() {
@@ -252,7 +252,7 @@ impl PluginSpec for QuietClipboard {
             // None delegates native slices (including their private metadata).
             quiet_core::paste::external_html_to_blocks(html, 256)?
         };
-        if compare_lines && missing_plain_tail(&blocks, text) {
+        if compare_text && missing_plain_tail(&blocks, text) {
             // None would let the native parser insert the same short fragment.
             // Consume the paste without dispatching even a selection deletion.
             if let Some(owner) = super::owner(self.owner) {
@@ -448,30 +448,68 @@ fn clipboard_core(blocks: Vec<Block>) -> Core {
     core
 }
 
-/// Clipboard representations need not agree. Only treat a matching nonempty
-/// sequence of visible characters followed by another plain line as truncation.
-/// Do not compare media labels or private slices as if they were visible text.
+/// Compare only a nonempty prefix of visible characters. The formats may
+/// differ, but a shorter external fragment must not silently drop a suffix.
+/// Private slices, media labels and inline objects are not comparable text.
 fn missing_plain_tail(blocks: &[Block], text: &str) -> bool {
-    fn consume(blocks: &[Block], plain: &mut std::str::Chars<'_>) -> bool {
+    // A divider has no text in Quiet. Its plain flavor may omit it or
+    // spell it as a Markdown thematic break on a line of its own.
+    fn divider(plain: &mut std::str::Chars<'_>, original_len: usize) {
+        let raw = plain.as_str();
+        let rest = raw.trim_start();
+        if raw.len() != original_len && !raw[..raw.len() - rest.len()].contains(['\r', '\n']) {
+            return;
+        }
+        let Some(marker @ ('-' | '_' | '*')) = rest.chars().next() else {
+            return;
+        };
+        let line = rest.split(['\r', '\n']).next().unwrap_or_default();
+        let mut count = 0usize;
+        for ch in line.chars() {
+            if ch == marker {
+                count += 1;
+            } else if !matches!(ch, ' ' | '\t') {
+                return;
+            }
+        }
+        if count >= 3 {
+            *plain = rest[line.len()..].chars();
+        }
+    }
+
+    fn consume<'a>(
+        blocks: &'a [Block],
+        plain: &mut std::str::Chars<'_>,
+        original_len: usize,
+        last_link: &mut Option<&'a str>,
+    ) -> bool {
         for block in blocks {
-            if matches!(block.kind, BlockKind::Image { .. }) {
+            if matches!(block.kind, BlockKind::Image { .. }) || block.text.text.contains('\u{fffc}')
+            {
                 return false;
             }
-            // Inline objects use a placeholder, not comparable clipboard text.
-            if block.text.text.contains('\u{fffc}') {
-                return false;
+            if matches!(block.kind, BlockKind::Divider) {
+                divider(plain, original_len);
+                *last_link = None;
+            }
+            if !block.text.text.trim().is_empty() {
+                *last_link = block
+                    .text
+                    .spans()
+                    .last()
+                    .and_then(|(_, marks)| marks.link.as_deref());
             }
             for ch in block.text.text.chars().filter(|c| !c.is_whitespace()) {
                 if plain.find(|c| !c.is_whitespace()) != Some(ch) {
                     return false;
                 }
             }
-            if !consume(&block.children, plain) {
+            if !consume(&block.children, plain, original_len, last_link) {
                 return false;
             }
             if let BlockKind::Table(table) = &block.kind {
                 for cell in table.rows.iter().flatten() {
-                    if !consume(&cell.blocks, plain) {
+                    if !consume(&cell.blocks, plain, original_len, last_link) {
                         return false;
                     }
                 }
@@ -481,17 +519,28 @@ fn missing_plain_tail(blocks: &[Block], text: &str) -> bool {
     }
 
     let mut plain = text.chars();
-    if !consume(blocks, &mut plain) || plain.as_str().len() == text.len() {
+    let mut last_link = None;
+    if !consume(blocks, &mut plain, text.len(), &mut last_link)
+        || plain.as_str().len() == text.len()
+    {
         return false;
     }
-    let mut newline = false;
-    for ch in plain {
-        if !ch.is_whitespace() {
-            return newline;
-        }
-        newline |= matches!(ch, '\r' | '\n');
+    let rest = plain.as_str();
+    let tail = rest.trim();
+    if tail.is_empty() {
+        return false;
     }
-    false
+    // A plain representation can repeat the final link's destination.
+    // Only that exact address can account for the *entire* remaining text.
+    if let Some(url) = last_link.filter(|url| !url.is_empty()) {
+        if (rest.starts_with(char::is_whitespace) && tail == url)
+            || tail.strip_prefix('(').and_then(|s| s.strip_suffix(')')) == Some(url)
+            || tail.strip_prefix('<').and_then(|s| s.strip_suffix('>')) == Some(url)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn html_restates_text(blocks: &[Block], text: &str) -> bool {
