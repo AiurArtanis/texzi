@@ -1638,6 +1638,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
     });
     let fps = surface.fps();
     let started = fps.as_ref().map(|_| std::time::Instant::now());
+    crate::performance::begin();
     let drawn = draw_into(
         surface,
         &gfx,
@@ -1648,6 +1649,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         areas.as_deref(),
         None,
     );
+    crate::performance::end_draw();
     let painted = started.map(|s| s.elapsed());
     match drawn {
         Ok(drawn) => {
@@ -1666,6 +1668,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
                 device_lost(surface);
                 return false;
             }
+            crate::performance::presented();
             surface
                 .presentation
                 .set(surface.presentation.get().wrapping_add(1));

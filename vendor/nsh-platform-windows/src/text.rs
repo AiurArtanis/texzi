@@ -2965,6 +2965,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         return;
     };
     let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    crate::performance::row(&drawn.text.text);
     let document_tabs =
         !layout.inline.is_empty() && source_ink::document_row(state.props.native_id.as_deref());
     if drawn.text.has_backgrounds() {

@@ -106,3 +106,7 @@ Ctrl, Return and modifier edges directly to the listening `texzi.blitz` sheet.
 The native text field does not use the custom-view release path. The notification
 precedes keymap consumption, carries no text, and does not change capture, IME,
 menu routing or the keymap's existing suppression of held shortcuts.
+
+## Synthetic Windows performance trace
+
+The optional trace in `src/performance.rs` observes committed ChangeText, the two controlled fixture rows drawn by DirectWrite, successful main swap-chain Present calls, and wheel-driven scroll changes. It does not change frame scheduling, input, document contents or drawing. Without the per-process test environment and matching isolated directories, hooks return after a cached enable check. An enabled run uses QPC and bounded stderr records (at most 16,384), including synchronous write overhead. No path, document text, input payload, handle or coordinates are emitted. Use `scripts/test_windows_performance.py` for correlation and exclusion controls and the same-package Windows startup check for the native path. Presentation means a successful DXGI submission, not panel scan-out.
