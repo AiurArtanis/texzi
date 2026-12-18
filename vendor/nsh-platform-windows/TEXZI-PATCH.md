@@ -2,6 +2,10 @@
 
 The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23a9c1c72605c7ee46204f57f3e8e6/crates/nsh-platform-windows). `UPSTREAM-MANIFEST.json` records SHA-256 for the original source files. The upstream crate manifest and Apache-2.0 license are retained. The workspace resolves this adapter through its pinned NSH dependency graph.
 
+## Blitz editor identity
+
+The native hotkey callback checks the registered foreground surface and captures its input identity. Pointer activation of texzi.blitz.launch retains the field until Press. TextMenuTarget verifies root, ancestry and receiver before restoring from the exact draft input, leaving ordinary menu restoration unchanged. A weak native focus witness expires before Blur is queued, on window focus loss, on detach or on stop. Inactive windows cannot issue a witness. The workbench checks it again after projection, even if the same receiver has since regained focus. See spotlight_tests::blitz_origin, the Blitz dispatch tests and the separate Surface focus check.
+
 ## Text drawing
 
 - In mixed-family text, DirectWrite resolves each span’s ordered font fallback using its UTF-16 range. Plain text, inline code and other marks still share a paragraph layout for wrapping, hit testing and baseline snapping.

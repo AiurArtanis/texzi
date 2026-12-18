@@ -46,6 +46,7 @@ mod shortcut;
 mod submit_keys;
 #[cfg(windows)]
 mod windows;
+mod workbench;
 
 pub(super) const DEFAULT_SHORTCUT: &str = crate::settings::DEFAULT_BLITZ_SHORTCUT;
 const WINDOW_ID: &str = "texzi-blitz";
@@ -68,6 +69,7 @@ enum DraftWarning {
     Changed,
     RestoreFailed,
     Refused,
+    InsertRefused,
     Unavailable,
     Unknown,
 }
@@ -104,8 +106,10 @@ enum Feedback {
 
 #[derive(Clone)]
 enum Invocation {
+    Workbench(Rc<workbench::Origin>),
     Internal,
     Unavailable(Option<DisplayId>),
+    NoAdapter(Option<DisplayId>, Option<&'static str>),
     UnverifiedHost(Option<DisplayId>, &'static str),
     #[cfg(windows)]
     External(windows::Target),
@@ -120,12 +124,17 @@ impl Invocation {
 
     fn caption(&self) -> String {
         match self {
+            Self::Workbench(_) => crate::i18n::text("blitz.originalEditor").into(),
             Self::Internal => {
                 crate::i18n::text("blitz.internalDraftCurrentDocumentUnchanged").into()
             }
             Self::UnverifiedHost(_, name) => {
                 crate::i18n::format("blitz.unverifiedHost", &[("name", name)])
             }
+            Self::NoAdapter(_, Some(name)) => {
+                crate::i18n::format("blitz.identifiedHost", &[("name", name)])
+            }
+            Self::NoAdapter(_, None) => crate::i18n::text("blitz.fieldDetected").into(),
             Self::Unavailable(_) => crate::i18n::text("blitz.writebackTargetUnavailable").into(),
             #[cfg(windows)]
             Self::External(target) => target.caption(),
@@ -136,8 +145,10 @@ impl Invocation {
 
     fn display(&self) -> Option<DisplayId> {
         match self {
-            Self::Internal => None,
-            Self::Unavailable(display) | Self::UnverifiedHost(display, _) => *display,
+            Self::Internal | Self::Workbench(_) => None,
+            Self::NoAdapter(display, _)
+            | Self::Unavailable(display)
+            | Self::UnverifiedHost(display, _) => *display,
             #[cfg(windows)]
             Self::External(target) => target.display(),
             #[cfg(all(windows, test))]
@@ -148,10 +159,13 @@ impl Invocation {
     #[cfg(windows)]
     fn can_write_back(&self) -> bool {
         match self {
-            Self::External(_) => true,
+            Self::External(_) | Self::Workbench(_) => true,
             #[cfg(test)]
             Self::WritebackProbe(_) => true,
-            Self::Internal | Self::Unavailable(_) | Self::UnverifiedHost(..) => false,
+            Self::NoAdapter(..)
+            | Self::Internal
+            | Self::Unavailable(_)
+            | Self::UnverifiedHost(..) => false,
         }
     }
 }
@@ -173,6 +187,9 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 }
 
 pub(super) struct Blitz {
+    binding: workbench::Binding,
+    draft_plain: Cell<Option<ComponentRef<nsh_base::editor::Editor>>>,
+    draft_rich: Cell<Option<ComponentRef<nsh_base::rich_editor::view::RichEditor>>>,
     motion: motion::Motion,
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
@@ -236,6 +253,9 @@ impl Blitz {
             })
         };
         Rc::new(Self {
+            binding: Default::default(),
+            draft_plain: Cell::new(None),
+            draft_rich: Cell::new(None),
             motion: motion::Motion::new(),
             source,
             gate,
@@ -453,7 +473,7 @@ impl Blitz {
                     .then_some(delivery::Permit { generation }),
             );
         }
-        let internal = !invocation.external();
+        let internal = matches!(invocation, Invocation::Internal | Invocation::Workbench(_));
         let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
             .and_then(|raw| raw.parse().ok())
             .map(DisplayId);
@@ -474,7 +494,9 @@ impl Blitz {
         self.warning.set(
             matches!(
                 invocation,
-                Invocation::Unavailable(_) | Invocation::UnverifiedHost(..)
+                Invocation::NoAdapter(..)
+                    | Invocation::Unavailable(_)
+                    | Invocation::UnverifiedHost(..)
             )
             .then_some(DraftWarning::Unavailable),
         );
@@ -732,9 +754,16 @@ impl Blitz {
             Some(Feedback::CopyPending(_)) => crate::i18n::text("blitz.copyingDraft").into(),
             None => crate::i18n::text(match self.draft_warning() {
                 Some(DraftWarning::Unknown) => "blitz.unknownStatus",
-                Some(
-                    DraftWarning::Changed | DraftWarning::Refused | DraftWarning::RestoreFailed,
-                ) => "blitz.refusedStatus",
+                Some(DraftWarning::RestoreFailed) => "blitz.restoreFailed",
+                Some(DraftWarning::Changed) => "blitz.refusedStatus",
+                Some(DraftWarning::Refused) => "blitz.notInserted",
+                Some(DraftWarning::InsertRefused) => "blitz.insertRefused",
+                _ if self
+                    .invocation
+                    .with(|mode| matches!(mode, Some(Invocation::NoAdapter(..)))) =>
+                {
+                    "blitz.noAdapter"
+                }
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => "blitz.unboundStatus",
             })
@@ -755,6 +784,25 @@ impl Blitz {
         self.warning.get()
     }
 
+    #[cfg(test)]
+    pub(super) fn test_refused(&self, text: &str, after_focus: bool) -> bool {
+        self.window.borrow().is_some()
+            && !self.show_insert()
+            && !self.sending.get()
+            && self.draft().as_deref() == Ok(text)
+            && self.draft_warning()
+                == Some(if after_focus {
+                    DraftWarning::InsertRefused
+                } else {
+                    DraftWarning::Refused
+                })
+            && self.footer_status()
+                == crate::i18n::text(if after_focus {
+                    "blitz.insertRefused"
+                } else {
+                    "blitz.notInserted"
+                })
+    }
     fn show_insert(&self) -> bool {
         #[cfg(windows)]
         {
@@ -841,6 +889,18 @@ impl Blitz {
                 });
                 return;
             }
+            if let Invocation::Workbench(origin) = invocation {
+                if !self.submit_keys.begin(shortcut) {
+                    self.revoke();
+                    return;
+                }
+                let blitz = self.clone();
+                spawn(async move {
+                    let result = blitz.deliver_local(origin, &attempt, &text).await;
+                    blitz.finish_writeback(result, &attempt, None);
+                });
+                return;
+            }
             let Invocation::External(target) = invocation else {
                 return;
             };
@@ -869,7 +929,11 @@ impl Blitz {
                 .await
                 {
                     trace("release", "timeout_or_changed");
-                    blitz.finish_writeback(Err(windows::InsertError::NotDelivered), &attempt, None);
+                    blitz.finish_writeback(
+                        Err(windows::InsertError::BeforeRestore),
+                        &attempt,
+                        None,
+                    );
                     return;
                 }
                 let cue = windows::landing::Cue::new(&target, &text);
@@ -936,6 +1000,7 @@ impl Blitz {
                     .as_ref()
                     .is_some_and(|a| !a.restoring()))
         {
+            trace("activation", "lost_after_acquire");
             self.revoke();
         }
     }
@@ -983,12 +1048,15 @@ impl Blitz {
                 }
             }
             Ok(()) => self.warning.set(Some(DraftWarning::Changed)),
+            Err(windows::InsertError::BeforeRestore) => {
+                self.warning.set(Some(DraftWarning::Refused))
+            }
             Err(windows::InsertError::FocusFailed) => {
                 self.warning.set(Some(DraftWarning::RestoreFailed))
             }
             Err(windows::InsertError::NotDelivered) => {
                 trace("dispatch", "rejected_prewrite");
-                self.warning.set(Some(DraftWarning::Refused))
+                self.warning.set(Some(DraftWarning::InsertRefused))
             }
             Err(windows::InsertError::Unconfirmed) => {
                 trace("verify", "unconfirmed");
@@ -1099,27 +1167,74 @@ impl Blitz {
             // handoff as well: a much later click cannot revive an old ticket.
             let acquired = Rc::new(Cell::new(false));
             let generation = self.generation.get();
-            let until = nsh_core::time::now() + Duration::from_millis(200);
+            let opened = nsh_core::time::now();
+            let local = matches!(
+                self.invocation.get_untracked(),
+                Some(Invocation::Workbench(_))
+            );
+            // Native first_show paints before reporting visible. Keep the original
+            // external bound. A local draft must both present promptly and then
+            // acquire within 200 ms of its first visible signal.
+            let until = Rc::new(Cell::new(
+                opened + Duration::from_millis(if local { 1500 } else { 200 }),
+            ));
+            let presented = Cell::new(false);
             if self.ticket.borrow().is_some() {
+                let cutoff = until.get();
                 let activated = acquired.clone();
                 let weak = Rc::downgrade(&self);
                 spawn(async move {
-                    timer(until.saturating_duration_since(nsh_core::time::now())).await;
+                    timer(cutoff.saturating_duration_since(nsh_core::time::now())).await;
                     if !activated.get()
                         && let Some(owner) = weak.upgrade()
                         && owner.generation.get() == generation
                         && owner.ticket.borrow().is_some()
                     {
+                        trace("activation", "presentation_timeout");
                         owner.revoke();
                     }
                 });
             }
             effect(move || {
-                let focused = draft.state().is_some_and(|s| s.visible && s.focused);
+                let state = draft.state();
+                let focused = state.as_ref().is_some_and(|s| s.visible && s.focused);
+                if state.is_some_and(|s| s.visible)
+                    && !presented.replace(true)
+                    && local
+                    && owner.generation.get() == generation
+                {
+                    trace(
+                        "activation",
+                        if focused {
+                            "visible_focused"
+                        } else {
+                            "visible_pending"
+                        },
+                    );
+                    until.set(
+                        until
+                            .get()
+                            .min(nsh_core::time::now() + Duration::from_millis(200)),
+                    );
+                    let weak = Rc::downgrade(&owner);
+                    let active = acquired.clone();
+                    spawn(async move {
+                        timer(Duration::from_millis(200)).await;
+                        if !active.get()
+                            && let Some(b) = weak.upgrade()
+                            && b.generation.get() == generation
+                            && b.ticket.borrow().is_some()
+                        {
+                            trace("activation", "visible_timeout");
+                            b.revoke();
+                        }
+                    });
+                }
                 if owner.generation.get() != generation {
                     return;
                 }
-                if !acquired.get() && focused && nsh_core::time::now() >= until {
+                if !acquired.get() && focused && nsh_core::time::now() >= until.get() {
+                    trace("activation", "late_focus");
                     owner.revoke();
                 }
                 owner.focus_changed(&acquired, focused);
@@ -1132,6 +1247,10 @@ impl Blitz {
             }
         });
         let header = self.clone();
+        let draft_plain = component_ref();
+        let draft_rich = component_ref();
+        self.draft_plain.set(Some(draft_plain));
+        self.draft_rich.set(Some(draft_rich));
         let editor_ui = self.clone();
         let generation = self.editor_generation;
         let rich_mode = self.gate.rich_mode;
@@ -1167,7 +1286,7 @@ impl Blitz {
                     .child(dynamic(move || {
                         generation.get();
                         if rich_mode.get() {
-                            let editor = rich_editor();
+                            let editor = rich_editor().component_ref(&draft_rich);
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
                                 BLITZ_KEYBOARD_INPUT_ID,
@@ -1195,7 +1314,7 @@ impl Blitz {
                             editor_ui.gate.source_mounted();
                             let sending = editor_ui.sending;
                             let folding = editor_ui.motion.folding;
-                            let editor = editor();
+                            let editor = editor().component_ref(&draft_plain);
                             #[cfg(windows)]
                             let editor = editor.keyboard_input_id(Some(SharedString::from(
                                 BLITZ_KEYBOARD_INPUT_ID,
@@ -2572,6 +2691,74 @@ mod tests {
             assert_eq!(mounted.draft_and_warning().0, DRAFT);
         }
 
+        #[test]
+        fn blitz_external_evidence_matches_the_header_and_copy_only_status_in_both_languages() {
+            use crate::i18n::Language::{Chinese, English};
+            for language in [Chinese, English] {
+                let english = language == English;
+                for (mode, header, status) in [
+                    (
+                        Invocation::UnverifiedHost(None, "Notepad"),
+                        if english {
+                            "Detected Notepad window. The original input could not be verified."
+                        } else {
+                            "已识别 Notepad 窗口，无法确认原输入控件"
+                        },
+                        "blitz.unboundStatus",
+                    ),
+                    (
+                        Invocation::NoAdapter(None, Some("Notepad")),
+                        if english {
+                            "Notepad field detected"
+                        } else {
+                            "已识别 Notepad 输入框"
+                        },
+                        "blitz.noAdapter",
+                    ),
+                    (
+                        Invocation::Unavailable(None),
+                        if english {
+                            "Writeback target unavailable"
+                        } else {
+                            "回填目标不可用"
+                        },
+                        "blitz.unboundStatus",
+                    ),
+                ] {
+                    let mut mounted = MountedWriteback::new(None);
+                    let blitz = mounted.blitz.clone();
+                    let expected = inspect(&mut mounted.core, move || {
+                        nsh_core::prelude::global::<crate::i18n::Language>().set(language);
+                        blitz.invocation.set(Some(mode));
+                        crate::i18n::text(status)
+                    });
+                    let items = mounted.settle();
+                    assert!(
+                        items.iter().any(|item| label(item, header).is_some()),
+                        "{header}"
+                    );
+                    assert!(items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.visible_text() == header)), "{header}");
+                    assert_eq!(mounted.footer(), expected);
+                    assert!(!mounted.ctrl_enter(mounted.window.unwrap()));
+                    assert_eq!(mounted.draft_and_warning().0, DRAFT);
+                }
+            }
+        }
+
+        #[test]
+        fn detected_field_without_adapter_keeps_copy_only() {
+            let mut mounted = MountedWriteback::new(None);
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                blitz
+                    .invocation
+                    .set(Some(Invocation::NoAdapter(None, None)))
+            });
+            mounted.pump();
+            assert_eq!(mounted.footer(), crate::i18n::text("blitz.noAdapter"));
+            assert!(!mounted.ctrl_enter(mounted.window.unwrap()));
+            assert_eq!(mounted.draft_and_warning().0, DRAFT);
+        }
         fn inject_edit(mounted: &mut MountedWriteback) {
             let blitz = mounted.blitz.clone();
             inspect(&mut mounted.core, move || {
@@ -2833,6 +3020,7 @@ mod tests {
                 });
                 assert_eq!(draft, DRAFT);
                 assert_eq!(warning, Some(DraftWarning::RestoreFailed));
+                assert_eq!(mounted.footer(), crate::i18n::text("blitz.restoreFailed"));
                 assert_eq!(mounted.window, Some(window));
                 assert_eq!(mounted.closed, 0);
                 assert_eq!(probe.focus_attempts.get(), 1);
@@ -2862,9 +3050,17 @@ mod tests {
                 assert_eq!(
                     warning,
                     Some(if error == InsertError::NotDelivered {
-                        DraftWarning::Refused
+                        DraftWarning::InsertRefused
                     } else {
                         DraftWarning::Unknown
+                    })
+                );
+                assert_eq!(
+                    mounted.footer(),
+                    crate::i18n::text(if error == InsertError::NotDelivered {
+                        "blitz.insertRefused"
+                    } else {
+                        "blitz.unknownStatus"
                     })
                 );
                 assert_eq!(probe.focus_attempts.get(), 1);

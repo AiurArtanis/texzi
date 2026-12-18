@@ -286,6 +286,7 @@ struct EditFacts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InsertError {
+    BeforeRestore,
     FocusFailed,
     NotDelivered,
     Unconfirmed,
@@ -545,6 +546,15 @@ pub(super) struct Origin {
     title: &'static str,
 }
 
+impl Origin {
+    pub(super) fn handle(self) -> usize {
+        self.hwnd
+    }
+    pub(super) fn activate_workbench(self, hwnd: usize) -> bool {
+        // SAFETY: a live attached input supplied this process's main window.
+        active_blitz(self.title) == Some(self) && unsafe { SetForegroundWindow(hwnd as HWND) != 0 }
+    }
+}
 pub(super) fn active_blitz(title: &'static str) -> Option<Origin> {
     let window = foreground();
     is_blitz(window, title).then_some(Origin {

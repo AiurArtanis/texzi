@@ -152,6 +152,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ui_language_catalogs_reject_duplicate_keys_before_map_collection() {
+        use serde::de::{Deserializer, Error, MapAccess, Visitor};
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a translation catalog with unique keys")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+                let mut keys = std::collections::HashSet::new();
+                while let Some((key, _)) = map.next_entry::<String, String>()? {
+                    if !keys.insert(key.clone()) {
+                        return Err(M::Error::custom(format!("duplicate key {key}")));
+                    }
+                }
+                Ok(())
+            }
+        }
+        for (locale, json) in [
+            ("zh-CN", include_str!("../assets/locales/zh-CN.json")),
+            ("en", include_str!("../assets/locales/en.json")),
+        ] {
+            serde_json::Deserializer::from_str(json)
+                .deserialize_map(Unique)
+                .unwrap_or_else(|e| panic!("{locale}: {e}"));
+        }
+    }
+
+    #[test]
     fn ui_language_catalogs_cover_the_registry_and_fall_back_per_key() {
         let chinese = catalog(Language::Chinese);
         let english = catalog(Language::English);

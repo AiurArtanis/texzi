@@ -1901,8 +1901,10 @@ fn native_menu_over_field(surface: &Surface, trigger: &NshView) -> bool {
     let state = trigger.state();
     let a = &state.props.accessibility;
     a.role == nsh_core::AccessibilityRole::Button
-        && a.state.has_popup
-        && a.state.expanded.is_none()
+        // The Blitz launcher also needs the original input until its Press.
+        // Keyboard traversal still focuses the button in the normal way.
+        && ((a.state.has_popup && a.state.expanded.is_none())
+            || state.props.test_id.as_deref()==Some("texzi.blitz.launch"))
         && crate::text_input::focused(surface).is_some_and(|field| {
             crate::app_window::window_of(surface, &field)
                 == crate::app_window::window_of(surface, trigger)

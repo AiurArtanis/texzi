@@ -1,4 +1,6 @@
 //! The rendered workbench's real Command keymap and controlled query.
+#[cfg(windows)]
+mod blitz_origin;
 mod custom_shortcuts;
 mod frame_menu;
 mod list_indent;
@@ -265,7 +267,10 @@ impl Harness {
                             }
                         }
                         if let Some(area) = props.test_id.as_deref().filter(|id| {
-                            id.starts_with("texzi.frame.") || id.starts_with("texzi.spotlight.")
+                            *id == "texzi.blitz"
+                                || id.starts_with("texzi.blitz.")
+                                || id.starts_with("texzi.frame.")
+                                || id.starts_with("texzi.spotlight.")
                         }) {
                             self.frame_regions.insert(area.to_owned(), *id);
                         }
@@ -325,8 +330,11 @@ impl Harness {
                         }
                         MountItem::Command {
                             command: Command::Desktop(command),
-                            ..
+                            id,
                         } => match *command {
+                            DesktopCommand::OpenWindow(ref w) if w.options.id == "texzi-blitz" => {
+                                self.frame_regions.insert("blitz-window".into(), id);
+                            }
                             DesktopCommand::SetMenu(items) => self.installed_menu = items,
                             DesktopCommand::PopupMenu { items, .. } => self.popup_items = items,
                             _ => {}

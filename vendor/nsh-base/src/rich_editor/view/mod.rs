@@ -359,6 +359,10 @@ pub fn clipboard_item_for_slice(
 }
 
 impl RichEditorApi {
+    /// Mounted input identity only, without accessing its text.
+    pub fn input_node(&self) -> Option<nsh_core::NodeId> {
+        self.rv.input.node()
+    }
     /// Captures a reading position from the actual visible lines without
     /// changing the editor selection or requesting a second text layout.
     pub fn reading_anchor(&self) -> Option<RichReadingAnchor> {
