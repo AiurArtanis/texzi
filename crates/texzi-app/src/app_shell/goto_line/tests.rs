@@ -130,6 +130,7 @@ fn Fixture() -> impl IntoElement {
 struct Mounted {
     core: Core<ApproxTextEngine>,
     labels: BTreeMap<NodeId, String>,
+    dialogs: Vec<(u32, String, Vec<String>)>,
     dialog_grouping: BTreeMap<NodeId, Option<bool>>,
     gutter_descriptions: BTreeMap<NodeId, String>,
     drawn_text: BTreeMap<NodeId, String>,
@@ -176,6 +177,7 @@ impl Mounted {
         let mut this = Self {
             core,
             labels: BTreeMap::new(),
+            dialogs: Vec::new(),
             dialog_grouping: BTreeMap::new(),
             gutter_descriptions: BTreeMap::new(),
             drawn_text: BTreeMap::new(),
@@ -271,6 +273,20 @@ impl Mounted {
                                     animated: false,
                                 },
                         } if x.0 > 0. => scrolls.push((id, point(x, y))),
+                        MountItem::Command {
+                            command: Command::Dialog(dialog),
+                            ..
+                        } => {
+                            self.dialogs.push((
+                                dialog.id,
+                                dialog.title.as_deref().unwrap_or_default().to_owned(),
+                                dialog
+                                    .buttons
+                                    .iter()
+                                    .map(|button| button.text.clone())
+                                    .collect(),
+                            ));
+                        }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::Command {
                             id,

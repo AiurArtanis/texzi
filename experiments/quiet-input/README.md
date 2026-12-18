@@ -42,6 +42,20 @@ Run these commands at the same repository root. Each filter runs named Windows c
 
 For example, run `cargo test --locked -j1 -p texzi-app --bin texzi-app wiki_projection::spelling_tests -- --test-threads=1 --nocapture`. Check that Cargo reports at least one test run. The PDF fixture uses real local files and intercepts the platform open request inside the test Core. The image and drag fixtures use local bitmap decoding and mounted component geometry. Native-window pointer delivery and the system PDF viewer require separate evidence.
 
+## Compare two mounted editors
+
+Use the same checked-in corpus on each revision. Point `--exe` at each revision's Texzi test executable. The [text break cases](../../crates/texzi-app/src/rich_projection/text_breaks/cases.json) check the author's exact delimiters and line endings. The [divider history cases](../../crates/texzi-app/src/rich_owner/divider_history.json) also check the selection before the next edit. For either corpus, run the following at the repository root with fresh output directories.
+
+```powershell
+$cases = "crates/texzi-app/src/rich_owner/divider_history.json"
+$root = Join-Path $env:TEMP "texzi-divider-comparison-01"
+python experiments/quiet-input/run-matrix.py --cases $cases --exe $beforeExe --out "$root/before"
+python experiments/quiet-input/run-matrix.py --cases $cases --exe $afterExe --out "$root/after"
+python experiments/quiet-input/compare-matrix.py --before "$root/before" --after "$root/after" --out "$root/delta"
+```
+
+The comparison accepts complete runs with failing assertions. It checks the corpus hash, matching case, level, line ending and action sets, and each recorded file digest against the original process log. `summary.json` counts outcome transitions and changes in opening state, any state, disk checkpoints and exit codes separately. `pairs.ndjson` lists the changed stages and links each side to the original receipt by directory name. Inspect the corresponding `stderr.log` for the full editor state. The comparison exits successfully when it can pair and validate the evidence. Check each runner's exit status and inspect changed rows before accepting a fix.
+
 ## Historical experiment and timing
 
 The archived **v0.5.0-exp** release used editing rules written in Texzi. At that revision Quiet ran as an external comparison. Markdown fixes, regression tests and Windows packages are now maintained on the main product line. The [25 historical scenarios](cases.json) and [v0.4.3 comparison](v050-sync.md) retain their original revisions and expected outputs. A `|` or `‹…›` in that historical corpus marks the caret or selection. The runner removes those markers before creating a file.

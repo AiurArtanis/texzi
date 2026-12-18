@@ -28,6 +28,7 @@ use std::{
 };
 
 mod drag_readonly;
+mod multi_input;
 mod table_group_move;
 mod wiki_picture_tests;
 mod wiki_transfer;
@@ -114,6 +115,7 @@ struct Mounted {
     focus_requests: Vec<u32>,
     live_text: BTreeSet<u32>,
     peak_text: usize,
+    multi_boxes: BTreeMap<u32, String>,
     parents: BTreeMap<u32, u32>,
     inputs: Vec<u32>,
     content: BTreeSet<u32>,
@@ -143,7 +145,11 @@ impl Mounted {
             let case = thread.name().unwrap().rsplit("::").next().unwrap();
             let dir = PathBuf::from(root).join(case);
             fs::create_dir_all(&dir).unwrap();
-            let dir = if GRIPS.with(std::cell::Cell::get) {
+            let dir = if GRIPS.with(std::cell::Cell::get)
+                || thread
+                    .name()
+                    .is_some_and(|id| id.contains("::multi_input::"))
+            {
                 (1..)
                     .map(|i| dir.join(format!("sample-{i:02}")))
                     .find(|path| match fs::create_dir(path) {
@@ -177,6 +183,7 @@ impl Mounted {
             focus_requests: Vec::new(),
             live_text: Default::default(),
             peak_text: 0,
+            multi_boxes: Default::default(),
             parents: Default::default(),
             inputs: vec![],
             content: BTreeSet::new(),
@@ -204,6 +211,15 @@ impl Mounted {
                             pictures.push((id, source));
                         }
                         MountItem::ViewProps { id, props } => {
+                            self.multi_boxes.remove(&id);
+                            if let Some(test) = props.test_id.as_deref()
+                                && matches!(
+                                    test,
+                                    "rich-editor-multi-caret" | "rich-editor-extra-selection"
+                                )
+                            {
+                                self.multi_boxes.insert(id, test.to_string());
+                            }
                             if let Some(label) = props.accessibility.label {
                                 self.labels.insert(id, label.to_string());
                             } else {
@@ -237,6 +253,7 @@ impl Mounted {
                             self.labels.remove(&id);
                             self.cursors.remove(&id);
                             self.live_text.remove(&id);
+                            self.multi_boxes.remove(&id);
                             self.content.remove(&id);
                         }
                         MountItem::Create {
@@ -845,5 +862,49 @@ fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
         }
         assert_eq!(w.named("折叠正文 · End").len(), 2);
         assert_eq!(w.save(), raw.as_bytes());
+    });
+}
+
+#[test]
+fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
+    let long = "例文".repeat(55);
+    let start = format!("\u{feff}## 示例标题\r\n\r\n- Next {long} End\r\n- More\r\n");
+    let edited = start.replacen("\r\n", "\r\n\r\n\r\n\r\n- \r\n", 1);
+    with_doc(&start, |w| {
+        let first = w.position("示例标题") + 4;
+        w.place(first, first);
+        w.key("enter");
+        w.key("enter");
+        for text in ["-", "- "] {
+            w.event(
+                w.left_sink(),
+                EventKind::ChangeText,
+                EventPayload::Text {
+                    text: text.into(),
+                    count: 1,
+                },
+            );
+        }
+        let a = w.position("Next");
+        let b = w.position("End");
+        let session = w.sessions()[0].clone();
+        let top = session.coords_at_pos(a).unwrap();
+        let bottom = session.coords_at_pos(b).unwrap();
+        assert!(bottom.origin.y > top.origin.y);
+        let marks = w.action(|(_, g)| {
+            g[0].source_line_marks()
+                .1
+                .into_iter()
+                .map(|m| (m.position, m.line))
+                .collect::<Vec<_>>()
+        });
+        eprintln!("160 DirectWrite start={top:?} end={bottom:?} blocks={marks:?}");
+        // The first coordinate is the NSH node offset (not the painted
+        // ordinal). Both ends of the wrapped line belong to the same item.
+        let next = u32::try_from(a - 2).unwrap();
+        let more = u32::try_from(w.position("More") - 2).unwrap();
+        assert_eq!(marks, [(0, 1), (6, 3), (9, 5), (next, 7), (more, 8)]);
+        assert!((next..more).contains(&u32::try_from(b).unwrap()));
+        assert_eq!(w.save(), edited.as_bytes());
     });
 }

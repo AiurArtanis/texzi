@@ -1,5 +1,5 @@
 use super::*;
-use crate::editor_owner::NativeView;
+use crate::{editor_owner::NativeView, rich_projection::markdown_wiki::WikiTarget};
 use nsh_base::rich_editor::{state::TextSelection, view::rich_editor};
 use nsh_core::{
     Core, EventKind, EventPayload, MountItem, MouseButton, MouseEvent, PayloadValue, PressEvent,

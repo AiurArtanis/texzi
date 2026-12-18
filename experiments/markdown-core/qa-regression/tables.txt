@@ -1,0 +1,2 @@
+app_shell::rich_form_tests::qa_slash::p0_table_default_enter_uses_three_by_three
+app_shell::rich_form_tests::qa_slash::p0_table_right_rejects_zero_then_accepts_two_by_four

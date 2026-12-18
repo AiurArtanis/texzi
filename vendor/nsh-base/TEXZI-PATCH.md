@@ -44,6 +44,17 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Rich editor
 
+- The hidden input in `rich_editor/view/controller.rs` routes a single
+  ordinary text change by extended grapheme. Replacing a selection cannot
+  leave part of a combined character in the first undo entry. Separate
+  keystrokes retain their input-rule boundaries and IME commits stay whole.
+
+- Custom selections may opt in to text range drawing. Their collapsed carets
+  and secondary selections follow the existing content geometry and clip.
+  The default remains off for table cells and other custom selections.
+  The opt-in also invalidates selection geometry when only a secondary
+  position changes. Texzi owns gestures, validation and history in the app.
+
 - Texzi reads GFM bare HTTP(S) URLs as plain text and retains other literal links and explicit Markdown links. View-only decorations share one noninteractive destination hint. The precise pointer hooks check the rendered text range and its clip. Ctrl-click opens only after a primary-button release within the original target and native drag threshold. Dragging keeps the usual editor gesture. Existing plugins keep their ordinary click callback. Ctrl+Enter activates once per hold.
 
 - A view-local outline is drawn above the mounted textblock using its own layout and scroll clip. Complete visible lines reuse their measured spans. Partial lines use the native text geometry, including bidi fragments. Sorted zero-width hits draw position markers on the visible lines. Clearing the external decorations also clears these shapes.

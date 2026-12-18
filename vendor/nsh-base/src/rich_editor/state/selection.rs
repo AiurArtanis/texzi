@@ -297,6 +297,12 @@ pub trait CustomSelection: Any + Send + Sync + fmt::Debug {
             .slice(pos_of(&range.from), pos_of(&range.to), true)
             .unwrap_or_else(|_| Slice::empty())
     }
+    /// Opt in to drawing secondary text ranges and collapsed carets. Table
+    /// rectangles and other custom selections keep their own renderers.
+    fn draw_text_ranges(&self) -> bool {
+        false
+    }
+
     /// Whether the view draws it as a selection (the native one).
     fn visible(&self) -> bool {
         true
@@ -702,6 +708,11 @@ impl Selection {
     /// The head's position.
     pub fn head(&self) -> usize {
         pos_of(self.resolved_head())
+    }
+
+    /// Whether the view should draw the ranges of this custom text selection.
+    pub fn draw_text_ranges(&self) -> bool {
+        matches!(self.kind(), SelectionKind::Custom(s) if s.draw_text_ranges())
     }
 
     /// The start of the first range.

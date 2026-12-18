@@ -234,8 +234,9 @@ pub(super) fn keep_literal(node: &mut mdast::Node, source: &str, starts: &[usize
 
 impl super::Projection {
     /// Check both representations of an authored note: opening the document
-    /// creates an object, while newly entered bracket text stays editable in
-    /// this session. Every other node and mark must still match the edit.
+    /// creates an object. First verify newly entered brackets as editable text.
+    /// The owner can then resolve a completed reference to an existing definition.
+    /// Every other node and mark must still match the edit.
     pub(crate) fn parse_live(next: &Node, raw: String) -> Result<Self, String> {
         let parsed = Self::parse(next.ty().schema(), raw)?;
         if &parsed.doc == next || !parsed.source.contains("[^") {
@@ -309,17 +310,24 @@ impl super::Projection {
     /// Match Quiet's first definition in reading order, with exact ID spelling.
     /// A code example containing the same characters is never a destination.
     pub(crate) fn footnote_destination(&self, id: &str) -> Option<usize> {
-        let mut base = 0;
-        for block in &self.blocks {
-            let raw = &self.source[block.source.clone()];
-            if block.node.ty().name() == "paragraph"
-                && quiet_core::paste::footnote_def(raw) == Some(id)
-            {
-                return Some(base + 1);
-            }
-            base += block.node.node_size();
-        }
-        None
+        self.footnote_index
+            .get_or_init(|| {
+                // The projection, including literal footnotes and block sizes,
+                // supplies the positions. Never share them across projections.
+                let mut base = 0;
+                texzi_markdown::references::FootnoteIndex::from_paragraphs(
+                    self.blocks.iter().filter_map(|block| {
+                        let at = base + 1;
+                        base += block.node.node_size();
+                        if block.node.ty().name() != "paragraph" {
+                            return None;
+                        }
+                        quiet_core::paste::footnote_def(&self.source[block.source.clone()])
+                            .map(|label| (label, at))
+                    }),
+                )
+            })
+            .destination(id)
     }
 }
 
@@ -417,6 +425,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn completing_a_defined_note_matches_its_saved_model_and_history() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("footnotes/defined.json")).unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    run_case(case, eol);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn typing_a_new_reference_keeps_every_key_and_reopens_as_a_note() {
         for eol in ["\n", "\r\n"] {
             run_case(
@@ -474,6 +497,34 @@ pub(crate) mod tests {
                 eol,
             );
         }
+    }
+
+    #[test]
+    fn warmed_destinations_follow_the_new_projection_after_a_local_prefix_edit() {
+        let raw = "Alpha\n\n[^qa]: real\n\nTail [^qa]";
+        let manager = super::super::manager();
+        let p = super::super::Projection::parse(manager.schema(), raw.into()).unwrap();
+        assert!(p.footnote_index.get().is_none());
+        assert_eq!(p.footnote_destination("QA"), None);
+        assert!(p.footnote_index.get().is_some());
+        let before = p.footnote_destination("qa").unwrap();
+        use nsh_base::rich_editor::{
+            model::{Fragment, Slice},
+            transform::{ReplaceStep, Step},
+        };
+        let at = p.rich_position(1).unwrap();
+        let insert = Slice::new(Fragment::from(manager.schema().text("x", vec![])), 0, 0);
+        let step = ReplaceStep::new(at, at, insert, false);
+        let target = step.apply(&p.doc).unwrap();
+        let (_, moved) = super::super::plain_insert::project(&p, &target, &step).unwrap();
+        assert_eq!(moved.source, raw.replacen("Al", "Axl", 1));
+        assert!(moved.footnote_index.get().is_none());
+        assert_eq!(moved.footnote_destination("qa"), Some(before + 1));
+        assert_eq!(
+            moved.source_position(before + 1),
+            moved.source.find("[^qa]:")
+        );
+        assert_eq!(p.footnote_destination("qa"), Some(before));
     }
 
     #[test]

@@ -1,0 +1,237 @@
+//! Bounded edit plans for isolated blocks. The adapter must still import
+//! the entire replacement block, prove that it occupies the whole span,
+//! and compare the resulting document to the actual editor transaction.
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fallback {
+    InvalidRange,
+    SharedBoundary,
+    Syntax,
+    Whitespace,
+    Unchanged,
+}
+
+/// Containers may contain their own block delimiters. Require a word interior
+/// and keep reference labels, escapes, HTML, code fences and math on the full path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockKind {
+    Paragraph,
+    List,
+    Quote,
+    Table,
+}
+
+impl BlockKind {
+    fn allows(self, ch: char) -> bool {
+        ch == ' '
+            || literal(ch)
+            || match self {
+                Self::Paragraph => false,
+                Self::List => matches!(ch, '-' | '+' | '*' | '.' | ')'),
+                Self::Quote => ch == '>',
+                Self::Table => matches!(ch, '|' | ':' | '-'),
+            }
+    }
+}
+
+/// A candidate, never an authorization. Its byte offsets refer to the input
+/// snapshot. No whole-source allocation occurs until import has succeeded.
+pub struct BlockEdit<'a> {
+    source: &'a str,
+    block: Range<usize>,
+    replacement: String,
+    caret: usize,
+}
+
+fn strip_eol(text: &str) -> Option<&str> {
+    text.strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))
+}
+
+fn literal(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control())
+}
+
+impl<'a> BlockEdit<'a> {
+    pub fn plan(
+        kind: BlockKind,
+        source: &'a str,
+        block: Range<usize>,
+        range: Range<usize>,
+        inserted: &str,
+    ) -> Result<Self, Fallback> {
+        let raw = source.get(block.clone()).ok_or(Fallback::InvalidRange)?;
+        let removed = source.get(range.clone()).ok_or(Fallback::InvalidRange)?;
+        if range.start < block.start || range.end > block.end {
+            return Err(Fallback::InvalidRange);
+        }
+        if inserted == removed {
+            return Err(Fallback::Unchanged);
+        }
+        let before = &source[..block.start];
+        let after = &source[block.end..];
+        if !(before.is_empty() || before.ends_with("\n\n") || before.ends_with("\n\r\n"))
+            || !(after.is_empty()
+                || strip_eol(after)
+                    .is_some_and(|tail| tail.is_empty() || strip_eol(tail).is_some()))
+        {
+            return Err(Fallback::SharedBoundary);
+        }
+        // Imported delimiters may survive. No edit may add a new delimiter.
+        if inserted != " "
+            && !inserted
+                .chars()
+                .all(|ch| literal(ch) && !ch.is_whitespace())
+            || !raw.split('\n').all(|line| {
+                line.strip_suffix('\r')
+                    .unwrap_or(line)
+                    .chars()
+                    .all(|ch| kind.allows(ch))
+            })
+        {
+            return Err(Fallback::Syntax);
+        }
+        let left = &source[block.start..range.start];
+        let right = &source[range.end..block.end];
+        if kind != BlockKind::Paragraph
+            && (!inserted.chars().all(char::is_alphanumeric)
+                || !removed.chars().all(char::is_alphanumeric)
+                || !left.chars().next_back().is_some_and(char::is_alphabetic)
+                || !right.chars().next().is_some_and(char::is_alphabetic))
+        {
+            return Err(Fallback::SharedBoundary);
+        }
+        // For replacement/deletion require both unchanged neighbours on this
+        // same line. Never remove a soft break or a paragraph or word boundary.
+        if !removed.is_empty()
+            && (!removed.chars().all(|ch| literal(ch) && !ch.is_whitespace())
+                || !left.chars().next_back().is_some_and(char::is_alphanumeric)
+                || !right.chars().next().is_some_and(char::is_alphanumeric))
+        {
+            return Err(Fallback::SharedBoundary);
+        }
+        if inserted == " "
+            && (!left
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                || !right
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric))
+        {
+            return Err(Fallback::Whitespace);
+        }
+        let mut replacement = String::with_capacity(raw.len() - removed.len() + inserted.len());
+        replacement.push_str(left);
+        replacement.push_str(inserted);
+        let caret = replacement.len();
+        replacement.push_str(right);
+        Ok(Self {
+            source,
+            block,
+            replacement,
+            caret,
+        })
+    }
+
+    pub fn replacement(&self) -> &str {
+        &self.replacement
+    }
+
+    /// Byte in the edited block, before rebasing it into the document.
+    pub fn caret(&self) -> usize {
+        self.caret
+    }
+
+    pub fn materialize(self) -> String {
+        if self.block == (0..self.source.len()) {
+            return self.replacement;
+        }
+        let mut next =
+            String::with_capacity(self.source.len() - self.block.len() + self.replacement.len());
+        next.push_str(&self.source[..self.block.start]);
+        next.push_str(&self.replacement);
+        next.push_str(&self.source[self.block.end..]);
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_changes_need_isolated_word_interiors_and_known_syntax() {
+        for (kind, source) in [
+            (BlockKind::List, "09) alphabet\n10) next"),
+            (BlockKind::Quote, "> alphabet\n> next"),
+            (BlockKind::Table, "| alphabet |\n| --- |\n| next |"),
+        ] {
+            let start = source.find("alphabet").unwrap();
+            let plan =
+                BlockEdit::plan(kind, source, 0..source.len(), start + 1..start + 4, "中").unwrap();
+            assert_eq!(plan.materialize(), source.replacen("alph", "a中", 1));
+            for text in ["\n", "*", " ", "x|y", "[ref]"] {
+                assert!(
+                    BlockEdit::plan(kind, source, 0..source.len(), start + 1..start + 4, text)
+                        .is_err()
+                );
+            }
+            assert!(BlockEdit::plan(kind, source, 0..source.len(), start..start, "x").is_err());
+        }
+        for source in [
+            "- abc [x][label]",
+            "- abc\n  ~~~",
+            "- abc &amp;",
+            "- abc $x$",
+            "- abc <em>z</em>",
+        ] {
+            assert!(BlockEdit::plan(BlockKind::List, source, 0..source.len(), 3..4, "x").is_err());
+        }
+    }
+
+    #[test]
+    fn replacement_changes_only_the_requested_logical_bytes() {
+        let before = "[ref]: ./A\r\n\r\n";
+        let after = "\n\n- __unrelated__\n";
+        for removed in ["😀", "ZWJ", "中", "a\u{301}"] {
+            let s = format!("{before}X{removed}Y{after}");
+            let start = before.len() + 1;
+            let block = before.len()..s.len() - after.len();
+            for insert in ["", "字", "好🙂", " "] {
+                let plan = BlockEdit::plan(
+                    BlockKind::Paragraph,
+                    &s,
+                    block.clone(),
+                    start..start + removed.len(),
+                    insert,
+                )
+                .unwrap();
+                assert_eq!(plan.caret(), 1 + insert.len());
+                assert_eq!(plan.materialize(), format!("{before}X{insert}Y{after}"));
+            }
+        }
+    }
+
+    #[test]
+    fn syntax_bad_offsets_and_nonlocal_edits_require_the_existing_full_path() {
+        for (source, block, range, replacement, reason) in [
+            ("a字b", 0..5, 1..2, "q", Fallback::InvalidRange),
+            ("ab\nc", 0..2, 1..1, "x", Fallback::SharedBoundary),
+            ("ab\nc", 0..4, 2..3, "", Fallback::SharedBoundary),
+            ("- abc", 0..5, 3..4, "q", Fallback::Syntax),
+            ("a&b", 0..3, 1..1, "q", Fallback::Syntax),
+            ("abc", 0..3, 1..2, "[r]", Fallback::Syntax),
+            ("abc", 0..3, 0..1, "", Fallback::SharedBoundary),
+            ("abc", 0..3, 1..2, "b", Fallback::Unchanged),
+            ("ab", 0..2, 0..0, " ", Fallback::Whitespace),
+        ] {
+            assert_eq!(
+                BlockEdit::plan(BlockKind::Paragraph, source, block, range, replacement).err(),
+                Some(reason)
+            );
+        }
+    }
+}

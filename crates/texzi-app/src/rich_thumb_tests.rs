@@ -1,5 +1,7 @@
 //! Exercise the actual rich editor mount batches while withholding the
 //! Windows mount fence and native offset receipt independently.
+mod markdown_composition;
+
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},

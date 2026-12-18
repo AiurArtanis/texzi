@@ -2,7 +2,18 @@
 use super::{Block, Projection, SourceEdit, local_patch, table_structures::SourceRow};
 use markdown::mdast;
 use nsh_base::rich_editor::{model::Node, transform::ReplaceStep};
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
+
+#[cfg(test)]
+thread_local! {
+    static TABLE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_table_input(raw: &str) -> Option<mdast::Node> {
+    #[cfg(test)]
+    TABLE_PARSES.set(TABLE_PARSES.get() + 1);
+    super::parse_import_gfm(raw).ok()
+}
 
 struct CellSource {
     span: Range<usize>,
@@ -46,7 +57,7 @@ fn table_source(block: &Block, source: &str) -> Option<TableSource> {
     if raw.contains('\r') {
         return None;
     }
-    let ast = super::parse_import_gfm(raw).ok()?;
+    let ast = parse_table_input(raw)?;
     let [mdast::Node::Table(table)] = ast.children()?.as_slice() else {
         return None;
     };
@@ -152,23 +163,26 @@ fn bind_rows(
     Some(TableSource { columns, rows })
 }
 
-struct EmptyCell {
+#[derive(Clone, Copy)]
+pub(super) struct EmptyCell {
     rich: usize,
     source: usize,
     omitted: Option<OmittedCell>,
 }
 
+#[derive(Clone, Copy)]
 struct OmittedCell {
     skip: usize,
     trailing_pipe: bool,
 }
 
-pub(super) fn empty_positions(block: &Block, source: &str) -> Vec<(usize, usize)> {
+pub(super) fn empty_positions<'a>(
+    block: &'a Block,
+    source: &'a str,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
     empty_cells(block, source)
-        .into_iter()
         .filter(|cell| cell.omitted.is_none())
         .map(|cell| (cell.rich, cell.source))
-        .collect()
 }
 
 pub(super) fn implicit_boundary(block: &Block, source: &str, rich: usize) -> Option<usize> {
@@ -176,15 +190,40 @@ pub(super) fn implicit_boundary(block: &Block, source: &str, rich: usize) -> Opt
 }
 
 fn omitted_cell(block: &Block, source: &str, rich: usize) -> Option<EmptyCell> {
-    empty_cells(block, source)
-        .into_iter()
-        .find(|cell| cell.rich == rich && cell.omitted.is_some())
+    empty_cells(block, source).find(|cell| cell.rich == rich && cell.omitted.is_some())
 }
 
-fn empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {
-    if block.opaque {
-        return vec![];
-    }
+fn empty_cells<'a>(block: &'a Block, source: &'a str) -> impl Iterator<Item = EmptyCell> + 'a {
+    let span = &block.source;
+    let (cells, base): (Cow<'_, [EmptyCell]>, usize) =
+        if block.opaque || block.node.is_textblock() || block.node.is_leaf() {
+            (Cow::Borrowed(&[]), 0)
+        } else if source.get(span.clone()).is_some()
+            && (span.start == 0 || source.as_bytes()[span.start - 1] == b'\n')
+            && (span.end == source.len() || source.as_bytes()[span.end] == b'\n')
+        {
+            // A cloned Block can move without changing its bytes or rich node.
+            // bind_rows checks physical row prefixes and trailing padding; only
+            // complete lines make those inputs independent of the neighbours.
+            let cached = block.table_cells.get_or_init(|| {
+                let mut cells = collect_empty_cells(block, source);
+                for cell in &mut cells {
+                    cell.source -= span.start;
+                }
+                cells.into()
+            });
+            (Cow::Borrowed(cached.as_ref()), span.start)
+        } else {
+            (Cow::Owned(collect_empty_cells(block, source)), 0)
+        };
+    (0..cells.len()).map(move |index| {
+        let mut cell = cells[index];
+        cell.source += base;
+        cell
+    })
+}
+
+fn collect_empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {
     if block.node.ty().name() == "table" {
         return table_source(block, source)
             .map_or_else(Vec::new, |table| table_cells(&block.node, table, source, 0));
@@ -204,7 +243,7 @@ fn empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {
     if rich_tables.is_empty() {
         return vec![];
     }
-    let Ok(ast) = super::parse_import_gfm(raw) else {
+    let Some(ast) = parse_table_input(raw) else {
         return vec![];
     };
     fn collect_tables<'a>(node: &'a mdast::Node, tables: &mut Vec<&'a mdast::Table>) {
@@ -444,4 +483,121 @@ pub(super) fn append_edit(
         (end, format!("\n{row}"))
     };
     Ok(Some((at..at, text)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table_controls::cell_position;
+    use nsh_base::rich_editor::state::{EditorState, EditorStateConfig, TransactionOrigin};
+    use std::sync::Arc;
+
+    fn insert(p: &Projection, pos: usize, text: &str) -> (Vec<SourceEdit>, Projection) {
+        let state = EditorState::create(
+            EditorStateConfig::new(p.doc.ty().schema().clone()).doc(p.doc.clone()),
+        )
+        .unwrap();
+        let mut tr = state.tr();
+        tr.insert_text(text, Some(pos), Some(pos));
+        tr.set_origin(TransactionOrigin::Input);
+        let (next, applied) = state.apply_transaction(tr).unwrap();
+        let (edits, verified) = p
+            .transaction_edits_with_projection(next.doc(), &applied)
+            .unwrap();
+        (edits, verified.unwrap())
+    }
+
+    #[test]
+    fn explicit_and_omitted_seams_follow_the_same_table_through_a_prefix_edit() {
+        let raw = "Lead text\n\n| A | B | C |\n| --- | --- | --- |\n| x |  | z |\n| y |\n\nTail";
+        let manager = super::super::manager();
+        let p = Projection::parse(manager.schema(), raw.into()).unwrap();
+        let check = |p: &Projection| {
+            let explicit = p.source.find("|  | z").unwrap() + 2;
+            let tail = p.source.find("| y |").unwrap() + "| y |".len();
+            let rich_explicit = cell_position(&p.doc, 1, 1, 1).unwrap();
+            let rich_omitted = cell_position(&p.doc, 1, 2, 2).unwrap();
+            assert_eq!(p.rich_position(explicit), Some(rich_explicit));
+            assert_eq!(p.source_position(rich_explicit), Some(explicit));
+            assert_eq!(p.implicit_table_boundary(rich_omitted), Some(tail));
+            (rich_omitted, tail)
+        };
+        TABLE_PARSES.set(0);
+        check(&p);
+        check(&p);
+        assert_eq!(TABLE_PARSES.get(), 1);
+
+        let (edits, moved) = insert(&p, p.rich_position(2).unwrap(), "more");
+        assert_eq!(edits, [(2..2, "more".to_owned())]);
+        assert_eq!(moved.source, raw.replacen("Lead", "Lemoread", 1));
+        let (rich, tail) = check(&moved);
+        assert!(Arc::ptr_eq(
+            p.blocks[1].table_cells.get().unwrap(),
+            moved.blocks[1].table_cells.get().unwrap(),
+        ));
+        assert_eq!(TABLE_PARSES.get(), 1, "shifted lookups use the first parse");
+
+        let full = Projection::parse(manager.schema(), moved.source.clone()).unwrap();
+        assert_eq!(check(&full), (rich, tail));
+        assert_eq!(TABLE_PARSES.get(), 2, "a fresh block parses independently");
+        let (edits, filled) = insert(&moved, rich, "Note");
+        assert_eq!(edits, [(tail..tail, "  | Note |".to_owned())]);
+        assert_eq!(
+            filled.source,
+            moved.source.replacen("| y |", "| y |  | Note |", 1)
+        );
+        assert_eq!(
+            filled.doc,
+            Projection::parse(manager.schema(), filled.source.clone())
+                .unwrap()
+                .doc
+        );
+    }
+
+    #[test]
+    fn headerless_and_nested_cells_keep_their_physical_row_witnesses() {
+        let manager = super::super::manager();
+        for (raw, hidden_header) in [
+            (
+                "<!-- texzi:table-no-header -->\n|  | H |\n| --- | --- |\n| a | b |",
+                true,
+            ),
+            ("> |  | H |\n> | --- | --- |\n> | a | b |", false),
+        ] {
+            let p = Projection::parse(manager.schema(), raw.into()).unwrap();
+            let [block] = p.blocks.as_slice() else {
+                panic!("expected one table or blockquote")
+            };
+            let table = if hidden_header {
+                &block.node
+            } else {
+                block.node.child(0)
+            };
+            assert_eq!(
+                table.child(0).child(0).ty().name(),
+                if hidden_header {
+                    "tableCell"
+                } else {
+                    "tableHeader"
+                }
+            );
+            let at = raw.find("|  | H").unwrap() + 2;
+            TABLE_PARSES.set(0);
+            let cells = empty_positions(block, raw).collect::<Vec<_>>();
+            assert_eq!(cells.len(), 1);
+            let rich = cells[0].0;
+            assert_eq!(cells[0].1, at);
+            assert_eq!(p.rich_position(at), Some(rich));
+            assert_eq!(p.source_position(rich), Some(at));
+            assert_eq!(TABLE_PARSES.get(), 1);
+
+            // Same Block bytes, but its last row now has a non-padding suffix
+            // on the same physical line. A warmed result cannot justify it.
+            let changed_line = format!("{raw} trailing");
+            assert!(empty_positions(block, &changed_line).next().is_none());
+            assert_eq!(TABLE_PARSES.get(), 2);
+            assert_eq!(empty_positions(block, raw).next(), Some((rich, at)));
+            assert_eq!(TABLE_PARSES.get(), 2);
+        }
+    }
 }

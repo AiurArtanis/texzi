@@ -65,7 +65,7 @@ impl HeadingImport {
         &self,
         schema: &Schema,
         source: &str,
-        definitions: &[&mdast::Definition],
+        definitions: &super::references::Definitions<'_>,
     ) -> Option<Node> {
         let span = self.ast.position()?;
         let mut input = super::references::import_source(&self.ast, source, definitions)?;

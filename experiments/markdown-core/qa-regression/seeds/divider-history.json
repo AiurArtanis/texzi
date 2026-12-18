@@ -1,0 +1,180 @@
+[
+  {
+    "id": "MD07-from-text-right-q",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 9,
+    "steps": [
+      {"key": "right", "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "q", "raw": "QA-before\n\nq\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n", "save": true},
+      {"undo": false, "raw": "QA-before\n\nq\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "k", "ownUndo": true, "selection": [13, 13]}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nk\n\nQA-tail\n",
+    "bom": false
+  },
+  {
+    "id": "MD07-from-text-right-delete",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 9,
+    "steps": [
+      {"key": "right", "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"key": "delete", "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n", "save": true},
+      {"undo": false, "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "k", "ownUndo": true, "selection": [13, 13]}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nk\n\nQA-tail\n",
+    "bom": false
+  },
+  {
+    "id": "MD07-from-text-right-backspace",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 9,
+    "steps": [
+      {"key": "right", "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"key": "backspace", "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n", "save": true},
+      {"undo": false, "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "k", "ownUndo": true, "selection": [13, 13]}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nk\n\nQA-tail\n",
+    "bom": false
+  },
+  {
+    "id": "MD07-from-text-left-q",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 18,
+    "steps": [
+      {"key": "left", "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "q", "raw": "QA-before\n\nq\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n", "save": true},
+      {"undo": false, "raw": "QA-before\n\nq\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "k", "ownUndo": true, "selection": [13, 13]}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nk\n\nQA-tail\n",
+    "bom": true
+  },
+  {
+    "id": "MD07-from-text-left-delete",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 18,
+    "steps": [
+      {"key": "left", "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"key": "delete", "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n", "save": true},
+      {"undo": false, "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "k", "ownUndo": true, "selection": [13, 13]}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nk\n\nQA-tail\n",
+    "bom": true
+  },
+  {
+    "id": "MD07-from-text-left-backspace",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 18,
+    "steps": [
+      {"key": "left", "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"key": "backspace", "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n", "save": true},
+      {"undo": false, "raw": "QA-before\n\nQA-tail\n", "save": true},
+      {"undo": true, "selection": [11, 12], "raw": "QA-before\n\n* * *\n\nQA-tail\n"},
+      {"text": "k", "ownUndo": true, "selection": [13, 13]}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nk\n\nQA-tail\n",
+    "bom": true
+  },
+  {
+    "id": "MD07-node-q",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 0,
+    "steps": [
+      {"text": "q", "ownUndo": true, "raw": "QA-before\n\nq\n\nQA-tail\n"}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nq\n\nQA-tail\n",
+    "copyNode": ["horizontalRule", 0],
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD07-node-delete",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 0,
+    "steps": [
+      {"key": "delete", "ownUndo": true, "raw": "QA-before\n\nQA-tail\n"}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nQA-tail\n",
+    "copyNode": ["horizontalRule", 0],
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD07-node-backspace",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 0,
+    "steps": [
+      {"key": "backspace", "ownUndo": true, "raw": "QA-before\n\nQA-tail\n"}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nQA-tail\n",
+    "copyNode": ["horizontalRule", 0],
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD07-history-keeps-context",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 11,
+    "steps": [
+      {"text": "q", "raw": "QA-before\n\n* * *\n\nq\n\nQA-tail\n"},
+      {"undo": true, "raw": "QA-before\n\n* * *\n\nQA-tail\n", "selection": [13, 13]},
+      {"text": "k"}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\n* * *\n\nkQA-tail\n"
+  },
+  {
+    "id": "MD07-visible-delete",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 9,
+    "steps": [
+      {"key": "delete", "ownUndo": true, "raw": "QA-before\n\nQA-tail\n"}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nQA-tail\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD07-visible-backspace",
+    "source": "QA-before\n\n* * *\n\nQA-tail\n",
+    "caretByte": 18,
+    "steps": [
+      {"key": "backspace", "ownUndo": true, "raw": "QA-before\n\nQA-tail\n"}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\nQA-tail\n",
+    "exactKeySequence": true
+  },
+  {
+    "id": "MD07-same-rule-second",
+    "source": "QA-before\n\n* * *\n\nMiddle\n\n* * *\n\n|QA-tail\n",
+    "steps": [
+      {"key": "left", "selection": [20, 21]},
+      {"text": "q", "save": true},
+      {"undo": true, "selection": [20, 21]},
+      {"text": "k"}
+    ],
+    "requiresEdit": true,
+    "final": "QA-before\n\n* * *\n\nMiddle\n\nk\n\nQA-tail\n"
+  }
+]

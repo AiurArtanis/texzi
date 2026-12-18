@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "draft_routes.rs"]
+mod draft_routes;
+
 fn assert_painted_marks(view: &Mounted, expected: &[(u32, u32)]) {
     let actual = view
         .gutter_descriptions
@@ -304,4 +307,101 @@ fn list_gutter_tracks_item_edits_paragraph_splits_and_reopening() {
     assert_eq!(body_bytes(&mut mounted, &reopened), split.as_bytes());
     assert_eq!(live_marks(&mut mounted, &reopened), split_marks);
     assert_eq!(history(&reopened), (0, 0));
+}
+
+#[test]
+fn h2_bullet_space_switches_to_physical_source_before_any_item_text() {
+    use crate::app_shell::session_recovery::EditorHandoff;
+    use texzi_document::files::paged::FileSource;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    const ORIGINAL: &str = "\u{feff}## 示例标题\r\n\r\n- Next\r\n- More\r\n";
+    const EDITED: &str = "\u{feff}## 示例标题\r\n\r\n\r\n\r\n- \r\n\r\n- Next\r\n- More\r\n";
+    const ROWS: &[(u32, u32)] = &[(1, 1), (2, 3), (3, 5), (4, 7), (5, 8)];
+    let file = FixtureFile::new(ORIGINAL);
+    for persist in [false, true] {
+        let (mut mounted, shell, doc) = mount(&file.0, &runtime);
+        jump(&mut mounted, &doc, "1:8", "## 示例标题".len());
+        mounted.key_in("enter", true);
+        mounted.key_in("enter", true);
+        for (value, raw) in [
+            ("-", "## 示例标题\n\n\n\n\\-\n\n- Next\n- More\n"),
+            ("- ", "## 示例标题\n\n\n\n- \n\n- Next\n- More\n"),
+        ] {
+            let sink = *mounted.inputs.first().unwrap();
+            mounted.event(
+                sink,
+                EventKind::ChangeText,
+                EventPayload::Text {
+                    text: value.into(),
+                    count: 1,
+                },
+            );
+            let snap = doc.source.snapshot().unwrap();
+            assert_eq!(snap.rope.to_string(), raw);
+            assert_painted_marks(&mounted, ROWS);
+            eprintln!(
+                "160 trigger {value:?} revision {} history {:?} rich/source {ROWS:?}, buffer={raw:?}",
+                snap.revision,
+                history(&doc)
+            );
+        }
+        let byte = "## 示例标题\n\n\n\n- ".len();
+        assert_caret(
+            &mut mounted,
+            &doc,
+            byte,
+            &["doc", "bulletList", "listItem", "paragraph"],
+        );
+        let active = doc.clone();
+        let h = history(&doc);
+        mounted.key_in("ctrl+e", true);
+        observe(&mut mounted, move || assert!(!active.displayed_rich()));
+        let source = doc.source.snapshot().unwrap();
+        assert_eq!(source.selections.ranges, [(byte, byte)]);
+        assert_eq!(source.rope.to_string().matches('\n').count(), 8);
+        assert_eq!(history(&doc), h);
+        assert_eq!(fs::read(&file.0).unwrap(), ORIGINAL.as_bytes());
+        focus_input(&mut mounted);
+        mounted.key_in("ctrl+g", true);
+        mounted.input_event(EventKind::SubmitEditing, "7:3");
+        let target = "## 示例标题\n\n\n\n- \n\n- ".len();
+        assert_eq!(
+            doc.source.snapshot().unwrap().selections.ranges,
+            [(target, target)]
+        );
+        if !persist {
+            let active = doc.clone();
+            let shell = shell.clone();
+            let path = file.0.clone();
+            observe(&mut mounted, move || {
+                let (snapshot, text) = EditorHandoff::capture(&active).unwrap();
+                assert!(snapshot.dirty);
+                let pinned = FileSource::open(&path).unwrap();
+                let restored = snapshot
+                    .attach(&shell, Some(path), Some(pinned), text)
+                    .unwrap();
+                let copy = restored.source.snapshot().unwrap();
+                assert_eq!(copy.rope.to_string(), source.rope.to_string());
+                assert_eq!(copy.selections.ranges, [(target, target)]);
+                assert!(restored.source.is_dirty().unwrap());
+            });
+            drop(mounted);
+            assert_eq!(fs::read(&file.0).unwrap(), ORIGINAL.as_bytes());
+        } else {
+            save(&mut mounted, &shell, &doc, &file.0, EDITED);
+        }
+    }
+    let (mut mounted, _, reopened) = mount(&file.0, &runtime);
+    jump(
+        &mut mounted,
+        &reopened,
+        "7:3",
+        "## 示例标题\n\n\n\n- \n\n- ".len(),
+    );
+    assert_painted_marks(&mounted, ROWS);
+    assert_eq!(history(&reopened), (0, 0));
+    assert_eq!(fs::read(&file.0).unwrap(), EDITED.as_bytes());
 }

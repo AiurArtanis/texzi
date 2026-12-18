@@ -11,6 +11,7 @@ use nsh_core::{
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
+mod qa_slash;
 mod slash_icons;
 
 thread_local! {
