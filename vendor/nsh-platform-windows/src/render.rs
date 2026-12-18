@@ -1668,9 +1668,6 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
                 device_lost(surface);
                 return false;
             }
-            if let (Some(trace), Some(frame)) = (&surface.performance, drawn.performance) {
-                trace.presented(frame);
-            }
             surface
                 .presentation
                 .set(surface.presentation.get().wrapping_add(1));
@@ -2005,6 +2002,11 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                 device_lost(surface);
                 return false;
             }
+            if let (Some(trace), Some(frame)) = (&surface.performance, drawn.performance)
+                && trace.main_pass(Some(root), false)
+            {
+                trace.presented(frame);
+            }
             presentation.set(presentation.get().wrapping_add(1));
             local_glass_pressure.set(
                 drawn
@@ -2088,8 +2090,12 @@ fn draw_into(
     // A window of the app's own draws its root alone; where its views were
     // painted is not the main window's.
     cx.records = !offscreen && window.is_none();
-    if cx.records {
-        cx.performance = surface.performance.as_ref().map(|trace| trace.frame());
+    // Texzi's declared workbench is an AppWindow, not the host root.
+    // Keep damage bookkeeping (records) independent of probe ownership.
+    if let Some(trace) = &surface.performance
+        && trace.main_pass(window, offscreen)
+    {
+        cx.performance = Some(trace.frame());
     }
     // A see-through window (it clears to transparent) shows the system's
     // blur under its backdrop views.
