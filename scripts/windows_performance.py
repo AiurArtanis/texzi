@@ -96,6 +96,10 @@ def rows(raw, package):
     last = None
     active = False
     pending = None
+    # One restored document and exactly two UIA marker writes per smoke run.
+    # A repaint is not another input. The recorder emits body only once and
+    # emits change/ime only for the synthetic marker, not ordinary refreshes.
+    anomalies = set()
     previous = start
     for line in raw["events"]:
         prefix, kind, a, b = line.split()
@@ -111,8 +115,11 @@ def rows(raw, package):
             if not pending or pending[1] != a:
                 raise ValueError("invalid superseded input")
             pending = None
+            anomalies.add("superseded marker")
         elif kind == "body":
-            if not samples["body"] and b <= raw.get("source", b):
+            if a != 0 or samples["body"] or b > raw.get("source", b):
+                anomalies.add("duplicate or misplaced body")
+            else:
                 interval("body", start, b)
         elif kind == "wheel":
             active, last = True, None
@@ -124,17 +131,25 @@ def rows(raw, package):
             if pending != (kind.split("_")[0], a):
                 raise ValueError("missing or superseded input")
             pending = None
+            if kind.startswith("ime_"):
+                anomalies.add("unexpected IME marker in UIA trial")
             if stage in raw and raw[stage] <= a <= b <= raw.get(stage + "Saved", -1):
                 interval(kind, a, b)
                 if kind == "change_source":
                     interval("editable", start, b)
+            else:
+                anomalies.add("out-of-stage " + kind)
         else:
             raise ValueError("unrecognized or unarmed trace event")
     if raw["result"] == "passed":
         required = ("window", "readable", "body", "change_source", "change_large")
         invalid = [k for k in required if len(samples[k]) != 1]
         if invalid:
-            base.update(result="failed", reason="missing or duplicate: " + ",".join(invalid))
+            anomalies.add("missing or duplicate: " + ",".join(invalid))
+        if pending:
+            anomalies.add("unpaired marker")
+        if anomalies:
+            base.update(result="failed", reason="; ".join(sorted(anomalies)))
     if raw.get("peakWorkingSet"):
         samples["peak"].append(raw["peakWorkingSet"])
     for metric, mode, fixture in (

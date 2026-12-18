@@ -75,6 +75,21 @@ class Contract(unittest.TestCase):
         t.pop("provider")
         self.assertEqual(report(t)["editable"]["p95"], 320)
 
+    def test_valid_pair_cannot_hide_another_invalid_event(self):
+        for index, extra in (
+            (1, ["TEXZI_PERF1 body 0 601"]),
+            (9, ["TEXZI_PERF1 change 1499 1499"]),
+            (3, ["TEXZI_PERF1 change 1000 1000", "TEXZI_PERF1 change_large 1000 1020"]),
+            (3, ["TEXZI_PERF1 change 1000 1000", "TEXZI_PERF1 superseded 1000 1010"]),
+            (3, ["TEXZI_PERF1 ime 1000 1000", "TEXZI_PERF1 ime_source 1000 1010"]),
+        ):
+            with self.subTest(extra=extra):
+                t = trace()
+                t["events"][index:index] = extra
+                result = report(t)
+                self.assertEqual(result["window"]["skipped"], 1)
+                self.assertIsNone(result["change_source"]["p95"])
+
     def test_wrong_revision(self):
         t = trace()
         t["events"][2] = "TEXZI_PERF1 change_source 805 820"
