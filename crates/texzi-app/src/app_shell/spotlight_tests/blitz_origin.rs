@@ -20,7 +20,7 @@ fn rail(rich:bool) {
         let doc=shell.current().unwrap();
         assert_eq!(doc.editing_focus.get(),Some(rich));
         if rich{
-            doc.rich_reference.api::<RichEditorApi>().unwrap().set_selection(8,8);
+            doc.rich_reference.api::<RichEditorApi>().unwrap().set_selection(4,4);
         }else{
             doc.reference.api::<EditorApi>().unwrap().set_selections(vec![EditorSelection::caret(EditorPosition::new(0,3))]);
         }
