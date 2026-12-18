@@ -6,9 +6,11 @@ The probe runs the Windows rich editor and the real document Store in a test pro
 
 Use a Windows x64 development shell with Rust 1.97.0, the repository's pinned dependencies already cached, Git and CPython 3.12 or newer. Run from the repository root with a new absolute scratch directory outside the checkout. Keep assertions enabled. Supply the same compiler, linker, environment and debug profile for both commits. Use stock Cargo and an isolated target directory. The two compilations run sequentially and each executable is frozen before the next build.
 
+The `baseline` arm needs the public parent `a99d65b7160cd6e0489e83902a41ea43395f3bb6` locally (use a full clone). It applies the three-file test delta in `baseline.patch` to an isolated Git index and object directory. The historical label `9a3ae627` identifies the original measurement. The driver verifies its entire source tree `d3a1847860514dae33ca20d9c9f03a42a0c1fa18` before instrumentation, even when the private commit is absent. Archive metadata can differ from a commit archive. `overlay.json` records the reconstruction and patch digest. No branch or checkout is changed.
+
 ```powershell
 $lab = Read-Host 'New absolute directory for this comparison'
-$old = '9a3ae627acd5ae38c18a6010557bac566683a39e'
+$old = 'baseline'
 $new = git rev-parse HEAD
 $cargo = (Get-Command cargo.exe -CommandType Application).Source
 if ((Test-Path -LiteralPath $lab) -or ![IO.Path]::IsPathFullyQualified($lab)) { throw 'Choose a new absolute directory' }

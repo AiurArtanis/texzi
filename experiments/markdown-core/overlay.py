@@ -1,11 +1,12 @@
 """Insert count sites in a *fresh archive* of an immutable Git object.
 
 Both arms use the same fixture and counters. Never edits the calling checkout.
-Usage: python overlay.py <revision> <new-isolated-output-directory>
+Usage: python overlay.py <baseline|revision> <new-isolated-output-directory>
 """
 from pathlib import Path
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -18,8 +19,8 @@ if not Path(sys.argv[2]).is_absolute() or dst.is_relative_to(repo):
 dst.mkdir(parents=True, exist_ok=False)
 
 
-def git(*args):
-    return subprocess.check_output(["git", "-C", str(repo), *args]).decode().strip()
+def git(*args, env=None, data=None):
+    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, input=data).decode().strip()
 
 
 def sha(p):
@@ -27,9 +28,33 @@ def sha(p):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-pin = git("rev-parse", "--verify", "--end-of-options", sys.argv[1] + "^{commit}")
+# A squash merge leaves the private measurement commit outside normal history.
+# Use an isolated index and object directory to reconstruct the exact tree.
 archive = dst / "input.tar"
-git("archive", pin, "--format=tar", "-o", str(archive))
+origin = {}
+if sys.argv[1] == "baseline":
+    pin = "9a3ae627acd5ae38c18a6010557bac566683a39e"
+    parent = "a99d65b7160cd6e0489e83902a41ea43395f3bb6"
+    expected = "d3a1847860514dae33ca20d9c9f03a42a0c1fa18"
+    patch = here / "baseline.patch"
+    objects = dst / "objects"
+    objects.mkdir()
+    env = dict(os.environ, GIT_INDEX_FILE=str(dst / "index"),
+               GIT_OBJECT_DIRECTORY=str(objects),
+               GIT_ALTERNATE_OBJECT_DIRECTORIES=git("rev-parse", "--path-format=absolute", "--git-path", "objects"))
+    git("read-tree", parent, env=env)
+    # A Windows checkout may give the checked-in text patch CRLF endings.
+    git("apply", "--cached", "--unidiff-zero", "-", env=env,
+        data=patch.read_bytes().replace(b"\r\n", b"\n"))
+    tree = git("write-tree", env=env)
+    if tree != expected:
+        raise ValueError(("benchmark tree mismatch", tree, expected))
+    git("archive", tree, "--mtime=2026-12-14T19:21:13+08:00", "--format=tar", "-o", str(archive), env=env)
+    origin = {"reconstructed_from": parent, "patch": sha(patch)}
+else:
+    pin = git("rev-parse", "--verify", "--end-of-options", sys.argv[1] + "^{commit}")
+    tree = git("rev-parse", pin + "^{tree}")
+    git("archive", pin, "--format=tar", "-o", str(archive))
 source = dst / "source"
 with tarfile.open(archive) as files:
     files.extractall(source, filter="data")
@@ -39,7 +64,7 @@ fixture = mod / "projection_work.rs"
 with fixture.open("xb") as stream:
     stream.write((here / "measure.rs").read_bytes())
 files = [app / "rich_projection.rs", mod / "plain_insert.rs", mod / "text_map.rs", mod / "local_patch.rs"]
-record = {"commit": pin, "tree": git("rev-parse", pin + "^{tree}"), "lock": sha(source / "Cargo.lock"),
+record = {**origin, "commit": pin, "tree": tree, "lock": sha(source / "Cargo.lock"),
           "archive": sha(archive), "fixture": sha(fixture), "driver": sha(Path(__file__)),
           "before": {p.name: sha(p) for p in files}, "hooks": []}
 
