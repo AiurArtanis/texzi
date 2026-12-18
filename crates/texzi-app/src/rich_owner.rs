@@ -1406,6 +1406,35 @@ impl ModeGate {
             &self.source
         }
     }
+    pub(crate) fn can_project_draft(&self, text: &str, after: &ExternalSelections) -> bool {
+        if !self.rich_mode.get() {
+            return true;
+        }
+        let active = self.active.borrow();
+        let Some(owner) = active.as_ref() else {
+            return false;
+        };
+        let state = owner.session.state();
+        let Some(sel) = state.selection().as_text() else {
+            return false;
+        };
+        let p = owner.projection.borrow();
+        if p.source_position(sel.head().pos)
+            .is_none_or(|at| p.blocks.iter().any(|b| b.opaque && b.source.contains(&at)))
+        {
+            return false;
+        }
+        let Ok(next) = Projection::parse_with_literal_notes(
+            state.schema(),
+            text.to_owned(),
+            owner.history_literal_notes(),
+        ) else {
+            return false;
+        };
+        mode_selection(&next, after).is_some_and(|s| {
+            s.as_text().is_some() && next.source_position(s.head()) == Some(after.ranges[0].1)
+        })
+    }
     pub(crate) fn capture_focus_selection(&self) -> Option<FocusSelection> {
         if self.busy() {
             return None;

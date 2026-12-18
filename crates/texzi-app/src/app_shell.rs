@@ -5759,6 +5759,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
     .pt(move || px(rail.get().top))
     .pb(move || px(rail.get().bottom))
     .child(activity_icon(
+        None,
         "explorer",
         crate::i18n::text("titlemenu.explorer"),
         34.0,
@@ -5779,6 +5780,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         let panel = search_state.panel;
         let search = search.clone();
         activity_icon(
+            None,
             SEARCH_ICON,
             label,
             34.0,
@@ -5789,6 +5791,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         )
     }))
     .child(activity_icon(
+        None,
         TOOLBOX_ICON,
         crate::i18n::text("titlemenu.textToolbox"),
         32.0,
@@ -5798,13 +5801,14 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         move || toolbox.toggle_toolbox(),
     ))
     .child(activity_icon(
+        Some(blitz.clone()),
         "blitz-bolt",
         crate::i18n::text("framecontext.blitz"),
         34.0,
         compact,
         None,
         || false,
-        move || blitz.open_internal(),
+        move || blitz.open_editor(),
     ))
     .child(
         view()
@@ -5817,6 +5821,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
             )),
     )
     .child(activity_icon(
+        None,
         SETTINGS_ICON,
         crate::i18n::text("common.settings"),
         34.0,
@@ -5829,6 +5834,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
 }
 
 fn activity_icon(
+    capture: Option<Rc<blitz::Blitz>>,
     path: &'static str,
     label: &'static str,
     target_size: f32,
@@ -5894,6 +5900,12 @@ fn activity_icon(
                     } else {
                         "muted-readable"
                     })
+                })
+                .when(capture.is_some(), |b| {
+                    let down = capture.unwrap();
+                    let up = down.clone();
+                    b.on_press_down(move |_: &()| down.press_editor())
+                        .on_press_up(move |_: &()| up.release_editor())
                 })
                 .selected(selected.clone())
                 .on_press(move |_: &()| activate()),
@@ -6608,6 +6620,7 @@ fn compact_bookshelf_row(shell: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> im
 }
 
 fn render_shell(s: Rc<Shell>) -> impl IntoElement {
+    s.blitz.bind_workbench(&s);
     hints::install();
     hints::install_keys(&s.settings);
     let preferences = s.settings.clone();

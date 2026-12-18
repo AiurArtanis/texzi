@@ -2499,6 +2499,47 @@ pub struct TextMenuTarget {
 }
 
 impl TextMenuTarget {
+    /// Resolve only an attached input inside the original main-window editor.
+    pub fn editor_window(body: nsh_core::NodeId, input: nsh_core::NodeId) -> Option<usize> {
+        let surface = crate::surface::task_surface()?;
+        let leaf = surface.view(input)?;
+        if !leaf.attached()
+            || leaf.kind() != nsh_core::ViewKind::Input
+            || crate::app_window::window_of(&surface, &leaf) != nsh_core::ROOT_ID
+        {
+            return None;
+        }
+        let mut node = Some(leaf);
+        while let Some(view) = node {
+            if view.id() == body {
+                return Some(surface.hwnd().0 as usize);
+            }
+            node = view.parent_view();
+        }
+        None
+    }
+    /// None means a conflicting control or stale window. Never steal its focus.
+    pub fn resume_editor(
+        body: nsh_core::NodeId,
+        input: nsh_core::NodeId,
+        restore: bool,
+    ) -> Option<bool> {
+        let hwnd = Self::editor_window(body, input)?;
+        if crate::window::foreground().0 as usize != hwnd {
+            return None;
+        }
+        let target = Self {
+            host: body,
+            receiver: input,
+        };
+        match focused_text_menu_target(body) {
+            Some(t) if t == target => Some(true),
+            Some(_) => None,
+            None if restore => Some(target.restore_saved_editor(body)),
+            None => Some(false),
+        }
+    }
+
     /// Only resume the saved editor if its window still owns the foreground
     /// and no other control currently has focus.
     pub fn restore_saved_editor(self, editor: nsh_core::NodeId) -> bool {

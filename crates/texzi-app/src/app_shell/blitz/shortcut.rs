@@ -32,6 +32,7 @@ pub(super) fn install(
     let parsed = Shortcut::parse(keystroke, false).ok();
     let owner = Arc::new(NativeShortcutOwner::default());
     let open = blitz.draft_open.clone();
+    let serial = blitz.binding.serial.clone();
     let revoke = Rc::downgrade(&blitz);
     cleanup({
         let owner = owner.clone();
@@ -57,10 +58,12 @@ pub(super) fn install(
                 let owner = owner.clone();
                 let shortcut = parsed;
                 let open = open.clone();
+                let serial = serial.clone();
                 async move {
                     register(
                         owner,
                         open,
+                        serial,
                         shortcut.ok_or(NativeShortcutError::Unavailable)?,
                     )
                     .await
@@ -119,6 +122,16 @@ pub(super) fn install(
                 return;
             }
             match action {
+                Some(Action::Local(serial, input)) => {
+                    if run_on_main_thread(move || registration.foreground_input())
+                        .await
+                        .ok()
+                        == Some(Some(input))
+                        && active()
+                    {
+                        blitz.open(blitz.local_invocation(serial, input));
+                    }
+                }
                 Some(Action::FocusDraft) => blitz.focus_window(),
                 Some(Action::Open(invocation)) => blitz.open_at(invocation, anchor),
                 None => {}
@@ -167,6 +180,7 @@ where
 async fn register(
     owner: Arc<NativeShortcutOwner>,
     open: Arc<AtomicBool>,
+    serial: Arc<std::sync::atomic::AtomicU64>,
     shortcut: Shortcut,
 ) -> Result<
     (
@@ -193,7 +207,16 @@ async fn register(
                     // Consume as FocusDraft only. If closed in the meantime, discard it.
                     Capture::Changed
                 } else {
-                    Source::capture(probe::BUDGET - Duration::from_millis(age.into()))
+                    let budget = probe::BUDGET - Duration::from_millis(age.into());
+                    if let Some(input) = registration.foreground_input() {
+                        Capture::Local(
+                            serial.load(Ordering::Acquire),
+                            input,
+                            Instant::now() + budget,
+                        )
+                    } else {
+                        Source::capture(budget)
+                    }
                 }
             });
         })
@@ -270,6 +293,7 @@ impl Source {
 }
 
 enum Capture<S> {
+    Local(u64, Option<nsh_core::NodeId>, Instant),
     Bound(S),
     CopyOnly {
         window: Option<usize>,
@@ -285,6 +309,7 @@ struct Notice<I, S> {
 }
 
 enum Action {
+    Local(u64, Option<nsh_core::NodeId>),
     FocusDraft,
     Open(Invocation),
 }
@@ -333,6 +358,9 @@ impl<I: Eq, S> Notice<I, S> {
             return Some(Action::FocusDraft);
         }
         let invocation = match self.source {
+            Capture::Local(serial, input, until) => {
+                return (Instant::now() < until).then_some(Action::Local(serial, input));
+            }
             Capture::Bound(source) => confirm(source)?,
             Capture::CopyOnly { window, display } => {
                 if let Some(window) = window
@@ -348,6 +376,28 @@ impl<I: Eq, S> Notice<I, S> {
     }
 }
 
+#[cfg(test)]
+impl Blitz {
+    pub(in crate::app_shell) fn test_local_notice(self: &Rc<Self>, input: nsh_core::NodeId) {
+        let owner = Arc::new(NativeShortcutOwner::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        Notice::<u8, ()>::enqueue(&tx, &owner, 1, || {
+            Capture::Local(
+                self.binding.serial.load(Ordering::Acquire),
+                Some(input),
+                Instant::now() + probe::BUDGET,
+            )
+        });
+        let Some(Action::Local(serial, receiver)) =
+            rx.try_recv()
+                .unwrap()
+                .consume(&owner, 1, false, |_| false, |_| None)
+        else {
+            panic!("expected local notice")
+        };
+        self.open(self.local_invocation(serial, receiver));
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -46,6 +46,7 @@ mod shortcut;
 mod submit_keys;
 #[cfg(windows)]
 mod windows;
+mod workbench;
 
 pub(super) const DEFAULT_SHORTCUT: &str = crate::settings::DEFAULT_BLITZ_SHORTCUT;
 const WINDOW_ID: &str = "texzi-blitz";
@@ -104,6 +105,7 @@ enum Feedback {
 
 #[derive(Clone)]
 enum Invocation {
+    Workbench(Rc<workbench::Origin>),
     Internal,
     Unavailable(Option<DisplayId>),
     UnverifiedHost(Option<DisplayId>, &'static str),
@@ -120,6 +122,7 @@ impl Invocation {
 
     fn caption(&self) -> String {
         match self {
+            Self::Workbench(_) => crate::i18n::text("blitz.originalEditor").into(),
             Self::Internal => {
                 crate::i18n::text("blitz.internalDraftCurrentDocumentUnchanged").into()
             }
@@ -136,7 +139,7 @@ impl Invocation {
 
     fn display(&self) -> Option<DisplayId> {
         match self {
-            Self::Internal => None,
+            Self::Internal | Self::Workbench(_) => None,
             Self::Unavailable(display) | Self::UnverifiedHost(display, _) => *display,
             #[cfg(windows)]
             Self::External(target) => target.display(),
@@ -148,7 +151,7 @@ impl Invocation {
     #[cfg(windows)]
     fn can_write_back(&self) -> bool {
         match self {
-            Self::External(_) => true,
+            Self::External(_) | Self::Workbench(_) => true,
             #[cfg(test)]
             Self::WritebackProbe(_) => true,
             Self::Internal | Self::Unavailable(_) | Self::UnverifiedHost(..) => false,
@@ -173,6 +176,7 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 }
 
 pub(super) struct Blitz {
+    binding: workbench::Binding,
     motion: motion::Motion,
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
@@ -236,6 +240,7 @@ impl Blitz {
             })
         };
         Rc::new(Self {
+            binding: Default::default(),
             motion: motion::Motion::new(),
             source,
             gate,
@@ -453,7 +458,7 @@ impl Blitz {
                     .then_some(delivery::Permit { generation }),
             );
         }
-        let internal = !invocation.external();
+        let internal = matches!(invocation, Invocation::Internal | Invocation::Workbench(_));
         let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
             .and_then(|raw| raw.parse().ok())
             .map(DisplayId);
@@ -837,6 +842,18 @@ impl Blitz {
                         },
                     )
                     .await;
+                    blitz.finish_writeback(result, &attempt, None);
+                });
+                return;
+            }
+            if let Invocation::Workbench(origin) = invocation {
+                if !self.submit_keys.begin(shortcut) {
+                    self.revoke();
+                    return;
+                }
+                let blitz = self.clone();
+                spawn(async move {
+                    let result = blitz.deliver_local(origin, &attempt, &text).await;
                     blitz.finish_writeback(result, &attempt, None);
                 });
                 return;

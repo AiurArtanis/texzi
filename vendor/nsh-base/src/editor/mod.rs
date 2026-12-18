@@ -578,6 +578,10 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
+    /// Mounted input identity only, without accessing its text.
+    pub fn input_node(&self) -> Option<nsh_core::NodeId> {
+        self.ed.input.node()
+    }
     /// The selection anchor paragraph relative to the viewport, and the
     /// viewport height. An entirely offscreen band preserves its direction.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
