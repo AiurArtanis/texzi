@@ -19,8 +19,8 @@ def digest(data):
 
 
 @functools.cache
-def large_hash():
-    h = hashlib.sha256()
+def large_hash(edited=False):
+    h = hashlib.sha256(b"~" if edited else b"")
     chunk = LARGE_ROW * 512
     h.update(chunk[:20] + b"\n" + chunk[21:])
     for _ in range(319):
@@ -62,23 +62,62 @@ def percentiles(values):
             for q in (50, 95, 99, 100)}
 
 
-def scroll_intervals(events, frequency):
-    """Check recorder framing and return gaps within bursts, never across idle periods."""
-    last = previous = None
+def scroll_intervals(events, frequency, start, end):
+    """A notch opens a burst. A motion can have several queued paint offsets."""
+    previous = start
+    notch = last = None
+    pending = False
+    frames = 0
     gaps = []
-    for kind, start, end in events:
-        if start != 0 or end <= 0 or (previous is not None and end < previous):
+    for kind, a, b in events:
+        if a != 0 or not previous < b < end:
             raise ValueError("invalid wheel/scroll timestamp")
-        if kind == "wheel":
-            last = None
-        elif kind == "scroll" and previous is not None:
+        previous = b
+        if kind in ("wheel", "notch"):
+            new = notch is None or (b - notch) * 4 >= frequency
+            if (kind == "wheel") != new:
+                raise ValueError("incorrect wheel boundary")
+            if pending:
+                raise ValueError("interrupted wheel movement")
+            if new:
+                if notch is not None and (frames < 2 or last < notch):
+                    raise ValueError("unfinished wheel burst")
+                last = None
+                frames = 0
+            notch = b
+        elif notch is None or (b - notch) * 4 >= frequency:
+            raise ValueError("unarmed or stale scroll")
+        elif kind == "motion" and not pending:
+            pending = True
+        elif kind in ("scroll", "scroll_more") and pending:
             if last is not None:
-                gaps.append((end - last) * 1000 / frequency)
-            last = end
+                gaps.append((b - last) * 1000 / frequency)
+            pending = kind == "scroll_more"
+            frames += 1
+            last = b
         else:
-            raise ValueError("unarmed scroll")
-        previous = end
+            raise ValueError("unmatched motion or scroll")
+    if frames < 2 or pending or last is None or last < notch or (end - last) * 4 < frequency:
+        raise ValueError("missing intervals or unfinished wheel burst")
     return gaps
+
+
+def manual_events(lines):
+    """Check sequence, FNV-1a of canonical LF records and native write status."""
+    if not isinstance(lines, list) or not 2 <= len(lines) <= 16385:
+        raise ValueError("missing or invalid manual stream")
+    checksum = 2166136261
+    events = []
+    for seq, line in enumerate(lines[:-1], 1):
+        if not isinstance(line, str) or not re.fullmatch(
+                rf"TEXZI_PERF2 {seq} [a-z_]+ [0-9]{{1,19}} [0-9]{{1,19}}", line):
+            raise ValueError("damaged or out of sequence manual stream")
+        for byte in (line + "\n").encode("ascii"):
+            checksum = ((checksum ^ byte) * 16777619) & 0xffffffff
+        events.append("TEXZI_PERF1 " + line.split(" ", 2)[2])
+    if lines[-1] != f"TEXZI_PERF2 end {len(events)} {checksum}":
+        raise ValueError("incomplete or corrupt manual stream")
+    return events
 
 
 def rows(raw, package):
@@ -95,6 +134,9 @@ def rows(raw, package):
     base = {k: raw[k] for k in ("id", "os", "device", "cpu", "processors", "result", "phase")}
     base.update(package, dpi=raw.get("dpi") or None, hz=raw.get("hz") if (raw.get("hz") or 0) > 1 else None,
                 reason=raw.get("reason"), cache="process-restart")
+    manual = raw.get("manualWheel", False)
+    if type(manual) is not bool:
+        raise ValueError("invalid wheel scenario")
     idle = raw["measureIdle"]
     if type(idle) is not bool:
         raise ValueError("invalid idle scenario")
@@ -118,6 +160,8 @@ def rows(raw, package):
     if observed != sorted(observed):
         raise ValueError("out of order milestones")
     motion = []
+    bindings = []
+    large_end = None
     pending = None
     # One restored document and exactly two UIA marker writes per smoke run.
     # A repaint is not another input. The recorder emits body only once and
@@ -129,11 +173,23 @@ def rows(raw, package):
     if not idle and ("idleStart" in raw or "idleSample" in raw or "idleWorkingSet" in raw):
         anomalies.add("unexpected idle interval")
     previous = start
-    for line in raw["events"]:
+    events = raw["events"]
+    if manual:
+        try:
+            events = manual_events(events)
+        except ValueError as error:
+            anomalies.add(str(error))
+            events = []
+    prior = None
+    for line in events:
+        previous_kind = prior
         prefix, kind, a, b = line.split()
+        prior = kind
         a, b = int(a), int(b)
-        if prefix != "TEXZI_PERF1" or b < previous:
+        if prefix != "TEXZI_PERF1" or (not manual and b < previous):
             raise ValueError("invalid native event")
+        if b < previous:
+            anomalies.add("out of order event")
         previous = b
         if kind in ("change", "ime") and a == b:
             if pending:
@@ -149,7 +205,13 @@ def rows(raw, package):
                 anomalies.add("duplicate or misplaced body")
             else:
                 interval("body", start, b)
-        elif kind in ("wheel", "scroll"):
+        elif kind == "bound":
+            if previous_kind != "change_large" or b != large_end:
+                anomalies.add("binding must immediately follow large commit")
+            bindings.append((a, b))
+        elif kind in ("unbound", "foreign", "overflow", "interrupted", "unmatched"):
+            anomalies.add(kind)
+        elif kind in ("wheel", "notch", "motion", "scroll", "scroll_more"):
             motion.append((kind, a, b))
         elif kind in ("change_source", "change_heading", "change_large", "ime_source", "ime_heading", "ime_large"):
             stage = "plain" if kind.endswith("_large") else "source"
@@ -162,19 +224,32 @@ def rows(raw, package):
                 anomalies.add("displayed and saved source anchors differ")
             elif stage in raw and raw[stage] <= a <= b <= raw.get(stage + "Saved", -1):
                 interval("change_source" if stage == "source" else kind, a, b)
+                if stage == "plain":
+                    large_end = b
                 if stage == "source" and not idle:
                     interval("editable", start, b)
             else:
                 anomalies.add("out-of-stage " + kind)
         else:
             raise ValueError("unrecognized or unarmed trace event")
-    # A UIA-only smoke run never requests wheel input. Keep the raw evidence,
-    # but do not attribute even a well-formed burst to this scenario.
-    if motion:
+    if manual:
+        if raw.get("wheelFixture") != large_hash(edited=True):
+            anomalies.add("unverified edited wheel fixture")
+        begin, end = raw.get("wheelStart", 0), raw.get("wheelEnd", 0)
+        if (idle or not raw.get("plainSaved") or not raw["plainSaved"] < begin < end
+                or end - begin < 10 * frequency
+                or raw.get("wheelVerified") is not True or bindings != [(0, large_end)]):
+            anomalies.add("unverified wheel target or stage")
         try:
-            scroll_intervals(motion, frequency)
+            gaps = scroll_intervals(motion, frequency, begin, end)
         except ValueError as error:
             anomalies.add(str(error))
+        else:
+            if not anomalies:
+                samples["scroll"].extend(gaps)
+    elif motion or bindings or any(k in raw for k in ("wheelStart", "wheelEnd", "wheelVerified", "wheelFixture")):
+        if any(a for _, a, _ in motion):
+            anomalies.add("invalid wheel/scroll timestamp")
         else:
             anomalies.add("unexpected wheel in UIA trial")
     if raw["result"] == "passed":
@@ -202,13 +277,13 @@ def rows(raw, package):
         ("provider", raw["mode"], "markdown"), ("editable", "source", "markdown"), ("body", raw["mode"], "markdown"),
         ("change_source", "source", "markdown"), ("change_large", "plain", "large"),
         ("ime_source", "source", "markdown"), ("ime_large", "plain", "large"),
-        ("scroll", "unknown", None), ("peak", "session", None),
+        ("scroll", "plain", "wheelFixture") if manual else ("scroll", "unknown", None), ("peak", "session", None),
         ("startup_peak", "rich", "markdown"), ("idle", "rich", "markdown"),
     ):
         for index, value in enumerate(samples[metric] or [None]):
             yield dict(base, metric=metric, mode=mode,
-                       scenario="restore-idle-and-edit" if idle else "restore-and-edit",
-                       fixture=fixture, fixture_sha256=raw[fixture] if fixture else None,
+                       scenario="manual-wheel" if manual else "restore-idle-and-edit" if idle else "restore-and-edit",
+                       fixture=fixture, fixture_sha256=raw.get(fixture) if fixture else None,
                        sample=index, value=value, unit="bytes" if metric in memory else "ms",
                        missing=value is None)
 

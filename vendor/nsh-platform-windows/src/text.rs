@@ -2959,7 +2959,7 @@ fn selection_tint(text: &AttributedText) -> Color {
 }
 
 /// Draws a text view's text.
-pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
+pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
     let Some(drawn) = &state.text else { return };
     let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
         return;
@@ -3028,7 +3028,11 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let source = source_ink::Foreground::for_row(&painter, state, drawn, layout);
     painter.paint(&drawn.text, layout, ox, oy, color, source.as_ref());
     if let Some(frame) = &mut cx.performance {
-        frame.painted(&drawn.text.text);
+        frame.painted(
+            &drawn.text.text,
+            view,
+            source_ink::document_row(state.props.native_id.as_deref()),
+        );
     }
     // Exact tab stops in source rows have no glyph run of their own.
     // Use the same line metrics for their decoration and background.

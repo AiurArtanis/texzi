@@ -114,3 +114,19 @@ AppWindow open. Host frames, snapshots, Blitz and reused IDs cannot acknowledge 
 sample. Run only_the_declared_workbench_can_pair_input_and_present for routing.
 
 The optional trace in `src/performance.rs` observes committed ChangeText, the synthetic body, complete source heading and short first large-file row drawn by DirectWrite, successful Present calls on the first declared main AppWindow swap chain, and wheel-driven scroll changes. It does not change frame scheduling, input, document contents or drawing. Without the per-process test environment and matching isolated directories, each Surface keeps an empty option and does not allocate a recorder. An enabled run uses QPC and bounded stderr records (at most 16,384), including synchronous write overhead. No path, document text, input payload, handle or coordinates are emitted. Use `scripts/test_windows_performance.py` for correlation and exclusion controls and the same-package Windows startup check for the native path. Presentation means a successful DXGI submission, not panel scan-out.
+
+The additional manual-wheel trial requires both the isolated trace and
+`TEXZI_SYNTHETIC_WHEEL=1`. In `scroll.rs` it observes mouse notches and
+vertical motion. In `render.rs` and `text.rs` the painted document row links
+the synthetic marker to its editor's hit scroll and sibling paint layer.
+Only a matching changed offset in a successful main-window submission
+qualifies. Weak references do not retain the editor. Neither gestures nor
+rendering are driven by this observer. See `scripts/windows-performance.md`
+for the opt-in procedure and `src/performance/recorder.rs` for the
+standalone generation and stale-frame tests.
+
+Downward notches and frame deadlines use the same QPC samples as the
+report. A bounded queue distinguishes delayed paints from coalesced
+requests. Unmatched offsets, interrupted bursts and known competing scroll
+routes reject the trial. The active sample uses the edited fixture digest.
+The trace cannot establish exclusive physical input or continuous focus.

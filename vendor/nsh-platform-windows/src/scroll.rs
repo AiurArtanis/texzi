@@ -43,11 +43,24 @@ use crate::{
 struct Host<'a> {
     surface: &'a Rc<Surface>,
     view: &'a NshView,
+    wheel_or_frame: bool,
 }
 
 impl<'a> Host<'a> {
     fn new(surface: &'a Rc<Surface>, view: &'a NshView) -> Self {
-        Self { surface, view }
+        Self {
+            surface,
+            view,
+            wheel_or_frame: false,
+        }
+    }
+
+    fn wheel_or_frame(surface: &'a Rc<Surface>, view: &'a NshView) -> Self {
+        Self {
+            surface,
+            view,
+            wheel_or_frame: true,
+        }
     }
 }
 
@@ -93,7 +106,7 @@ impl ScrollHost for Host<'_> {
 
     fn moved(&self, offset: Point<Points>) {
         if let Some(trace) = &self.surface.performance {
-            trace.moved(self.view.id());
+            trace.moved(self.view, offset.y.0, self.wheel_or_frame);
         }
         outline::clamp_moving(self.view);
         overlay::activity(self.surface, self.view);
@@ -136,7 +149,7 @@ impl ScrollHost for Host<'_> {
     fn start_ticking(&self) {
         let view = self.view.clone();
         self.surface.on_frame(move |surface, now| {
-            let host = Host::new(surface, &view);
+            let host = Host::wheel_or_frame(surface, &view);
             if !view.attached() {
                 // Removed: nothing draws it; a later move starts again.
                 outline::detached(&view);
@@ -351,6 +364,9 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
 
 /// `scrollTo` and `scrollToEnd`.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
+    if let Some(trace) = &surface.performance {
+        trace.interrupt(view);
+    }
     outline::supersede(surface, view);
     rich_thumb::supersede_view(surface, view);
     shared::command(&Host::new(surface, view), command);
@@ -366,6 +382,9 @@ pub(crate) fn pinches(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// A pinch (two fingers, or a touchpad's or Ctrl + wheel's) over `view`
 /// ([`pinches`]) began.
 pub(crate) fn pinch_begin(surface: &Rc<Surface>, view: &NshView) {
+    if let Some(trace) = &surface.performance {
+        trace.interrupt(view);
+    }
     outline::supersede(surface, view);
     shared::pinch_begin(&Host::new(surface, view));
 }
@@ -389,6 +408,9 @@ pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
 /// A finger or pen drag starts scrolling `view` (the mouse never drags
 /// content).
 pub(crate) fn drag_begin(surface: &Rc<Surface>, view: &NshView) {
+    if let Some(trace) = &surface.performance {
+        trace.interrupt(view);
+    }
     outline::supersede(surface, view);
     shared::drag_begin(&Host::new(surface, view));
 }
@@ -449,6 +471,9 @@ pub(crate) fn hover_left(surface: &Rc<Surface>, view: &NshView) {
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
+    if let Some(trace) = &surface.performance {
+        trace.interrupt(view);
+    }
     outline::supersede(surface, view);
     overlay::dragging(view, true);
     shared::thumb_begin(&Host::new(surface, view));
@@ -579,7 +604,7 @@ fn draw_spinner(cx: &mut DrawCx<'_>, x: f32, y: f32, progress: Percentage, spin:
 /// ends with [`wheel_settle`]).
 pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.wheel(view, false);
     }
     outline::supersede(surface, view);
     shared::wheel_begin(&Host::new(surface, view));
@@ -589,10 +614,13 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.forwarded(view, dx, dy);
     }
     outline::supersede(surface, view);
-    shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
+    shared::wheel(
+        &Host::wheel_or_frame(surface, view),
+        point(Points(dx), Points(dy)),
+    );
 }
 
 /// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
@@ -607,14 +635,17 @@ pub(crate) fn wheel_notch(
     line: Point<Points>,
 ) -> Option<(f32, f32)> {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.wheel(view, dy.is_finite() && dy > 0. && dx == 0.);
     }
     outline::supersede(surface, view);
-    let host = Host::new(surface, view);
+    let host = Host::wheel_or_frame(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
     if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
         shared::wheel_smooth(&host, d);
         return None;
+    }
+    if let Some(trace) = &surface.performance {
+        trace.expect_forward(view, d.x.0, d.y.0);
     }
     Some((d.x.0, d.y.0))
 }
@@ -623,10 +654,13 @@ pub(crate) fn wheel_notch(
 /// later notches retarget.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     if let Some(trace) = &surface.performance {
-        trace.wheel(view.id());
+        trace.forwarded(view, dx, dy);
     }
     outline::supersede(surface, view);
-    shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));
+    shared::wheel_step(
+        &Host::wheel_or_frame(surface, view),
+        point(Points(dx), Points(dy)),
+    );
 }
 
 /// The touchpad scroll ended, its system glide spent: a snapping view
@@ -725,6 +759,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
     };
     // Left and Right follow what they show in a right-to-left list.
     outline::supersede(surface, &view);
+    if let Some(trace) = &surface.performance {
+        trace.interrupt(&view);
+    }
     shared::key_scroll(&Host::new(surface, &view), m, horizontal);
     true
 }

@@ -1158,7 +1158,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
         cx.push_clip_rect(0.0, 0.0, w, h);
     }
     if content {
-        crate::text::draw(cx, &state);
+        crate::text::draw(cx, view, &state);
         crate::image::draw(cx, &state);
         crate::canvas::draw(cx, &state);
     }
@@ -2095,7 +2095,7 @@ fn draw_into(
     if let Some(trace) = &surface.performance
         && trace.main_pass(window, offscreen)
     {
-        cx.performance = Some(trace.frame());
+        cx.performance = Some(trace.frame(scale));
     }
     // A see-through window (it clears to transparent) shows the system's
     // blur under its backdrop views.
