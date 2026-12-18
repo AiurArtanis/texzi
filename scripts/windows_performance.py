@@ -61,6 +61,25 @@ def percentiles(values):
             for q in (50, 95, 99, 100)}
 
 
+def scroll_intervals(events, frequency):
+    """Check recorder framing and return gaps within bursts, never across idle periods."""
+    last = previous = None
+    gaps = []
+    for kind, start, end in events:
+        if start != 0 or end <= 0 or (previous is not None and end < previous):
+            raise ValueError("invalid wheel/scroll timestamp")
+        if kind == "wheel":
+            last = None
+        elif kind == "scroll" and previous is not None:
+            if last is not None:
+                gaps.append((end - last) * 1000 / frequency)
+            last = end
+        else:
+            raise ValueError("unarmed scroll")
+        previous = end
+    return gaps
+
+
 def rows(raw, package):
     if raw["schema"] != 2 or any(raw[k] != package[k] for k in ("zip", "exe")):
         raise ValueError("mixed candidate or trace version")
@@ -93,8 +112,7 @@ def rows(raw, package):
     observed = [raw[k] for k in ("window", "readable", "provider", "source", "sourceSaved", "plain", "plainSaved") if k in raw]
     if observed != sorted(observed):
         raise ValueError("out of order milestones")
-    last = None
-    active = False
+    motion = []
     pending = None
     # One restored document and exactly two UIA marker writes per smoke run.
     # A repaint is not another input. The recorder emits body only once and
@@ -121,11 +139,8 @@ def rows(raw, package):
                 anomalies.add("duplicate or misplaced body")
             else:
                 interval("body", start, b)
-        elif kind == "wheel":
-            active, last = True, None
-        elif kind == "scroll" and active:
-            interval("scroll", last, b)
-            last = b
+        elif kind in ("wheel", "scroll"):
+            motion.append((kind, a, b))
         elif kind in ("change_source", "change_large", "ime_source", "ime_large"):
             stage = "source" if kind.endswith("_source") else "plain"
             if pending != (kind.split("_")[0], a):
@@ -133,7 +148,7 @@ def rows(raw, package):
             pending = None
             if kind.startswith("ime_"):
                 anomalies.add("unexpected IME marker in UIA trial")
-            if stage in raw and raw[stage] <= a <= b <= raw.get(stage + "Saved", -1):
+            elif stage in raw and raw[stage] <= a <= b <= raw.get(stage + "Saved", -1):
                 interval(kind, a, b)
                 if kind == "change_source":
                     interval("editable", start, b)
@@ -141,6 +156,15 @@ def rows(raw, package):
                 anomalies.add("out-of-stage " + kind)
         else:
             raise ValueError("unrecognized or unarmed trace event")
+    # A UIA-only smoke run never requests wheel input. Keep the raw evidence,
+    # but do not attribute even a well-formed burst to this scenario.
+    if motion:
+        try:
+            scroll_intervals(motion, frequency)
+        except ValueError as error:
+            anomalies.add(str(error))
+        else:
+            anomalies.add("unexpected wheel in UIA trial")
     if raw["result"] == "passed":
         required = ("window", "readable", "body", "change_source", "change_large")
         invalid = [k for k in required if len(samples[k]) != 1]

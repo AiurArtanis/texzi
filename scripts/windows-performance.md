@@ -31,7 +31,7 @@ python scripts/windows_performance.py @identity @traces --out $out
 ## 解读
 
 - window 是本进程首个可见窗，readable 是恢复正文的可见 UIA 观测，provider 是唯一可写控件。轮询间隔 100 ms，均为观察上界。body 是实际正文行绘制后的首次主窗提交。editable 从进程启动调用前到切源码后第一笔已验改动的提交，包含切模式和自动化调度，不能替代初始富文首次可编辑。自动保存完成只用于事后核对。
-- change_source、change_large 是本合成场景的 UIA 修改延迟。单轮每文档仅一笔，按唯一标记关联，无通用 Store 版本探针。IME 在组合结束时单列。scroll 只取同一滚轮目标、间隔小于 250 ms 的动作中产生位移的相邻提交。当前冒烟不注入 IME 或滚轮，缺失记空。所有 Present 都不能证明面板已扫描到该像素。
+- change_source、change_large 是本合成场景的 UIA 修改延迟。单轮每文档仅一笔，按唯一标记关联，无通用 Store 版本探针。本轮未激发 IME 和滚轮，对应指标留空。额外 IME、wheel 或 scroll 事件使整轮失败，保留原始事件并从成功统计中排除。wheel 和 scroll 的起始字段必须为 0。离线慢帧反控只核同一滚轮序列中相邻提交的间隔和跨序列断开，不计入设备样本。所有 Present 都不能证明面板已扫描到该像素。
 - samples.csv 保留失败和缺测。summary.json 按设备、OS、DPI、刷新率、ZIP、模式、样本及指标分组，只用成功样本作最近秩 p50、p95、p99、max。失败、超时及有原因排除使整次命令非零。不要混用 CI 镜像或以 UIA 当键入。固定硬件只在相同条件下比较不同候选各自的报表。
 - 本轮只测进程重启。实际热启 p95 ≤800 ms、冷启每轮 ≤2,000 ms、1–10 MiB 实际键入 p95 ≤33 ms / p99 ≤50 ms、60 Hz 主动滚动 p95 ≤20 ms 仍需专场。未观测的指标不作通过判断。
 - python scripts/windows_performance_fixtures.py <新目录> 可另生成空白、混合 Markdown 和等字节短段、长单段、表格、纯文，manifest.json 提供 SHA、字节及 UTF-8 锚。原 docs/design-v1/tools/bench/generate_fixtures.py 仍可复用。实机首中尾各组 ≥200 次，分屏、打字机、真实 IME 需另录，不能将额外样本套入固定冒烟报告。
