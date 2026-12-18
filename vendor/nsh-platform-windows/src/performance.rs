@@ -183,16 +183,13 @@ impl Trace {
 
     pub(crate) fn new() -> Option<Box<Self>> {
         enabled().then(|| {
-            let mut frequency = 0;
+            let mut trace = Self::default();
             // SAFETY: the output points to a live i64; zero fails closed.
-            let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
-            Box::new(Self {
-                frequency,
-                checksum: Cell::new(0x811c9dc5),
-                manual: std::env::var_os("TEXZI_SYNTHETIC_WHEEL").as_deref()
-                    == Some(std::ffi::OsStr::new("1")),
-                ..Self::default()
-            })
+            let _ = unsafe { QueryPerformanceFrequency(&mut trace.frequency) };
+            trace.checksum.set(0x811c9dc5);
+            trace.manual = std::env::var_os("TEXZI_SYNTHETIC_WHEEL").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            Box::new(trace)
         })
     }
 

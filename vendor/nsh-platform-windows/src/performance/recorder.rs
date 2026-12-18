@@ -135,9 +135,11 @@ impl Motion {
             return Some("foreign");
         }
         self.requested = y;
-        // The previous fractional request was already drawn at its
-        // integral destination. No new pixel or presentation is owed.
-        if self.pending.is_empty() && y == self.shown {
+        // Forward requests between a submitted fractional offset and its
+        // already painted pixel cannot advance that pixel. Keep the raw
+        // high-water mark for direction checks, but never open a motion
+        // for this tail. A different paint still has to match a request.
+        if self.pending.is_empty() && y <= self.shown && self.matches_pixel(y, self.shown) {
             return None;
         }
         self.pending.push_back(y);
@@ -313,6 +315,27 @@ mod tests {
             assert_eq!(m.submit(48., 14, 1000), changed.then_some("scroll"));
             assert_eq!(m.notch(15, 1000), "notch");
             assert!(!m.same_scale(scale + 1.));
+        }
+    }
+
+    #[test]
+    fn multiple_fractional_tail_requests_do_not_leave_an_open_motion() {
+        for repaint in [false, true] {
+            let mut m = Motion::default();
+            assert!(m.bind_scale(1.));
+            assert_eq!(m.notch(10, 1000), "wheel");
+            assert_eq!(m.moved(47.8, 11, 1000), Some("motion"));
+            assert_eq!(m.submit(48., 12, 1000), Some("scroll"));
+            assert_eq!(m.moved(47.9, 13, 1000), None);
+            if repaint {
+                assert_eq!(m.submit(48., 14, 1000), None);
+            }
+            assert_eq!(m.moved(48., 15, 1000), None);
+            assert_eq!(m.submit(48., 16, 1000), None);
+            assert_eq!(m.notch(17, 1000), "notch");
+            assert_eq!(m.moved(48.1, 18, 1000), Some("motion"));
+            assert_eq!(m.submit(48., 19, 1000), None);
+            assert_eq!(m.notch(20, 1000), "interrupted");
         }
     }
 }
