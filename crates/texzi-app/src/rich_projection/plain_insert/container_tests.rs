@@ -118,6 +118,41 @@ fn real_container_replacement_keeps_selection_history_and_file_spelling() {
 }
 
 #[test]
+fn container_accents_need_complete_graphemes_at_both_seams() {
+    let schema = manager().schema().clone();
+    for (before, suffix, local) in [
+        ("", "pha", true),
+        ("n\u{303}", "pha", true),
+        ("", "\u{345}pha", false),
+        ("n", "\u{345}pha", false),
+    ] {
+        // U+0345 is alphabetic but extends the previous grapheme.
+        let source = draft(&format!("- Al{before}{suffix}\n- next"));
+        let start = source.find("Al").unwrap() + 2;
+        let end = start + before.len();
+        let p = Projection::parse(&schema, source.clone()).unwrap();
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).doc(p.doc.clone())).unwrap();
+        let mut tr = state.tr();
+        let add = "a\u{308}\u{301}";
+        tr.insert_text(
+            add,
+            Some(p.rich_position(start).unwrap()),
+            Some(p.rich_position(end).unwrap()),
+        );
+        let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+        let candidate = project(&p, tr.doc(), step);
+        assert_eq!(candidate.is_some(), local, "{source:?}");
+        if let Some((edit, actual)) = candidate {
+            assert_eq!(edit, (start..end, add.to_owned()));
+            let mut expected = source;
+            expected.replace_range(start..end, add);
+            compare(&actual, &Projection::parse(&schema, expected).unwrap());
+        }
+    }
+}
+
+#[test]
 fn labels_task_markers_mixed_syntax_and_container_edges_require_full_validation() {
     let schema = manager().schema().clone();
     for (container, at) in [

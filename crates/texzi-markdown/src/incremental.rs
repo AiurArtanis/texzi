@@ -53,6 +53,19 @@ fn literal(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control())
 }
 
+// Keep the existing word run (including the empty side of an edit). Also
+// admit one decomposed Latin letter with combining diacritics, excluding
+// the combining grapheme joiner. Never normalize the author's spelling.
+// The adapter must check the old and new grapheme boundaries before import.
+fn container_word(text: &str) -> bool {
+    if text.chars().all(char::is_alphanumeric) {
+        return true;
+    }
+    let mut chars = text.chars();
+    chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.all(|ch| matches!(ch, '\u{0300}'..='\u{034e}' | '\u{0350}'..='\u{036f}'))
+}
+
 impl<'a> BlockEdit<'a> {
     pub fn plan(
         kind: BlockKind,
@@ -95,8 +108,8 @@ impl<'a> BlockEdit<'a> {
         let left = &source[block.start..range.start];
         let right = &source[range.end..block.end];
         if kind != BlockKind::Paragraph
-            && (!inserted.chars().all(char::is_alphanumeric)
-                || !removed.chars().all(char::is_alphanumeric)
+            && (!container_word(inserted)
+                || !container_word(removed)
                 || !left.chars().next_back().is_some_and(char::is_alphabetic)
                 || !right.chars().next().is_some_and(char::is_alphabetic))
         {
@@ -189,6 +202,44 @@ mod tests {
             "- abc <em>z</em>",
         ] {
             assert!(BlockEdit::plan(BlockKind::List, source, 0..source.len(), 3..4, "x").is_err());
+        }
+    }
+
+    #[test]
+    fn decomposed_letters_preserve_container_markers_and_both_word_edges() {
+        for (kind, raw) in [
+            (BlockKind::List, "09) 甲乙\n10) Next"),
+            (BlockKind::Quote, "> 甲乙"),
+            (BlockKind::Table, "| 甲乙 |\n| --- |\n| next |"),
+        ] {
+            let at = raw.find('乙').unwrap();
+            for letter in ["n\u{303}", "a\u{308}\u{301}"] {
+                let source = BlockEdit::plan(kind, raw, 0..raw.len(), at..at, letter)
+                    .unwrap()
+                    .materialize();
+                assert_eq!(source, raw.replace('乙', &format!("{letter}乙")));
+                let cut = at..at + letter.len();
+                let remove = BlockEdit::plan(kind, &source, 0..source.len(), cut, "").unwrap();
+                assert_eq!(remove.caret(), at);
+                assert_eq!(remove.materialize(), raw);
+            }
+            for text in [
+                "\u{301}",
+                "a\u{34f}",
+                "a\u{200d}",
+                "a\u{fe0f}",
+                "🧭",
+                "1\u{301}",
+                "a\u{301}b",
+            ] {
+                assert_eq!(
+                    BlockEdit::plan(kind, raw, 0..raw.len(), at..at, text).err(),
+                    Some(Fallback::SharedBoundary),
+                    "{kind:?} {text:?}"
+                );
+            }
+            let edge = raw.find('甲').unwrap();
+            assert!(BlockEdit::plan(kind, raw, 0..raw.len(), edge..edge, "e\u{301}").is_err());
         }
     }
 
