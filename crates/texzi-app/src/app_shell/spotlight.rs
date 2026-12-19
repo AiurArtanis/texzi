@@ -570,7 +570,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             shell.writing_mode_active(mode)
                         })
                     } else {
-                        shell_glyph(glyph, 15.0)
+                        shell_glyph(glyph, if is_history || is_setting || is_file { 15.0 } else { 16.0 })
                     };
                     let caps = entry.shortcut.as_ref().map(|keys| {
                         keys.split(" / ").take(if compact { 1 } else { 3 })
