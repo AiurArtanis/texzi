@@ -281,6 +281,40 @@ pub(super) fn copy_fragments(
     Some(())
 }
 
+/// At a link's non-inclusive end, inherit_replacement_link appends
+/// exactly the original link mark over the newly typed text. It carries
+/// no second source edit. Do not accept arbitrary multi-step commands.
+pub(super) fn inherited_label(
+    p: &Projection,
+    next: &Node,
+    applied: &[nsh_base::rich_editor::state::Transaction],
+) -> Option<(SourceEdit, Projection)> {
+    use nsh_base::rich_editor::{state::TransactionOrigin, transform::AddMarkStep};
+    let [input] = applied else { return None };
+    let [replace, add] = input.steps.as_slice() else {
+        return None;
+    };
+    let step = replace.as_any().downcast_ref::<ReplaceStep>()?;
+    let mark = add.as_any().downcast_ref::<AddMarkStep>()?;
+    let [leaf] = step.slice.content.children() else {
+        return None;
+    };
+    if input.origin() != Some(&TransactionOrigin::Input)
+        || input.before() != &p.doc
+        || step.from >= step.to
+        || !leaf.is_text()
+        || leaf.marks().iter().any(|m| m.ty.name() == "link")
+        || mark.from != step.from
+        || mark.to != step.from + step.slice.size()
+        || mark.mark.ty.name() != "link"
+        || mark.mark.attrs().get(FROM_WIKI).and_then(|v| v.as_bool()) != Some(true)
+        || !p.doc.node_at(step.from)?.marks().contains(&mark.mark)
+    {
+        return None;
+    }
+    relabel(p, next, step)
+}
+
 pub(super) fn relabel(
     p: &Projection,
     next: &Node,

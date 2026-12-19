@@ -566,6 +566,10 @@ impl Projection {
                 }
             }
         }
+        if let Some((edit, verified)) = wiki_projection::inherited_label(self, next, applied) {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let Some(result) = self.shared_link_label_edit(next, applied) {
             let (edit, verified) = result?;
             *projection = Some(verified);

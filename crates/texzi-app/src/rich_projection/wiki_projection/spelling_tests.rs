@@ -2,6 +2,38 @@ use crate::quiet_input_tests::run_case;
 use serde_json::json;
 
 #[test]
+fn replacing_a_wiki_label_through_its_end_keeps_the_authored_target() {
+    for (source, expected) in [
+        ("[[‹AB›]]", "[[AB|Ω]]"),
+        ("[[A‹B›]]", "[[AB|AΩ]]"),
+        (
+            "[[./甲#锚|‹AB›]] [AB](quiet-wiki:./甲#锚)\n",
+            "[[./甲#锚|Ω]] [AB](quiet-wiki:./甲#锚)\n",
+        ),
+        (
+            "首 [[‹AB›]] 尾 __原__ &amp;\n",
+            "首 [[AB|Ω]] 尾 __原__ &amp;\n",
+        ),
+        ("[[‹AB›]] [[AB]]\n", "[[AB|Ω]] [[AB]]\n"),
+        ("[‹AB›](#x)", "[Ω](#x)"),
+    ] {
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({"id":"wiki-label-replace", "source":source, "bom":true,
+                "reverseSelection":eol == "\r\n", "steps":[{"text":"Ω","ownUndo":true}],
+                "final":expected}),
+                eol,
+            );
+        }
+    }
+    run_case(
+        &json!({"id":"wiki-label-clear","source":"[[‹AB›]]",
+        "steps":[{"key":"delete","ownUndo":true}],"final":""}),
+        "\n",
+    );
+}
+
+#[test]
 fn wiki_breaks_preserve_dialect_on_disk_and_in_single_undo_redo() {
     for (key, sep) in [("Enter", "\n\n"), ("shift+enter", "\\\n")] {
         for (id, marked, expected) in [
