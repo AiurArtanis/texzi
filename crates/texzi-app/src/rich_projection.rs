@@ -51,7 +51,6 @@ mod sidebar_positions;
 pub(crate) mod table_alignment;
 pub(crate) mod table_clear;
 mod table_header;
-#[cfg(test)]
 mod table_import;
 mod table_inline;
 pub(crate) mod table_matrix;
@@ -1059,6 +1058,12 @@ impl Projection {
                 // placeholder by AST identity. Failure stays a complete raw
                 // block, with its original source map and local source entry.
                 list_items::import_empty_tasks(schema, child, &source, &definitions)
+            } else if children.len() == 1
+                && let Some(doc) = table_import::from_ast(schema, child, &source)
+            {
+                // No reference overlay or independent block parse is needed
+                // for this complete table. Keep the usual source map below.
+                Some(doc)
             } else {
                 references::import_source(child, &source, &definitions)
                     .and_then(|input| import_format().parse(schema, &input).ok())
