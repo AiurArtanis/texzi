@@ -139,3 +139,9 @@ Motion beyond the click tolerance, changing targets, wheel input, another pointe
 loss of capture/focus or Escape cancels the candidate. Source editor rectangles
 keep their separate capture. The app routes the event through its normal close
 policy for the captured document, secondary view or settings tab.
+
+## File and directory recycling (#178, #179)
+
+The checked Shell action also accepts a pinned file. PreDeleteItem refuses a
+transfer lacking TSF_DELETE_RECYCLE_IF_POSSIBLE. The original identity and
+post-operation Recycle Bin item requirements still apply.

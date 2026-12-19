@@ -153,6 +153,11 @@ impl FileLocation {
         self.identity == other.identity && same_path(&self.opened_at, &other.opened_at)
     }
 
+    pub(super) fn still_identifies(&self, path: &Path) -> bool {
+        !self.displaced.load(std::sync::atomic::Ordering::Relaxed)
+            && FileIdentity::read(path).ok() == Some(self.identity)
+    }
+
     pub(super) fn pin(path: &Path) -> io::Result<Self> {
         let open = open_shared(path)?;
         let identity = FileIdentity::of(&open)?;

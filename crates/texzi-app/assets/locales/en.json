@@ -1274,6 +1274,8 @@
   "files.newFile": "New File",
   "files.newFolder": "New Folder",
   "files.changed": "Location changed, linked, or invalid. Select it again.",
+  "files.membershipChanged": "Recycled. Open documents changed. All tabs were kept. Review them and save as needed.",
+  "files.partial": "Copy failed. The source was kept. Check for a partial copy at {path}. {error}",
   "files.error": "File operation failed",
   "files.busy": "Close affected documents before recycling.",
   "files.copied": "Copied. Paste from the destination folder menu.",

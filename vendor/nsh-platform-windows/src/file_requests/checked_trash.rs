@@ -21,7 +21,7 @@ use super::{item, item_path, with_com};
 mod receipt;
 use receipt::Receipt;
 
-/// Recycle one previously confirmed directory on a private COM apartment.
+/// Recycle one previously confirmed file or directory on a private COM apartment.
 /// The same identity predicate runs before parsing the shell item and again
 /// for the concrete item that the Shell is about to process.
 pub async fn recycle_workspace_folder(
@@ -44,7 +44,7 @@ pub async fn recycle_workspace_folder(
 }
 
 fn rejected() -> Error {
-    Error::new(E_ABORT, "确认的工作区目录已变更。")
+    Error::new(E_ABORT, "确认的项目已变更。")
 }
 
 type Validate = Box<dyn Fn(&Path) -> bool>;
@@ -75,7 +75,7 @@ fn recycle(path: PathBuf, validate: impl Fn(&Path) -> bool + 'static) -> Result<
     if receipt.confirmed(aborted) {
         Ok(())
     } else {
-        Err(Error::new(E_FAIL, "系统未确认此文件夹已移入回收站。"))
+        Err(Error::new(E_FAIL, "系统未确认此项目已移入回收站。"))
     }
 }
 
@@ -86,7 +86,12 @@ struct RecycleProgress {
 }
 
 impl IFileOperationProgressSink_Impl for RecycleProgress_Impl {
-    fn PreDeleteItem(&self, _: u32, source: Ref<IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, flags: u32, source: Ref<IShellItem>) -> Result<()> {
+        // Do not let a permanent-delete fallback proceed. The subsequent
+        // callback must also return the actual recycled shell item.
+        if flags & windows::Win32::UI::Shell::TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            return Err(E_ABORT.into());
+        }
         let path = item_path(source.ok()?)?.ok_or_else(rejected)?;
         if self.receipt.accepts_source((self.validate)(&path)) {
             Ok(())
