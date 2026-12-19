@@ -511,8 +511,15 @@ fn format_document_previews_preserve_spelling_and_undo_once() {
     for (format, source, expected) in [
         (
             Json(true),
+            // No existing line ending: the fixture's default profile inserts CRLF.
             "{\"x\":1,\"x\":2}",
-            "{\n  \"x\": 1,\n  \"x\": 2\n}",
+            "{\r\n  \"x\": 1,\r\n  \"x\": 2\r\n}",
+        ),
+        (
+            Json(true),
+            // A physical LF takes precedence over the default and survives at EOF.
+            "{\"x\":1,\"x\":2}\n",
+            "{\n  \"x\": 1,\n  \"x\": 2\n}\n",
         ),
         (
             Json(false),
