@@ -12,7 +12,7 @@ use std::{
 };
 
 pub(super) const ID: &str = "dev.texzi.windows";
-const INVENTORY: &str = "texzi-install.json";
+const INVENTORY: &str = "texzi-install.sha256";
 const GUI: &str = "texzi-app.exe";
 const MAX_EXPANDED: u64 = 1024 * 1024 * 1024;
 
@@ -77,13 +77,14 @@ fn invalid() -> io::Error {
     io::Error::other("invalid Texzi installation payload")
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inventory {
-    id: String,
-    version: String,
-    target: String,
-    files: BTreeMap<String, String>,
+// This one canonical inventory is read by both Inno and the application.
+// Exact comparison rejects aliases, duplicate paths and trailing records.
+fn inventory(version: &str, hashes: &BTreeMap<String, String>) -> String {
+    let mut rows = format!("{ID}\nx86_64-pc-windows-msvc\n{version}\n");
+    for (name, hash) in hashes {
+        rows.push_str(&format!("{hash}  {name}\n"));
+    }
+    rows
 }
 
 fn verify_inventory(
@@ -91,11 +92,7 @@ fn verify_inventory(
     version: &str,
     hashes: &BTreeMap<String, String>,
 ) -> io::Result<()> {
-    let index: Inventory = serde_json::from_slice(data)?;
-    if index.id != ID
-        || index.version != version
-        || index.target != "x86_64-pc-windows-msvc"
-        || &index.files != hashes
+    if data != inventory(version, hashes).as_bytes()
         || ![
             GUI,
             "texzi.exe",
@@ -148,6 +145,15 @@ fn payload_path(name: &str) -> bool {
             | "sbom.json"
     ) || name.starts_with("licenses/"))
         && name.split('/').all(legal)
+}
+
+fn matches_identity(text: &str, version: &str) -> bool {
+    let field = |key| {
+        text.lines()
+            .filter_map(|line| line.strip_prefix(key))
+            .collect::<Vec<_>>()
+    };
+    field("target=") == ["x86_64-pc-windows-msvc"] && field("version=") == [version]
 }
 
 fn check_executable(header: &[u8], subsystem: u16) -> io::Result<()> {
@@ -234,7 +240,15 @@ pub(super) fn verify_archive(file: &mut File, offer: &Offer) -> io::Result<()> {
             }
             continue;
         }
-        if name == GUI || name == "texzi.exe" {
+        if name == "build-identity.txt" {
+            let mut data = Vec::new();
+            item.take(65537).read_to_end(&mut data)?;
+            let text = std::str::from_utf8(&data).map_err(|_| invalid())?;
+            if data.len() > 65536 || !matches_identity(text, &offer.version.to_string()) {
+                return Err(invalid());
+            }
+            hashes.insert(name.into(), digest(&data[..])?);
+        } else if name == GUI || name == "texzi.exe" {
             let mut header = Vec::new();
             item.by_ref().take(65536).read_to_end(&mut header)?;
             check_executable(&header, if name == GUI { 2 } else { 3 })?;
@@ -299,6 +313,15 @@ pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Staged> {
     // directory while waiting for the user to choose when to install.
     let mut handle = File::options().read(true).share_mode(1).open(path)?;
     verify_archive(&mut handle, offer)?;
+    // NSH removes a pre-existing staging directory. Never let it repurpose
+    // content from a prior process or a reparse point sharing that name.
+    let scratch = root
+        .parent()
+        .ok_or_else(invalid)?
+        .join(format!(".nsh-updater-staged-{}-App", std::process::id()));
+    if !matches!(fs::symlink_metadata(scratch),Err(e) if e.kind()==io::ErrorKind::NotFound) {
+        return Err(invalid());
+    }
     installation.stage(path).map_err(|_| invalid())
 }
 
@@ -359,8 +382,7 @@ mod tests {
         .into_iter()
         .map(|n| (n.into(), digest(n.as_bytes()).unwrap()))
         .collect();
-        let mut index = serde_json::json!({"id":ID,"version":"0.7.0","target":"x86_64-pc-windows-msvc","files":files});
-        let bytes = serde_json::to_vec(&index).unwrap();
+        let bytes = inventory("0.7.0", &files).into_bytes();
         assert!(verify_inventory(&bytes, "0.7.0", &files).is_ok());
         assert!(verify_inventory(&bytes, "0.7.1", &files).is_err());
         let mut changed = files.clone();
@@ -369,8 +391,51 @@ mod tests {
         changed = files.clone();
         changed.insert(GUI.into(), "00".repeat(32));
         assert!(verify_inventory(&bytes, "0.7.0", &changed).is_err());
-        index["target"] = serde_json::json!("aarch64-pc-windows-msvc");
-        assert!(verify_inventory(&serde_json::to_vec(&index).unwrap(), "0.7.0", &files).is_err());
+        let bad = inventory("0.7.0", &files).replace("x86_64", "aarch64");
+        assert!(verify_inventory(bad.as_bytes(), "0.7.0", &files).is_err());
+    }
+
+    #[test]
+    fn existing_installation_rejects_untracked_or_replaced_documents_without_writing() {
+        let root = std::env::temp_dir().join(format!(
+            "texzi-native-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut files = BTreeMap::new();
+        for name in [
+            GUI,
+            "texzi.exe",
+            "build-identity.txt",
+            "SHA256SUMS.txt",
+            "LICENSE",
+            "RUN.md",
+            "sbom.json",
+        ] {
+            fs::write(root.join(name), name).unwrap();
+            files.insert(name.to_string(), digest(name.as_bytes()).unwrap());
+        }
+        fs::write(
+            root.join(INVENTORY),
+            inventory(env!("CARGO_PKG_VERSION"), &files),
+        )
+        .unwrap();
+        verify_current(&root).unwrap();
+        fs::write(root.join("draft.md"), b"unsaved user work").unwrap();
+        assert!(verify_current(&root).is_err());
+        assert_eq!(
+            fs::read(root.join("draft.md")).unwrap(),
+            b"unsaved user work"
+        );
+        fs::remove_file(root.join("draft.md")).unwrap();
+        fs::write(root.join("RUN.md"), b"changed user work").unwrap();
+        assert!(verify_current(&root).is_err());
+        assert_eq!(fs::read(root.join("RUN.md")).unwrap(), b"changed user work");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -393,6 +458,20 @@ mod tests {
             assert!(!payload_path(bad), "{bad}");
         }
         assert!(payload_path("licenses/foo/LICENSE-MIT"));
+    }
+    #[test]
+    fn embedded_release_identity_is_unique_and_matches_manifest() {
+        let real = "version=0.7.0\r\ntarget=x86_64-pc-windows-msvc\r\n";
+        assert!(matches_identity(real, "0.7.0"));
+        assert!(!matches_identity(real, "0.7.1"));
+        assert!(!matches_identity(
+            &format!("{real}version=0.7.0\n"),
+            "0.7.0"
+        ));
+        assert!(!matches_identity(
+            &real.replace("x86_64", "aarch64"),
+            "0.7.0"
+        ));
     }
     #[test]
     fn executable_architecture_and_subsystem_are_not_interchangeable() {
