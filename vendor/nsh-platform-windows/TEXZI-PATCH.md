@@ -130,3 +130,14 @@ report. A bounded queue distinguishes delayed paints from coalesced
 requests. Unmatched offsets, interrupted bursts and known competing scroll
 routes reject the trial. The active sample uses the edited fixture digest.
 The trace cannot establish exclusive physical input or continuous focus.
+
+## Win10 Blitz outline (#189)
+
+Only the opted-in `texzi-blitz` AppWindow on builds 10240–21999 uses a
+window region matching its resting 12-DIP paper radius. The region follows
+the client origin, size and monitor DPI. Windows owns it after a successful
+transfer. A failed resize clears the stale clip. An inner 3-DIP rim keeps
+the sides and bottom resizable when the invisible frame is clipped.
+`app_window::tests::win10_blitz_region_tracks_client_corners_and_dpi`
+checks GDI regions without opening windows. Native shadow, DPI transition
+and focus-ring acceptance still require Windows 10.

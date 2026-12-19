@@ -857,7 +857,15 @@ pub(crate) fn nc_hit_test(surface: &Surface, hwnd: HWND, lparam: LPARAM) -> Opti
     let scale = scale_of(surface, hwnd);
     let (x, y) = (p.x as f32 / scale, p.y as f32 / scale);
     let border = frame_thickness(hwnd);
-    if frameless(hwnd) && attrs.resizable && !zoomed(hwnd) {
+    // A Win10 Blitz region removes the invisible outer resize frame.
+    // Keep a narrow resize rim inside the paper without covering controls.
+    let clipped = crate::app_window::uses_blitz_region(surface, hwnd);
+    if (frameless(hwnd) || clipped) && attrs.resizable && !zoomed(hwnd) {
+        let border = if clipped {
+            (3.0 * scale).round() as i32
+        } else {
+            border
+        };
         let mut client = RECT::default();
         // SAFETY: a query with a local out value.
         let _ = unsafe { GetClientRect(hwnd, &mut client) };
