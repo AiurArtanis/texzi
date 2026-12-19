@@ -542,14 +542,13 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         SETTINGS_ICON
                     } else if is_file {
                         FILES_ICON
-                    } else if matches!(entry.id.as_ref(), "texzi.file.save" | "texzi.file.saveAs") {
-                        "save"
-                    } else if entry.id.starts_with("texzi.group.") || entry.id.starts_with("texzi.window.") {
-                        SPLIT_ICON
                     } else {
-                        SOURCE_ICON
+                        crate::origami_icons::command_icon(entry.id.as_ref()).unwrap_or("command")
                     };
-                    let icon = if let Some(mode) = writing_modes::Mode::ALL
+                    let icon = if entry.id.as_ref() == "texzi.sidebar.toggle" {
+                        let shell = icon_shell.clone();
+                        crate::origami_icons::state_glyph(glyph, 16.0, move || !shell.drawer().get())
+                    } else if let Some(mode) = writing_modes::Mode::ALL
                         .into_iter()
                         .find(|mode| mode.command() == entry.id.as_ref())
                     {

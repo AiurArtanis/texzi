@@ -8,7 +8,17 @@ use nsh_core::{
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 pub(crate) mod caption;
+#[path = "../assets/origami-icons/commands.rs"]
+mod commands;
 mod fluid;
+
+pub(crate) fn command_icon(id: &str) -> Option<&'static str> {
+    let items = commands::COMMANDS;
+    items
+        .binary_search_by_key(&id, |entry| entry.0)
+        .ok()
+        .map(|i| items[i].1)
+}
 
 pub(super) fn configure(
     tokens: &mut nsh_core::element::Tokens,
@@ -244,6 +254,7 @@ fn icon(id: &str, size: f32, ink: Ink, active: impl Fn() -> bool + Clone + 'stat
     let fixed_outline = matches!(
         id,
         "trash"
+            | "goto-line"
             | "rich-mode"
             | "source-mode"
             | "bold"
@@ -415,8 +426,22 @@ mod tests {
     }
 
     #[test]
+    fn palette_commands_resolve_native_art() {
+        assert_eq!(commands::COMMANDS.len(), 92);
+        for &(command, icon) in commands::COMMANDS {
+            assert_eq!(command_icon(command), Some(icon));
+            assert!(catalog::ASSETS.iter().any(|item| item.0 == icon));
+        }
+        assert_eq!(
+            command_icon("texzi.tools.formatDocument"),
+            Some("file-code")
+        );
+        assert_eq!(command_icon("texzi.unknown"), None);
+    }
+
+    #[test]
     fn all_origami_assets_draw_with_the_native_svg_renderer() {
-        assert_eq!(catalog::ASSETS.len(), 101);
+        assert_eq!(catalog::ASSETS.len(), 146);
         assert!(catalog::ASSETS.windows(2).all(|ids| ids[0].0 < ids[1].0));
         for (name, outline, duotone) in catalog::ASSETS {
             for asset in [outline, duotone] {
@@ -487,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn blitz_draws_both_bolt_branches_before_pen_and_info_moves_dot_above_short_stem() {
+    fn blitz_draws_both_bolt_branches_without_pen_and_info_moves_dot_above_short_stem() {
         let track = |id| {
             let (_, outline, _) = *motion::MOTION.iter().find(|item| item.0 == id).unwrap();
             Strip::read(outline, Motion::HoverOff).unwrap()
@@ -509,11 +534,9 @@ mod tests {
             ink(blitz.settled(), 8, 17, 12, 22) > 0,
             "branches join at bottom"
         );
-        assert_eq!(ink(early, 16, 18, 20, 21), 0, "lower pen waits");
-        assert!(
-            ink(blitz.settled(), 16, 18, 20, 21) > 0,
-            "lower pen finishes"
-        );
+        for frame in blitz.frames.lines() {
+            assert_eq!(ink(frame, 16, 18, 20, 21), 0, "no residual pen");
+        }
 
         let info = track("info-help");
         let lifted = info.frame(Duration::from_millis(180));
