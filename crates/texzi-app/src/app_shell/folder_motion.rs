@@ -2,7 +2,7 @@
 //! the clipping box and glyphs, never the directory enumeration.
 use super::*;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Transition {
     path: PathBuf,
     open: bool,
