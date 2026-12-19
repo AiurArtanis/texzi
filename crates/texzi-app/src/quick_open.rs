@@ -52,7 +52,7 @@ pub struct ScanReport {
     pub errors_omitted: usize,
 }
 
-pub(crate) fn linked(metadata: &Metadata) -> bool {
+pub fn linked(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
