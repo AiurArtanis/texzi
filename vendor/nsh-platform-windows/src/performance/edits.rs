@@ -119,6 +119,7 @@ struct Run {
     owner: Option<usize>,
     revision: u64,
     done: usize,
+    source_sink_len: usize,
     input: i64,
     commit: i64,
     failed: bool,
@@ -169,13 +170,20 @@ impl Case {
             return false;
         };
         let (before, after) = words(r.done);
-        // ChangeText reports the whole input sink, which may have been reset
-        // since the last key. Only a suffix of the synthetic word may remain.
+        // Rich input can retain a suffix of the document word. Source
+        // Backspace edits the document directly, leaving the sink intact.
+        // Reconstruct that prefix solely from the prescribed insertions
+        // since the last reset. Never keep any input characters.
         // A malformed change must never stand in for a Backspace key.
         let matches = match (change, after.strip_prefix(before)) {
             (None, None) => true,
             (Some((previous, current)), Some(expected)) => {
-                before.ends_with(previous) && current.strip_prefix(previous) == Some(expected)
+                let prefix_ok = if self.rich {
+                    before.ends_with(previous)
+                } else {
+                    previous.is_empty() || source_prefix(previous, r.done, r.source_sink_len)
+                };
+                prefix_ok && current.strip_prefix(previous) == Some(expected)
             }
             _ => false,
         };
@@ -188,6 +196,11 @@ impl Case {
         {
             r.failed = true;
             return false;
+        }
+        if !self.rich
+            && let Some((_, current)) = change
+        {
+            r.source_sink_len = current.len();
         }
         r.input = start;
         true
@@ -227,6 +240,22 @@ impl Case {
         r.commit = now;
         r.revision = revision;
     }
+}
+
+fn source_prefix(previous: &str, done: usize, retained: usize) -> bool {
+    const INSERTS: &[u8] = b"XABCD";
+    let cycle = done % WORDS.len();
+    // X, Backspace, A, B, C, D, then four Backspaces.
+    let total = done / WORDS.len() * INSERTS.len()
+        + usize::from(cycle > 0)
+        + cycle.saturating_sub(2).min(4);
+    previous.len() == retained
+        && retained <= total
+        && previous
+            .bytes()
+            .rev()
+            .enumerate()
+            .all(|(i, b)| b == INSERTS[(total - 1 - i) % INSERTS.len()])
 }
 
 fn words(done: usize) -> (&'static str, &'static str) {
@@ -611,21 +640,22 @@ mod tests {
     #[test]
     fn fourth_edit_requires_one_b_after_a_in_both_editor_sinks() {
         for mode in ["rich", "source"] {
-            let at = |done| {
+            let at = |done, retained| {
                 let case = parse(&format!("short-first-{mode}-200"), PathBuf::new()).unwrap();
                 case.bind(5, 7);
                 case.run.lock().unwrap().done = done;
+                case.run.lock().unwrap().source_sink_len = retained;
                 case
             };
             for previous in ["A", ""] {
-                let case = at(3);
+                let case = at(3, previous.len());
                 assert!(case.begin(Some((previous, &format!("{previous}B"))), 1));
                 case.committed(5, 7, 8, 35, 35..35, "B", 36, SIZE + 2);
                 let run = case.run.lock().unwrap();
                 assert!(!run.failed && run.commit != 0);
             }
-            assert!(at(4).begin(Some(("B", "BC")), 1));
-            assert!(at(195).begin(Some(("ABC", "ABCD")), 1));
+            assert!(at(4, 1).begin(Some(("B", "BC")), 1));
+            assert!(at(195, 3).begin(Some(("ABC", "ABCD")), 1));
             for change in [
                 ("", "AB"),
                 ("A", "AC"),
@@ -634,9 +664,9 @@ mod tests {
                 ("A", "A"),
                 ("A", ""),
             ] {
-                assert!(!at(3).begin(Some(change), 1));
+                assert!(!at(3, change.0.len()).begin(Some(change), 1));
             }
-            assert!(!at(3).begin(None, 1));
+            assert!(!at(3, 1).begin(None, 1));
         }
     }
 
