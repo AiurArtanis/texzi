@@ -21,6 +21,8 @@ use std::{
 
 #[path = "settings_view/explorer_card.rs"]
 mod explorer_card;
+#[path = "settings_view/folder_rules.rs"]
+mod folder_rules;
 #[path = "settings_view/font_picker.rs"]
 mod font_picker;
 #[cfg(windows)]
@@ -1348,6 +1350,24 @@ fn localized_content(
     let term = computed(move || query.with(|query| query.trim().to_lowercase()));
     let log_section = state.section;
     let has_history = shell.is_some();
+    let search_folders = computed(move || {
+        let term = term.get();
+        has_history
+            && log_section.get() != "快捷键"
+            && !term.is_empty()
+            && [
+                "文件夹",
+                "排除 glob 规则",
+                "最大扫描文件数",
+                "folder",
+                "exclude globs",
+                "maximum files to scan",
+                "maxscanfiles",
+                "excludeglobs",
+            ]
+            .iter()
+            .any(|label| label.contains(&term))
+    });
     let search_log = computed(move || {
         let term = term.get();
         has_history
@@ -1510,6 +1530,9 @@ fn localized_content(
                                                                 "count",
                                                                 &(results.len()
                                                                     + usize::from(
+                                                                        search_folders.get(),
+                                                                    )
+                                                                    + usize::from(
                                                                         search_log.get(),
                                                                     )),
                                                             )],
@@ -1625,6 +1648,12 @@ fn localized_content(
                                         || "check for updates".contains(&term)
                                         || "about & updates".contains(&term)
                                 };
+                            let folders = shell.is_some()
+                                && if term.is_empty() {
+                                    category == "文件夹"
+                                } else {
+                                    search_folders.get()
+                                };
                             let logs = shell.is_some()
                                 && if term.is_empty() {
                                     category == "应用日志"
@@ -1645,6 +1674,7 @@ fn localized_content(
                                 && !writing
                                 && !updates
                                 && !logs
+                                && !folders
                                 && !blitz
                             {
                                 return if term.is_empty() {
@@ -1753,6 +1783,9 @@ fn localized_content(
                                 list = font_group(list);
                             }
                             if let Some(shell) = &shell {
+                                if folders {
+                                    list = list.child(folder_rules::panel(shell, rows.clone()));
+                                }
                                 if logs {
                                     list = list.child(super::notifications::log::panel(
                                         shell.notifications.clone(),

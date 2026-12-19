@@ -8,6 +8,7 @@ mod bookshelf;
 mod bookshelf_new_file;
 mod breadcrumbs;
 mod caption_art;
+mod directory_watch;
 mod draft_close;
 mod external_change;
 mod file_location;
@@ -236,7 +237,8 @@ impl SearchStatus {
                 ("files", &limits.max_files),
             ],
         );
-        let mut detail = String::from(crate::i18n::text("shell.linksAreSkipped"));
+        let mut detail = crate::i18n::format("folders.quickDetail", &[("count", &report.excluded)]);
+        detail.push_str(crate::i18n::text("shell.linksAreSkipped"));
         if !report.errors.is_empty() {
             detail.push('\n');
             detail.push_str(&report.errors.join("\n"));
@@ -258,7 +260,6 @@ impl SearchStatus {
     }
 }
 
-const FOLDER_SEARCH_ENTRIES: usize = 2000;
 const FOLDER_SEARCH_HITS: usize = 200;
 const FOLDER_SEARCH_BYTES: usize = 1024 * 1024;
 
@@ -735,6 +736,7 @@ struct Shell {
     search_origin: Signal<Option<(PathBuf, String, SearchFlags)>>,
     search_flags: Signal<SearchFlags>,
     search_generation: Cell<u64>,
+    search_rules: Signal<crate::quick_open::FolderRules>,
     search_composing: Signal<bool>,
     sidebar_selected: Signal<Option<(PathBuf, Range<usize>)>>,
     search_notice: Signal<SearchStatus>,
@@ -748,6 +750,9 @@ struct Shell {
     quick_notice: Signal<SearchStatus>,
     quick_scanning: Signal<bool>,
     quick_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    quick_rules: RefCell<crate::quick_open::FolderRules>,
+    discovery_epoch: Signal<u64>,
+    discovery_watch: RefCell<Option<directory_watch::Watch>>,
 }
 enum ClosedTab {
     Document(Rc<Document>),
@@ -1275,6 +1280,7 @@ impl Shell {
             search_origin: signal(None),
             search_flags: signal(SearchFlags::default()),
             search_generation: Cell::new(0),
+            search_rules: signal(Default::default()),
             search_composing: signal(false),
             sidebar_selected: signal(None),
             search_notice: signal(SearchStatus::default()),
@@ -1288,6 +1294,9 @@ impl Shell {
             quick_notice: signal(SearchStatus::default()),
             quick_scanning: signal(false),
             quick_cancel: RefCell::new(None),
+            quick_rules: RefCell::new(Default::default()),
+            discovery_epoch: signal(0),
+            discovery_watch: RefCell::new(None),
         });
         let split_preference = s.clone();
         effect(move || {
@@ -1363,42 +1372,45 @@ impl Shell {
             }
         });
         let quick = s.clone();
-        effect(move || {
-            let root = quick.root.get();
-            if quick
-                .limited_scan
-                .borrow()
-                .as_ref()
-                .is_some_and(|(old, _)| Some(old) != root.as_ref())
-            {
-                quick.limited_scan.take();
-            }
-            let panel = quick.panel.get();
-            if quick_lists_files(&panel) {
-                quick.resume_quick(root);
-            } else {
-                quick.cancel_quick(false);
-            }
-            if !is_quick_panel(&panel) {
-                quick.quick_composing.set(false);
-            }
+        let policy_owner = s.clone();
+        let policy = computed(move || {
+            policy_owner.root.get().map(|root| {
+                let rules = policy_owner.settings.folder_rules(&root);
+                (root, rules)
+            })
         });
-        // A command-only visit must not relaunch a capped scan, even after
-        // the file cache expires. Refresh when the user actually asks for files.
-        let files = s.clone();
         effect(move || {
-            let scope = files.quick_scope.get();
-            let panel = files.panel.get();
-            if panel == "files" || (panel == SPOTLIGHT_PANEL && scope == QuickScope::Files) {
-                let expired = files
-                    .limited_scan
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(_, when)| when.elapsed() >= std::time::Duration::from_secs(30));
-                if expired {
-                    files.start_quick(files.root.get_untracked());
+            let scope = policy.get();
+            quick.discovery_epoch.get();
+            let panel = quick.panel.get();
+            let files = panel == "files"
+                || (panel == SPOTLIGHT_PANEL && quick.quick_scope.get() == QuickScope::Files);
+            untracked(|| {
+                let root = scope.as_ref().map(|(p, _)| p.clone());
+                let rules = scope.map(|(_, rules)| rules).unwrap_or_default();
+                let changed = quick.quick_origin.get_untracked() != root
+                    || *quick.quick_rules.borrow() != rules;
+                if changed {
+                    quick.cancel_quick(false);
+                    quick.limited_scan.take();
+                    quick.quick_files.set(vec![]);
+                    quick.quick_origin.set(root.clone());
+                    quick.quick_rules.replace(rules);
+                    quick
+                        .discovery_watch
+                        .replace(root.as_deref().and_then(directory_watch::Watch::new));
                 }
-            }
+                if files {
+                    if changed || !quick.quick_scanning.get_untracked() {
+                        quick.resume_quick(root);
+                    }
+                } else {
+                    quick.cancel_quick(false);
+                }
+                if !is_quick_panel(&panel) {
+                    quick.quick_composing.set(false);
+                }
+            });
         });
         s.add_blank();
         let mut attributes = WindowAttributes::default();
@@ -1839,6 +1851,7 @@ impl Shell {
         self.owner.run(|| {
             set_timeout(std::time::Duration::from_millis(950), move || {
                 if let Some(shell) = weak.upgrade() {
+                    shell.poll_discovery_changes();
                     shell.check_open_file_locations();
                     shell.poll_external_changes();
                     shell.watch_open_file_locations();
@@ -2073,6 +2086,14 @@ impl Shell {
             paths.truncate(50);
         });
     }
+    fn warn_scan_limit(&self, root: PathBuf) {
+        self.notifications.post_scoped_warning(
+            "quick-scan-limit",
+            root,
+            crate::i18n::Message::Resource("shell.folderScanLimitReached"),
+            crate::i18n::Message::Resource("shell.folderScanLimitReachedSomeWereOmitted"),
+        );
+    }
     fn cancel_quick(&self, explain: bool) {
         if let Some(cancel) = self.quick_cancel.borrow_mut().take() {
             cancel.store(true, Ordering::Relaxed);
@@ -2085,8 +2106,8 @@ impl Shell {
         }
     }
     fn resume_quick(self: &Rc<Self>, root: Option<PathBuf>) {
-        // A capped report is expensive. Reopening the command palette should
-        // retain its incomplete-results indicator without reposting the toast.
+        // A cached root (including an incomplete snapshot) is reusable until a
+        // rule change or filesystem notification invalidates its generation.
         if self
             .limited_scan
             .borrow()
@@ -2114,11 +2135,23 @@ impl Shell {
             .set(crate::i18n::text("shell.scanningThisFolderOpenAndAlreadyAvailable").into());
         let worker_root = root.clone();
         let worker_cancel = cancel.clone();
-        let limits = crate::quick_open::ScanLimits::default();
-        let work = blocking(move || crate::quick_open::scan(worker_root, limits, worker_cancel));
+        let rules = self.settings.folder_rules(&root);
+        let Some(policy) = rules.compile() else {
+            self.cancel_quick(false);
+            self.quick_notice
+                .set(crate::i18n::text("folders.invalid").into());
+            return;
+        };
+        let limits = policy.limits;
+        let work = blocking(move || {
+            crate::quick_open::discover(&worker_root, &policy, &worker_cancel, "file-scope")
+        });
         let shell = self.clone();
         spawn(async move {
-            shell.finish_quick_scan(root, &cancel, limits, work.await.map_err(|e| e.to_string()));
+            let result = work.await.map_err(|e| e.to_string());
+            if shell.settings.folder_rules(&root) == rules {
+                shell.finish_quick_scan(root, &cancel, limits, result);
+            }
         });
     }
 
@@ -2149,17 +2182,12 @@ impl Shell {
                     self.notice
                         .set(crate::i18n::format("shell.scanError", &[("error", &error)]));
                 }
-                if report.limited && !report.cancelled {
+                if !report.cancelled && (report.limited || report.errors.is_empty()) {
                     self.limited_scan
                         .replace(Some((root.clone(), std::time::Instant::now())));
-                    self.notifications.post_scoped_warning(
-                        "quick-scan-limit",
-                        root,
-                        crate::i18n::Message::Resource("shell.folderScanLimitReached"),
-                        crate::i18n::Message::Resource(
-                            "shell.folderScanLimitReachedSomeWereOmitted",
-                        ),
-                    );
+                }
+                if report.limited && !report.cancelled {
+                    self.warn_scan_limit(root);
                 }
                 self.quick_notice.set(SearchStatus::quick(&report, limits));
                 self.quick_files.set(report.files);
@@ -7427,6 +7455,10 @@ struct TreeEntry {
 }
 
 fn tree_rows(
+    workspace: &Path,
+    policy: &crate::quick_open::Policy,
+    remaining: &mut usize,
+    reads: &mut usize,
     root: &Path,
     expanded: &[PathBuf],
     depth: usize,
@@ -7444,12 +7476,27 @@ fn tree_rows(
             return;
         }
     };
+    let available = policy.limits.max_entries.saturating_sub(*reads);
     let mut entries = entries
-        .filter_map(|entry| match entry {
-            Ok(e) => Some(e),
-            Err(e) => {
-                errors.push(e.to_string());
-                None
+        .take(available + 1)
+        .filter_map(|entry| {
+            *reads += 1;
+            if *reads > policy.limits.max_entries {
+                errors.push(
+                    crate::i18n::text("shell.folderDisplayLimitReachedCollapseAndRetry").into(),
+                );
+                return None;
+            }
+            match entry {
+                Ok(e) => e
+                    .path()
+                    .strip_prefix(workspace)
+                    .is_ok_and(|p| !policy.excludes(p))
+                    .then_some(e),
+                Err(e) => {
+                    errors.push(e.to_string());
+                    None
+                }
             }
         })
         .take(1001)
@@ -7468,6 +7515,14 @@ fn tree_rows(
         let path = entry.path();
         let kind = entry.file_type().ok();
         let directory = kind.is_some_and(|t| t.is_dir());
+        if kind.is_some_and(|t| t.is_file()) {
+            if *remaining == 0 {
+                errors
+                    .push(crate::i18n::text("shell.folderScanLimitReachedSomeWereOmitted").into());
+                break;
+            }
+            *remaining -= 1;
+        }
         let size = kind
             .filter(|t| t.is_file())
             .and_then(|_| entry.metadata().ok())
@@ -7487,7 +7542,17 @@ fn tree_rows(
                     &[("path", &path.display())],
                 ));
             } else {
-                tree_rows(&path, expanded, depth + 1, rows, errors);
+                tree_rows(
+                    workspace,
+                    policy,
+                    remaining,
+                    reads,
+                    &path,
+                    expanded,
+                    depth + 1,
+                    rows,
+                    errors,
+                );
             }
         }
     }
@@ -7607,7 +7672,29 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
     let expanded = s.expanded.get();
     let mut rows = vec![];
     let mut errors = vec![];
-    tree_rows(&root, &expanded, 0, &mut rows, &mut errors);
+    let Some(policy) = s.settings.folder_rules(&root).compile() else {
+        return text(crate::i18n::text("folders.invalid")).into_element();
+    };
+    let mut remaining = policy.limits.max_files;
+    let mut reads = 0;
+    let started = std::time::Instant::now();
+    tree_rows(
+        &root,
+        &policy,
+        &mut remaining,
+        &mut reads,
+        &root,
+        &expanded,
+        0,
+        &mut rows,
+        &mut errors,
+    );
+    log::debug!(
+        "workspace enumeration reason=visible-tree root=workspace elapsed_ms={} entries={} visible={}",
+        started.elapsed().as_millis(),
+        reads,
+        rows.len()
+    );
     scroll()
         .flex_1()
         .child(
