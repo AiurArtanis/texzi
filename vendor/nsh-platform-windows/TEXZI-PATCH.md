@@ -130,3 +130,12 @@ report. A bounded queue distinguishes delayed paints from coalesced
 requests. Unmatched offsets, interrupted bursts and known competing scroll
 routes reject the trial. The active sample uses the edited fixture digest.
 The trace cannot establish exclusive physical input or continuous focus.
+
+## Workbench tab middle click (#180)
+
+Only views opting in with `texzi.tab.middle-close` and a native listener receive
+`texziMiddleClose`. A mouse press and release must hit the same attached view.
+Motion beyond the click tolerance, changing targets, wheel input, another pointer,
+loss of capture/focus or Escape cancels the candidate. Source editor rectangles
+keep their separate capture. The app routes the event through its normal close
+policy for the captured document, secondary view or settings tab.
