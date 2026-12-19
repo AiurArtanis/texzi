@@ -5,6 +5,7 @@ use nsh_base::rich_editor::state::{EditorState, EditorStateConfig, TransactionOr
 mod literal_pipe;
 mod pipe_backspace;
 mod seeded;
+mod table_open;
 mod table_word;
 mod verbatim_line;
 

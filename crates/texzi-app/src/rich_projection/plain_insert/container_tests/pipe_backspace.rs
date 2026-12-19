@@ -155,7 +155,7 @@ fn word_erase_reimports_the_entire_literal_line_and_shifts_only_the_suffix() {
 
 // Compare every unit directly. Repeated position lookup at all one million
 // boundaries would also traverse the whole block list on every lookup.
-fn check_large(gate: &ModeGate, cold: &Projection, caret: usize, depth: (usize, usize)) {
+pub(super) fn check_large(gate: &ModeGate, cold: &Projection, caret: usize, depth: (usize, usize)) {
     let view = gate.selection_view();
     let snapshot = view.snapshot().unwrap();
     assert!(gate.status.get().is_empty(), "{}", gate.status.get());
