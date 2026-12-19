@@ -807,15 +807,30 @@ fn caption_slot_left(width: f32, index_from_right: usize) -> f32 {
     width - BUTTON_WIDTH * (index_from_right + 1) as f32
 }
 
+// Both coordinates in a non-client mouse message are signed (monitors
+// to the left of or above the primary). Convert only once per message.
+fn screen_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: lparam.0 as i16 as i32,
+        y: (lparam.0 >> 16) as i16 as i32,
+    }
+}
+
+fn caption_client_point(hwnd: HWND, lparam: LPARAM) -> Option<POINT> {
+    let mut point = screen_point(lparam);
+    // SAFETY: local output; never pick against unconverted screen pixels.
+    unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) }
+        .as_bool()
+        .then_some(point)
+}
+
 pub(crate) fn nc_caption_context(surface: &Rc<Surface>, hwnd: HWND, lparam: LPARAM) -> bool {
-    let mut point = POINT {
-        x: (lparam.0 & 0xffff) as i16 as i32,
-        y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+    let Some(point) = caption_client_point(hwnd, lparam) else {
+        return false;
     };
     let mut client = RECT::default();
-    // Both output values are local and used only when Windows succeeds.
-    if !unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) }.as_bool()
-        || unsafe { GetClientRect(hwnd, &mut client) }.is_err()
+    // SAFETY: local output, used only on success.
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err()
         || !(client.left..client.right).contains(&point.x)
         || !(client.top..client.bottom).contains(&point.y)
     {
@@ -848,12 +863,7 @@ pub(crate) fn nc_hit_test(surface: &Surface, hwnd: HWND, lparam: LPARAM) -> Opti
     if default != HTCLIENT {
         return result(default);
     }
-    let mut p = POINT {
-        x: (lparam.0 & 0xFFFF) as i16 as i32,
-        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-    };
-    // SAFETY: a plain call with a local value.
-    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p) };
+    let p = caption_client_point(hwnd, lparam)?;
     let scale = scale_of(surface, hwnd);
     let (x, y) = (p.x as f32 / scale, p.y as f32 / scale);
     let border = frame_thickness(hwnd);
@@ -1483,12 +1493,7 @@ pub(crate) fn nc_mouse(
         let _ = unsafe { SetForegroundWindow(hwnd) };
     }
     let code = wparam.0 as u32;
-    let mut p = POINT {
-        x: (lparam.0 & 0xFFFF) as i16 as i32,
-        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-    };
-    // SAFETY: a plain call with a local value.
-    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p) };
+    let p = caption_client_point(hwnd, lparam)?;
     let scale = scale_of(surface, hwnd);
     let (x, y) = (p.x as f32 / scale, p.y as f32 / scale);
     let drawn = caption_at(surface, hwnd, x, y).is_some();
@@ -1576,32 +1581,29 @@ pub(crate) struct WindowPress {
     view: crate::view::NshView,
 }
 
-/// The workbench's blank title leaf may act as the system caption. Its
-/// ContextMenu observes Touch for finger holds, with no mouse left action.
+/// Check the live pick path rather than a stale caption rectangle.
+/// Passive layout wrappers may cover the gap. Nested drag targets own
+/// their own gestures; a sibling popup installs Touch above the boundary.
 fn passive_caption(surface: &Surface, hit: &crate::view::NshView) -> bool {
-    let title_gap = {
-        let state = hit.state();
-        state.kind == nsh_core::ViewKind::View
-            && state.props.test_id.as_deref() == Some("texzi.frame.title")
-            && state.props.window_drag == Some(true)
-            && state.events.contains(EventKind::ContextMenu)
-            && state.events.contains(EventKind::Touch)
-    };
-    if !title_gap || !hit.with_children(|children| children.is_empty()) {
-        return false;
-    }
-
-    // A shown PressOutside watcher adds Touch to its visual host. Walk
-    // through the drag boundary to the window root, even though the popup
-    // itself is a sibling of the title. Only the marked leaf's permanent
-    // ContextMenu Touch is exempt.
     let root = surface.input_root();
     let mut at = Some(hit.clone());
+    let mut caption = false;
     while let Some(view) = at {
         let state = view.state();
         let events = state.events;
-        if nsh_core::input::has_press(events)
-            || (view != *hit && events.contains(EventKind::Touch))
+        let marker = state.props.test_id.as_deref();
+        let menu_trigger = marker == Some("texzi.frame.title")
+            && state.props.window_drag == Some(true)
+            && events.contains(EventKind::ContextMenu);
+        if !caption && let Some(drag) = state.props.window_drag {
+            if !drag || !matches!(marker, Some("texzi.frame.title" | "texzi.frame.caption")) {
+                return false;
+            }
+            caption = true;
+        }
+        if state.kind == nsh_core::ViewKind::Input
+            || nsh_core::input::has_press(events)
+            || (events.contains(EventKind::Touch) && !menu_trigger)
             || events.contains(EventKind::PanStart)
             || events.contains(EventKind::PanEnd)
             || state.props.pan_activation.is_some()
@@ -1613,7 +1615,7 @@ fn passive_caption(surface: &Surface, hit: &crate::view::NshView) -> bool {
             return false;
         }
         if view == root {
-            return true;
+            return caption;
         }
         at = view.parent_view();
     }
@@ -3187,6 +3189,50 @@ mod tests {
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         reset_hover(&surface);
         assert!(!press_held(&surface, hwnd));
+    }
+
+    #[test]
+    fn native_caption_tracks_live_layout_and_signed_monitor_coordinates() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0., 0., 320., 240.);
+        let bar = view(&surface.root, 2, ViewKind::View, rect(0., 0., 320., 40.));
+        bar.state_mut().props.test_id = Some("texzi.frame.caption".into());
+        bar.state_mut().props.window_drag = Some(true);
+        let gap = view(&bar, 3, ViewKind::View, rect(40., 0., 240., 40.));
+        let tab = view(&bar, 4, ViewKind::View, rect(40., 0., 80., 40.));
+        tab.state_mut().props.window_drag = Some(false);
+        tab.state_mut().events.set(EventKind::Press, true);
+        let attrs = crate::shell::Attrs::default();
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let left = -1920;
+            let top = -450;
+            let point = screen_point(pack(
+                left + (160. * scale) as i32,
+                top + (20. * scale) as i32,
+            ));
+            let (x, y) = (
+                (point.x - left) as f32 / scale,
+                (point.y - top) as f32 / scale,
+            );
+            assert_eq!((x, y), (160., 20.));
+            for zoomed in [false, true] {
+                assert_eq!(view_code(&surface, &attrs, zoomed, x, y), HTCAPTION);
+                assert_eq!(view_code(&surface, &attrs, zoomed, 64., y), HTCLIENT);
+                assert_eq!(view_code(&surface, &attrs, zoomed, x, 60.), HTCLIENT);
+            }
+            let picked = crate::input::drag_view(&surface, x, y).unwrap();
+            assert_eq!(picked, gap);
+            assert!(passive_caption(&surface, &picked));
+            // A layout change moves a real control over the same pixel.
+            tab.state_mut().frame = rect(120., 0., 80., 40.);
+            assert_eq!(view_code(&surface, &attrs, false, x, y), HTCLIENT);
+            tab.state_mut().frame = rect(40., 0., 80., 40.);
+        }
+        gap.state_mut().events.set(EventKind::Touch, true);
+        assert_eq!(view_code(&surface, &attrs, false, 160., 20.), HTCLIENT);
+        gap.state_mut().events.set(EventKind::Touch, false);
+        gap.state_mut().props.window_drag = Some(true);
+        assert!(!passive_caption(&surface, &gap), "nested custom drag");
     }
 
     #[test]

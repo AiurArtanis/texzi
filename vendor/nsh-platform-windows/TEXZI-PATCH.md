@@ -141,3 +141,16 @@ the sides and bottom resizable when the invisible frame is clipped.
 `app_window::tests::win10_blitz_region_tracks_client_corners_and_dpi`
 checks GDI regions without opening windows. Native shadow, DPI transition
 and focus-ring acceptance still require Windows 10.
+
+## Workbench caption (#130)
+
+The live window pick path recognizes both the title context-menu trigger
+and the surrounding `texzi.frame.caption` drag boundary, including passive
+layout descendants. Native handling owns left presses in the gap. Explicit
+nested drag targets and active outside-click observers retain their own
+gestures. Hit tests, non-client mouse events and the caption context menu
+use the same signed screen-to-client conversion. Verify with
+`native_caption_tracks_live_layout_and_signed_monitor_coordinates`,
+`only_passive_texzi_caption_passes_its_left_press_to_windows` and mounted
+`frame_menu_watches_a_caption_click_only_while_open`. These do not simulate
+the Windows modal move loop, snapping or a physical double click.

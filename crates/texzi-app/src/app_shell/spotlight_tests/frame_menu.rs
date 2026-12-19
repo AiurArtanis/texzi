@@ -58,6 +58,7 @@ fn frame_menu_watches_a_caption_click_only_while_open() {
     let ancestry: Vec<_> =
         std::iter::successors(Some(title), |id| h.parents.get(id).copied()).collect();
     assert_eq!(ancestry.last(), Some(&ROOT_ID));
+    assert!(ancestry.contains(&h.frame_regions["texzi.frame.caption"]));
     // The permanent trigger still handles a secondary click and finger holds.
     assert!(h.core.listens(title, EventKind::ContextMenu));
     assert!(h.core.listens(title, EventKind::Touch));
