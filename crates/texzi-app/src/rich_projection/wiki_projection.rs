@@ -354,7 +354,59 @@ pub(super) fn relabel(
     let mut raw = p.source.clone();
     raw.replace_range(range.clone(), &text);
     let verified = Projection::parse_live(next, raw).ok()?;
-    (&verified.doc == next).then_some(((range, text), verified))
+    if &verified.doc == next {
+        return Some(((range, text), verified));
+    }
+    if !new.is_empty() || step.slice.size() != 0 || span != (step.from..step.to) {
+        return None;
+    }
+    delete_edge_label(p, next, &span, range)
+}
+
+/// Removing the entire first or last Wiki link can leave its *visible*
+/// separator at a paragraph edge, where Markdown discards a literal space.
+/// The hidden brackets mean exposed_space cannot prove a contiguous text
+/// range. Require the actual two link spans and one mapped space between.
+fn delete_edge_label(
+    p: &Projection,
+    next: &Node,
+    span: &Range<usize>,
+    source: Range<usize>,
+) -> Option<(SourceEdit, Projection)> {
+    use texzi_markdown::spelling::SPACE_ENTITY;
+    let from = p.doc.resolve(span.start).ok()?;
+    if from.depth != 1 || from.parent().ty().name() != "paragraph" {
+        return None;
+    }
+    let block = p.blocks.get(from.index(0))?;
+    let (space, byte, range) = if span.start == from.start(1) {
+        let (other, link) = p.wiki_at(&p.doc, span.end + 1)?;
+        if other.start != span.end + 1 || link.source.start != source.end + 1 {
+            return None;
+        }
+        (span.end, source.end, source.start..source.end + 1)
+    } else if span.end == from.end(1) {
+        let (other, link) = p.wiki_at(&p.doc, span.start.checked_sub(2)?)?;
+        if other.end + 1 != span.start || link.source.end + 1 != source.start {
+            return None;
+        }
+        (span.start - 1, link.source.end, link.source.end..source.end)
+    } else {
+        return None;
+    };
+    let local = space - from.before(1);
+    let unit = block.text_map.unit_at(local)?;
+    if unit.rich != (local..local + 1)
+        || p.source.get(unit.source.clone())? != " "
+        || unit.source.start != byte
+        || !p.doc.node_at(space)?.marks().is_empty()
+    {
+        return None;
+    }
+    let mut raw = p.source.clone();
+    raw.replace_range(range.clone(), SPACE_ENTITY);
+    let verified = Projection::parse_live(next, raw).ok()?;
+    (&verified.doc == next).then_some(((range, SPACE_ENTITY.to_owned()), verified))
 }
 
 /// Close and reopen the same authored link on a block/line break. Insertions
