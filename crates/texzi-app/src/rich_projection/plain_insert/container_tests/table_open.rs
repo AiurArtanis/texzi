@@ -101,7 +101,8 @@ fn original_table_reader_and_source_map_agree() {
 fn empty_cell_and_joined_text_keep_their_coordinates_on_mixed_disk() {
     // Literal web links are flattened before both readers. Fragment joins
     // adjacent text without collapsing authored spaces or filling empty cells.
-    let raw = "| H | I |\n| --- | --- |\n| 前  https://example.org 后 | __keep__ |\n|    | abcd |\n";
+    let raw =
+        "| H | I |\n| --- | --- |\n| 前  https://example.org 后 | __keep__ |\n|    | abcd |\n";
     let before = TABLE_AST_REUSES.get();
     let p = Projection::parse(manager().schema(), raw.into()).unwrap();
     assert_eq!(TABLE_AST_REUSES.get() - before, 1);
