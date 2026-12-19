@@ -648,6 +648,12 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         return;
                     }
                     let command = id.strip_prefix("action:").unwrap_or(id);
+                    if spotlight && matches!(command, "texzi.edit.selectAll" | "texzi.selection.line")
+                        && (run.quick_focus_origin.borrow().as_ref().is_some_and(|origin| origin.rich)
+                            || run.current().is_some_and(|doc| doc.displayed_rich()))
+                    {
+                        return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.selectionTargetChanged"));
+                    }
                     if spotlight && command == crate::rich_links::OPEN_COMMAND {
                         return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.theEditorForThisLinkChanged"));
                     }

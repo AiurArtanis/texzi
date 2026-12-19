@@ -3318,7 +3318,111 @@ impl Shell {
     fn find(self: &Rc<Self>, previous: bool) {
         find_panel::navigate(self, previous);
     }
-    fn source_action(&self, command: EditorCommand) -> Result<(), String> {
+    fn rich_selection_command(
+        self: &Rc<Self>,
+        doc: Rc<Document>,
+        command: EditorCommand,
+    ) -> Result<(), String> {
+        use nsh_base::rich_editor::state::{KeyEvent, TransactionOrigin};
+
+        let stale = crate::i18n::text("spotlight.selectionTargetChanged");
+        if !self.panel.with(String::is_empty)
+            || doc.controls.open()
+            || !doc.editable_body_ready()
+            || doc.pending_mode.get().is_some()
+            || doc.gate.capture_focus_selection().is_none()
+        {
+            return Err(stale.into());
+        }
+        let view = doc.rich_reference.api::<RichEditorApi>().ok_or(stale)?;
+        if command == EditorCommand::SelectAll {
+            // Use Ctrl+A's installed plugin chain, including table and block stops.
+            let session = doc.gate.visible_session().ok_or(stale)?;
+            let state = session.state();
+            let mut key = KeyEvent::new("a");
+            key.ctrl = true;
+            key.mod_key = true;
+            let mut made = None;
+            if !state
+                .plugins()
+                .iter()
+                .any(|plugin| plugin.handle_key_down(&state, &key, &mut |tr| made = Some(tr)))
+            {
+                return Err(stale.into());
+            }
+            if let Some(mut tr) = made {
+                if tr.doc_changed() {
+                    return Err(stale.into());
+                }
+                tr.set_origin(TransactionOrigin::User);
+                doc.gate.status.set(String::new());
+                session.dispatch(tr).map_err(|e| e.to_string())?;
+                let status = doc.gate.status.get();
+                if !status.is_empty() {
+                    return Err(status);
+                }
+            }
+            view.focus();
+            return Ok(());
+        }
+
+        let top = doc.viewport_caret_top();
+        let anchor = if top.is_none() {
+            view.visible_document_range().and_then(|range| {
+                doc.gate
+                    .find_source_position(range.start.midpoint(range.end))
+            })
+        } else {
+            None
+        };
+        let source = doc.source.snapshot()?;
+        let folded = view.collapsed_block_positions();
+        doc.gate.to_source();
+        if doc.displayed_rich() {
+            return Err(doc.gate.status.get());
+        }
+        *doc.folded_blocks.borrow_mut() = Some((source.revision, folded));
+        doc.retained_scroll.set(None);
+        let selection = doc.gate.capture_focus_selection().ok_or(stale)?;
+        let anchor = anchor.map(|byte| find_panel::source_position(&source.rope, byte));
+        let shell = Rc::downgrade(self);
+        let epoch = self.goto_line.focus_epoch();
+        // Run the original editor command only on the newly mounted source view.
+        spawn(async move {
+            let _ = next_frame().await;
+            let Some(shell) = shell.upgrade() else { return };
+            if !shell.current().is_some_and(|d| Rc::ptr_eq(&d, &doc))
+                || (shell.goto_line.focus_epoch() != epoch
+                    && doc.editing_focus.get() != Some(false))
+                || shell.modal.get()
+                || shell.settings_active()
+                || shell.handoff_pending.get()
+                || !shell.panel.with(String::is_empty)
+                || shell.open_title_menu.with(Option::is_some)
+                || doc.controls.open()
+                || doc.pending_mode.get().is_some()
+                || doc.gate.capture_focus_selection().as_ref() != Some(&selection)
+            {
+                return;
+            }
+            if let Some(api) = doc.reference.api::<EditorApi>() {
+                api.run(EditorCommand::SelectLine);
+                if let Some(anchor) = anchor {
+                    api.reveal_position(anchor, true);
+                } else {
+                    api.reveal_primary_caret(top);
+                }
+                api.focus();
+            } else {
+                shell
+                    .notice
+                    .set(crate::i18n::text("shell.sourceEditorIsNotReady").into());
+            }
+        });
+        Ok(())
+    }
+
+    fn source_action(self: &Rc<Self>, command: EditorCommand) -> Result<(), String> {
         let doc = self
             .current()
             .ok_or(crate::i18n::text("shell.noActiveDocument"))?;
@@ -3326,6 +3430,14 @@ impl Shell {
             && file.editing_pages()
         {
             return file.page_action(command, &doc);
+        }
+        if doc.displayed_rich()
+            && matches!(
+                command,
+                EditorCommand::SelectLine | EditorCommand::SelectAll
+            )
+        {
+            return self.rich_selection_command(doc, command);
         }
         if command == EditorCommand::Undo || command == EditorCommand::Redo {
             return doc.gate.shell_history(command == EditorCommand::Undo);

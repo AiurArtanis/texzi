@@ -1279,6 +1279,7 @@
   "spotlight.selectEnterOpenOrRunEsc": "↑↓ Select · Enter Open or Run · Esc Close",
   "spotlight.someResultsWereOmitted": "Some results were omitted",
   "spotlight.theEditorForThisLinkChanged": "The editor for this link changed. Reopen the command palette.",
+  "spotlight.selectionTargetChanged": "The editor or selection changed. Run the command again.",
   "spotlight.theEditorForThisListChanged": "The editor for this list changed. Reopen the command palette.",
   "spotlight.title": "Command Palette",
   "spotlight.workspaceFiles": "Workspace Files",
