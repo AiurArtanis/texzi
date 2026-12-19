@@ -62,6 +62,8 @@ impl Batch {
 }
 
 pub(super) struct Watch {
+    patching: Cell<bool>,
+    retry: RefCell<BTreeSet<PathBuf>>,
     registered: tokio::sync::watch::Receiver<bool>,
     stop: Arc<AtomicBool>,
     batch: Arc<Mutex<Batch>>,
@@ -79,6 +81,8 @@ impl Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let batch = Arc::new(Mutex::new(Batch::default()));
         let watch = Self {
+            patching: Cell::new(false),
+            retry: RefCell::default(),
             registered,
             stop: stop.clone(),
             batch: batch.clone(),
@@ -203,31 +207,166 @@ fn monitor(
     true
 }
 
+type Candidates = Vec<crate::quick_open::Candidate>;
+
+fn patch_files(
+    root: &Path,
+    names: &BTreeSet<PathBuf>,
+    mut files: Candidates,
+    limit: usize,
+    stop: &AtomicBool,
+) -> Result<Candidates, &'static str> {
+    if stop.load(Ordering::Acquire) {
+        return Err("cancelled");
+    }
+    // Use one ordered set lookup per ancestor, independent of the number
+    // of siblings changed in the same batch.
+    files.retain(|file| {
+        file.path
+            .strip_prefix(root)
+            .is_ok_and(|relative| !relative.ancestors().any(|part| names.contains(part)))
+    });
+    let root_meta = std::fs::symlink_metadata(root).map_err(|_| "metadata-failed")?;
+    if !root_meta.is_dir() || crate::quick_open::linked(&root_meta) {
+        return Err("root-changed");
+    }
+    for relative in names {
+        if stop.load(Ordering::Acquire) {
+            return Err("cancelled");
+        }
+        let path = root.join(relative);
+        let mut current = root.to_owned();
+        for part in relative.components() {
+            if !matches!(part, Component::Normal(_)) {
+                return Err("path-change");
+            }
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if crate::quick_open::linked(&meta) => break,
+                Ok(meta) if meta.is_file() && current == path => {
+                    files.push(crate::quick_open::Candidate {
+                        display: relative.to_string_lossy().replace('\\', "/"),
+                        path: path.clone(),
+                    });
+                }
+                Ok(meta) if meta.is_dir() && current == path => return Err("subtree-change"),
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err("metadata-failed"),
+            }
+        }
+    }
+    if files.len() > limit {
+        return Err("quota-change");
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn overlap(a: &BTreeSet<PathBuf>, b: &BTreeSet<PathBuf>) -> bool {
+    let contains_parent = |paths: &BTreeSet<PathBuf>, other: &BTreeSet<PathBuf>| {
+        paths
+            .iter()
+            .any(|path| path.ancestors().any(|part| other.contains(part)))
+    };
+    !a.is_empty() && !b.is_empty() && (contains_parent(a, b) || contains_parent(b, a))
+}
+
 impl Shell {
+    fn invalidate_files(&self, reason: &'static str) {
+        log::debug!("workspace invalidation reason={reason} root=workspace");
+        self.cancel_quick(false);
+        self.limited_scan.take();
+        self.quick_files.set(Vec::new());
+        self.discovery_epoch.update(|n| *n = n.wrapping_add(1));
+    }
+
+    fn patch_quick(self: &Rc<Self>, root: PathBuf, names: BTreeSet<PathBuf>, limit: usize) {
+        let Some(snapshot) = self.limited_scan.borrow().clone() else {
+            return;
+        };
+        let stop = {
+            let watch = self.discovery_watch.borrow();
+            let Some(watch) = watch.as_ref() else { return };
+            watch.patching.set(true);
+            watch.stop.clone()
+        };
+        let files = self.quick_files.get_untracked();
+        let cancelled = self.quick_cancel.borrow().clone();
+        let weak = Rc::downgrade(self);
+        let work_stop = stop.clone();
+        let work_names = names.clone();
+        let work = blocking(move || patch_files(&root, &work_names, files, limit, &work_stop));
+        self.owner.run(|| {
+            spawn(async move {
+                let patch = work.await.unwrap_or(Err("delta-failed"));
+                let Some(shell) = weak.upgrade() else { return };
+                {
+                    let owner = shell.discovery_watch.borrow();
+                    let Some(watch) = owner.as_ref().filter(|w| Arc::ptr_eq(&w.stop, &stop)) else {
+                        return;
+                    };
+                    watch.patching.set(false);
+                    if shell.limited_scan.borrow().as_ref() != Some(&snapshot)
+                        || shell.root.get_untracked().as_ref() != Some(&snapshot.0)
+                        || *shell.quick_rules.borrow() != shell.settings.folder_rules(&snapshot.0)
+                    {
+                        return;
+                    }
+                    // Later names remain in the watcher's bounded queue. A touched
+                    // path or ancestor must be reread before publishing this batch.
+                    if cancelled
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || !watch
+                            .batch
+                            .try_lock()
+                            .is_ok_and(|b| b.rebuild.is_none() && !overlap(&names, &b.names))
+                    {
+                        watch.retry.replace(names);
+                        return;
+                    }
+                }
+                match patch {
+                    Ok(files) => {
+                        log::debug!(
+                            "workspace delta root=workspace changed={} indexed={}",
+                            names.len(),
+                            files.len()
+                        );
+                        shell.quick_files.set(files);
+                    }
+                    Err(reason) => shell.invalidate_files(reason),
+                }
+            })
+        });
+    }
     pub(super) fn poll_discovery_changes(self: &Rc<Self>) {
         let Some(root) = self.root.get_untracked() else {
             return;
         };
-        let Some(mut changes) = self.discovery_watch.borrow().as_ref().and_then(|watch| {
-            watch
-                .batch
-                .try_lock()
-                .ok()
-                .map(|mut b| std::mem::take(&mut *b))
-        }) else {
+        let Some((mut changes, mut retry)) =
+            self.discovery_watch.borrow().as_ref().and_then(|watch| {
+                let mut queued = watch.batch.try_lock().ok()?;
+                if watch.patching.get() && queued.rebuild.is_none() {
+                    return None;
+                }
+                Some((std::mem::take(&mut *queued), watch.retry.take()))
+            })
+        else {
             return;
         };
         if changes.failed {
             self.discovery_watch.take();
         }
-        if changes.names.is_empty() && changes.rebuild.is_none() {
+        if retry.is_empty() && changes.names.is_empty() && changes.rebuild.is_none() {
             return;
         }
         let Some(policy) = self.settings.folder_rules(&root).compile() else {
             return;
         };
         changes.names.retain(|path| !policy.pruned(path));
-        if changes.names.is_empty() && changes.rebuild.is_none() {
+        if retry.is_empty() && changes.names.is_empty() && changes.rebuild.is_none() {
             return;
         }
         // A partial index cannot safely fill a hole or identify the next
@@ -238,62 +377,17 @@ impl Shell {
         {
             reason = reason.or(Some("partial-index-change"));
         }
-        if reason.is_none() && self.limited_scan.borrow().is_some() {
-            let mut files = self.quick_files.get_untracked();
-            let paths = changes
-                .names
-                .iter()
-                .map(|relative| root.join(relative))
-                .collect::<Vec<_>>();
-            files.retain(|file| !paths.iter().any(|path| file.path.starts_with(path)));
-            for path in paths {
-                let Ok(relative) = path.strip_prefix(&root) else {
-                    reason = Some("path-change");
-                    break;
-                };
-                let mut current = root.clone();
-                for part in relative.components() {
-                    current.push(part);
-                    match std::fs::symlink_metadata(&current) {
-                        Ok(meta) if meta.file_attributes() & 0x400 != 0 => break,
-                        Ok(meta) if meta.is_file() && current == path => {
-                            files.push(crate::quick_open::Candidate {
-                                display: relative.to_string_lossy().replace('\\', "/"),
-                                path: path.clone(),
-                            });
-                        }
-                        Ok(meta) if meta.is_dir() && current == path => {
-                            reason = Some("subtree-change");
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(_) => {
-                            reason = Some("metadata-failed");
-                            break;
-                        }
-                    }
-                }
-            }
-            if files.len() > policy.limits.max_files {
-                reason = Some("quota-change");
-            }
-            if reason.is_none() {
-                files.sort_by(|a, b| a.path.cmp(&b.path));
-                log::debug!(
-                    "workspace delta root=workspace changed={} indexed={}",
-                    changes.names.len(),
-                    files.len()
-                );
-                self.quick_files.set(files);
-            }
+        retry.extend(changes.names.iter().cloned());
+        if retry.len() > 4096 {
+            reason = reason.or(Some("watch-overflow"));
         }
         if let Some(reason) = reason {
-            log::debug!("workspace invalidation reason={reason} root=workspace");
-            self.cancel_quick(false);
-            self.limited_scan.take();
-            self.quick_files.set(Vec::new());
-            self.discovery_epoch.update(|n| *n = n.wrapping_add(1));
+            self.invalidate_files(reason);
+        } else {
+            self.patch_quick(root, retry, policy.limits.max_files);
+        }
+        if changes.names.is_empty() && changes.rebuild.is_none() {
+            return;
         }
         self.expanded.update(|_| {});
         if !self.folder_replace.in_progress() && sidebar_search::folder_current(self) {
@@ -309,6 +403,58 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changed_paths_patch_matches_rebuild_and_coalesces_overlapping_epochs() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "texzi-patch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("nested")).unwrap();
+        for path in ["a.md", "gone.md", "same.md", "nested/b.md"] {
+            fs::write(root.join(path), b"old").unwrap();
+        }
+        let policy = crate::quick_open::FolderRules::default().compile().unwrap();
+        let stop = AtomicBool::new(false);
+        let rebuild = || crate::quick_open::discover(&root, &policy, &stop, "test").files;
+        let initial = rebuild();
+        fs::rename(root.join("a.md"), root.join("renamed.md")).unwrap();
+        fs::remove_file(root.join("gone.md")).unwrap();
+        fs::write(root.join("nested/b.md"), b"new").unwrap();
+        fs::write(root.join("added.md"), b"added").unwrap();
+        let names = BTreeSet::from([
+            "a.md".into(),
+            "renamed.md".into(),
+            "gone.md".into(),
+            "nested/b.md".into(),
+            "added.md".into(),
+        ]);
+        let expected = rebuild();
+        assert_eq!(
+            patch_files(&root, &names, initial.clone(), 4, &stop),
+            Ok(expected)
+        );
+        assert_eq!(
+            patch_files(&root, &names, initial.clone(), 3, &stop),
+            Err("quota-change")
+        );
+        for touched in ["nested/b.md", "nested", "added.md"] {
+            let later = BTreeSet::from([PathBuf::from(touched)]);
+            assert!(overlap(&names, &later) && overlap(&later, &names));
+        }
+        assert!(!overlap(&names, &BTreeSet::from(["nested/c.md".into()])));
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            patch_files(&root, &names, initial, 4, &stop),
+            Err("cancelled")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn native_directory_watch_covers_changes_immediately_after_registration() {
         use std::{
