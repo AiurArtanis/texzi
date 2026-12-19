@@ -131,6 +131,13 @@ fn settle_events(
                     MountItem::ViewStyle { id, style } => {
                         labels.styles.insert(id, style);
                     }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        if let Some(label) = label {
+                            labels.names.insert(id, label.to_string());
+                        } else {
+                            labels.names.remove(&id);
+                        }
+                    }
                     MountItem::Keymap(keys) => labels.keys = Some(keys),
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = props

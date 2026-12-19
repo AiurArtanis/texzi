@@ -1924,7 +1924,7 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
                             Some(super::SPOTLIGHT_LABEL) if !nodes.contains(&id) => nodes.push(id),
                             Some("菜单") => title_menu.set(Some(id)),
                             Some("工作区菜单") => workspace_menu.set(Some(id)),
-                            Some("切换侧边栏") => sidebar.set(Some(id)),
+                            Some("展开侧边栏") => sidebar.set(Some(id)),
                             _ => {}
                         }
                     }

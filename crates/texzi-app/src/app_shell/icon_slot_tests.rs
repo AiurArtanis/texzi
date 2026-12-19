@@ -616,7 +616,7 @@ fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
 }
 
 #[test]
-fn mounted_edition_changes_pilot_ink_in_place_and_reuses_line_for_open_folder() {
+fn mounted_edition_changes_pilot_ink_in_place_and_reuses_line_for_save_as() {
     let mut app = Workbench::new(960.0);
     let snapshot = |app: &Workbench, slot: &str| {
         let (&owner, _) = app
@@ -635,6 +635,7 @@ fn mounted_edition_changes_pilot_ink_in_place_and_reuses_line_for_open_folder() 
             "tree-collapsed",
             "settings-logs",
             "tree-expanded",
+            "save-as-result",
         ]
         .map(|slot| snapshot(app, slot))
     };
@@ -655,11 +656,11 @@ fn mounted_edition_changes_pilot_ink_in_place_and_reuses_line_for_open_folder() 
         )
     });
     let outline = draw(&app);
-    for i in 0..4 {
+    for i in 0..fluid.len() {
         assert_eq!(fluid[i].0, line[i].0);
         assert_eq!(line[i].0, outline[i].0);
         assert!(line[i].1 != outline[i].1, "line/outline slot {i}");
-        assert_eq!(fluid[i].1 == line[i].1, i == 3, "fallback slot {i}");
+        assert_eq!(fluid[i].1 == line[i].1, i == 4, "fallback slot {i}");
     }
     app.update(|shell, _| assert!(shell.settings.apply(settings::ICON_EDITION, None, None)));
     assert!(draw(&app) == fluid);
