@@ -462,6 +462,7 @@ fn title_typewriter(captured: bool, switch_group: bool) {
     use super::rich_origin::checked;
     use crate::app_shell::{title_menu, writing_modes::Mode};
     use crate::native_menu::MenuGroup;
+    use nsh_base::editor::ExternalDocument;
     let (mut h, left) = scene(true);
     let rt = h._runtime.handle().clone();
     let _guard = rt.enter();
