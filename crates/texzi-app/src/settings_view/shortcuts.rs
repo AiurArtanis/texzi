@@ -252,7 +252,7 @@ pub(super) fn rows(
                                             .text_overflow(nsh_core::EllipsizeMode::Tail)
                                             .text_size(px(font_size("label"))),
                                     )
-                                    .tooltip(
+                                    .child(
                                         nsh_base::tooltip()
                                             .child(text(caption.clone()).max_w(px(320.0))),
                                     )

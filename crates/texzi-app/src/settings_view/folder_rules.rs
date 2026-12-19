@@ -52,7 +52,7 @@ pub(super) fn panel(
                     })
                 })
                 .text_color(move || color(if picked { "selected-text" } else { "ink-2" }))
-                .tooltip(nsh_base::tooltip().child(text(name.clone()).max_w(px(420.0))))
+                .child(nsh_base::tooltip().child(text(name.clone()).max_w(px(420.0))))
                 .child(
                     text(name)
                         .number_of_lines(1)

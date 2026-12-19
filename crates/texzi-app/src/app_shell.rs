@@ -173,6 +173,7 @@ struct SearchHit {
     text: String,
     matched: Range<usize>,
     source_match: Range<usize>,
+    adjacent: Option<(String, String)>,
     stamp: Option<Arc<sidebar_search::FileStamp>>,
 }
 
@@ -751,6 +752,7 @@ struct Shell {
     search_flags: Signal<SearchFlags>,
     search_generation: Cell<u64>,
     search_rules: Signal<crate::quick_open::FolderRules>,
+    search_help: Signal<bool>,
     search_composing: Signal<bool>,
     sidebar_selected: Signal<Option<(PathBuf, Range<usize>)>>,
     search_notice: Signal<SearchStatus>,
@@ -1296,6 +1298,7 @@ impl Shell {
             search_flags: signal(SearchFlags::default()),
             search_generation: Cell::new(0),
             search_rules: signal(Default::default()),
+            search_help: signal(false),
             search_composing: signal(false),
             sidebar_selected: signal(None),
             search_notice: signal(SearchStatus::default()),
@@ -3560,7 +3563,9 @@ impl Shell {
             return;
         }
         let panel = self.panel.get();
-        if panel == goto_line::PANEL {
+        if panel == "folder" && self.search_help.get_untracked() {
+            self.search_help.set(false);
+        } else if panel == goto_line::PANEL {
             goto_line::escape(self);
         } else if panel == language_picker::PANEL {
             language_picker::escape(self);

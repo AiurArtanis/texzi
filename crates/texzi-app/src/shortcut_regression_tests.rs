@@ -2470,6 +2470,7 @@ fn FolderSearchSidebarFixture() -> impl IntoElement {
         text: "hit text".into(),
         matched: 0..3,
         source_match: 0..3,
+        adjacent: Some(("before".into(), "after".into())),
         stamp: None,
     }]);
     shell.run("texzi.find.inFolder");
@@ -2519,6 +2520,22 @@ fn folder_search_shows_relative_results_in_the_sidebar_and_hides_a_stale_query()
     assert!(input.page.x.0 + input.frame.size.width.0 < body.page.x.0);
     let result = result.unwrap();
     assert!(core.measure(result).is_some());
+    assert!(core.component_event(result, EventKind::Press, &EventPayload::None));
+    let mut preview = false;
+    for _ in 0..4 {
+        core.run_component_tasks();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                if let MountItem::ViewProps { props, .. } = item {
+                    preview |= props.test_id.as_deref() == Some("texzi.search.preview");
+                }
+            }
+        }
+    }
+    assert!(
+        preview,
+        "first press previews rather than opening a synthetic path"
+    );
     assert!(core.component_event(modify.unwrap(), EventKind::Press, &EventPayload::None));
     for _ in 0..4 {
         core.run_component_tasks();
