@@ -1928,7 +1928,7 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState, ime: bool)
     if let Some(trace) = &surface.performance
         && trace.owns_input(view)
     {
-        trace.input(&text, ime);
+        trace.input(view, &text, ime);
     }
     // Always reported: the engine keeps the text for layout and for
     // dropping stale values, whether JS listens or not.

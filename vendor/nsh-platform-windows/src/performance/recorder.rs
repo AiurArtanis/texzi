@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(crate) struct Recorder {
+    cjk: bool,
     readable: bool,
     pending: Option<(i64, &'static str)>,
     sequence: u64,
@@ -11,6 +12,7 @@ pub(crate) struct Recorder {
 
 #[derive(Default)]
 pub(crate) struct Frame {
+    cjk: bool,
     body: bool,
     row: Option<&'static str>,
     sequence: u64,
@@ -22,6 +24,13 @@ impl Frame {
             return;
         }
         let text = text.trim_matches('\u{200b}');
+        if self.cjk {
+            self.body |= text == "TEXZI-CJK-BODY";
+            if text == "中TEXZI-CJK-BODY" {
+                self.row = Some("present");
+            }
+            return;
+        }
         self.body |= text == "TEXZI-STARTUP-BODY";
         match text {
             "~# TEXZI-STARTUP-HEADING" => self.row = Some("source"),
@@ -33,6 +42,13 @@ impl Frame {
 }
 
 impl Recorder {
+    pub(crate) fn cjk() -> Self {
+        Self {
+            cjk: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn input(
         &mut self,
         text: &str,
@@ -44,7 +60,15 @@ impl Recorder {
         if let Some((before, _)) = self.pending.take() {
             emit("superseded", before, start);
         }
-        if text == "~" {
+        if self.cjk {
+            if text == "中" && self.sequence == 1 && self.readable {
+                let kind = if ime { "cjk_ime" } else { "cjk_change" };
+                self.pending = Some((start, kind));
+                emit(kind, start, start);
+            } else {
+                emit("foreign", 0, start);
+            }
+        } else if text == "~" {
             let kind = if ime { "ime" } else { "change" };
             self.pending = Some((start, kind));
             emit(kind, start, start);
@@ -53,6 +77,7 @@ impl Recorder {
 
     pub(crate) fn frame(&self) -> Frame {
         Frame {
+            cjk: self.cjk,
             sequence: self.sequence,
             ..Frame::default()
         }
@@ -66,13 +91,17 @@ impl Recorder {
     ) {
         if frame.body && !self.readable {
             self.readable = true;
-            emit("body", 0, end);
+            emit(if self.cjk { "cjk_body" } else { "body" }, 0, end);
         }
         if frame.sequence == self.sequence
             && let Some(row) = frame.row
             && let Some((start, kind)) = self.pending.take()
         {
-            emit(&format!("{kind}_{row}"), start, end);
+            if kind == "cjk_change" {
+                emit("cjk_present", start, end);
+            } else {
+                emit(&format!("{kind}_{row}"), start, end);
+            }
         }
     }
 }
@@ -338,4 +367,59 @@ mod tests {
             assert_eq!(m.notch(20, 1000), "interrupted");
         }
     }
+}
+
+#[test]
+fn cjk_requires_initial_body_single_commit_and_current_whole_row() {
+    for ime in [false, true] {
+        let mut r = Recorder::cjk();
+        let mut v = Vec::new();
+        let mut record = |kind: &str, a, b| v.push((kind.to_owned(), a, b));
+        let mut first = r.frame();
+        first.painted("TEXZI-CJK-BODY");
+        r.presented(first, 1, &mut record);
+        let mut stale = r.frame();
+        stale.painted("中TEXZI-CJK-BODY");
+        r.input("中", ime, 2, &mut record);
+        r.presented(stale, 3, &mut record);
+        for text in [
+            "~# TEXZI-STARTUP-HEADING",
+            "中",
+            "TEXZI-中CJK-BODY",
+            "中TEXZI-CJK-BODY!",
+        ] {
+            let mut f = r.frame();
+            f.painted(text);
+            r.presented(f, 4, &mut record);
+        }
+        let mut correct = r.frame();
+        correct.painted("中TEXZI-CJK-BODY");
+        r.presented(correct, 5, &mut record);
+        r.input("中", ime, 6, &mut record);
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[0], ("cjk_body".into(), 0, 1));
+        assert_eq!(
+            v[1],
+            (if ime { "cjk_ime" } else { "cjk_change" }.into(), 2, 2)
+        );
+        assert_eq!(
+            v[2],
+            (
+                if ime {
+                    "cjk_ime_present"
+                } else {
+                    "cjk_present"
+                }
+                .into(),
+                2,
+                5
+            )
+        );
+        assert_eq!(v[3], ("foreign".into(), 0, 6));
+    }
+    let mut normal = Recorder::default();
+    normal.input("中", false, 10, |_, _, _| panic!());
+    let mut f = normal.frame();
+    f.painted("中TEXZI-CJK-BODY");
+    normal.presented(f, 11, |_, _, _| panic!());
 }

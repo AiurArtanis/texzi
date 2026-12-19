@@ -131,6 +131,14 @@ requests. Unmatched offsets, interrupted bursts and known competing scroll
 routes reject the trial. The active sample uses the edited fixture digest.
 The trace cannot establish exclusive physical input or continuous focus.
 
+For isolated launchers without a stderr pipe, the additional opt-in file
+mirror in `src/performance/file_sink.rs` pins the directory chain and creates
+only a fresh events.txt under the guarded test root. A separate single-CJK
+fixture pairs the original input view and its editor scope with the exact
+updated document row. See `scripts/windows-performance.md` for validation,
+including the terminal count and checksum. Run the platform `performance::`
+tests for directory, control, scope and frame rejection cases.
+
 ## Workbench tab middle click (#180)
 
 Only views opting in with `texzi.tab.middle-close` and a native listener receive
