@@ -657,6 +657,15 @@ impl RichOwner {
                 next = state;
                 applied.push(conversion);
             }
+            if !projected.unbound_atoms.is_empty() {
+                let (literal, state, conversion) = footnotes::release_unbound(&projected, &next)
+                    .ok_or_else(|| {
+                        "该富文本操作不能保真往返；请在纯文本视图编辑此结构".to_owned()
+                    })?;
+                projected = literal;
+                next = state;
+                applied.push(conversion);
+            }
             projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
             let mut after = source_selection(&projected, next.selection(), |pos| {

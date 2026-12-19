@@ -209,6 +209,56 @@ fn resolve_at(
     Some((parsed, next, steps.pop()?))
 }
 
+/// NSH removes the definition but leaves the unchanged references as atoms.
+/// Expand precisely those that lost their destination. This is a projection
+/// transition only, after write scope was fixed from the original command.
+pub(super) fn release_unbound(
+    projected: &super::Projection,
+    state: &EditorState,
+) -> Option<(super::Projection, EditorState, Transaction)> {
+    use nsh_base::rich_editor::{model::Fragment, state::TransactionOrigin};
+    let mut tr = state.tr();
+    for &byte in projected.unbound_atoms.iter().rev() {
+        let pos = projected.rich_position(byte)?;
+        let atom = state.doc().node_at(pos)?;
+        let id = id_of_reference(&atom)?;
+        let raw = atom.attrs().get("source")?.as_str()?;
+        if !atom.marks().is_empty()
+            || projected.footnote_destination(id).is_some()
+            || projected.source.get(byte..byte + raw.len())? != raw
+            || projected.rich_position(byte + raw.len())? != Some(pos + 1)
+        {
+            return None;
+        }
+        tr.replace_with(
+            pos,
+            pos + 1,
+            Fragment::from(state.schema().text(raw, vec![])),
+        )
+        .ok()?;
+    }
+    let parsed = super::Projection::parse_with_literal_notes(
+        state.schema(),
+        projected.source.clone(),
+        projected.literal_footnotes.clone(),
+    )
+    .ok()?;
+    if tr.doc() != &parsed.doc {
+        return None;
+    }
+    let selection = tr.selection();
+    tr.set_origin(TransactionOrigin::Input);
+    let (next, mut steps) = state.apply_transaction(tr).ok()?;
+    if steps.len() != 1
+        || next.doc() != &parsed.doc
+        || next.selection().anchor() != selection.anchor()
+        || next.selection().head() != selection.head()
+    {
+        return None;
+    }
+    Some((parsed, next, steps.pop()?))
+}
+
 struct Footnotes(u64);
 pub(super) fn plugin(owner: u64) -> Plugin {
     Arc::new(Footnotes(owner))
@@ -285,7 +335,29 @@ pub(crate) fn activate_test_reference(gate: &super::ModeGate, id: &str) {
         }
         true
     });
-    let pos = pos.expect("a rendered note with this ID");
+    let Some(pos) = pos else {
+        // A pending spelling is editable text. Witness its exact mapped
+        // bytes and check that no primary gesture is armed on its glyph.
+        let active = gate.active.borrow();
+        let projection = active.as_ref().unwrap().projection.borrow();
+        assert_eq!(&projection.doc, state.doc());
+        assert!(projection.footnote_destination(id).is_none());
+        let spelling = format!("[^{id}]");
+        let byte = *projection
+            .literal_footnotes
+            .iter()
+            .find(|&&at| projection.source[at..].starts_with(&spelling))
+            .expect("an actual pending reference with this ID");
+        let pos = projection.rich_position(byte).unwrap() + 1;
+        assert!(state.doc().node_at(pos).unwrap().is_text());
+        assert!(state.plugins().iter().all(|p| {
+            p.completed_click_target(&state, pos, &ClickEvent::default(), &|a, b| {
+                a <= pos && pos < b
+            })
+            .is_none()
+        }));
+        return;
+    };
     let range = pos..pos + 1;
     let event = ClickEvent::default();
     let (plugin, armed) = state

@@ -156,6 +156,9 @@ pub struct Projection {
     authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
+    // Only while verifying a transaction which still contains note atoms
+    // after their definition disappeared. Never part of published state.
+    pub(crate) unbound_atoms: Vec<usize>,
 }
 pub(crate) use resources::new_image_source;
 pub(crate) fn headerless_table_marker() -> &'static str {
@@ -907,6 +910,14 @@ impl Projection {
         source: String,
         literal_footnotes: Vec<usize>,
     ) -> Result<Self, String> {
+        Self::parse_notes(schema, source, literal_footnotes, false)
+    }
+    fn parse_notes(
+        schema: &Schema,
+        source: String,
+        mut literal_footnotes: Vec<usize>,
+        verify_transaction: bool,
+    ) -> Result<Self, String> {
         let trace =
             std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1"));
         if trace {
@@ -923,11 +934,18 @@ impl Projection {
             .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
         list_items::align_list_families(&mut tree, &source);
+        let mut unbound_atoms = Vec::new();
         if source.contains("[^") {
             footnotes::expose_definitions(&mut tree, &source);
             footnotes::recognize_unresolved(&mut tree, &source);
             if !literal_footnotes.is_empty() {
                 footnotes::keep_literal(&mut tree, &source, &literal_footnotes);
+            }
+            unbound_atoms = footnotes::unbound_in_paragraphs(&tree, &source);
+            if !verify_transaction && !unbound_atoms.is_empty() {
+                footnotes::keep_literal(&mut tree, &source, &unbound_atoms);
+                literal_footnotes.append(&mut unbound_atoms);
+                literal_footnotes.sort_unstable();
             }
         }
         let mut blocks = Vec::new();
@@ -1176,6 +1194,7 @@ impl Projection {
             resources: OnceCell::new(),
             authored_resources: Default::default(),
             literal_footnotes,
+            unbound_atoms,
             generated_spaces: Default::default(),
         })
     }

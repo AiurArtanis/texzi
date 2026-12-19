@@ -213,6 +213,7 @@ fn rebuilt(
         resources: Default::default(),
         authored_resources: Default::default(),
         literal_footnotes,
+        unbound_atoms: Vec::new(),
         generated_spaces: Default::default(),
     }
 }
