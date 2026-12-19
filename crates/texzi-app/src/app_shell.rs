@@ -1677,6 +1677,21 @@ impl Shell {
         self.panel.get() == "folder" && !self.zen_window.folder_search_suspended()
     }
 
+    // Match the mount predicates, including panels which temporarily own the rail.
+    fn sidebar_actually_visible(&self) -> bool {
+        self.folder_search_visible()
+            || self.toolbox_visible()
+            || (self.drawer().get() && !self.zen.get())
+    }
+
+    fn sidebar_action(&self) -> &'static str {
+        crate::i18n::text(if self.sidebar_actually_visible() {
+            "shell.collapseSidebar"
+        } else {
+            "shell.expandSidebar"
+        })
+    }
+
     fn inline_sidebar_open(&self) -> bool {
         self.folder_search_visible()
             || self.toolbox_visible()
@@ -5518,6 +5533,8 @@ fn title_bar(
     let search = shell.clone();
     let sidebar = shell.clone();
     let sidebar_icon = shell.clone();
+    let sidebar_hint = shell.clone();
+    let sidebar_name = shell.clone();
     let sidebar_command = shell.clone();
     let shelf_path = shell.clone();
     let shelf_switch = shell.clone();
@@ -5588,20 +5605,23 @@ fn title_bar(
             .child(
                 view().flex_shrink_0().window_drag(false).child(
                     icon_button_base(TITLE_WORKSPACE_BUTTON)
-                        .accessibility_label(crate::i18n::text("shell.toggleSidebar"))
-                        .child(hints::bubble(
+                        .accessibility_label(move || {
+                            Some(SharedString::from(sidebar_name.sidebar_action()))
+                        })
+                        .child(hints::with_label(
                             hints::Group::Title,
                             "sidebar-toggle",
-                            crate::i18n::text("shell.toggleSidebar"),
+                            move || sidebar_hint.sidebar_action(),
                             "texzi.sidebar.toggle",
+                            || true,
                         ))
                         .child(crate::origami_icons::state_glyph(
                             "sidebar-toggle",
                             18.0,
-                            move || !sidebar_icon.drawer().get(),
+                            move || !sidebar_icon.sidebar_actually_visible(),
                         ))
                         .style_when(
-                            move || sidebar.drawer().get(),
+                            move || sidebar.sidebar_actually_visible(),
                             |style| style.text_color(|| color("iris")),
                         )
                         .on_press(move |_: &()| {
@@ -6786,7 +6806,8 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             {
                 let s = side.clone();
                 move || {
-                    !window_metrics::sidebar_is_drawer(s.content_width()) && s.inline_sidebar_open()
+                    !window_metrics::sidebar_is_drawer(s.content_width())
+                        && s.sidebar_actually_visible()
                 }
             },
             move || {
@@ -7021,9 +7042,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         let shell = compact_side.clone();
                         move || {
                             window_metrics::sidebar_is_drawer(shell.content_width())
-                                && (shell.folder_search_visible()
-                                    || shell.toolbox_visible()
-                                    || (shell.compact_drawer.get() && !zen.get()))
+                                && shell.sidebar_actually_visible()
                         }
                     },
                     move || {

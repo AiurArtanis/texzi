@@ -536,6 +536,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     let is_setting = entry.id.starts_with("setting:");
                     let is_history = entry.id.starts_with("history:");
                     let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
+                    let command = entry.id.strip_prefix("action:").unwrap_or(entry.id.as_ref());
                     let glyph = if is_history {
                         "history"
                     } else if is_setting {
@@ -543,14 +544,14 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     } else if is_file {
                         FILES_ICON
                     } else {
-                        crate::origami_icons::command_icon(entry.id.as_ref()).unwrap_or("command")
+                        crate::origami_icons::command_icon(command).unwrap_or("command")
                     };
-                    let icon = if entry.id.as_ref() == "texzi.sidebar.toggle" {
+                    let icon = if command == "texzi.sidebar.toggle" {
                         let shell = icon_shell.clone();
-                        crate::origami_icons::state_glyph(glyph, 16.0, move || !shell.drawer().get())
+                        crate::origami_icons::state_glyph(glyph, 16.0, move || !shell.sidebar_actually_visible())
                     } else if let Some(mode) = writing_modes::Mode::ALL
                         .into_iter()
-                        .find(|mode| mode.command() == entry.id.as_ref())
+                        .find(|mode| mode.command() == command)
                     {
                         let shell = icon_shell.clone();
                         crate::origami_icons::state_glyph(mode.icon(), 16.0, move || {

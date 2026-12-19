@@ -52,6 +52,11 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("settings-window", "layout-switch", 15.0, false),
     ("settings-updates", "update-download", 15.0, false),
     ("appearance-reset", "restore-draft", 14.0, false),
+    ("save-as-result", "save-as", 15.0, false),
+    ("quick-new", "file-plus", 15.0, false),
+    ("quick-open", "file-open", 15.0, false),
+    ("quick-folder", "folder-open", 15.0, false),
+    ("quick-settings", "settings", 15.0, false),
     ("save-result", "save", 15.0, false),
     ("tree-collapsed", "folder", 16.0, false),
     ("tree-expanded", "folder-open", 16.0, false),
@@ -849,7 +854,7 @@ fn mounted_frame_menu_small_text_uses_the_effective_material_ink() {
 }
 
 #[test]
-fn mounted_existing_save_commands_use_the_save_icon() {
+fn mounted_save_commands_distinguish_save_as() {
     let mut app = Workbench::new(960.0);
     app.update(|shell, _| shell.open_spotlight(QuickScope::Commands));
     app.input(app.field("搜索文件、命令或设置…"), ">texzi.file.save");
@@ -861,7 +866,15 @@ fn mounted_existing_save_commands_use_the_save_icon() {
                 .iter()
                 .any(|(&child, text)| text == shortcut && app.under(child, row))
         );
-        app.check_icon(&mut issues, row, "save-result");
+        app.check_icon(
+            &mut issues,
+            row,
+            if shortcut == "Ctrl+S" {
+                "save-result"
+            } else {
+                "save-as-result"
+            },
+        );
     }
     assert!(issues.is_empty(), "{issues:?}");
 }
@@ -1197,6 +1210,60 @@ fn mounted_table_column_actions_keep_three_specific_alignment_icons() {
         });
         let expected = SOURCE.replace("| --- | ---: |", &format!("| {marker} | ---: |"));
         assert_eq!(saved, expected.as_bytes());
+    }
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn sidebar_control_describes_the_committed_layout() {
+    for width in [480.0, 600.0, 960.0] {
+        let mut app = Workbench::new(width);
+        app.update(|shell, _| {
+            shell.sidebar.set(true);
+            shell.compact_drawer.set(false);
+        });
+        for _ in 0..2 {
+            let visible = app.props.iter().any(|(&id, p)| {
+                p.test_id.as_deref() == Some("texzi.workspace.sidebar")
+                    && app.core.measure(id).is_some()
+            });
+            let button = app.named(
+                AccessibilityRole::Button,
+                if visible {
+                    "收起侧边栏"
+                } else {
+                    "展开侧边栏"
+                },
+            );
+            app.click(button);
+            assert_ne!(
+                visible,
+                app.props.iter().any(|(&id, p)| {
+                    p.test_id.as_deref() == Some("texzi.workspace.sidebar")
+                        && app.core.measure(id).is_some()
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn mounted_all_scope_quick_actions_use_command_art() {
+    let mut app = Workbench::new(960.);
+    app.update(|shell, _| shell.open_spotlight(QuickScope::All));
+    let mut issues = vec![];
+    for (cmd, slot) in [
+        ("texzi.file.new", "quick-new"),
+        ("texzi.file.open", "quick-open"),
+        ("texzi.folder.open", "quick-folder"),
+        ("texzi.settings.open", "quick-settings"),
+    ] {
+        let entry = crate::native_menu::commands()
+            .into_iter()
+            .find(|c| c.id == cmd)
+            .unwrap();
+        let row = app.named(AccessibilityRole::Option, &entry.name);
+        app.check_icon(&mut issues, row, slot);
     }
     assert!(issues.is_empty(), "{issues:?}");
 }

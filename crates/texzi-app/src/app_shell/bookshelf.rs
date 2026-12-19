@@ -241,8 +241,7 @@ pub(super) fn sidebar(shell: Rc<Shell>, compact: bool) -> impl IntoElement {
     view()
         .flex_1()
         .min_h(px(0.0))
-        .px(px(8.0))
-        .pb(px(8.0))
+        .p(px(8.0))
         .child(
             view()
                 .flex_1()
