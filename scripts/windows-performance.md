@@ -56,25 +56,10 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 
 主动场使用 TEXZI_PERF2 连续序号和退出尾记录，按每行 LF 复算 FNV-1a 32 位校验值。仅用于发现记录丢失、意外损坏或截尾，无身份认证含义。记录器写失败、缺尾、错序、绑定未紧随同一次大稿提交、缩放变化均拒收。NSH 分别对齐父子边缘，按实际设备像素核对绘制值，不能唯一匹配时拒收。若尾请求恰等于先前已绘位置，不再等多余一帧。普通场仍用 TEXZI_PERF1。
 
-### Optional file transport for an isolated launcher
+### 隔离启动器可选的文件输出
 
-If the driver cannot inherit stderr, set `TEXZI_SYNTHETIC_TRACE_FILE=1`
-in the same fully isolated environment. Only the first main window creates
-`events.txt` directly inside the new trace root on a local drive. Existing
-leaves and reparse points are refused. Keep stderr capture where available.
-Require a fresh directory, normal process exit, and the complete file.
-For PERF2 check the existing sequence and trailer. For PERF1 the file adds
-`TEXZI_PERF1 end COUNT CHECKSUM` on shutdown. Count all preceding records
-and calculate unsigned decimal FNV-1a-32 (seed 2166136261, multiplier
-16777619) over their UTF-8 bytes including LF. Reject failed, missing,
-truncated, extra or out-of-order records. Include synchronous I/O overhead
-in the run description and keep these observations separate from CI.
+启动器无法继承 stderr 时，在上述隔离环境额外设置 `TEXZI_SYNTHETIC_TRACE_FILE=1`。仅首个主窗在本地盘全新合成根下创建固定的 `events.txt`。遇到已有同名文件或重解析点即拒绝创建。可取得 stderr 时仍保留原始记录。
 
-For a separate first-character control, also set `TEXZI_SYNTHETIC_CJK=1`,
-leave wheel mode off and open only `body.md` (UTF-8 without BOM,
-`TEXZI-CJK-BODY` and one LF). At 1:1 commit just 中 once. Require
-`cjk_body 0 B`, `cjk_change S S`, `cjk_present S E` with 0 < B <= S <= E,
-or the separate `cjk_ime` and `cjk_ime_present` pair. Check saved bytes
-independently. The new row must exactly match 中TEXZI-CJK-BODY in the same
-editor scope at successful main-window Present. This proves neither scan-out
-nor physical IME pre-edit. Never mix these records into the tilde scenario.
+每轮须使用新目录，进程正常退出后再读取完整文件。PERF2 沿用原序号及终行检查。PERF1 文件最后增加 `TEXZI_PERF1 end COUNT CHECKSUM`。COUNT 为终行前的记录数，CHECKSUM 为此前所有行的 UTF-8 字节（含每行 LF）按 FNV-1a-32 算出的无符号十进制值，初值 2166136261，乘数 16777619。失败、缺行、截断、多余或乱序均拒收。报告中注明同步写文件的开销，与 CI 原场分开统计。
+
+中文首笔对照单独设置 `TEXZI_SYNTHETIC_CJK=1`，关闭滚轮场，只开 `body.md`。原文为 UTF-8 无 BOM 的 `TEXZI-CJK-BODY` 加一个 LF。在 1:1 仅提交一次单字「中」。依次要求 `cjk_body 0 B`、`cjk_change S S`、`cjk_present S E`，且 0 < B <= S <= E。IME 提交另计 `cjk_ime` 和 `cjk_ime_present` 配对。另行核验保存字节。主窗 Present 成功时，同一编辑区须已绘出完整的 `中TEXZI-CJK-BODY`。此记录不能证明屏幕实际扫描输出或物理输入法预编辑，禁止混入原 `~` 场统计。
