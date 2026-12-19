@@ -319,6 +319,81 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_acknowledgement_shields_the_window_until_the_core_answer() {
+        use crate::system::{show_dialog, uia_blocks_background, window_closing};
+        use nsh_core::{Dialog, DialogButton, DialogButtonStyle, EventPayload, PayloadValue};
+        let env = Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        };
+        let surface = Surface::new(env);
+        let neighbor = Surface::new(env);
+        let behind = body(&surface);
+        let other = body(&neighbor);
+        let root: IRawElementProviderFragment = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let alert = Dialog {
+            id: 57,
+            title: Some("文件操作失败".into()),
+            message: Some("同名文件已存在".into()),
+            buttons: vec![DialogButton {
+                text: "知道了".into(),
+                style: DialogButtonStyle::Default,
+            }],
+            cancelable: true,
+            sheet: false,
+            input: None,
+        };
+        for closing in [false, true] {
+            show_dialog(&surface, ROOT_ID, &alert);
+            let card = child(&root, NavigateDirection_FirstChild);
+            assert_eq!(name(&card), "文件操作失败");
+            assert_eq!(
+                property(&card.cast().unwrap(), UIA_FullDescriptionPropertyId),
+                "同名文件已存在"
+            );
+            let ok = child(&card, NavigateDirection_FirstChild);
+            assert_eq!(name(&ok), "知道了");
+            assert_eq!(
+                property(&ok.cast().unwrap(), UIA_AutomationIdPropertyId),
+                "texzi.notice.ok"
+            );
+            let invoke = ok.cast::<IInvokeProvider>().unwrap();
+            assert_eq!(property(&other, UIA_NamePropertyId), "Background input");
+            // SAFETY: only providers belonging to our two in-memory surfaces.
+            unsafe {
+                assert!(behind.GetPropertyValue(UIA_NamePropertyId).is_err());
+                if closing {
+                    window_closing(&surface, ROOT_ID);
+                } else {
+                    invoke.Invoke().unwrap();
+                }
+                assert!(invoke.Invoke().is_err());
+            }
+            assert!(uia_blocks_background(&surface, ROOT_ID));
+            surface.ui_thread().dispatch_pending_calls();
+            let events = surface.take_events();
+            let mut replies = events
+                .iter()
+                .filter_map(|(node, kind, payload)| match payload {
+                    EventPayload::Map(fields) if *node == ROOT_ID && *kind == EventKind::Dialog => {
+                        Some(fields)
+                    }
+                    _ => None,
+                });
+            let fields = replies.next().unwrap();
+            assert!(replies.next().is_none());
+            assert!(
+                matches!(fields.as_slice(), [("id", PayloadValue::Number(57.0)), ("index", PayloadValue::Number(n))] if *n == if closing { -1.0 } else { 0.0 })
+            );
+            assert_eq!(property(&behind, UIA_NamePropertyId), "Background input");
+        }
+    }
+
+    #[test]
     fn workspace_recycle_p3_exposes_the_path_and_invokable_safe_action() {
         let surface = Surface::new(Environment {
             reduce_motion: true,
