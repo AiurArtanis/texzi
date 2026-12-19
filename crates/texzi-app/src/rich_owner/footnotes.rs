@@ -226,7 +226,7 @@ pub(super) fn release_unbound(
         if !atom.marks().is_empty()
             || projected.footnote_destination(id).is_some()
             || projected.source.get(byte..byte + raw.len())? != raw
-            || projected.rich_position(byte + raw.len())? != Some(pos + 1)
+            || projected.rich_position(byte + raw.len()) != Some(pos + 1)
         {
             return None;
         }
