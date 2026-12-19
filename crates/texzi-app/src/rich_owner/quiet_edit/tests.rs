@@ -91,6 +91,54 @@ fn nested_lists_preserve_authored_markers_and_have_one_history_step() {
 }
 
 #[test]
+fn empty_paragraph_inline_delimiters_preserve_the_literal_undo() {
+    for marker in ["*", "**", "`", "~~"] {
+        let typed = format!("{marker}AB{marker}");
+        for separate in [true, false] {
+            let mut steps: Vec<_> = if separate {
+                typed.chars().map(|c| json!({"text":c})).collect()
+            } else {
+                vec![json!({"text":typed})]
+            };
+            let close = steps.last_mut().unwrap();
+            close["textContent"] = json!("AB");
+            close["ruleText"] = json!(typed);
+            replay(json!({"id":format!("Q-INLINE-EMPTY-{marker}-{separate}"),
+                "source":"|", "steps":steps, "requiresEdit":true, "final":typed}));
+        }
+    }
+}
+
+#[test]
+fn escaped_leading_punctuation_has_one_indivisible_source_span() {
+    use crate::rich_projection::{Projection, manager};
+    let m = manager();
+    for (raw, visible) in [(r"\*AB", "*AB"), (r"\\*", r"\*"), (r"\[^a]", "[^a]")] {
+        let p = Projection::parse(m.schema(), raw.to_owned()).unwrap();
+        assert_eq!(p.doc.child(0).text_content(), visible);
+        assert_eq!(p.source_position(1), Some(0), "{raw}");
+        assert_eq!(p.rich_position(0), Some(1), "{raw}");
+        assert_eq!(p.rich_position(1), None, "{raw}");
+        assert_eq!(p.source_position(2), Some(2), "{raw}");
+    }
+    replay(json!({"id":"Q-INLINE-ESCAPE","source":"|",
+        "steps":[{"text":"\\"},{"text":"*","textContent":r"\*"}],
+        "final":r"\\*"}));
+    replay(json!({"id":"Q-INLINE-PAIRED-ESCAPE","source":"|",
+        "steps":[{"text":r"\*AB\*","textContent":r"\*AB\*"}],
+        "requiresEdit":true}));
+}
+
+#[test]
+fn code_shortcut_preserves_adjacent_authored_text_and_undo() {
+    replay(
+        json!({"id":"Q-INLINE-CODE-NEIGHBOR","source":"中 &amp; |邻\n\n__原__",
+        "bom":true, "steps":[{"text":"`猫`","textContent":"中 & 猫邻","ruleText":"中 & `猫`邻"}],
+        "final":"中 &amp; `猫`邻\n\n__原__"}),
+    );
+}
+
+#[test]
 fn inline_bold_keeps_author_entity_and_adjacent_link() {
     replay(
         json!({"id":"Q-INLINE-BOLD","source":"A \\*\\*猫 &amp; 犬\\*| [原](u '标题')\n\nEND\n",
