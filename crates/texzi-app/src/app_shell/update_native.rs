@@ -1,6 +1,6 @@
 //! Per-user installation. A portable archive never contains the installer
 //! inventory. NSH owns verification, staging, replacement and relaunch.
-use super::update_release::Offer;
+use super::{file_location::FileIdentity, update_release::Offer};
 use nsh_updater::install::{Installation, Staged};
 use sha2::{Digest, Sha256};
 use std::{
@@ -263,18 +263,81 @@ pub(super) fn verify_archive(file: &mut File, offer: &Offer) -> io::Result<Vec<u
 
 // NSH swaps every entry in the root. Refuse untracked files (including a
 // document saved in the program directory) or a modified installed version.
+#[cfg(test)]
 fn verify_current(root: &Path) -> io::Result<()> {
-    verify_tree(root, env!("CARGO_PKG_VERSION"), None)
+    verify_tree(root, env!("CARGO_PKG_VERSION"), None).map(drop)
 }
 
-fn verify_tree(root: &Path, version: &str, approved: Option<&[u8]>) -> io::Result<()> {
+// File leases deny writes and renames from the last background byte check
+// through the final synchronous directory enumeration. Never hash all the
+// installed binaries on the UI thread.
+struct TreeLease {
+    root: PathBuf,
+    index: Vec<u8>,
+    files: BTreeMap<PathBuf, File>,
+}
+impl TreeLease {
+    fn unchanged(&self) -> io::Result<()> {
+        if !plain(&self.root)?.is_dir() {
+            return Err(invalid());
+        }
+        let mut count = 0;
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let mut entries = fs::read_dir(&dir)?.peekable();
+            if entries.peek().is_none() {
+                return Err(invalid());
+            }
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let meta = entry.metadata()?;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return Err(invalid());
+                }
+                if meta.is_dir() {
+                    if !self
+                        .files
+                        .range(path.clone()..)
+                        .next()
+                        .is_some_and(|(p, _)| p.starts_with(&path))
+                    {
+                        return Err(invalid());
+                    }
+                    dirs.push(path);
+                } else if meta.is_file() && self.files.contains_key(&path) {
+                    count += 1;
+                } else {
+                    return Err(invalid());
+                }
+            }
+        }
+        if count != self.files.len() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn read_lease(path: &Path) -> io::Result<File> {
+    File::options().read(true).share_mode(1).open(path)
+}
+
+fn verify_tree(root: &Path, version: &str, approved: Option<&[u8]>) -> io::Result<TreeLease> {
     if !plain(root)?.is_dir()
         || !plain(&root.join(INVENTORY))?.is_file()
         || plain(&root.join(INVENTORY))?.len() > 1024 * 1024
     {
         return Err(invalid());
     }
-    let index = fs::read(root.join(INVENTORY))?;
+    let index_path = root.join(INVENTORY);
+    let mut index_file = read_lease(&index_path)?;
+    let mut index = Vec::new();
+    index_file
+        .by_ref()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut index)?;
+    let mut files = BTreeMap::from([(index_path, index_file)]);
     if approved.is_some_and(|exact| exact != index.as_slice()) {
         return Err(invalid());
     }
@@ -294,37 +357,112 @@ fn verify_tree(root: &Path, version: &str, approved: Option<&[u8]>) -> io::Resul
                 .to_str()
                 .ok_or_else(invalid)?
                 .replace('\\', "/");
-            // NSH leaves the former running GUI locked until process exit.
-            // It skips this reserved name on subsequent swaps as well.
-            if approved.is_none()
-                && meta.is_file()
-                && name
-                    .strip_prefix(".nsh-updater-old-")
-                    .and_then(|s| s.strip_suffix("-texzi-app.exe"))
-                    .is_some_and(|pid| pid.parse::<u32>().is_ok_and(|p| p != std::process::id()))
-            {
-                continue;
-            }
             if meta.is_dir() && (name == "licenses" || name.starts_with("licenses/")) {
                 pending.push(path);
             } else if meta.is_file() && name == INVENTORY && meta.len() <= 1024 * 1024 {
                 continue;
             } else if meta.is_file() && payload_path(&name) && meta.len() <= MAX_EXPANDED {
-                hashes.insert(name, digest(File::open(path)?)?);
+                let file = read_lease(&path)?;
+                hashes.insert(name, digest(&file)?);
+                files.insert(path, file);
             } else {
                 return Err(invalid());
             }
         }
     }
-    verify_inventory(&index, version, &hashes)
+    verify_inventory(&index, version, &hashes)?;
+    Ok(TreeLease {
+        root: root.to_owned(),
+        index,
+        files,
+    })
 }
 
-pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Staged> {
+pub(super) struct Prepared {
+    root: PathBuf,
+    previous: Vec<u8>,
+    incoming: PathBuf,
+    index: Vec<u8>,
+    version: String,
+    staged: Staged,
+}
+
+pub(super) struct Sealed {
+    // Release file handles before Staged is dropped on cancellation.
+    previous: TreeLease,
+    incoming: TreeLease,
+    staged: Staged,
+}
+
+impl Prepared {
+    pub(super) fn seal(self) -> io::Result<Sealed> {
+        let previous = verify_tree(&self.root, env!("CARGO_PKG_VERSION"), Some(&self.previous))?;
+        let incoming = verify_tree(&self.incoming, &self.version, Some(&self.index))?;
+        Ok(Sealed {
+            previous,
+            incoming,
+            staged: self.staged,
+        })
+    }
+}
+
+impl Sealed {
+    pub(super) fn finish(self) -> io::Result<()> {
+        let root = self.previous.root.clone();
+        if registered_root().as_ref() != Some(&root)
+            || !plain(self.incoming.root.parent().ok_or_else(invalid)?)?.is_dir()
+        {
+            return Err(invalid());
+        }
+        // This handle permits NSH's rename but excludes writers. Keep it open
+        // across the swap so the old file ID cannot be recycled underneath us.
+        let old = File::options()
+            .read(true)
+            .share_mode(5)
+            .open(root.join(GUI))?;
+        let identity = FileIdentity::of(&old)?;
+        self.incoming.unchanged()?;
+        self.previous.unchanged()?;
+        drop(self.incoming);
+        drop(self.previous);
+        self.staged.finish().map_err(|_| invalid())?;
+        // A failed backup move must not turn a successful swap into a retry.
+        let _ = preserve_locked_gui(&root, identity);
+        drop(old);
+        Ok(())
+    }
+}
+
+fn preserve_locked_gui(root: &Path, identity: FileIdentity) -> io::Result<()> {
+    use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
+    let pid = std::process::id();
+    let original = root.join(format!(".nsh-updater-old-{pid}-{GUI}"));
+    let parent = root.parent().ok_or_else(invalid)?;
+    let backup = parent.join(format!("retained-gui-{pid}.bak"));
+    if !plain(parent)?.is_dir()
+        || !plain(root)?.is_dir()
+        || !plain(&original)?.is_file()
+        || FileIdentity::read(&original)? != identity
+    {
+        return Err(invalid());
+    }
+    // SAFETY: HSTRING arguments are live and NUL-terminated. MoveFileW
+    // never overwrites a previous backup, even when a PID was reused.
+    unsafe {
+        MoveFileW(
+            &HSTRING::from(original.as_os_str()),
+            &HSTRING::from(backup.as_os_str()),
+        )
+    }
+    .map_err(io::Error::other)
+}
+
+pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Prepared> {
     let installation = installation()
         .filter(Installation::can_install)
         .ok_or_else(invalid)?;
     let root = registered_root().ok_or_else(invalid)?;
-    verify_current(&root)?;
+    let previous = verify_tree(&root, env!("CARGO_PKG_VERSION"), None)?.index;
     // Deny writes/renames through extraction. The UI never owns a staged
     // directory while waiting for the user to choose when to install.
     let mut handle = File::options().read(true).share_mode(1).open(path)?;
@@ -349,7 +487,14 @@ pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Staged> {
         &offer.version.to_string(),
         Some(&index),
     )?;
-    Ok(staged)
+    Ok(Prepared {
+        root,
+        previous,
+        incoming: scratch.join("App"),
+        index,
+        version: offer.version.to_string(),
+        staged,
+    })
 }
 
 pub(super) fn alone() -> bool {
@@ -465,17 +610,66 @@ mod tests {
         fs::create_dir(root.join("licenses")).unwrap();
         assert!(verify_current(&root).is_err());
         fs::remove_dir(root.join("licenses")).unwrap();
+        let leases = verify_tree(&root, env!("CARGO_PKG_VERSION"), Some(&original)).unwrap();
+        leases.unchanged().unwrap();
+        assert!(fs::write(root.join("RUN.md"), b"overwrite while sealed").is_err());
         fs::write(root.join("draft.md"), b"unsaved user work").unwrap();
+        assert!(leases.unchanged().is_err());
+        drop(leases);
         assert!(verify_current(&root).is_err());
         assert_eq!(
             fs::read(root.join("draft.md")).unwrap(),
             b"unsaved user work"
         );
         fs::remove_file(root.join("draft.md")).unwrap();
+        // A replacement inventory that matches all modified disk files is
+        // still not the inventory authorized before waiting for the snapshot.
+        let mut replaced = files.clone();
+        replaced.insert("RUN.md".to_owned(), digest(&b"new"[..]).unwrap());
+        fs::write(root.join("RUN.md"), b"new").unwrap();
+        fs::write(
+            root.join(INVENTORY),
+            inventory(env!("CARGO_PKG_VERSION"), &replaced),
+        )
+        .unwrap();
+        verify_current(&root).unwrap();
+        assert!(verify_tree(&root, env!("CARGO_PKG_VERSION"), Some(&original)).is_err());
         fs::write(root.join("RUN.md"), b"changed user work").unwrap();
         assert!(verify_current(&root).is_err());
         assert_eq!(fs::read(root.join("RUN.md")).unwrap(), b"changed user work");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retired_gui_requires_the_same_file_id_and_never_overwrites_a_backup() {
+        let pid = std::process::id();
+        let parent = std::env::temp_dir().join(format!(
+            "texzi-retain-{pid}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&parent).unwrap();
+        let root = parent.join("App");
+        fs::create_dir(&root).unwrap();
+        let old = root.join(format!(".nsh-updater-old-{pid}-{GUI}"));
+        let backup = parent.join(format!("retained-gui-{pid}.bak"));
+        let gui = root.join(GUI);
+        fs::write(&old, b"unrelated data").unwrap();
+        fs::write(&gui, b"verified previous GUI").unwrap();
+        let original = FileIdentity::read(&gui).unwrap();
+        assert!(preserve_locked_gui(&root, original).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"unrelated data");
+        fs::rename(&old, &backup).unwrap();
+        fs::rename(&gui, &old).unwrap();
+        assert!(preserve_locked_gui(&root, original).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"unrelated data");
+        fs::remove_file(&backup).unwrap();
+        preserve_locked_gui(&root, original).unwrap();
+        assert_eq!(FileIdentity::read(&backup).unwrap(), original);
+        assert_eq!(fs::read(&backup).unwrap(), b"verified previous GUI");
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
