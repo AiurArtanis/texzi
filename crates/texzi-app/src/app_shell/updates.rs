@@ -827,6 +827,11 @@ impl Controller {
                     super::session_recovery::finish_for_update(&owner)
                         .await
                         .map_err(|_| "updates.nativeSave")?;
+                    let staged = blocking(move || staged.seal())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .ok_or("updates.nativeBlocked")?;
                     // No yield after the last draft/file/activity guard. A stale
                     // offer or a late edit cannot authorize a swap on exit.
                     native_guard(&owner)?;
