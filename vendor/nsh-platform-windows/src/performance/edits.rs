@@ -522,7 +522,12 @@ mod tests {
                     }
                     let next = if key.is_empty() {
                         observer.begin(&case, &input, None);
-                        sink.clear();
+                        // Source handles Backspace as a document command. The
+                        // input field can retain X and then report XA, even
+                        // though the document contains only A at the anchor.
+                        if mode == "rich" {
+                            sink.clear();
+                        }
                         caret - 1
                     } else {
                         let previous = sink.clone();
@@ -550,6 +555,56 @@ mod tests {
                     run.commit = 0;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn source_after_backspace_requires_an_exact_append_and_independent_document_receipt() {
+        for bad in 0..8 {
+            let case = parse("short-first-source-10", PathBuf::new()).unwrap();
+            case.bind(5, 0);
+            for (i, change) in [Some(("", "X")), None].into_iter().enumerate() {
+                assert!(case.begin(change, 1));
+                if i == 0 {
+                    case.committed(5, 0, 1, 34, 34..34, "X", 35, SIZE + 1);
+                } else {
+                    case.committed(5, 1, 2, 35, 34..35, "", 34, SIZE);
+                }
+                let mut run = case.run.lock().unwrap();
+                assert!(!run.failed && run.commit > 0);
+                run.done += 1;
+                run.input = 0;
+                run.commit = 0;
+            }
+            let change = match bad {
+                0 => ("Y", "YA"),
+                1 => ("X", "A"),
+                2 => ("X", "XAA"),
+                3 => ("X", "XB"),
+                _ => ("X", "XA"),
+            };
+            if bad < 4 {
+                assert!(!case.begin(Some(change), 1));
+                continue;
+            }
+            assert!(case.begin(Some(change), 1));
+            if bad == 4 {
+                assert!(!case.begin(Some(change), 2));
+                continue;
+            }
+            case.committed(
+                5,
+                2,
+                3,
+                34,
+                if bad == 5 { 33..34 } else { 34..34 },
+                if bad == 6 { "XA" } else { "A" },
+                35,
+                SIZE + 1,
+            );
+            let run = case.run.lock().unwrap();
+            assert_eq!(run.failed, bad != 7);
+            assert_eq!(run.commit != 0, bad == 7);
         }
     }
 
