@@ -25,7 +25,10 @@ python -B "$PSScriptRoot/windows_installer.py" prepare @parameters
 $root = (Resolve-Path -LiteralPath (Join-Path $Work 'App')).Path
 $destination = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) {
+    $compiler = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Inno Setup 6\ISCC.exe'
+}
 if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'Inno Setup 6 is missing.' }
 Write-Host "Inno Setup $((Get-Item -LiteralPath $compiler).VersionInfo.FileVersion) SHA-256=$((Get-FileHash -LiteralPath $compiler).Hash)"
-& $compiler "/DAppVersion=$version" "/DFileVersion=$numeric" "/DPayload=$root" "/O$destination" "$PSScriptRoot/windows-installer.iss"
+& $compiler "/DTexziVersion=$version" "/DTexziNumeric=$numeric" "/DPayload=$root" "/O$destination" "$PSScriptRoot/windows-installer.iss"
 python -B "$PSScriptRoot/windows_installer.py" inspect @parameters

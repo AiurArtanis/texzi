@@ -70,6 +70,12 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pkg.read_candidate(self.archive, self.sha, "v0.7.1")
 
+    def test_installer_inventory_has_exact_portable_file_set_and_hashes(self):
+        rows = self.payload[pkg.INDEX].decode("ascii").splitlines()
+        self.assertEqual(rows[:3], [pkg.APP_ID, pkg.TARGET, "0.7.0"])
+        with zipfile.ZipFile(self.archive) as z:
+            self.assertEqual(rows[3:], [f"{pkg.sha(z.read(n))}  {n}" for n in sorted(z.namelist())])
+
     def test_wrong_or_extra_paths(self):
         for name in ("licenses/../file", "licenses/LPT1.txt", "licenses/CON", "C:/app",
                      "licenses/a.", "licenses/file:stream", "licenses//empty", "licenses/a\\b", "memo.md"):

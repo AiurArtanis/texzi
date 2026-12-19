@@ -295,6 +295,13 @@ $expectedCandidate = @{
     ApprovedZipHash = $ApprovedZipHash
 }
 $candidate = Confirm-WindowsCandidate @expectedCandidate
+$zip = [IO.Compression.ZipFile]::OpenRead($candidate.ZipPath)
+try {
+    $buildInfo = ConvertFrom-StringData (Read-CandidateEntry $zip 'build-identity.txt')
+    if ("v$($buildInfo.version)" -cne $Tag) {
+        throw 'Release tag does not match the approved Windows ZIP version.'
+    }
+} finally { $zip.Dispose() }
 Write-Host "commit=$commit ZIP SHA-256=$($candidate.ZipSha256) GUI SHA-256=$($candidate.ExeSha256) CLI SHA-256=$($candidate.CliExeSha256)"
 $installed = if ($includeMsix) {
     Confirm-SealedReleaseAssets $candidate $commit (Join-Path $download 'sealed-release')

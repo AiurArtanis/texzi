@@ -17,7 +17,7 @@ APP_ID = "dev.texzi.windows"
 ROOT_FILES = {"texzi-app.exe", "texzi.exe", "RUN.md", "LICENSE", "sbom.json",
               "SHA256SUMS.txt", "build-identity.txt"}
 MANIFEST = "latest.json"
-INDEX = "texzi-install.json"
+INDEX = "texzi-install.sha256"
 TARGET = "x86_64-pc-windows-msvc"
 
 
@@ -76,8 +76,9 @@ def read_candidate(archive, expected, tag):
         require(pe[:2] == b"MZ" and pe[off:off+6] == b"PE\0\0\x64\x86" and
                 pe[off+24:off+26] == b"\x0b\x02" and
                 pe[off+92:off+94] == bytes([subsystem, 0]), "unexpected PE identity")
-    payload[INDEX] = encode(dict(id=APP_ID, version=tag[1:], target=TARGET,
-                                  files={name: sha(data) for name, data in payload.items()}))
+    rows = [APP_ID, TARGET, tag[1:]]
+    rows.extend(f"{sha(data)}  {name}" for name, data in sorted(payload.items()))
+    payload[INDEX] = ("\n".join(rows) + "\n").encode("ascii")
     return payload
 
 
