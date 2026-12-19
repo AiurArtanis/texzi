@@ -301,12 +301,45 @@ try {
         $button.Current.IsEnabled -and $button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern) -and $null -ne $pattern
     } | Out-Null
     $phase = '20 MiB import and autosave'
-    Invoke-Control 'the large.txt file tree item' {
-        $matches = @($workbench.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
-            Where-Object { $_.Current.Name -match '^large\.txt(?:$|[（\s])' })
-        if ($matches.Count -eq 1) { $matches[0] }
+    # Relative milliseconds and flags only. Never print the UIA tree or text.
+    $importWatch = [Diagnostics.Stopwatch]::StartNew()
+    $importProbe = [ordered]@{
+        invokeReturnedMs = $null
+        firstStatusMs = $null
+        firstBodyMs = $null
+        polls = 0
+        stale = 0
+        paired = $false
     }
-    Wait-For 'large-file import to finish' { (Has-Text '大文件加载完成') -and (Has-Text 'TEXZI-LARGE-BODY') } | Out-Null
+    try {
+        Invoke-Control 'the large.txt file tree item' {
+            $matches = @($workbench.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+                Where-Object { $_.Current.Name -match '^large\.txt(?:$|[（\s])' })
+            if ($matches.Count -eq 1) { $matches[0] }
+        }
+        $importProbe.invokeReturnedMs = $importWatch.ElapsedMilliseconds
+        Wait-For 'large-file import to finish' {
+            $importProbe.polls++
+            try {
+                $statusNow = Has-Text '大文件加载完成'
+                if ($statusNow -and $null -eq $importProbe.firstStatusMs) {
+                    $importProbe.firstStatusMs = $importWatch.ElapsedMilliseconds
+                }
+                $bodyNow = Has-Text 'TEXZI-LARGE-BODY'
+                if ($bodyNow -and $null -eq $importProbe.firstBodyMs) {
+                    $importProbe.firstBodyMs = $importWatch.ElapsedMilliseconds
+                }
+                # Never combine markers observed on different polls.
+                $importProbe.paired = $statusNow -and $bodyNow
+                $importProbe.paired
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                $importProbe.stale++
+                throw
+            }
+        } | Out-Null
+    } finally {
+        Write-Host ('Large import UIA: ' + ($importProbe | ConvertTo-Json -Compress))
+    }
     Edit-AndWaitForSave $large
     $stream = [IO.File]::OpenRead($large)
     try {
