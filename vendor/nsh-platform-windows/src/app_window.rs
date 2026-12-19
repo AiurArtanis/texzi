@@ -80,6 +80,7 @@ const STATE_WAIT_MS: u32 = 150;
 static NEXT_WORK_AREA_LAYOUT: AtomicUsize = AtomicUsize::new(1);
 
 struct WorkAreaTracker {
+    win10_blitz: bool,
     close_control: &'static str,
     location: RefCell<work_area::Tracker>,
     layout: RefCell<work_area::LayoutReadback>,
@@ -98,6 +99,7 @@ impl WorkAreaTracker {
     fn for_window(policy: Option<crate::app::WorkAreaWindow>, id: &str) -> Option<Self> {
         let policy = policy.filter(|policy| policy.window_id == id)?;
         Some(Self {
+            win10_blitz: needs_blitz_region(id, crate::system::os_build()),
             close_control: policy.close_control,
             location: RefCell::default(),
             layout: RefCell::default(),
@@ -745,6 +747,79 @@ fn client_pixels(hwnd: HWND) -> Option<(u32, u32)> {
     ))
 }
 
+fn needs_blitz_region(id: &str, build: u32) -> bool {
+    id == "texzi-blitz" && (10240..22000).contains(&build)
+}
+
+fn clipped_blitz(window: &AppWindow) -> bool {
+    window.work_area.as_ref().is_some_and(|w| w.win10_blitz)
+}
+
+pub(crate) fn uses_blitz_region(surface: &Surface, hwnd: HWND) -> bool {
+    surface
+        .windows
+        .try_borrow()
+        .is_ok_and(|windows| windows.iter().any(|w| w.hwnd == hwnd && clipped_blitz(w)))
+}
+
+// The hidden title retains a non-client frame on three sides. Window
+// regions use window coordinates, while the paper fills the client rect.
+fn blitz_region(
+    origin: (i32, i32),
+    pixels: (u32, u32),
+    scale: f32,
+) -> windows::Win32::Graphics::Gdi::HRGN {
+    let (x, y) = origin;
+    let diameter = (24.0 * scale).round() as i32;
+    // SAFETY: integer pixel bounds. GDI excludes the final scan line and
+    // column for round rectangles. Match the native child clipping path.
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{
+            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND,
+        };
+        let rounded = CreateRoundRectRgn(
+            x,
+            y,
+            x + pixels.0 as i32 + 1,
+            y + pixels.1 as i32 + 1,
+            diameter,
+            diameter,
+        );
+        if rounded.0.is_null() {
+            return rounded;
+        }
+        let bounds = CreateRectRgn(x, y, x + pixels.0 as i32, y + pixels.1 as i32);
+        if bounds.0.is_null() {
+            let _ = DeleteObject(rounded.into());
+            return bounds;
+        }
+        let clipped = CombineRgn(Some(rounded), Some(rounded), Some(bounds), RGN_AND);
+        let _ = DeleteObject(bounds.into());
+        if clipped.0 == 0 {
+            let _ = DeleteObject(rounded.into());
+            return Default::default();
+        }
+        rounded
+    }
+}
+
+fn clip_blitz(hwnd: HWND, pixels: (u32, u32), scale: f32) {
+    use windows::Win32::Graphics::Gdi::{DeleteObject, SetWindowRgn};
+    let (left, top, _, _) = crate::window::frame_extents(hwnd);
+    let region = blitz_region((left, top), pixels, scale);
+    // SAFETY: only a successful SetWindowRgn transfers region ownership.
+    // If a resize fails, discard the stale (possibly smaller) clipping area.
+    unsafe {
+        if !region.0.is_null() {
+            if SetWindowRgn(hwnd, Some(region), true) != 0 {
+                return;
+            }
+            let _ = DeleteObject(region.into());
+        }
+        SetWindowRgn(hwnd, None, true);
+    }
+}
+
 /// The window's client area was resized or moved to another scale: the
 /// root view takes its size, which the core lays the root out at.
 fn resized(surface: &Surface, window: &AppWindow) {
@@ -761,6 +836,11 @@ fn resized(surface: &Surface, window: &AppWindow) {
     // Minimized: the root keeps its size.
     if pixels.0 == 0 || pixels.1 == 0 {
         return;
+    }
+    // Update the cached dimensions first: applying the region can send
+    // WM_WINDOWPOSCHANGED synchronously.
+    if (pixels_changed || scale_changed) && clipped_blitz(window) {
+        clip_blitz(window.hwnd, pixels, scale);
     }
     let size = Size::new(
         Points(pixels.0 as f32 / scale),
@@ -1618,6 +1698,38 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn win10_blitz_region_tracks_client_corners_and_dpi() {
+        use windows::Win32::Graphics::Gdi::{DeleteObject, PtInRegion};
+        assert!(needs_blitz_region("texzi-blitz", 19045));
+        assert!(!needs_blitz_region("main", 19045));
+        assert!(!needs_blitz_region("texzi-blitz", 22000));
+        assert!(!needs_blitz_region("texzi-blitz", 0));
+        for (left, top, width, height, scale) in [
+            (8, 0, 440, 214, 1.0),
+            (10, 1, 550, 268, 1.25),
+            (12, 1, 900, 450, 1.5),
+        ] {
+            let region = blitz_region((left, top), (width, height), scale);
+            assert!(!region.0.is_null());
+            let right = left + width as i32 - 1;
+            let bottom = top + height as i32 - 1;
+            // SAFETY: the test owns this GDI region; no HWND or input.
+            unsafe {
+                for x in [left, right] {
+                    for y in [top, bottom] {
+                        assert!(!PtInRegion(region, x, y).as_bool());
+                        assert!(PtInRegion(region, x, bottom / 2).as_bool());
+                        assert!(PtInRegion(region, right / 2, y).as_bool());
+                    }
+                }
+                assert!(!PtInRegion(region, left - 1, bottom / 2).as_bool());
+                assert!(!PtInRegion(region, right + 1, bottom / 2).as_bool());
+                let _ = DeleteObject(region.into());
+            }
+        }
+    }
 
     #[test]
     fn live_work_area_tracking_requires_the_exact_opted_in_window() {

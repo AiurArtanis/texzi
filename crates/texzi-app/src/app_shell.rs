@@ -5482,6 +5482,7 @@ fn title_bar(
             .pr(move || window.title_bar().right)
             .border_b(shell_border)
             .border_color(shell_divider)
+            .test_id("texzi.frame.caption")
             .window_drag(true)
             .child(
                 view()
