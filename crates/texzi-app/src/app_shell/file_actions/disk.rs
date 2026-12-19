@@ -230,6 +230,29 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
+        // Open the workspace at its canonical root, as the tree does. The
+        // host's TEMP can have DOS aliases or redirected parents outside it.
+        // Keep child paths untouched so Entry checks them before resolution.
+        let raw = root;
+        let root = raw.canonicalize().unwrap();
+        let equivalent = save_status::same_path(&root, &raw)
+            || display_path(&root).eq_ignore_ascii_case(&display_path(&raw));
+        let tilde = raw.as_os_str().as_encoded_bytes().contains(&b'~');
+        let reparse_parent = raw
+            .ancestors()
+            .skip(1)
+            .try_fold(false, |found, p| {
+                fs::symlink_metadata(p)
+                    .map(|m| found || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            })
+            .ok();
+        // Emit classifications even on a passing CI run, never the host path.
+        use std::io::Write as _;
+        let _ = writeln!(
+            io::stderr().lock(),
+            "transfer root: equivalent={equivalent} tilde={tilde} reparse_parent={reparse_parent:?} raw_capture={}",
+            Entry::capture(&raw, true).is_ok()
+        );
         let old = root.join("original");
         let child = old.join("child");
         fs::create_dir_all(&child).unwrap();
@@ -242,6 +265,19 @@ mod tests {
                     .is_err()
             );
             assert!(src.transfer(&base, "original", moving).is_err());
+        }
+        let other = root.join("neighbor");
+        fs::create_dir(&other).unwrap();
+        fs::create_dir(other.join("original")).unwrap();
+        assert!(!src.matches(&other.join("original")));
+        assert!(within(&other.join("original/child"), &src).is_none());
+        for moving in [true, false] {
+            assert!(
+                src.transfer(&Entry::capture(&other, true).unwrap(), "original", moving)
+                    .is_err()
+            );
+            assert_eq!(fs::read(old.join("draft.md")).unwrap(), b"untouched");
+            assert_eq!(fs::read_dir(other.join("original")).unwrap().count(), 0);
         }
         let copy = src.transfer(&base, "copy", false).unwrap();
         assert!(copy.join("child").is_dir());
