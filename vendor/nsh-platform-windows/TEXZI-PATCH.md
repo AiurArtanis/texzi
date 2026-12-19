@@ -234,3 +234,7 @@ clip and conservative font, layer and glyph offset extents. Retain full
 painting for decorations, shadow passes, transforms, offscreen rendering
 and uncertain bounds. Exercise tall_layout_keeps_visible_glyphs_and_can_fall_back_to_all_runs
 and the existing source-ink and selection suites.
+
+Reuse line metrics only within the same Prepared DirectWrite layout after
+successful size and metrics calls at the identical effective width. Cuts
+retain separate metrics. See configured_width_follows_wrap_changes_and_return_to_previous_width.

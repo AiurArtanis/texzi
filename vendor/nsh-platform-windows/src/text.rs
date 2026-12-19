@@ -1088,19 +1088,23 @@ fn is_break(unit: Option<&u16>) -> bool {
 }
 
 /// The line metrics of a configured layout.
-fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) {
+fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) -> bool {
     if buf.is_empty() {
         buf.resize(4, DWRITE_LINE_METRICS::default());
     }
     let mut count = 0u32;
     // SAFETY: COM calls with a buffer of the length passed.
-    unsafe {
-        if layout.GetLineMetrics(Some(buf), &mut count).is_err() && count as usize > buf.len() {
+    let ok = unsafe {
+        let first = layout.GetLineMetrics(Some(buf), &mut count);
+        if first.is_err() && count as usize > buf.len() {
             buf.resize(count as usize, DWRITE_LINE_METRICS::default());
-            let _ = layout.GetLineMetrics(Some(buf), &mut count);
+            layout.GetLineMetrics(Some(buf), &mut count).is_ok()
+        } else {
+            first.is_ok()
         }
-    }
+    };
     buf.truncate(count as usize);
+    ok && buf.len() == count as usize && !buf.is_empty()
 }
 
 /// What [`DWriteTextEngine::prepare`] makes.
@@ -1125,6 +1129,7 @@ pub struct Prepared {
     attributed: Option<Box<AttributedText>>,
     /// Line metrics of the last configuration (a reused buffer).
     lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
+    configured_width: Cell<Option<f32>>,
     /// The base style's size (lines without runs).
     base_size: f32,
     /// The width of an ellipsis at the end of a paragraph (0: none).
@@ -1496,16 +1501,26 @@ impl DWriteTextEngine {
     /// how many of its lines show; their metrics are in `p.lines`.
     fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
         let Some(layout) = &p.layout else { return 0 };
+        let requested = width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0));
         let mut lines = p.lines.borrow_mut();
-        // SAFETY: COM calls on the engine thread's layout.
-        unsafe {
-            let _ = layout.SetMaxWidth(width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0)));
-            let _ = layout.SetMaxHeight(match p.max_lines {
-                0 => UNBOUNDED,
-                n => n as f32 * PITCH,
-            });
+        // Prepared owns one native layout. Only configure mutates its size;
+        // trimmed variants own separate layouts. Never reuse a failed call.
+        if p.configured_width.get() != Some(requested) {
+            p.configured_width.set(None);
+            // SAFETY: COM calls on the engine thread's layout.
+            let (w, h) = unsafe {
+                (
+                    layout.SetMaxWidth(requested),
+                    layout.SetMaxHeight(match p.max_lines {
+                        0 => UNBOUNDED,
+                        n => n as f32 * PITCH,
+                    }),
+                )
+            };
+            if line_metrics(layout, &mut lines) && w.is_ok() && h.is_ok() {
+                p.configured_width.set(Some(requested));
+            }
         }
-        line_metrics(layout, &mut lines);
         match p.max_lines {
             0 => lines.len(),
             n => lines.len().min(n as usize),
@@ -2018,6 +2033,7 @@ impl TextEngine for DWriteTextEngine {
             cut,
             attributed: (cut || ellipsis && paragraphs).then(|| Box::new(t.clone())),
             lines: RefCell::default(),
+            configured_width: Cell::new(None),
             base_size: base_style.font_size.0,
             ellipsis_width,
         }
@@ -2120,10 +2136,15 @@ impl TextEngine for DWriteTextEngine {
         };
         // Where each line's trailing whitespace and line break start, in
         // the drawn layout's text (a cut one has its own).
-        let mut ends = Vec::new();
-        line_metrics(drawn, &mut ends);
+        let mut extra = Vec::new();
+        let line_ends = if cut.is_some() || p.configured_width.get().is_none() {
+            line_metrics(drawn, &mut extra);
+            &extra
+        } else {
+            &metrics
+        };
         let mut at = 0;
-        let ends: Vec<(u32, u32)> = ends
+        let ends: Vec<(u32, u32)> = line_ends
             .iter()
             .map(|l| {
                 at += l.length;
@@ -4243,6 +4264,31 @@ mod tests {
             }
         }
         assert_eq!(l.visible_runs(f32::NAN, 0., 1.).len(), l.runs.len());
+    }
+
+    #[test]
+    fn configured_width_follows_wrap_changes_and_return_to_previous_width() {
+        let engine = engine();
+        let sample = "中 English 😀 word ".repeat(120);
+        let t = text(&[(&sample, plain(16.0))]);
+        let p = engine.prepare(&t);
+        for width in [
+            None,
+            Some(px(121.5)),
+            Some(px(121.5)),
+            Some(px(342.0)),
+            Some(px(121.5)),
+        ] {
+            let size = engine.measure(&p, width);
+            let fresh = engine.prepare(&t);
+            assert_eq!(size, engine.measure(&fresh, width));
+            assert_eq!(
+                p.configured_width.get(),
+                Some(width.map_or(UNBOUNDED_WIDTH, |w| w.0))
+            );
+            let lines = engine.lines(&engine.layout(&p, size));
+            assert_eq!(lines, engine.lines(&engine.layout(&fresh, size)));
+        }
     }
 
     #[test]
