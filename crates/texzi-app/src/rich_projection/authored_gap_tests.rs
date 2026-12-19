@@ -119,6 +119,66 @@ fn empty_caret_anchors_map_to_physical_lines_between_the_two_headings() {
 }
 
 #[test]
+fn deleting_padded_text_leaves_the_empty_paragraph_editable() {
+    for source in [
+        "  ‹AB›\n\n__尾__",
+        "  ‹AB›  \n\n__尾__ &amp;\n",
+        "__前__ &amp;\n\n  ‹AB›  \n\n__尾__ &amp;\n",
+        "__前__ &amp;\n\n  ‹AB›  ",
+        "  ‹AB›\t\n\t\n尾\n",
+        "  ‹AB›  \n\n\n尾\n",
+        "__前__ &amp;\n\n  ‹AB›  \n",
+        "  ‹AB›  \n\n\n\n尾\n",
+    ] {
+        let cleared = source.replace("‹AB›", "");
+        let at = source.find("  ‹AB›").unwrap();
+        let mut resumed = cleared.clone();
+        resumed.insert(at, 'Ω');
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({
+                    "id":"delete-padded-and-resume", "source":source, "bom":true,
+                    "exactKeySequence":true, "reverseSelection":eol == "\r\n",
+                    "steps":[
+                        {"key":"delete","ownUndo":true,"save":true,"raw":cleared,
+                         "path":"doc/paragraph","offset":0,"textContent":""},
+                        {"text":"Ω","ownUndo":true,"save":true,"raw":resumed,
+                         "path":"doc/paragraph","offset":1,"textContent":"Ω"}
+                    ],
+                    "final":resumed
+                }),
+                eol,
+            );
+        }
+    }
+}
+
+#[test]
+fn ordinary_padded_separators_are_still_layout_only() {
+    let editor = manager();
+    for gap in ["\n  \n", "\n\t\n", "\n  \n\t\n", "\n\t\n  \n\t\n", "\n\n  "] {
+        let raw = format!("前{gap}后");
+        let projection = Projection::parse(editor.schema(), raw).unwrap();
+        assert_eq!(projection.blocks.len(), 2, "{gap:?}");
+        assert_eq!(projection.doc.text_content(), "前后");
+    }
+}
+
+#[test]
+fn selected_first_line_keeps_the_two_original_different_line_endings() {
+    run_case(
+        &json!({
+            "id":"S141-mixed-delete", "source":"‹AB›\nCD\nEF",
+            "originalDisk":"AB\r\nCD\nEF", "finalDisk":"\r\nCD\nEF",
+            "exactKeySequence":true,
+            "steps":[{"key":"delete","raw":"\nCD\nEF","ownUndo":true,
+                "offset":0,"textContent":"CD\nEF","selection":[1,1]}]
+        }),
+        "mixed",
+    );
+}
+
+#[test]
 fn layout_only_separators_preserve_the_two_real_blocks() {
     let editor = manager();
     for (before, kind) in [(HEADING, "heading"), ("普通正文", "paragraph")] {

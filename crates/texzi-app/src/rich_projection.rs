@@ -1088,6 +1088,11 @@ impl Projection {
             let gap = &source[previous_end..block.source.start];
             let reserved = if gap.bytes().all(|b| b == b'\n') {
                 if spaced.is_empty() { 0 } else { 2 }
+            } else if let Some((anchor, end)) =
+                block_deletion::padded_blank(gap, spaced.last(), Some(&block))
+            {
+                spaced.push(empty_block(schema, previous_end + anchor)?);
+                end
             } else if spaced
                 .last()
                 .is_some_and(|b| b.node.ty().name() == "heading")
@@ -1112,6 +1117,10 @@ impl Projection {
             for i in 0..tail.len() / 2 {
                 spaced.push(empty_block(schema, previous_end + 2 * (i + 1))?);
             }
+        } else if previous_end != 0
+            && let Some((anchor, _)) = block_deletion::padded_blank(tail, spaced.last(), None)
+        {
+            spaced.push(empty_block(schema, previous_end + anchor)?);
         }
         let mut blocks = spaced;
         if blocks.is_empty() {

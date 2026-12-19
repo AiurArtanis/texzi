@@ -32,7 +32,7 @@ pub(super) fn edit(
 }
 
 impl Projection {
-    /// Deleting the sole text leaf is not a selection of the surrounding
+    /// Deleting the entire text leaf is not a selection of the surrounding
     /// Markdown. Keep invisible padding, or the fence and its language.
     /// An indented block with no text, unlike a fence, becomes a paragraph.
     pub(crate) fn selected_body(
@@ -43,9 +43,7 @@ impl Projection {
         let selection = old.selection();
         if selection.empty()
             || selection.as_text().is_none()
-            || self.blocks.len() != 1
             || tr.get_meta("composition").is_some()
-            || old.doc() != &self.doc
         {
             return None;
         }
@@ -53,16 +51,27 @@ impl Projection {
             return None;
         };
         let step = step.as_any().downcast_ref::<ReplaceStep>()?;
-        let block = &self.blocks[0];
-        if block.opaque
-            || block.node.child_count() != 1
-            || step.structure
+        if step.structure
             || step.slice.size() != 0
             || step.slice.open_start != 0
             || step.slice.open_end != 0
             || (step.from, step.to) != (selection.from(), selection.to())
-            || (step.from, step.to) != (1, block.node.node_size() - 1)
-            || !matches!(block.node.ty().name(), "paragraph" | "codeBlock")
+            || old.doc() != &self.doc
+        {
+            return None;
+        }
+        let at = selection.resolved_from();
+        if at.depth != 1
+            || !at.same_parent(selection.resolved_to())
+            || (step.from, step.to) != (at.start(1), at.end(1))
+        {
+            return None;
+        }
+        let block = self.blocks.get(at.index(0))?;
+        if block.opaque
+            || block.node.child_count() != 1
+            || !(block.node.ty().name() == "paragraph"
+                || self.blocks.len() == 1 && block.node.ty().name() == "codeBlock")
         {
             return None;
         }
@@ -71,15 +80,26 @@ impl Projection {
         if !leaf.marks().is_empty() || literal.contains(['\r', '\n']) {
             return None;
         }
-        let a = block.unique_text_source(step.from)?;
-        let b = block.unique_text_source(step.to)?;
+        let a = block.unique_text_source(1)?;
+        let b = block.unique_text_source(block.node.node_size() - 1)?;
         if self.source.get(a..b)? != literal {
             return None;
         }
-        let left = &self.source[..a];
-        let right = self.source[b..]
-            .strip_suffix('\n')
-            .unwrap_or(&self.source[b..]);
+        let (left, right) = if self.blocks.len() == 1 {
+            // An isolated fence must reach PREVENT_CLEAR_DOCUMENT below,
+            // even when its payload starts with a literal space or tab.
+            (
+                &self.source[..a],
+                self.source[b..]
+                    .strip_suffix('\n')
+                    .unwrap_or(&self.source[b..]),
+            )
+        } else {
+            (
+                &self.source[line_start(&self.source, a)..a],
+                self.source[b..].split('\n').next()?,
+            )
+        };
         if horizontal(left) && horizontal(right) && (!left.is_empty() || !right.is_empty()) {
             return Some(a..b);
         }
@@ -103,7 +123,8 @@ impl Projection {
         next: &EditorState,
         range: Range<usize>,
     ) -> Option<(SourceEdit, Projection)> {
-        if !next.selection().empty() || next.selection().head() != 1 {
+        if !next.selection().empty() || self.rich_position(range.start)? != next.selection().head()
+        {
             return None;
         }
         verify(self, next.doc(), range, String::new())
@@ -806,6 +827,43 @@ fn line_start(source: &str, offset: usize) -> usize {
 
 fn horizontal(text: &str) -> bool {
     text.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+}
+
+/// An ordinary paragraph cleared by a text selection can leave its indentation
+/// and trailing whitespace on the same physical line. Require a complete blank
+/// separator on each non-document edge. A normal inter-paragraph gap, the
+/// indentation of following content, and heading separators do not qualify.
+/// Place the caret before the padding so subsequent input cannot turn four
+/// newly adjacent spaces into the indentation of a code block.
+pub(super) fn padded_blank(
+    gap: &str,
+    before: Option<&Block>,
+    after: Option<&Block>,
+) -> Option<(usize, usize)> {
+    if before.is_none() && after.is_none()
+        || before
+            .into_iter()
+            .chain(after)
+            .any(|b| b.has_source_action() || b.node.ty().name() != "paragraph")
+    {
+        return None;
+    }
+    let rest = if before.is_some() {
+        gap.strip_prefix("\n\n")?
+    } else {
+        gap
+    };
+    let anchor = gap.len() - rest.len();
+    let line = rest.split('\n').next()?;
+    if line.is_empty() || !horizontal(line) {
+        return None;
+    }
+    if after.is_none() {
+        return (rest.len() - line.len() <= 1).then_some((anchor, gap.len()));
+    }
+    let (separator, suffix) = rest.get(line.len() + 1..)?.split_once('\n')?;
+    (horizontal(separator) && suffix.bytes().all(|b| b == b'\n'))
+        .then_some((anchor, gap.len() - suffix.len()))
 }
 
 fn newlines(text: &str) -> bool {
