@@ -2,6 +2,16 @@ use super::*;
 use nsh_base::rich_editor::state::KeyEvent;
 use std::fs;
 
+// open_file records the BOM in the file format, outside the UTF-8 body.
+fn encoded_file(source: &NativeView) -> Vec<u8> {
+    source.inspect(|store, view| {
+        let snapshot = store.snapshot(store.view(view).unwrap().doc).unwrap();
+        let format = snapshot.body.profile.file_format.unwrap();
+        assert!(format.bom);
+        texzi_document::files::encode_body(&snapshot.body, format).unwrap()
+    })
+}
+
 fn shift_enter(owner: &RichOwner) {
     let state = owner.session.state();
     let mut event = KeyEvent::new("Enter");
@@ -85,7 +95,7 @@ fn saved_pending_line_continues_in_one_store_and_cold_reads_never_guess() {
             check_line(&owner, end);
             assert_eq!(owner.session.state().selection().head(), 4);
             assert_eq!(md08_depth(&source), (1, 0));
-            assert_eq!(bytes(&source), pending.as_bytes());
+            assert_eq!(encoded_file(&source), pending.as_bytes());
             rt.block_on(source.save_file(file.clone(), true, false))
                 .unwrap();
             assert_eq!(fs::read(&file).unwrap(), pending.as_bytes());
@@ -110,9 +120,9 @@ fn saved_pending_line_continues_in_one_store_and_cold_reads_never_guess() {
             let owner = gate.active.borrow().clone().unwrap();
             check_line(&owner, end);
             assert_eq!(owner.session.state().selection().head(), 4);
-            assert_eq!(bytes(&source), pending.as_bytes());
+            assert_eq!(encoded_file(&source), pending.as_bytes());
             type_text(&owner, "甲D");
-            assert_eq!(bytes(&source), complete.as_bytes());
+            assert_eq!(encoded_file(&source), complete.as_bytes());
             assert_eq!(md08_depth(&source), (2, 0));
             assert!(owner.projection.borrow().pending_break.is_none());
             assert_eq!(
@@ -121,8 +131,9 @@ fn saved_pending_line_continues_in_one_store_and_cold_reads_never_guess() {
             );
             rt.block_on(source.save_file(file.clone(), true, false))
                 .unwrap();
+            assert_eq!(fs::read(&file).unwrap(), complete.as_bytes());
             let fresh = NativeView::open_file(&file).unwrap();
-            assert_eq!(bytes(&fresh), complete.as_bytes());
+            assert_eq!(encoded_file(&fresh), complete.as_bytes());
             let clean = Projection::parse(
                 owner.session.state().schema(),
                 fresh.snapshot().unwrap().rope.to_string(),
@@ -132,10 +143,10 @@ fn saved_pending_line_continues_in_one_store_and_cold_reads_never_guess() {
             assert_eq!(clean.doc.child(0).child(1).ty().name(), "hardBreak");
             owner.history(true);
             check_line(&owner, end);
-            assert_eq!(bytes(&source), pending.as_bytes());
+            assert_eq!(encoded_file(&source), pending.as_bytes());
             assert_eq!(owner.session.state().selection().head(), 4);
             owner.history(true);
-            assert_eq!(bytes(&source), before.as_bytes());
+            assert_eq!(encoded_file(&source), before.as_bytes());
             assert!(owner.projection.borrow().pending_break.is_none());
             if body != "AB" {
                 let initial = owner.session.state();
@@ -148,7 +159,7 @@ fn saved_pending_line_continues_in_one_store_and_cold_reads_never_guess() {
             check_line(&owner, end);
             owner.history(false);
             assert_eq!(&clean.doc, owner.session.state().doc());
-            assert_eq!(bytes(&source), complete.as_bytes());
+            assert_eq!(encoded_file(&source), complete.as_bytes());
             fs::remove_file(file).unwrap();
         }
         fs::remove_dir(dir).unwrap();
@@ -174,17 +185,42 @@ fn explicit_backspace_removes_only_its_own_newline_and_old_paths_stay_literal() 
             assert_eq!(bytes(&source), raw.as_bytes());
             assert!(owner.projection.borrow().pending_break.is_none());
         }
-        let source = NativeView::fixture("AB\r\n");
-        let owner = RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
-        select(&owner, 3);
-        shift_enter(&owner);
-        check_line(&owner, 5);
-        key(&owner, "Backspace");
-        assert_eq!(bytes(&source), b"AB\r\n");
-        assert_eq!(md08_depth(&source), (2, 0));
-        owner.history(true);
-        check_line(&owner, 5);
     });
+
+    // Collapsed Backspace goes through the mounted view's delete_by_key
+    // fallback after plugins decline it. Check both history directions live.
+    let case = serde_json::json!({
+        "id": "terminal-break-backspace", "source": "AB|\n", "bom": true,
+        "steps": [
+            {"key":"shift+enter", "raw":"AB  \n\n", "selection":[4,4], "ownUndo":true},
+            {"key":"backspace", "raw":"AB\n", "selection":[3,3], "ownUndo":true, "save":true},
+            {"undo":true, "raw":"AB  \n\n", "selection":[4,4]},
+            {"undo":false, "raw":"AB\n", "selection":[3,3]},
+            {"undo":true, "raw":"AB  \n\n", "selection":[4,4]},
+            {"undo":true, "raw":"AB\n", "selection":[3,3]}
+        ],
+        "final":"AB\n"
+    });
+    for eol in ["\n", "\r\n"] {
+        crate::quiet_input_tests::run_observed_case(
+            &case,
+            eol,
+            nsh_core::platform::Os::Windows,
+            Some(|source, gate, step, _| {
+                let owner = gate.active.borrow();
+                let owner = owner.as_ref().unwrap();
+                if matches!(step, 1 | 3 | 5) {
+                    check_line(owner, 5);
+                } else {
+                    assert!(owner.projection.borrow().pending_break.is_none());
+                }
+                assert_eq!(
+                    md08_depth(source),
+                    [(0, 0), (1, 0), (2, 0), (1, 1), (2, 0), (1, 1), (0, 2)][step]
+                );
+            }),
+        );
+    }
 }
 
 #[test]
