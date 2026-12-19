@@ -243,8 +243,14 @@ fn title_save_yields_to_a_pending_mode_change_or_new_modal() {
     title_save(SaveCase::Modal);
 }
 
+#[test]
+fn title_save_accepts_the_next_rich_input_at_the_preserved_gap() {
+    title_save(SaveCase::Gap);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SaveCase {
+    Gap,
     Editor,
     Uncaptured,
     Spotlight,
@@ -263,7 +269,10 @@ fn title_save(case: SaveCase) {
         .unwrap()
         .as_nanos();
     let file = File(std::env::temp_dir().join(format!("texzi-title-save-{nonce}.md")));
-    fs::write(&file.0, "alpha beta").unwrap();
+    let gap = case == SaveCase::Gap;
+    let saved = if gap { "LR" } else { "alXpha beta" };
+    let selection = if gap { (1, 1) } else { (4, 1) };
+    fs::write(&file.0, if gap { "R" } else { "alpha beta" }).unwrap();
     let mut h = Harness::new();
     let rt = h._runtime.handle().clone();
     let _guard = rt.enter();
@@ -294,9 +303,14 @@ fn title_save(case: SaveCase) {
         let doc = s.current().unwrap();
         assert_eq!(doc.editing_focus.get(), Some(true));
         let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
-        api.set_selection(3, 3);
-        api.insert_text("X".into());
-        api.set_selection(5, 2);
+        if gap {
+            api.set_selection(1, 1);
+            api.insert_text("L".into());
+        } else {
+            api.set_selection(3, 3);
+            api.insert_text("X".into());
+            api.set_selection(5, 2);
+        }
         assert!(doc.source.is_dirty().unwrap());
         assert_eq!(
             doc.gate
@@ -305,7 +319,7 @@ fn title_save(case: SaveCase) {
                 .unwrap()
                 .selections
                 .ranges,
-            [(4, 1)]
+            [selection]
         );
         // The windowless Core cannot query a Win32 receiver. Enter at the
         // controlled File group and dispatch the real mounted item's Press.
@@ -390,7 +404,7 @@ fn title_save(case: SaveCase) {
         );
         std::thread::sleep(Duration::from_millis(3));
     }
-    assert_eq!(fs::read(&file.0).unwrap(), b"alXpha beta");
+    assert_eq!(fs::read(&file.0).unwrap(), saved.as_bytes());
     checked(&mut h, move |s| {
         assert!(s.open_title_menu.get().is_none());
         if case == SaveCase::PendingMode {
@@ -413,17 +427,41 @@ fn title_save(case: SaveCase) {
                 .unwrap()
                 .selections
                 .ranges,
-            [(4, 1)]
+            [selection]
         );
     });
     eprintln!(
-        "{case:?} saved alXpha beta; selection=(4,1); original={editor:?} focus={:?}",
+        "{case:?} saved {saved}; selection={selection:?}; original={editor:?} focus={:?}",
         h.focus_request
     );
     for node in &h.focus_log {
         eprintln!("focus {node}: {:?}", h.control_labels.get(node));
     }
-    if matches!(case, SaveCase::Editor | SaveCase::Folder) {
+    if gap {
+        // Simulate the platform delivering only the focus actually requested.
+        assert_eq!(h.focus_request, Some(editor));
+        h.core
+            .set_states(editor, nsh_core::tailwind::state::FOCUSED);
+        h.core
+            .component_event(editor, EventKind::Focus, &EventPayload::None);
+        h.settle();
+        h.core.component_event(
+            editor,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "中".into(),
+                count: 1,
+            },
+        );
+        h.settle();
+        checked(&mut h, |s| {
+            let doc = s.current().unwrap();
+            assert_eq!(doc.editing_focus.get(), Some(true));
+            assert_eq!(doc.source.snapshot().unwrap().rope.to_string(), "L中R");
+            assert!(doc.source.is_dirty().unwrap());
+        });
+    }
+    if matches!(case, SaveCase::Editor | SaveCase::Folder | SaveCase::Gap) {
         assert_eq!(h.focus_request, Some(editor));
         assert_eq!(h.focus_log.iter().filter(|&&id| id == editor).count(), 1);
     } else {
