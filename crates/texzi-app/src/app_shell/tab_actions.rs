@@ -37,6 +37,7 @@ pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl In
 
 pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl IntoElement {
     let strip = shell.tab_drag.strip;
+    let strip_width = shell.tab_drag.strip_width;
     let layout = shell.clone();
     view()
         .relative()
@@ -62,6 +63,11 @@ pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl
         .child(
             scroll()
                 .element_ref(&strip)
+                .on_layout(move |frame: &Bounds<Points>| {
+                    if strip_width.get_untracked() != frame.size.width {
+                        strip_width.set(frame.size.width);
+                    }
+                })
                 .horizontal()
                 .scrollbar(false)
                 .size_full()
