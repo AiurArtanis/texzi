@@ -13,6 +13,7 @@ fn mounted_word_erase_preserves_authored_neighbors_and_history() {
     edited.insert(byte, 'K');
     let case = serde_json::json!({
         "id":"pipe-word-erase", "source":SOURCE, "caretByte":byte, "bom":true,
+        "exactKeySequence":true,
         "steps":[
             {"text":"K","raw":edited,"ownUndo":true,"save":true},
             {"key":"backspace","raw":SOURCE,"ownUndo":true,"save":true}
@@ -25,7 +26,8 @@ fn mounted_word_erase_preserves_authored_neighbors_and_history() {
             eol,
             nsh_core::platform::Os::Windows,
             Some(|_, gate, step, full| {
-                if matches!(step, 1 | 2) {
+                // Inspect is 0. Each explicit Save is also observed and cold-parses.
+                if matches!(step, 1 | 3) {
                     let byte = SOURCE.find("phabet").unwrap() + usize::from(step == 1);
                     let snap = gate.selection_view().snapshot().unwrap();
                     assert_eq!(snap.selections.ranges, [(byte, byte)]);
@@ -43,6 +45,9 @@ fn pipe_erase_does_not_widen_unverified_seams() {
         ("甲Kb | other", "K", ""),
         ("aK乙 | other", "K", ""),
         ("a中b | other", "中", ""),
+        ("1Kb | other", "K", ""),
+        ("aK1 | other", "K", ""),
+        ("a1b | other", "1", ""),
         ("aK\u{301}b | other", "K", ""),
         ("aK | b", "K", ""),
         ("a | Kb", "K", ""),
@@ -63,6 +68,33 @@ fn pipe_erase_does_not_widen_unverified_seams() {
         tr.insert_text(inserted, Some(from), Some(to));
         let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
         assert!(project(&p, tr.doc(), step).is_none(), "{line}: {removed}");
+    }
+}
+
+#[test]
+fn word_erase_reimports_the_entire_literal_line_and_shifts_only_the_suffix() {
+    let schema = manager().schema().clone();
+    for (line, letter) in [
+        ("French | Straße 中", 'e'),
+        ("apple | details", 't'),
+        ("漢 | LongWord | More", 'W'),
+    ] {
+        let raw = draft(line);
+        let at = raw.find(line).unwrap() + line.find(letter).unwrap();
+        let mut expected = raw.clone();
+        assert_eq!(expected.remove(at), letter);
+        let p = Projection::parse(&schema, raw).unwrap();
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).doc(p.doc.clone())).unwrap();
+        let from = p.rich_position(at).unwrap();
+        let to = p.rich_position(at + 1).unwrap();
+        let mut tr = state.tr();
+        tr.delete(from, to).unwrap();
+        let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+        let (edit, local) = project(&p, tr.doc(), step).expect("isolated interior letter");
+        assert_eq!(edit, (at..at + 1, String::new()));
+        assert_eq!(local.rich_position(at), Some(from));
+        compare(&local, &Projection::parse(&schema, expected).unwrap());
     }
 }
 
