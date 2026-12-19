@@ -103,6 +103,16 @@ fn selected_line_deletion_preserves_the_soft_eol_and_one_undo() {
 }
 
 #[test]
+fn typing_a_reference_shaped_line_cannot_bind_an_earlier_label() {
+    replay(json!({
+        "id":"Q-LITERAL-REFERENCE","source":"[AB][x]\n\n|","bom":true,
+        "steps":[{"text":"["},{"text":"x"},{"text":"]"},{"text":":"},
+            {"text":" ","textContent":"[x]: "},{"text":"#"},{"text":"x","textContent":"[x]: #x"}],
+        "final":"[AB][x]\n\n[x]\\:&#32;#x"
+    }));
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()

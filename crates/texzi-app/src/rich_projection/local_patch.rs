@@ -221,7 +221,7 @@ pub(super) fn text_step(
     // Keep a pending star run literal until Quiet owns both edges; before
     // a word, one unescaped star may otherwise form unintended emphasis.
     let protect = step.from == step.to
-        && matches!(text.as_str(), "<" | "*")
+        && matches!(text.as_str(), "<" | "*" | ":")
         && step.slice.content.child_count() == 1
         && step.slice.content.child(0).marks().is_empty()
         && p.doc.resolve(step.from).is_ok_and(|at| {
@@ -230,6 +230,23 @@ pub(super) fn text_step(
             }
             if text == "<" {
                 return at.parent().content().size() == 0;
+            }
+            if text == ":" {
+                // A generated trailing space entity could become the URL
+                // of a new reference definition and silently rebind other
+                // blocks. No input rule creates definitions in prose.
+                return at.parent_offset == at.parent().content().size()
+                    && at.parent().child_count() == 1
+                    && at.parent().child(0).marks().is_empty()
+                    && at.parent().child(0).text().is_some_and(|s| {
+                        s.strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .is_some_and(|id| {
+                                !id.is_empty()
+                                    && !id.starts_with('^')
+                                    && !id.contains(['[', ']', '\n'])
+                            })
+                    });
             }
             at.node_before()
                 .is_some_and(|n| n.marks().is_empty() && n.text().is_some_and(|s| s.ends_with('*')))
