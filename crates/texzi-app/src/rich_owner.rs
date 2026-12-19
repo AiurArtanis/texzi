@@ -681,13 +681,23 @@ impl RichOwner {
                 let (typed_state, typed_applied) =
                     old.apply_transaction(typed).map_err(|e| e.to_string())?;
                 if typed_state.doc() != next.doc() {
-                    let input_edits = p.transaction_edits(typed_state.doc(), &typed_applied)?;
-                    let mut typed_raw = p.source.clone();
-                    for (range, text) in input_edits.iter().rev() {
-                        typed_raw.replace_range(range.clone(), text);
-                    }
-                    let mut typed_projection =
-                        Projection::parse_live(typed_state.doc(), typed_raw)?;
+                    let (input_edits, mut typed_projection) = if text == "`"
+                        && from == to
+                        && self.slash_trigger.get() != SlashTrigger::DotOrBacktick
+                        && let Some(literal) = p.literal_code_close(typed_state.doc(), &meta, from)
+                    {
+                        literal
+                    } else {
+                        let input_edits = p.transaction_edits(typed_state.doc(), &typed_applied)?;
+                        let mut typed_raw = p.source.clone();
+                        for (range, text) in input_edits.iter().rev() {
+                            typed_raw.replace_range(range.clone(), text);
+                        }
+                        (
+                            input_edits,
+                            Projection::parse_live(typed_state.doc(), typed_raw)?,
+                        )
+                    };
                     typed_projection.carry_generated_spaces(&p, &input_edits);
                     // Typing the closing backtick can already produce the final
                     // code span on disk. Only persist the typed edit in that case.

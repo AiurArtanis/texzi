@@ -96,6 +96,27 @@ impl Projection {
         Some(scopes)
     }
 
+    /// An unmatched backtick becomes a code span even when the closing
+    /// backtick is preceded by a backslash. Keep the typed checkpoint
+    /// literal using an entity for only the new character.
+    pub(crate) fn literal_code_close(
+        &self,
+        typed: &Node,
+        meta: &serde_json::Value,
+        caret: usize,
+    ) -> Option<(Vec<SourceEdit>, Self)> {
+        let ([_, close], "`") = self.delimiter_edges(meta.get("quietDelimiter")?, caret)? else {
+            return None;
+        };
+        if !close.is_empty() {
+            return None;
+        }
+        let mut raw = self.source.clone();
+        raw.insert_str(close.start, "&#96;");
+        let verified = Self::parse_live(typed, raw).ok()?;
+        (&verified.doc == typed).then(|| (vec![(close, "&#96;".into())], verified))
+    }
+
     pub(crate) fn rule_edits(
         &self,
         next: &Node,
@@ -126,8 +147,9 @@ impl Projection {
         } else {
             marker.get(..marker.len().checked_sub(1)?)?
         };
+        let right_raw = self.source.get(right.clone())?;
         if !exact(self.source.get(left.clone())?, marker)
-            || !exact(self.source.get(right.clone())?, before)
+            || !(exact(right_raw, before) || (inserted && marker == "`" && right_raw == "&#96;"))
         {
             return None;
         }

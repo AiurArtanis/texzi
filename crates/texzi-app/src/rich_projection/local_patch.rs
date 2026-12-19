@@ -259,6 +259,21 @@ pub(super) fn text_step(
             }
         }
     }
+    // A preceding literal backslash can absorb the new star's escape.
+    // Complete that pair and protect the star without replacing old bytes.
+    if text == "*"
+        && step.from == step.to
+        && let Some(at) = p.source_position(step.from)
+        && p.source[..at].ends_with('\\')
+    {
+        let mut raw = p.source.clone();
+        raw.insert_str(at, r"\\*");
+        if let Ok(projected) = Projection::parse_live(next, raw)
+            && &projected.doc == next
+        {
+            return Some(((at..at, r"\\*".into()), projected));
+        }
+    }
     if text.is_empty()
         && let Some((range, replacement)) = p.exposed_space(step)
     {
