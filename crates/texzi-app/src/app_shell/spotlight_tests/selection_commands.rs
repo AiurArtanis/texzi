@@ -55,6 +55,8 @@ fn palette(h: &mut Harness, id: &str, caption: &str) {
 }
 
 fn verify(h: &mut Harness, rich: bool, range: (usize, usize)) {
+    h.core.run_frame(std::time::Instant::now());
+    h.settle();
     checked(h, move |s| {
         let d = s.current().unwrap();
         let snap = d.gate.selection_view().snapshot().unwrap();
@@ -134,4 +136,14 @@ fn rich_selection_commands_cannot_override_composition_or_a_moved_origin() {
     });
     assert!(h.press("enter").consumed());
     verify(&mut h, true, (7, 7));
+}
+
+#[test]
+fn remounted_line_command_yields_to_a_new_panel() {
+    let mut h = scene();
+    h.run(LINE);
+    h.run("texzi.commandPalette.open");
+    h.focus_query();
+    verify(&mut h, false, (6, 6));
+    assert!(!h.state().panel.is_empty());
 }
