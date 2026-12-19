@@ -2,6 +2,8 @@ use super::*;
 use nsh_base::rich_editor::state::KeyEvent;
 use std::fs;
 
+mod authored_tail;
+
 // open_file records the BOM in the file format, outside the UTF-8 body.
 fn encoded_file(source: &NativeView) -> Vec<u8> {
     source.inspect(|store, view| {
