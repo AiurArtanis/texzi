@@ -569,7 +569,15 @@ pub(super) fn split_available(shell: &Shell, target: Target) -> bool {
 
 pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> impl IntoElement {
     let disabled = shell.clone();
-    let trigger = tab_drag::decorate(shell.clone(), target, trigger);
+    let middle = shell.clone();
+    let trigger = tab_drag::decorate(shell.clone(), target, trigger)
+        .test_id("texzi.tab.middle-close")
+        .on(nsh_core::EventKind::NativeEvent,move |event: &nsh_core::EventPayload| {
+            if matches!(event,nsh_core::EventPayload::Native{name,..} if name.as_ref()=="texziMiddleClose")
+                && !interactions_blocked(&middle) {
+                request_close(&middle,target);
+            }
+        });
     nsh_base::context_menu()
         .margin(px(5.0))
         .popup_class("w-[156px] rounded-xl")
