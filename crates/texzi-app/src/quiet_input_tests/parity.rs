@@ -136,13 +136,20 @@ pub(super) fn replay(
             if !matches {
                 faults.push(format!("{stage}: disk and Store differ"));
             }
-            let model_matches = match case["expectTypedNote"].as_str() {
-                Some(token) if saved["raw"].as_str().unwrap().contains(token) => {
-                    crate::rich_projection::footnotes::tests::typed_and_reopened(
-                        &saved,
-                        &case["expectTypedNote"],
-                    )
+            let model_matches = match (
+                case["expectTypedNote"].as_str(),
+                case["pendingNotes"].get(stage),
+            ) {
+                (Some(token), None) if saved["raw"].as_str().unwrap().contains(token) => {
+                    crate::rich_projection::footnotes::tests::typed_and_reopened(&saved, token, 1)
                 }
+                // Only explicitly named history checkpoints before a definition
+                // exists can require literal, still editable references.
+                (None, Some(note)) => crate::rich_projection::footnotes::tests::typed_and_reopened(
+                    &saved,
+                    note["token"].as_str().unwrap(),
+                    note["count"].as_u64().unwrap() as usize,
+                ),
                 _ => saved["model"] == saved["reopened"],
             };
             if saved["dirty"] != false || !model_matches {

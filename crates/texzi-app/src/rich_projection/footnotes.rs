@@ -337,10 +337,20 @@ pub(crate) mod tests {
     use crate::quiet_input_tests::run_case;
     use serde_json::json;
 
-    pub(crate) fn typed_and_reopened(saved: &serde_json::Value, note: &serde_json::Value) -> bool {
-        let Some(spelling) = note.as_str() else {
+    pub(crate) fn typed_and_reopened(
+        saved: &serde_json::Value,
+        spelling: &str,
+        count: usize,
+    ) -> bool {
+        let Some((id, len)) = quiet_core::paste::footnote_ref(spelling) else {
             return false;
         };
+        let schema = super::super::manager();
+        let saved_source = saved["raw"].as_str().unwrap().to_owned();
+        let p = super::super::Projection::parse(schema.schema(), saved_source).unwrap();
+        if count == 0 || len != spelling.len() || p.footnote_destination(id).is_some() {
+            return false;
+        }
         fn as_typed(node: &mut serde_json::Value, spelling: &str) -> usize {
             let Some(children) = node.get_mut("content").and_then(|c| c.as_array_mut()) else {
                 return 0;
@@ -372,7 +382,7 @@ pub(crate) mod tests {
             converted
         }
         let mut expected = saved["reopened"].clone();
-        as_typed(&mut expected, spelling) == 1 && saved["model"] == expected
+        as_typed(&mut expected, spelling) == count && saved["model"] == expected
     }
     #[test]
     fn existing_reference_and_marked_definition_keep_their_authored_source() {
@@ -436,6 +446,69 @@ pub(crate) mod tests {
                     run_case(case, eol);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn typing_the_definition_later_resolves_matching_notes_in_the_same_history_entry() {
+        for (start, typed, id, matches, target) in [
+            ("", "AB[^1]", "1", 1, 8),
+            ("A", "[^q]B[^q]", "q", 2, 9),
+            ("前𠀀", "[^甲]", "甲", 1, 9),
+        ] {
+            let token = format!("[^{id}]");
+            let mut steps: Vec<_> = typed.chars().map(|c| json!({"text": c})).collect();
+            steps.extend([json!({"key":"enter"}), json!({"key":"enter"})]);
+            steps.extend(token.chars().map(|c| json!({"text": c})));
+            steps.extend([
+                json!({"text":":","selection":[target+5,target+5],"save":true}),
+                json!({"text":" "}),
+                json!({"text":"C"}),
+                json!({"text":"D","save":true}),
+                json!({"footnote":id,"selection":[target,target],"offset":0,"unpublished":true}),
+            ]);
+            let mut pending = json!({});
+            for op in ["undo", "redo"] {
+                for depth in 1..=3 {
+                    pending[format!("{op}-{depth}")] = json!({"token":token, "count":matches});
+                }
+            }
+            // Empty documents use the Windows default EOL. The seeded
+            // documents retain their BOM, EOL and unrelated final paragraph.
+            let suffix = if start.is_empty() {
+                ""
+            } else {
+                "\n\n__尾__ &amp;\n"
+            };
+            let case = json!({
+                "id":format!("late-note-{id}"), "source":format!("{start}|{suffix}"),
+                "steps":steps, "requiresEdit":true, "pendingNotes":pending, "bom":!start.is_empty(),
+                "final":format!("{start}{typed}\n\n\n\n{token}:&#32;CD{suffix}"),
+            });
+            run_case(&case, "\r\n");
+            if !start.is_empty() {
+                run_case(&case, "\n");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_definition_invalidates_the_jump_without_removing_the_reference() {
+        let raw = "AB[^1]\n\n‹[^1]: CD›\n\nTail __keep__\n";
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({
+                    "id":"note-remove-target","source":raw,"bom":true,"requiresEdit":true,
+                    "steps":[
+                        {"key":"delete","ownUndo":true,"selection":[6,6],"save":true},
+                        {"footnote":"1","selection":[6,6],"unpublished":true},
+                        {"undo":true}, {"footnote":"1","selection":[6,6],"offset":0,"unpublished":true},
+                        {"undo":false}, {"footnote":"1","selection":[6,6],"unpublished":true}
+                    ],
+                    "final":"AB[^1]\n\n\n\nTail __keep__\n"
+                }),
+                eol,
+            );
         }
     }
 
