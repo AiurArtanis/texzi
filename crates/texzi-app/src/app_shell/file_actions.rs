@@ -490,6 +490,20 @@ fn can_mutate(s: &Shell, entry: &Entry) -> bool {
             })
     })
 }
+type Views = Vec<(Rc<Document>, PathBuf)>;
+fn unchanged_views(current: &Views, approved: &Views) -> bool {
+    current.len() == approved.len()
+        && current.iter().all(|(d, suffix)| {
+            approved
+                .iter()
+                .any(|(before, old)| Rc::ptr_eq(d, before) && suffix == old)
+        })
+}
+fn recycle_blocked(s: &Shell, doc: &Document) -> bool {
+    doc.needs_close_confirmation()
+        || doc.gate.busy()
+        || s.tab_actions.locked(Target::Document(doc.id))
+}
 fn update_paths(
     s: &Rc<Shell>,
     old: &Entry,
@@ -630,11 +644,7 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
             s.expanded.update(|_| {});
         }
         Trash => {
-            let protected = |doc: &Document| {
-                doc.needs_close_confirmation()
-                    || doc.gate.busy()
-                    || s.tab_actions.locked(Target::Document(doc.id))
-            };
+            let protected = |doc: &Document| recycle_blocked(s, doc);
             if affected(s, &entry).iter().any(|(d, _)| protected(d)) {
                 return Err(tr("files.busy").into());
             }
@@ -675,11 +685,7 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
                 return Err(changed());
             }
             let live = affected(s, &entry);
-            if live.len() != approved.len()
-                || live
-                    .iter()
-                    .any(|(d, _)| !approved.iter().any(|(before, _)| Rc::ptr_eq(d, before)))
-            {
+            if !unchanged_views(&live, &approved) {
                 return Err(changed());
             }
             let pin = entry.clone();
@@ -692,12 +698,7 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
             s.recent
                 .update(|paths| paths.retain(|p| within(p, &entry).is_none()));
             let docs = affected(s, &entry);
-            if docs.iter().any(|(d, _)| protected(d))
-                || docs.len() != approved.len()
-                || docs
-                    .iter()
-                    .any(|(d, _)| !approved.iter().any(|(before, _)| Rc::ptr_eq(d, before)))
-            {
+            if docs.iter().any(|(d, _)| protected(d)) || !unchanged_views(&docs, &approved) {
                 // Shell already completed. Preserve every buffer if membership changed.
                 s.expanded.update(|_| {});
                 return Err(tr("files.membershipChanged").into());

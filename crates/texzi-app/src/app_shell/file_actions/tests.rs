@@ -138,3 +138,103 @@ fn modern_plus_cancels_then_creates_only_inside_the_hit_nested_folder() {
     fs::remove_dir(parent).unwrap();
     fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn moving_a_folder_preserves_dirty_split_views_and_ignores_late_replacements() {
+    use nsh_base::editor::{ExternalDocument, ExternalEditKind, ExternalSelections};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.0), px(640.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        reduce_motion: true,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<FileWorkbench>(|| ()).tokens(crate::origami::initial_tokens()));
+    settle_layout(&mut core, |_| {});
+    let shell = WORKBENCH.take().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "texzi-179-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let old = root.join("drafts");
+    fs::create_dir(&old).unwrap();
+    let path = old.join("one.txt");
+    fs::write(&path, b"initial").unwrap();
+    inspect(&mut core, {
+        let root = root.clone();
+        let old = old.clone();
+        let path = path.clone();
+        move || {
+            let primary = shell.add_with_mode(
+                NativeView::open_file(&path).unwrap(),
+                Some(path.clone()),
+                Some(false),
+            );
+            let folder = Entry::capture(&old, true).unwrap();
+            let approved = affected(&shell, &folder);
+            assert_eq!(approved.len(), 1);
+            assert!(can_mutate(&shell, &folder));
+            let second = shell.mount_split(&primary, false).unwrap();
+            let original = affected(&shell, &folder);
+            assert_eq!(original.len(), 2);
+            assert!(!unchanged_views(&original, &approved));
+            let snap = second.source.snapshot().unwrap();
+            second
+                .source
+                .edit(
+                    snap.revision,
+                    snap.view_epoch,
+                    vec![(0..0, "X".into())],
+                    ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(1, 1)],
+                    },
+                    ExternalEditKind::Typing,
+                )
+                .unwrap();
+            assert!(recycle_blocked(&shell, &second));
+            let changed = second.source.snapshot().unwrap().revision;
+            let moved = folder
+                .transfer(&Entry::capture(&root, true).unwrap(), "moved", true)
+                .unwrap();
+            fs::create_dir(&old).unwrap();
+            fs::write(&path, b"replacement").unwrap();
+            let late = shell.add_with_mode(
+                NativeView::open_file(&path).unwrap(),
+                Some(path.clone()),
+                Some(false),
+            );
+            // The second view was already live in the captured pair. Reattach
+            // the same view to model the return from an out-of-order open.
+            shell.split.set(Some(second.clone()));
+            update_paths(&shell, &folder, &moved, original);
+            for doc in [primary, second] {
+                assert_eq!(doc.path.get(), Some(moved.join("one.txt")));
+                assert_eq!(doc.source.snapshot().unwrap().revision, changed);
+                assert!(doc.source.is_dirty().unwrap());
+            }
+            assert_eq!(late.path.get().as_ref(), Some(&path));
+            assert_eq!(fs::read(&path).unwrap(), b"replacement");
+            assert_eq!(fs::read(moved.join("one.txt")).unwrap(), b"initial");
+        }
+    });
+    drop(core);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(old).unwrap();
+    fs::remove_file(root.join("moved/one.txt")).unwrap();
+    fs::remove_dir(root.join("moved")).unwrap();
+    fs::remove_dir(root).unwrap();
+}
