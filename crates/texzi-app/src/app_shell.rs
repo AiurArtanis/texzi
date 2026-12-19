@@ -60,6 +60,7 @@ mod text_transform_panel;
 mod title_menu;
 mod toolbox;
 mod update_msix;
+mod update_native;
 mod update_release;
 mod updates;
 mod wiki_navigation;
@@ -1306,6 +1307,12 @@ impl Shell {
             split_preference
                 .preferred_split
                 .set(split_preference.preference(settings::SPLIT_DIRECTION) == "down");
+        });
+        let policy = s.clone();
+        effect(move || {
+            if policy.preference(settings::UPDATE_CHECK_ON_STARTUP) == false {
+                untracked(|| policy.updates.cancel_background());
+            }
         });
         s.track_zen_window_placement();
         let preferences = s.clone();

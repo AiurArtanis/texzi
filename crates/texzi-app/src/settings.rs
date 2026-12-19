@@ -131,14 +131,14 @@ pub fn definition(id: &str) -> &'static Value {
                     "id": UPDATE_CHECK_ON_STARTUP,
                     "category": "关于与更新",
                     "name": "启动时检查更新",
-                    "description": "发现新版本时提醒，下载由你发起。",
+                    "description": "安装版在启用签名更新时自动下载，便携版只提醒。关闭后停止后台检查和下载。",
                     "type": "boolean",
                     "options": [
                         {"label": "on", "value": true},
                         {"label": "off", "value": false}
                     ],
                     "default": true,
-                    "apply": "下次启动",
+                    "apply": "立即生效",
                     "scope": ["user"]
                 },
             })

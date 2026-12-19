@@ -31,6 +31,7 @@ unicode-segmentation = "=1.13.3"
 [target.'cfg(windows)'.dependencies]
 globset = "=0.4.21"
 nsh-core.workspace = true
+nsh-updater = { git = "https://github.com/longbridge/nsh", rev = "f78eace7af23a9c1c72605c7ee46204f57f3e8e6" }
 nsh-platform-windows.workspace = true
 nsh-base = { path = "../../vendor/nsh-base", default-features = false, features = ["editor", "highlight", "rich-editor"] }
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }

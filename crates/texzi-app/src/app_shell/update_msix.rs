@@ -306,6 +306,7 @@ pub(super) fn verify_windows_trust(file: &Path) -> Result<(), VerifyError> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Staged {
     directory: PathBuf,
+    native: bool,
     pub(super) offer: Offer,
     pub(super) package_version: [u16; 4],
 }
@@ -315,6 +316,7 @@ impl Staged {
     pub(super) fn fixture(directory: PathBuf) -> Self {
         Self {
             directory,
+            native: false,
             offer: Offer {
                 version: semver::Version::new(0, 6, 1),
                 notes: String::new(),
@@ -327,7 +329,11 @@ impl Staged {
     }
 
     pub(super) fn path(&self) -> PathBuf {
-        self.directory.join("texzi-update.msix")
+        self.directory.join(if self.native {
+            "texzi-update.nsh.zip"
+        } else {
+            "texzi-update.msix"
+        })
     }
 
     pub(super) fn stage_name(&self) -> &str {
@@ -346,11 +352,12 @@ impl Drop for Staged {
 }
 
 pub(super) fn download(
+    native: bool,
     offer: Offer,
     cancelled: &AtomicBool,
     received: &AtomicU64,
 ) -> Result<Staged, DownloadError> {
-    stage_from(offer, cancelled, received, |source| {
+    stage_from(native, offer, cancelled, received, |source| {
         client(Duration::from_secs(90))
             .get(source)
             .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
@@ -364,14 +371,24 @@ pub(super) fn download(
 }
 
 fn stage_from<R: Read>(
+    native: bool,
     offer: Offer,
     cancelled: &AtomicBool,
     received: &AtomicU64,
     open: impl FnOnce(&str) -> Result<R, String>,
 ) -> Result<Staged, DownloadError> {
-    let current = Identity::current().ok_or_else(|| {
-        crate::i18n::text("updatePackage.couldNotVerifyTheInstalledPackageIdentity").to_owned()
-    })?;
+    let current = if native {
+        if super::update_native::public_key().is_none()
+            || !super::update_native::installation().is_some_and(|app| app.can_install())
+        {
+            return Err(crate::i18n::text("updates.nativeBlocked").to_owned().into());
+        }
+        None
+    } else {
+        Some(Identity::current().ok_or_else(|| {
+            crate::i18n::text("updatePackage.couldNotVerifyTheInstalledPackageIdentity").to_owned()
+        })?)
+    };
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -386,6 +403,7 @@ fn stage_from<R: Read>(
         .map_err(|error| crate::i18n::format("updatePackage.download", &[("error", &error)]))?;
     let mut staged = Staged {
         directory: path,
+        native,
         offer,
         package_version: [0; 4],
     };
@@ -400,6 +418,8 @@ fn stage_from<R: Read>(
     let mut stream = open(&staged.offer.source)?.take(staged.offer.bytes + 1);
     let mut file = File::create_new(staged.path())
         .map_err(|error| crate::i18n::format("updatePackage.stage", &[("error", &error)]))?;
+    let mut native_check = native.then(|| super::update_native::verifier(&staged.offer));
+    let checksum_error = || DownloadError::Verification(VerifyError::Checksum);
     let mut block = [0; 64 * 1024];
     loop {
         assert_live()?;
@@ -409,6 +429,12 @@ fn stage_from<R: Read>(
         if count == 0 {
             break;
         }
+        assert_live()?;
+        if let Some(check) = &mut native_check {
+            check
+                .update(&block[..count])
+                .map_err(|_| checksum_error())?;
+        }
         file.write_all(&block[..count])
             .map_err(|error| crate::i18n::format("updatePackage.stage", &[("error", &error)]))?;
         received.fetch_add(count as u64, Ordering::Release);
@@ -417,10 +443,18 @@ fn stage_from<R: Read>(
         .map_err(|error| crate::i18n::format("updatePackage.sync", &[("error", &error)]))?;
     drop(file);
     assert_live()?;
+    if let Some(check) = native_check {
+        check.finish().map_err(|_| checksum_error())?;
+        let mut package = File::open(staged.path()).map_err(|_| checksum_error())?;
+        super::update_native::verify_archive(&mut package, &staged.offer)
+            .map_err(|_| DownloadError::Verification(VerifyError::InvalidPackage))?;
+        assert_live()?;
+        return Ok(staged);
+    }
     staged.package_version = verify_payload(
         File::open(staged.path())
             .map_err(|error| crate::i18n::format("updatePackage.read", &[("error", &error)]))?,
-        &current,
+        &current.expect("MSIX requires an OS identity"),
         &staged.offer,
     )
     .map_err(DownloadError::Verification)?;
