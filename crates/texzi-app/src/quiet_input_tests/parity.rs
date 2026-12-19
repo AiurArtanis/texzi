@@ -163,6 +163,7 @@ pub(super) fn replay(
         };
     let mut prior = act(Command::Inspect);
     let initial = prior.clone();
+    let mut last_saved = None;
     record("open", &prior);
     assert_eq!(prior["dirty"], false);
     assert_eq!(prior["undos"], 0);
@@ -280,7 +281,10 @@ pub(super) fn replay(
                     "{stage}: key did not publish a dirty Store revision"
                 ));
             }
-            if fs::read(file).unwrap().as_slice() != original.as_bytes() {
+            // A deliberate mid-sequence save establishes the disk baseline
+            // for every later key, including keys that are not saved yet.
+            let expected = last_saved.as_deref().unwrap_or(original);
+            if fs::read(file).unwrap().as_slice() != expected.as_bytes() {
                 faults.push(format!("{stage}: disk changed before explicit save"));
             }
             // The first failed key owns the failure. Later editing and saves
@@ -293,7 +297,11 @@ pub(super) fn replay(
             );
         }
         prior = if step["save"] == true {
-            save(&mut act, &format!("{stage}-save"), &mut faults)
+            let saved = save(&mut act, &format!("{stage}-save"), &mut faults);
+            if exact_keys {
+                last_saved = Some(saved["disk"].as_str().unwrap().to_owned());
+            }
+            saved
         } else {
             now
         };
