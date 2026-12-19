@@ -14,7 +14,10 @@ pub(super) fn shortcut_control(
         let (value, _) = prefs.effective(settings::BLITZ_SHORTCUT, None);
         let key = value.as_str().unwrap_or_default().trim();
         if key.is_empty() {
-            return text(crate::i18n::text("blitz.shortcutCleared"))
+            return view().h(px(26.0)).px(px(8.0)).justify_center().rounded(px(6.0))
+                .app_class("border-dashed").border(px(1.0)).border_color(super::quiet_divider_color)
+                .child(text(crate::i18n::text("shortcuts.unbound")).app_class("italic")
+                .text_color(secondary_foreground))
                 .text_color(secondary_foreground)
                 .into_element();
         }
@@ -25,7 +28,12 @@ pub(super) fn shortcut_control(
             .flex_wrap()
             .gap(px(8.0))
             .items_center()
-            .child(text(key.to_owned()).font_weight(FontWeight::SEMIBOLD))
+            .child(view().h(px(26.0)).px(px(8.0)).justify_center().rounded(px(6.0))
+                .focusable(true)
+                .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
+                .bg(|| color("surface-recessed"))
+                .hover(|style| style.bg(|| color("selected-bg")).text_color(||color("selected-text")))
+                .child(text(key.to_owned()).text_size(px(super::font_size("label")))))
             .child(action(
                 crate::i18n::text("blitz.clearShortcut"),
                 move || {

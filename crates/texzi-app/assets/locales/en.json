@@ -1,4 +1,7 @@
 {
+  "settings.fontEmpty": "No matching fonts",
+  "settings.fontFilter": "Search fonts…",
+  "settings.category.folder": "Folder",
   "autoSave.encodingError": "Some characters cannot be saved with this encoding. Save manually and check the encoding.",
   "autoSave.paused": "Auto Save paused for {name} · {info}",
   "blitz.aboutSafeInsertion": "About safe insertion",
