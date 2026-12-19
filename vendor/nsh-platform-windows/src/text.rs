@@ -755,6 +755,8 @@ struct Stop {
 /// A final layout: plain data, drawn on the main thread.
 #[derive(Default)]
 pub(crate) struct WinLayout {
+    // Maximum distance of ink or a line edge from the baseline, in DIPs.
+    ink_radius: Option<f32>,
     runs: Vec<Run>,
     lines: Vec<Line>,
     attachments: Vec<Option<(f32, f32)>>,
@@ -2285,6 +2287,9 @@ impl TextEngine for DWriteTextEngine {
                 runs: first..out.runs.len(),
             });
         }
+        if out.lines.len() >= 256 {
+            out.ink_radius = out.measure_ink_radius();
+        }
         TextLayout(Arc::new(out))
     }
 
@@ -2734,23 +2739,21 @@ impl Painter<'_> {
     fn paint(
         &self,
         text: &AttributedText,
-        layout: &WinLayout,
+        runs: &[Run],
         ox: f32,
         oy: f32,
         over: Option<Color>,
         source: Option<&source_ink::Foreground<'_>>,
     ) {
-        let _sample = nsh_base::synthetic_cost::enter(
-            nsh_base::synthetic_cost::Phase::Paint,
-            layout.runs.len(),
-        );
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Paint, runs.len());
         let default = ResolvedTextStyle::default();
         let style = |index: u32| {
             text.spans
                 .get(span_at(&text.spans, index))
                 .map_or(&default, |s| &s.style)
         };
-        for run in &layout.runs {
+        for run in runs {
             let baseline = self.snap_y(oy + run.baseline);
             let rtl = run.rtl();
             let n = run.glyphs.len();
@@ -3028,7 +3031,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
         if shadow.radius <= Points::ZERO {
             painter.paint(
                 &drawn.text,
-                layout,
+                &layout.runs,
                 ox + shadow.offset_x.0,
                 oy + shadow.offset_y.0,
                 Some(shadow.color),
@@ -3045,7 +3048,26 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
         .color
         .or_else(|| state.live.as_ref()?.text_color());
     let source = source_ink::Foreground::for_row(&painter, state, drawn, layout);
-    painter.paint(&drawn.text, layout, ox, oy, color, source.as_ref());
+    let m = &painter.transform;
+    let runs = if layout.ink_radius.is_some()
+        && !cx.offscreen
+        && m.M12 == 0.0
+        && m.M21 == 0.0
+        && m.M22 == 1.0
+        && m.M11 == 1.0
+        && let Some(clip) = cx.visible()
+        && !drawn
+            .text
+            .spans
+            .iter()
+            .any(|s| s.style.decoration.underline || s.style.decoration.line_through)
+    {
+        let origin = m.M32 + oy;
+        layout.visible_runs(clip.top - origin, clip.bottom - origin, painter.px)
+    } else {
+        &layout.runs
+    };
+    painter.paint(&drawn.text, runs, ox, oy, color, source.as_ref());
     if let Some(frame) = &cx.performance
         && let Some(index) = frame.observed_column(
             view,
@@ -3145,7 +3167,7 @@ fn draw_shadow(
                 res.recorder.SetTransform(&Matrix3x2::identity());
                 painter.paint(
                     &drawn.text,
-                    layout,
+                    &layout.runs,
                     drawn.content.origin.x.0,
                     drawn.content.origin.y.0,
                     Some(Color::BLACK),
@@ -3688,6 +3710,65 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
 }
 
 impl WinLayout {
+    // Use actual fallback faces, including every translated color layer.
+    // Never infer ink bounds just from the nominal line height.
+    fn measure_ink_radius(&self) -> Option<f32> {
+        use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_METRICS1, IDWriteFontFace1};
+        let mut bounds = FxHashMap::default();
+        let mut extent =
+            |face: &IDWriteFontFace, size: f32, offsets: &[DWRITE_GLYPH_OFFSET]| -> Option<f32> {
+                let ratio = *bounds.entry(face.as_raw()).or_insert_with(|| {
+                    let font = face.cast::<IDWriteFontFace1>().ok()?;
+                    let mut metrics = DWRITE_FONT_METRICS1::default();
+                    // SAFETY: the run keeps the face alive, and metrics is writable.
+                    unsafe { font.GetMetrics(&mut metrics) };
+                    let em = metrics.Base.designUnitsPerEm;
+                    let height = f32::from(metrics.glyphBoxTop)
+                        .abs()
+                        .max(f32::from(metrics.glyphBoxBottom).abs());
+                    (em > 0 && height > 0.).then(|| height / f32::from(em))
+                });
+                let offset = offsets
+                    .iter()
+                    .map(|o| o.ascenderOffset.abs())
+                    .fold(0.0, f32::max);
+                Some(ratio? * size + offset)
+            };
+        let mut radius = 0.0_f32;
+        for line in &self.lines {
+            radius = radius
+                .max(line.info.ascender.0.abs())
+                .max(line.info.descender.0.abs());
+        }
+        let mut last = f32::NEG_INFINITY;
+        for run in &self.runs {
+            if !run.baseline.is_finite() || run.baseline < last {
+                return None;
+            }
+            last = run.baseline;
+            radius = radius.max(extent(&run.font.face.0, run.font.size, &run.offsets)?);
+            for layer in run.layers.as_deref().unwrap_or_default() {
+                radius =
+                    radius.max(layer.dy.abs() + extent(&layer.face.0, layer.size, &layer.offsets)?);
+            }
+        }
+        radius.is_finite().then_some(radius)
+    }
+
+    fn visible_runs(&self, top: f32, bottom: f32, pixel: f32) -> &[Run] {
+        let Some(radius) = self.ink_radius else {
+            return &self.runs;
+        };
+        if !top.is_finite() || !bottom.is_finite() || bottom < top {
+            return &self.runs;
+        }
+        // Include baseline snapping and antialiasing at the clip edges.
+        let guard = radius + 2.0 * pixel;
+        let first = self.runs.partition_point(|r| r.baseline < top - guard);
+        let end = self.runs.partition_point(|r| r.baseline <= bottom + guard);
+        &self.runs[first..end]
+    }
+
     /// The glyphs of `line` with their left edge and advance (content
     /// coordinates), cluster offset and whether their run is right to
     /// left.
@@ -4139,6 +4220,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tall_layout_keeps_visible_glyphs_and_can_fall_back_to_all_runs() {
+        let engine = engine();
+        let value = "中文 abc 😀 אבג e\u{301} ".repeat(1200);
+        let t = text(&[(&value, plain(16.0))]);
+        let prepared = engine.prepare(&t);
+        let size = engine.measure(&prepared, Some(px(128.0)));
+        let layout = engine.layout(&prepared, size);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        assert!(l.lines.len() >= 256 && l.ink_radius.is_some());
+        for k in [0, l.lines.len() / 2, l.lines.len() - 1] {
+            let line = &l.lines[k];
+            let y = line.info.y.0;
+            let runs = l.visible_runs(y, y + line.info.height.0, 0.8);
+            assert!(runs.len() < l.runs.len() / 2);
+            assert!(!line.runs.is_empty());
+            for run in &l.runs[line.runs.clone()] {
+                assert!(runs.iter().any(|r| std::ptr::eq(r, run)));
+            }
+        }
+        assert_eq!(l.visible_runs(f32::NAN, 0., 1.).len(), l.runs.len());
     }
 
     #[test]
@@ -5006,7 +5110,7 @@ mod tests {
                         scale,
                         px: 1.0 / scale,
                     };
-                    painter.paint(&t, l, 0.0, 0.0, None, None);
+                    painter.paint(&t, &l.runs, 0.0, 0.0, None, None);
                     gfx.dc.EndDraw(None, None).unwrap();
                     gfx.dc.SetTarget(None);
                     let read = gfx

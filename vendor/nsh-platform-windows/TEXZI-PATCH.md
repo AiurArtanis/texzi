@@ -225,3 +225,12 @@ exclude the run from the ordinary percentile report.
 DirectWrite first_baseline computes the original first line ascent from
 the same measured width and configured metrics without recording glyphs.
 The layout and drawing paths still record runs. See the first_baseline tests.
+
+### Tall DirectWrite layouts (#129)
+
+Keep complete shaping, hit-testing and line boxes. For a translated window
+paint of a tall text block, bound the submitted run slice using the visible
+clip and conservative font, layer and glyph offset extents. Retain full
+painting for decorations, shadow passes, transforms, offscreen rendering
+and uncertain bounds. Exercise tall_layout_keeps_visible_glyphs_and_can_fall_back_to_all_runs
+and the existing source-ink and selection suites.
