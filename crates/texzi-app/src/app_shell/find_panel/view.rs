@@ -55,7 +55,6 @@ pub(in crate::app_shell) fn overlay(
             let current = st.current_mark.borrow().clone();
             let outline = current_color("apricot");
             let point_outline = outline.opacity(0.72);
-            let code = super::super::code_overlays(doc.source_syntax());
             let mut marks = Vec::new();
             let mut points = Vec::new();
             for range in st
