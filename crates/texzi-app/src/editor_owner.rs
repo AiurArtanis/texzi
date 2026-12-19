@@ -15,6 +15,7 @@ mod heading_spaces;
 mod markdown_analysis_tests;
 mod reorder;
 mod search;
+mod terminal_break;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
     MAX_EDIT_BYTES, MAX_RECOVERY_TEXT_BYTES, PrepareError, PreparedFile, RecoveryText,
@@ -37,6 +38,7 @@ pub struct Owner {
     analysis: RefCell<Option<(doc::DocId, Arc<AnalysisSnapshot>)>>,
     search_scopes: search::ScopeRegistry,
     heading_spaces: heading_spaces::History,
+    pending_breaks: terminal_break::History,
     store: RefCell<doc::Store>,
     changed: Signal<(u64, Option<RichInsert>)>,
     clock: Instant,
@@ -152,6 +154,15 @@ fn grapheme_count(rope: &Rope, range: Range<usize>) -> usize {
         .sum()
 }
 
+#[cfg(windows)]
+fn synthetic_caret(store: &doc::Store, view: doc::ViewId) -> Option<usize> {
+    let set = &store.view(view).ok()?.selection;
+    let [one] = set.selections.as_slice() else {
+        return None;
+    };
+    (!set.rectangular && one.range().is_empty()).then_some(one.head.position.offset)
+}
+
 impl NativeView {
     pub(crate) fn change_serial(&self) -> u64 {
         self.owner.changed.get_untracked().0
@@ -225,7 +236,38 @@ impl NativeView {
             )
             .map_err(err)?;
         let previous_spaces = self.heading_spaces_in(&store, revision);
+        #[cfg(windows)]
+        let observed = {
+            let owner = std::ptr::from_ref(self).addr();
+            nsh_platform_windows::synthetic_edits::active()
+                .filter(|case| case.awaiting(owner))
+                .map(|case| (case, owner, synthetic_caret(&store, self.view)))
+        };
         let r = store.submit_view(plan).map_err(err)?;
+        #[cfg(windows)]
+        if let Some((case, owner, before)) = observed {
+            if let (Some(from), [delta], Some(to)) = (
+                before,
+                r.forward.as_slice(),
+                synthetic_caret(&store, self.view),
+            ) && r.changed
+                && !r.is_bulk()
+                && delta.eols.is_empty()
+            {
+                case.committed(
+                    owner,
+                    r.previous.0,
+                    r.snapshot.revision.0,
+                    from,
+                    delta.range.clone(),
+                    &delta.text,
+                    to,
+                    r.snapshot.body.len_bytes(),
+                );
+            } else {
+                case.invalidate()
+            }
+        }
         if r.changed && !previous_spaces.is_empty() && !r.forward.is_empty() {
             let surviving = previous_spaces.after_source_edit(&r);
             self.record_spaces_at(&store, &r.snapshot, &surviving);
@@ -281,6 +323,7 @@ impl NativeView {
                 analysis: RefCell::default(),
                 search_scopes: RefCell::default(),
                 heading_spaces: RefCell::default(),
+                pending_breaks: RefCell::default(),
                 store: RefCell::new(store),
                 changed: signal((0, None)),
                 clock: Instant::now(),

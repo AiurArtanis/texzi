@@ -119,6 +119,7 @@ struct Zones {
 
 pub(super) struct State {
     pub(super) strip: ElementRef,
+    pub(super) strip_width: Signal<Points>,
     pub(super) body: ElementRef,
     refs: RefCell<Vec<(Target, ElementRef)>>,
     zones: RefCell<Option<Zones>>,
@@ -131,6 +132,7 @@ impl State {
     pub(super) fn new() -> Self {
         Self {
             strip: element_ref(),
+            strip_width: signal(px(0.0)),
             body: element_ref(),
             refs: RefCell::new(Vec::new()),
             zones: RefCell::new(None),
@@ -431,10 +433,13 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
                 }
             }
     });
+    let strip_width = shell.tab_drag.strip_width;
     // Resolve against the layout of this commit, including the new tab and
     // any controls that were added to the strip. Never track user scrolling.
     effect(move || {
         if selected.get() {
+            // Caption buttons and sidebars can settle after startup activation.
+            strip_width.get();
             nsh_core::element::after_render(move || {
                 if selected.try_get() == Some(true) {
                     here.reveal(nsh_core::RevealOptions::default().animated(false));

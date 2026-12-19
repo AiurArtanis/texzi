@@ -185,6 +185,12 @@ mod app {
             "border-(--active-paper-edge)"
         };
         let mut nodes = BTreeMap::from([
+            // A rule is an empty block. Paint its own hairline independently
+            // of the short, blinking gap caret at the block edge.
+            (
+                "horizontalRule".into(),
+                format!("h-[1px] bg-(--muted-readable) {}", margins(8.0, 8.0)),
+            ),
             ("paragraph".into(), space("mb", 10.0)),
             ("heading".into(), "font-semibold".into()),
             (

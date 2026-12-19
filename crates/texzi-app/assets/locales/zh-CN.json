@@ -1279,6 +1279,7 @@
   "spotlight.selectEnterOpenOrRunEsc": "↑↓ 选择 · Enter 打开或执行 · Esc 关闭",
   "spotlight.someResultsWereOmitted": "部分结果未列出",
   "spotlight.theEditorForThisLinkChanged": "链接所在的编辑视图已变化，请重新打开命令面板。",
+  "spotlight.selectionTargetChanged": "编辑视图或选区已变化，请重新执行命令。",
   "spotlight.theEditorForThisListChanged": "列表所在的编辑视图已变化，请重新打开命令面板。",
   "spotlight.title": "命令面板（Spotlight）",
   "spotlight.workspaceFiles": "工作区文件",

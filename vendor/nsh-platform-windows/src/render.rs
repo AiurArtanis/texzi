@@ -334,7 +334,7 @@ impl<'a> DrawCx<'a> {
 
     /// What the window and the clips pushed so far leave visible (DIPs of
     /// the window), in the window's pass.
-    fn visible(&self) -> Option<D2D_RECT_F> {
+    pub(crate) fn visible(&self) -> Option<D2D_RECT_F> {
         let window = self.window?;
         let clip = self.clip_bounds();
         Some(D2D_RECT_F {
@@ -1986,7 +1986,12 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
     );
     let painted = started.map(|s| s.elapsed());
     match drawn {
-        Ok(drawn) => {
+        Ok(mut drawn) => {
+            if let (Some(trace), Some(frame)) = (&surface.performance, &mut drawn.performance)
+                && trace.main_pass(Some(root), false)
+            {
+                trace.calibrate_before_present(frame);
+            }
             if let Some(c) = composition
                 && let Err(err) = c.present(drawn.layers.len())
             {

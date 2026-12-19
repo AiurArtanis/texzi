@@ -22,7 +22,8 @@ pub(super) fn project(
     next: &Node,
     step: &ReplaceStep,
 ) -> Option<(SourceEdit, Projection)> {
-    if step.structure
+    if current.pending_break.is_some()
+        || step.structure
         || step.slice.open_start != 0
         || step.slice.open_end != 0
         || next.child_count() != current.blocks.len()
@@ -213,6 +214,8 @@ fn rebuilt(
         resources: Default::default(),
         authored_resources: Default::default(),
         literal_footnotes,
+        unbound_atoms: Vec::new(),
+        pending_break: None,
         generated_spaces: Default::default(),
     }
 }

@@ -5,6 +5,12 @@ use std::{
     io::Write,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+mod calibration;
+#[doc(hidden)]
+pub use calibration::FirstPage;
+mod diagnostics;
+pub mod edits;
+mod file_sink;
 mod recorder;
 use crate::view::{NshView, WeakView};
 use recorder::{Motion, Recorder};
@@ -90,7 +96,69 @@ impl Binding {
     }
 }
 
+// Match the actual reading column (Source) or the nested rich body.
+// Never persist view ids, typed values or coordinates in the event stream.
+fn body_scope(view: &NshView) -> Option<(NshView, bool)> {
+    let mut parent = view.parent_view();
+    while let Some(node) = parent {
+        let rich = match node.try_state()?.props.test_id.as_deref() {
+            Some("texzi.editor.reading-column") => Some(false),
+            Some("texzi.rich.focus-scope") => Some(true),
+            _ => None,
+        };
+        if let Some(rich) = rich {
+            return Some((node, rich));
+        }
+        parent = node.parent_view();
+    }
+    None
+}
+
+#[derive(Clone)]
+struct Target {
+    owner: WeakView,
+    input: WeakView,
+}
+impl Target {
+    fn matches(&self, row: &NshView) -> bool {
+        let Some((owner, _)) = body_scope(row) else {
+            return false;
+        };
+        self.owner.upgrade().as_ref() == Some(&owner)
+            && self
+                .input
+                .upgrade()
+                .and_then(|v| body_scope(&v))
+                .is_some_and(|(live, _)| live == owner)
+    }
+}
+
+// Rich keyboard input is a sibling of the document scroll. Tool labels
+// and notifications can share the focus scope but are outside this node.
+fn rich_document(row: &NshView) -> bool {
+    let mut parent = row.parent_view();
+    while let Some(node) = parent {
+        let Some(state) = node.try_state() else {
+            return false;
+        };
+        match state.props.test_id.as_deref() {
+            Some("rich-editor-document-scroll" | "rich-editor-document-scroll.secondary") => {
+                return true;
+            }
+            Some("texzi.rich.focus-scope") => return false,
+            _ => parent = node.parent_view(),
+        }
+    }
+    false
+}
+
 pub(crate) struct Frame {
+    cjk: bool,
+    cjk_owner: Option<WeakView>,
+    target: Option<Target>,
+    edit: Option<edits::Paint>,
+    preview: Option<calibration::Preview>,
+    hold: Option<(i64, i64)>,
     inner: recorder::Frame,
     manual: bool,
     binding: Option<Binding>,
@@ -100,14 +168,65 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn observed_column(
+        &self,
+        view: &NshView,
+        text: &str,
+        document: bool,
+    ) -> Option<u32> {
+        if self.preview.is_some() {
+            // Require visible, damaged glyphs for both placeholder and page.
+            return (!text.is_empty()).then_some(0);
+        }
+        self.edit.as_ref()?.index(view, text, document)
+    }
+    pub(crate) fn glyph_painted(&mut self, row: &NshView, text: &str) {
+        if let Some(preview) = &mut self.preview {
+            preview.paint(text, row);
+        }
+        if let Some(p) = &mut self.edit {
+            p.painted();
+        }
+    }
     pub(crate) fn painted(&mut self, text: &str, row: &NshView, document: bool) {
+        if self.preview.is_some() {
+            return;
+        }
+        if self.cjk {
+            if text.len() > 64 {
+                return;
+            }
+            let marker = text.trim_matches('\u{200b}');
+            if !matches!(marker, "TEXZI-CJK-BODY" | "中TEXZI-CJK-BODY") {
+                return;
+            }
+            let Some((owner, rich)) = body_scope(row) else {
+                return;
+            };
+            let is_body = if rich { rich_document(row) } else { document };
+            if !is_body
+                || (marker == "中TEXZI-CJK-BODY"
+                    && !self.target.as_ref().is_some_and(|t| t.matches(row)))
+            {
+                return;
+            }
+            if marker == "TEXZI-CJK-BODY" {
+                self.cjk_owner = Some(owner.downgrade());
+            }
+        }
         self.inner.painted(text);
         if !self.manual || !document {
             return;
         }
         if self.binding.is_none() {
             if text.trim_matches('\u{200b}') == "~TEXZI-LARGE-BODY...." {
-                self.binding = Binding::capture(row);
+                if self
+                    .target
+                    .as_ref()
+                    .is_none_or(|target| target.matches(row))
+                {
+                    self.binding = Binding::capture(row);
+                }
             }
         } else if self.painted_y.is_none()
             && let Some(bound) = &self.binding
@@ -121,7 +240,14 @@ impl Frame {
 #[derive(Default)]
 pub(crate) struct Trace {
     workbench: std::cell::OnceCell<crate::view::WeakView>,
+    calibration: Option<calibration::Trial>,
+    diagnostics: Option<diagnostics::Diagnostics>,
+    edits: Option<(&'static edits::Case, edits::Observer)>,
     state: RefCell<Recorder>,
+    cjk: bool,
+    target: RefCell<Option<Target>>,
+    file_root: Option<std::path::PathBuf>,
+    file: std::cell::OnceCell<std::fs::File>,
     emitted: Cell<usize>,
     checksum: Cell<u32>,
     failed: Cell<bool>,
@@ -136,22 +262,34 @@ fn same_dir(left: &std::path::Path, right: &std::path::Path) -> bool {
     left == right || matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-fn enabled() -> bool {
-    let Some(root) = std::env::var_os("TEXZI_SYNTHETIC_TRACE").map(std::path::PathBuf::from) else {
-        return false;
-    };
+fn enabled() -> Option<std::path::PathBuf> {
+    let root = std::path::PathBuf::from(std::env::var_os("TEXZI_SYNTHETIC_TRACE")?);
+    allowed(
+        &root,
+        &std::env::temp_dir(),
+        &std::env::current_dir().ok()?,
+        &std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?),
+        &std::path::PathBuf::from(std::env::var_os("APPDATA")?),
+    )
+    .then_some(root)
+}
+
+fn allowed(
+    root: &std::path::Path,
+    temp: &std::path::Path,
+    cwd: &std::path::Path,
+    local: &std::path::Path,
+    roaming: &std::path::Path,
+) -> bool {
     root.is_absolute()
         && root
             .file_name()
             .and_then(|v| v.to_str())
             .is_some_and(|v| v.starts_with("texzi-startup-"))
-        && root
-            .parent()
-            .is_some_and(|dir| same_dir(dir, &std::env::temp_dir()))
-        && std::env::current_dir().is_ok_and(|dir| same_dir(&dir, &root.join("fixtures")))
-        && std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-            == Some(root.join("local"))
-        && std::env::var_os("APPDATA").map(std::path::PathBuf::from) == Some(root.join("roaming"))
+        && root.parent().is_some_and(|dir| same_dir(dir, temp))
+        && same_dir(cwd, &root.join("fixtures"))
+        && local == root.join("local")
+        && roaming == root.join("roaming")
 }
 fn tick() -> i64 {
     let mut t = 0;
@@ -162,8 +300,41 @@ fn tick() -> i64 {
 impl Trace {
     // Keep only the original instance. A reopened window can reuse both IDs.
     pub(crate) fn opened(&self, id: &str, root: &crate::view::NshView) {
-        if id == "main" {
-            let _ = self.workbench.set(root.downgrade());
+        if id == "main"
+            && self.workbench.set(root.downgrade()).is_ok()
+            && let Some(path) = &self.file_root
+        {
+            let sink = if self.calibration.is_some() {
+                file_sink::calibration(path)
+            } else {
+                file_sink::create(path)
+            };
+            if let Ok(file) = sink {
+                let _ = self.file.set(file);
+                if self.calibration.is_some() {
+                    self.event(
+                        if self.manual {
+                            "wheel_case"
+                        } else {
+                            "load_case"
+                        },
+                        self.frequency,
+                        tick(),
+                    );
+                }
+                if let Some((case, _)) = &self.edits {
+                    self.batch_line(&format!(
+                        "TEXZI_PERF3 0 run {} {} {} {} {}\n",
+                        self.frequency,
+                        case.code,
+                        case.count,
+                        case.anchor,
+                        u8::from(case.rich)
+                    ));
+                }
+            } else {
+                self.failed.set(true);
+            }
         }
     }
 
@@ -182,18 +353,57 @@ impl Trace {
     }
 
     pub(crate) fn new() -> Option<Box<Self>> {
-        enabled().then(|| {
+        enabled().and_then(|root| {
             let mut trace = Self::default();
             // SAFETY: the output points to a live i64; zero fails closed.
             let _ = unsafe { QueryPerformanceFrequency(&mut trace.frequency) };
             trace.checksum.set(0x811c9dc5);
             trace.manual = std::env::var_os("TEXZI_SYNTHETIC_WHEEL").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
-            Box::new(trace)
+            let flag = |k: &str| std::env::var_os(k).as_deref() == Some(std::ffi::OsStr::new("1"));
+            if flag("TEXZI_SYNTHETIC_TRACE_FILE") {
+                trace.file_root = Some(root);
+                trace.edits = edits::configuration().map(|case| (case, edits::Observer::default()));
+                if !trace.manual && flag("TEXZI_SYNTHETIC_CJK") {
+                    trace.cjk = true;
+                    trace.state = RefCell::new(Recorder::cjk());
+                }
+                if flag("TEXZI_SYNTHETIC_DIAGNOSTICS")
+                    && trace.edits.is_none()
+                    && std::env::var_os("TEXZI_SYNTHETIC_EDITS").is_none()
+                    && trace.manual != flag("TEXZI_SYNTHETIC_CJK")
+                {
+                    trace.diagnostics = trace
+                        .file_root
+                        .as_deref()
+                        .and_then(|root| diagnostics::Diagnostics::prepare(root, trace.manual));
+                }
+            }
+            if let Some(mode) = std::env::var_os("TEXZI_SYNTHETIC_CALIBRATION") {
+                if !trace.can_calibrate(&mode) {
+                    return None;
+                }
+                trace.calibration = Some(calibration::Trial::default());
+            }
+            Some(Box::new(trace))
         })
     }
 
+    fn arm_diagnostics(&self, owner: Option<WeakView>) {
+        if let Some(d) = &self.diagnostics
+            && let Some(root) = &self.file_root
+            && self.file.get().is_some()
+            && !self.failed.get()
+        {
+            d.arm(root, owner);
+        }
+    }
+
     fn event(&self, kind: &str, start: i64, end: i64) {
+        if let Some(trial) = &self.calibration {
+            trial.record(self, kind, start, end);
+            return;
+        }
         let count = self.emitted.get();
         if count >= 16384 {
             return;
@@ -204,21 +414,61 @@ impl Trace {
             (kind, start)
         };
         self.emitted.set(count + 1);
-        if self.manual {
-            let line = format!("TEXZI_PERF2 {} {kind} {start} {end}\n", count + 1);
+        if !self.manual && self.file.get().is_none() {
+            let _ = writeln!(std::io::stderr().lock(), "TEXZI_PERF1 {kind} {start} {end}");
+            return;
+        }
+        let line = if self.manual {
+            format!("TEXZI_PERF2 {} {kind} {start} {end}\n", count + 1)
+        } else {
+            format!("TEXZI_PERF1 {kind} {start} {end}\n")
+        };
+        if self.manual || self.file.get().is_some() {
             self.checksum
                 .set(line.bytes().fold(self.checksum.get(), |h, b| {
                     (h ^ u32::from(b)).wrapping_mul(16777619)
                 }));
-            if std::io::stderr().lock().write_all(line.as_bytes()).is_err() {
-                self.failed.set(true);
-            }
-        } else {
-            let _ = writeln!(std::io::stderr().lock(), "TEXZI_PERF1 {kind} {start} {end}");
+        }
+        if std::io::stderr().lock().write_all(line.as_bytes()).is_err() && self.manual {
+            self.failed.set(true);
+        }
+        if let Some(file) = self.file.get()
+            && file_sink::write(file, &line).is_err()
+        {
+            self.failed.set(true);
         }
     }
 
-    pub(crate) fn input(&self, text: &str, ime: bool) {
+    pub(crate) fn input(&self, view: &NshView, previous: &str, text: &str, ime: bool) {
+        if let Some((case, observer)) = &self.edits {
+            if ime {
+                case.invalidate()
+            } else {
+                observer.begin(case, view, Some((previous, text)))
+            }
+            return;
+        }
+        if !self.manual && self.calibration.is_some() {
+            self.failed.set(true);
+            return;
+        }
+        if self.manual && self.calibration.is_some() {
+            if ime || text != "~" || !matches!(body_scope(view), Some((_, false))) {
+                self.failed.set(true);
+            }
+            self.target
+                .replace(body_scope(view).map(|(owner, _)| Target {
+                    owner: owner.downgrade(),
+                    input: view.downgrade(),
+                }));
+        }
+        if self.cjk {
+            self.target
+                .replace(body_scope(view).map(|(owner, _)| Target {
+                    owner: owner.downgrade(),
+                    input: view.downgrade(),
+                }));
+        }
         if self.manual && self.binding.borrow().is_some() {
             self.event("foreign", 0, tick());
         }
@@ -238,6 +488,13 @@ impl Trace {
 
     pub(crate) fn wheel(&self, view: &NshView, vertical_notch: bool) {
         let now = tick();
+        if let Some(d) = &self.diagnostics
+            && self.manual
+            && d.received.get()
+            && self.bound(view)
+        {
+            d.handled.set(true);
+        }
         let kind = if !self.manual {
             "wheel"
         } else if !vertical_notch || !self.bound(view) || self.frequency <= 0 {
@@ -274,6 +531,14 @@ impl Trace {
     pub(crate) fn moved(&self, view: &NshView, y: f32, wheel_or_frame: bool) {
         if self.manual && self.bound(view) {
             let now = tick();
+            if let Some(d) = &self.diagnostics
+                && d.handled.get()
+                && wheel_or_frame
+                && y.is_finite()
+                && y > 0.
+            {
+                d.moved.set(true);
+            }
             let event = if wheel_or_frame {
                 self.motion.borrow_mut().moved(y, now, self.frequency)
             } else {
@@ -287,6 +552,15 @@ impl Trace {
 
     pub(crate) fn frame(&self, scale: f32) -> Frame {
         Frame {
+            cjk: self.cjk,
+            cjk_owner: None,
+            target: (self.cjk || self.calibration.is_some())
+                .then(|| self.target.borrow().clone())
+                .flatten(),
+            edit: self.edits.as_ref().and_then(|(_, o)| o.frame()),
+            preview: (self.calibration.is_some() && !self.manual)
+                .then(calibration::Preview::default),
+            hold: None,
             inner: self.state.borrow().frame(),
             manual: self.manual,
             binding: self.binding.borrow().clone(),
@@ -298,6 +572,20 @@ impl Trace {
 
     pub(crate) fn presented(&self, frame: Frame) {
         let end = tick();
+        if self.edits.is_some() {
+            self.finish_edit(frame.edit, end);
+            return;
+        }
+        if let Some(preview) = frame.preview {
+            preview.presented(self, end);
+            return;
+        }
+        if let Some((start, stop)) = frame.hold {
+            self.event("hold", start, stop);
+        }
+        if let Some(owner) = frame.cjk_owner {
+            self.arm_diagnostics(Some(owner));
+        }
         let mut large = false;
         self.state
             .borrow_mut()
@@ -313,6 +601,7 @@ impl Trace {
                 && self.motion.borrow_mut().bind_scale(frame.scale)
             {
                 self.binding.replace(frame.binding);
+                self.arm_diagnostics(None);
                 self.event("bound", 0, end);
             } else {
                 self.event("unbound", 0, end);
@@ -335,14 +624,39 @@ impl Trace {
 // failed write, or a second emitting surface invalidates the whole run.
 impl Drop for Trace {
     fn drop(&mut self) {
-        if self.manual && self.emitted.get() != 0 {
-            let status = if self.failed.get() { "failed" } else { "end" };
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "TEXZI_PERF2 {status} {} {}",
-                self.emitted.get(),
-                self.checksum.get()
-            );
+        if self.emitted.get() == 0 || (!self.manual && self.file.get().is_none()) {
+            return;
+        }
+        if let Some((case, _)) = &self.edits
+            && !case.complete()
+        {
+            if let Some(line) = case.partial() {
+                self.batch_line(&line);
+            }
+            self.failed.set(true);
+        }
+        if let Some(trial) = &self.calibration {
+            trial.finish(self);
+            return;
+        }
+        let status = if self.failed.get() { "failed" } else { "end" };
+        let version = if self.edits.is_some() {
+            3
+        } else if self.manual {
+            2
+        } else {
+            1
+        };
+        let line = format!(
+            "TEXZI_PERF{version} {status} {} {}\n",
+            self.emitted.get(),
+            self.checksum.get()
+        );
+        if self.manual {
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        }
+        if let Some(file) = self.file.get() {
+            let _ = file_sink::write(file, &line);
         }
     }
 }
@@ -374,5 +688,125 @@ mod workbench_tests {
         let reopened = NshView::new(7, ViewKind::Modal);
         trace.opened("main", &reopened);
         assert!(!trace.main_pass(Some(&reopened), false));
+    }
+}
+
+#[cfg(test)]
+mod trace_file_tests {
+    use super::*;
+    use nsh_core::ViewKind;
+
+    #[test]
+    fn capture_guards_reject_wrong_root_cwd_and_profile() {
+        let tmp = std::env::temp_dir();
+        let root = tmp.join("texzi-startup-guard");
+        let cwd = root.join("fixtures");
+        let local = root.join("local");
+        let roaming = root.join("roaming");
+        assert!(allowed(&root, &tmp, &cwd, &local, &roaming));
+        assert!(!allowed(&root, &tmp, &root, &local, &roaming));
+        assert!(!allowed(&root, &root, &cwd, &local, &roaming));
+        assert!(!allowed(&root, &tmp, &cwd, &tmp, &roaming));
+        assert!(!allowed(&root, &tmp, &cwd, &local, &tmp));
+        let wrong = tmp.join("different");
+        assert!(!allowed(
+            &wrong,
+            &tmp,
+            &wrong.join("fixtures"),
+            &wrong.join("local"),
+            &wrong.join("roaming")
+        ));
+    }
+
+    #[test]
+    fn file_only_opens_for_main_and_finishes_with_matching_checksum() {
+        let dir = std::env::temp_dir().join(format!("texzi-startup-frames-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("events.txt");
+        for manual in [false, true] {
+            let mut trace = Trace::default();
+            trace.manual = manual;
+            trace.file_root = Some(dir.clone());
+            trace.checksum.set(0x811c9dc5);
+            let root = NshView::new(1, ViewKind::Modal);
+            trace.opened("texzi-blitz", &root);
+            assert!(!path.exists());
+            trace.opened("main", &root);
+            trace.event("body", 0, 15);
+            drop(trace);
+            let version = if manual { 2 } else { 1 };
+            let line = if manual {
+                "TEXZI_PERF2 1 body 0 15\n"
+            } else {
+                "TEXZI_PERF1 body 0 15\n"
+            };
+            let hash = line.bytes().fold(0x811c9dc5u32, |h, b| {
+                (h ^ u32::from(b)).wrapping_mul(16777619)
+            });
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("{line}TEXZI_PERF{version} end 1 {hash}\n")
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cjk_does_not_pair_a_label_or_a_different_editor_with_the_input() {
+        for rich in [true, false] {
+            let mut trace = Trace::default();
+            trace.cjk = true;
+            trace.state = RefCell::new(Recorder::cjk());
+            let a = NshView::new(2, ViewKind::View);
+            let b = NshView::new(3, ViewKind::View);
+            for view in [&a, &b] {
+                view.state_mut().props.test_id = Some(
+                    if rich {
+                        "texzi.rich.focus-scope"
+                    } else {
+                        "texzi.editor.reading-column"
+                    }
+                    .into(),
+                );
+            }
+            let input = NshView::new(4, ViewKind::Input);
+            let row = NshView::new(5, ViewKind::Text);
+            let other = NshView::new(6, ViewKind::Text);
+            input.insert_before(&a, None);
+            let scroll = NshView::new(9, ViewKind::View);
+            scroll.state_mut().props.test_id = Some("rich-editor-document-scroll".into());
+            scroll.insert_before(&a, None);
+            row.insert_before(&scroll, None);
+            other.insert_before(&b, None);
+            let target = Target {
+                owner: a.downgrade(),
+                input: input.downgrade(),
+            };
+            assert!(target.matches(&row));
+            assert!(!target.matches(&other));
+            assert!(!trace.owns_input(&input));
+            let root = NshView::new(7, ViewKind::Modal);
+            a.insert_before(&root, None);
+            b.insert_before(&root, None);
+            trace.opened("main", &root);
+            assert!(trace.owns_input(&input));
+            let mut initial = trace.frame(1.);
+            initial.painted("TEXZI-CJK-BODY", &row, !rich);
+            trace.presented(initial);
+            trace.input(&input, "", "中", false);
+            assert_eq!(trace.emitted.get(), 2);
+            let label = NshView::new(8, ViewKind::Text);
+            label.insert_before(&a, None);
+            let mut wrong = trace.frame(1.);
+            wrong.painted("中TEXZI-CJK-BODY", &label, false);
+            wrong.painted("中TEXZI-CJK-BODY", &other, !rich);
+            trace.presented(wrong);
+            assert_eq!(trace.emitted.get(), 2);
+            let mut right = trace.frame(1.);
+            right.painted("中TEXZI-CJK-BODY", &row, !rich);
+            trace.presented(right);
+            assert_eq!(trace.emitted.get(), 3);
+        }
     }
 }

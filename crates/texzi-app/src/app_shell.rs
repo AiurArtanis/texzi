@@ -3318,7 +3318,111 @@ impl Shell {
     fn find(self: &Rc<Self>, previous: bool) {
         find_panel::navigate(self, previous);
     }
-    fn source_action(&self, command: EditorCommand) -> Result<(), String> {
+    fn rich_selection_command(
+        self: &Rc<Self>,
+        doc: Rc<Document>,
+        command: EditorCommand,
+    ) -> Result<(), String> {
+        use nsh_base::rich_editor::state::{KeyEvent, TransactionOrigin};
+
+        let stale = crate::i18n::text("spotlight.selectionTargetChanged");
+        if !self.panel.with(String::is_empty)
+            || doc.controls.open()
+            || !doc.editable_body_ready()
+            || doc.pending_mode.get().is_some()
+            || doc.gate.capture_focus_selection().is_none()
+        {
+            return Err(stale.into());
+        }
+        let view = doc.rich_reference.api::<RichEditorApi>().ok_or(stale)?;
+        if command == EditorCommand::SelectAll {
+            // Use Ctrl+A's installed plugin chain, including table and block stops.
+            let session = doc.gate.visible_session().ok_or(stale)?;
+            let state = session.state();
+            let mut key = KeyEvent::new("a");
+            key.ctrl = true;
+            key.mod_key = true;
+            let mut made = None;
+            if !state
+                .plugins()
+                .iter()
+                .any(|plugin| plugin.handle_key_down(&state, &key, &mut |tr| made = Some(tr)))
+            {
+                return Err(stale.into());
+            }
+            if let Some(mut tr) = made {
+                if tr.doc_changed() {
+                    return Err(stale.into());
+                }
+                tr.set_origin(TransactionOrigin::User);
+                doc.gate.status.set(String::new());
+                session.dispatch(tr).map_err(|e| e.to_string())?;
+                let status = doc.gate.status.get();
+                if !status.is_empty() {
+                    return Err(status);
+                }
+            }
+            view.focus();
+            return Ok(());
+        }
+
+        let top = doc.viewport_caret_top();
+        let anchor = if top.is_none() {
+            view.visible_document_range().and_then(|range| {
+                doc.gate
+                    .find_source_position(range.start.midpoint(range.end))
+            })
+        } else {
+            None
+        };
+        let source = doc.source.snapshot()?;
+        let folded = view.collapsed_block_positions();
+        doc.gate.to_source();
+        if doc.displayed_rich() {
+            return Err(doc.gate.status.get());
+        }
+        *doc.folded_blocks.borrow_mut() = Some((source.revision, folded));
+        doc.retained_scroll.set(None);
+        let selection = doc.gate.capture_focus_selection().ok_or(stale)?;
+        let anchor = anchor.map(|byte| find_panel::source_position(&source.rope, byte));
+        let shell = Rc::downgrade(self);
+        let epoch = self.goto_line.focus_epoch();
+        // Run the original editor command only on the newly mounted source view.
+        spawn(async move {
+            let _ = next_frame().await;
+            let Some(shell) = shell.upgrade() else { return };
+            if !shell.current().is_some_and(|d| Rc::ptr_eq(&d, &doc))
+                || (shell.goto_line.focus_epoch() != epoch
+                    && doc.editing_focus.get() != Some(false))
+                || shell.modal.get()
+                || shell.settings_active()
+                || shell.handoff_pending.get()
+                || !shell.panel.with(String::is_empty)
+                || shell.open_title_menu.with(Option::is_some)
+                || doc.controls.open()
+                || doc.pending_mode.get().is_some()
+                || doc.gate.capture_focus_selection().as_ref() != Some(&selection)
+            {
+                return;
+            }
+            if let Some(api) = doc.reference.api::<EditorApi>() {
+                api.run(EditorCommand::SelectLine);
+                if let Some(anchor) = anchor {
+                    api.reveal_position(anchor, true);
+                } else {
+                    api.reveal_primary_caret(top);
+                }
+                api.focus();
+            } else {
+                shell
+                    .notice
+                    .set(crate::i18n::text("shell.sourceEditorIsNotReady").into());
+            }
+        });
+        Ok(())
+    }
+
+    fn source_action(self: &Rc<Self>, command: EditorCommand) -> Result<(), String> {
         let doc = self
             .current()
             .ok_or(crate::i18n::text("shell.noActiveDocument"))?;
@@ -3326,6 +3430,14 @@ impl Shell {
             && file.editing_pages()
         {
             return file.page_action(command, &doc);
+        }
+        if doc.displayed_rich()
+            && matches!(
+                command,
+                EditorCommand::SelectLine | EditorCommand::SelectAll
+            )
+        {
+            return self.rich_selection_command(doc, command);
         }
         if command == EditorCommand::Undo || command == EditorCommand::Redo {
             return doc.gate.shell_history(command == EditorCommand::Undo);
@@ -4546,6 +4658,50 @@ fn source_editor_unmounted(laid_out: Signal<bool>, focus: Signal<Option<bool>>) 
 }
 
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    #[cfg(windows)]
+    if let Some(case) = nsh_platform_windows::synthetic_edits::configuration()
+        && !second
+        && doc
+            .path
+            .get_untracked()
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| Some(p) == case.file.canonicalize().ok())
+    {
+        let pane = doc.clone();
+        let shell = s.clone();
+        let bound = Cell::new(false);
+        effect(move || {
+            let active = pane.gate.rich_mode.get() == case.rich
+                && shell.split.get().is_none()
+                && !shell.settings_active()
+                && shell.current().is_some_and(|d| Rc::ptr_eq(&d, &pane));
+            if !active {
+                if bound.get() {
+                    case.invalidate()
+                }
+                return;
+            }
+            if !bound.replace(true) {
+                use sha2::{Digest, Sha256};
+                let view = pane.gate.selection_view();
+                let Some(snapshot) = view.body_snapshot() else {
+                    return;
+                };
+                if snapshot.body.len_bytes() != 1_180_000 {
+                    return;
+                }
+                let mut hash = Sha256::new();
+                for chunk in snapshot.body.source().chunks() {
+                    hash.update(chunk.as_bytes());
+                }
+                if format!("{:x}", hash.finalize()) == case.sha {
+                    case.bind(std::ptr::from_ref(view).addr(), snapshot.revision.0);
+                }
+            }
+        });
+        cleanup(move || case.invalidate());
+    }
     let shortcut_settings = s.settings.clone();
     let shortcut_table = computed(move || shortcut_settings.app_shortcuts());
     let handoff = s.handoff_pending;
@@ -4623,7 +4779,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let path = doc.path;
     let root = s.root;
     let zen_doc = doc.clone();
-    let status_doc = doc.clone();
+    let status = doc.gate.status;
+    let has_status = computed(move || status.with(|s| !s.is_empty()));
     let zen = s.zen;
     let reading_progress = fullscreen_zen::reading_progress(&s);
     let document_chrome = fullscreen_zen::document_chrome_fraction(&s);
@@ -4645,6 +4802,15 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         } else {
             0.0
         })
+    });
+    // With a notice in flow, the rich viewport must stop at the notice.
+    // Otherwise it extends behind the sticky toolbar as before.
+    let underlap = computed(move || {
+        if has_status.get() {
+            px(0.0)
+        } else {
+            toolbar_inset.get()
+        }
     });
     let markdown_doc = doc.clone();
     let markdown = computed(move || markdown_doc.is_markdown());
@@ -4806,6 +4972,18 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     )
             },
         ))
+        .child(when(has_status, move || {
+            view()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(4.0))
+                .pointer_events(PointerEvents::None)
+                .child(
+                    text(move || status.get())
+                        .number_of_lines(2)
+                        .text_overflow(EllipsizeMode::Tail),
+                )
+        }))
         .child(
             when(rich_mode, move || {
                 let initial_scroll = session_recovery::initial_scroll(&rich_restore, true);
@@ -4909,8 +5087,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .editor(rich.session())
                                     // Expand just the rich scroller behind the
                                     // overlay. Its content keeps the initial gap.
-                                    .mt(move || px(-toolbar_inset.get().0))
-                                    .viewport_top_inset(move || toolbar_inset.get())
+                                    .mt(move || px(-underlap.get().0))
+                                    .viewport_top_inset(move || underlap.get())
                                     .centered_caret_scroll_tail(move || {
                                         typewriter_shell.writing_mode_active(writing_modes::Mode::Typewriter)
                                             && typewriter_shell.second_active.get() == second
@@ -4944,7 +5122,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         Some(nsh_core::EdgeInsets {
                                             left: inset,
                                             right: inset,
-                                            top: px(16.0 + 8.0 * progress) + toolbar_inset.get(),
+                                            top: px(16.0 + 8.0 * progress) + underlap.get(),
                                             bottom: px(32.0 * (1.0 - progress)),
                                         })
                                     })
@@ -5116,20 +5294,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .on_layout(move |_: &Bounds<Points>| laid_out.set(true))
                     .child(editor)
             }),
-        )
-        .child(
-            view()
-                .absolute()
-                .top(px(12.0))
-                .left(px(16.0))
-                .right(px(14.0))
-                .z_index(1)
-                .pointer_events(PointerEvents::None)
-                .child(
-                    text(move || status_doc.gate.status.get())
-                        .number_of_lines(1)
-                        .text_overflow(EllipsizeMode::Tail),
-                ),
         )
         .children(writing_modes::editor_layer(
             s.clone(),

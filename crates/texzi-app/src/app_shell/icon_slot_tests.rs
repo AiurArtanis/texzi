@@ -52,12 +52,12 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("settings-window", "layout-switch", 16.0, false),
     ("settings-updates", "update-download", 16.0, false),
     ("appearance-reset", "restore-draft", 14.0, false),
-    ("save-as-result", "save-as", 15.0, false),
-    ("quick-new", "file-plus", 15.0, false),
-    ("quick-open", "file-open", 15.0, false),
-    ("quick-folder", "folder-open", 15.0, false),
-    ("quick-settings", "settings", 15.0, false),
-    ("save-result", "save", 15.0, false),
+    ("save-as-result", "save-as", 16.0, false),
+    ("quick-new", "file-plus", 16.0, false),
+    ("quick-open", "file-open", 16.0, false),
+    ("quick-folder", "folder-open", 16.0, false),
+    ("quick-settings", "settings", 16.0, false),
+    ("save-result", "save", 16.0, false),
     ("tree-collapsed", "folder", 16.0, false),
     ("tree-expanded", "folder-open", 16.0, false),
     ("tree-markdown", "markdown-doc", 15.0, false),
@@ -111,6 +111,7 @@ struct Workbench {
     parents: HashMap<NodeId, NodeId>,
     drawings: HashMap<NodeId, Arc<Drawing>>,
     texts: HashMap<NodeId, String>,
+    java_ink: HashMap<NodeId, Color>,
     text_ink: HashMap<NodeId, Option<Color>>,
     inputs: HashMap<NodeId, String>,
     scroll_content: HashMap<NodeId, Size<Points>>,
@@ -151,6 +152,7 @@ impl Workbench {
             parents: HashMap::new(),
             drawings: HashMap::new(),
             texts: HashMap::new(),
+            java_ink: HashMap::new(),
             text_ink: HashMap::new(),
             inputs: HashMap::new(),
             scroll_content: HashMap::new(),
@@ -185,6 +187,7 @@ impl Workbench {
                 self.drawings.remove(&id);
                 self.texts.remove(&id);
                 self.text_ink.remove(&id);
+                self.java_ink.remove(&id);
                 self.inputs.remove(&id);
                 self.scroll_content.remove(&id);
                 self.autofocus.remove(&id);
@@ -196,6 +199,14 @@ impl Workbench {
                 self.scroll_content.insert(id, size);
             }
             MountItem::Text { id, text, .. } => {
+                self.java_ink.remove(&id);
+                for sample in ["public class", "// Note", "\"quartz070\"", "42;"] {
+                    if let Some(offset) = text.text.find(sample)
+                        && let Some(span) = text.span_at(offset as u32)
+                    {
+                        self.java_ink.insert(id, span.style.color);
+                    }
+                }
                 self.text_ink
                     .insert(id, text.spans.first().map(|first| first.style.color));
                 self.texts.insert(id, text.visible_text().into_owned());
@@ -1336,4 +1347,68 @@ fn explorer_reverses_the_mounted_subtree_without_jumping_to_full_height() {
             .values()
             .any(|p| p.accessibility.label.as_deref() == Some("AGENTS.md"))
     );
+}
+
+#[test]
+fn java_token_ink_survives_settings_font_change_and_reset() {
+    use std::time::{Duration, Instant};
+    let mut app = Workbench::new(960.);
+    let runtime = app._runtime.handle().clone();
+    let _entered = runtime.enter();
+    let sample = concat!(
+        "public class Sample {\r\n    // Note 2026\r\n    @Override\r\n",
+        "    String title = \"quartz070\";\r\n    int number = 42;\r\n",
+        "    boolean enabled = true;\r\n}\r\n"
+    );
+    app.update(move |shell, _| {
+        shell.add(
+            NativeView::fixture(sample),
+            Some(PathBuf::from(r"C:\texzi-test\Samples.java")),
+        );
+    });
+    let read = |app: &mut Workbench| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.settle();
+            let ink = [
+                "public class Sample {",
+                "    // Note 2026",
+                "    String title = \"quartz070\";",
+                "    int number = 42;",
+            ]
+            .map(|line| {
+                app.texts.iter().find_map(|(id, text)| {
+                    (text == line)
+                        .then(|| app.java_ink.get(id).cloned())
+                        .flatten()
+                })
+            });
+            if ink.iter().all(Option::is_some)
+                && ink[0] != ink[3]
+                && ink[1] != ink[2]
+                && ink[0] != ink[1]
+                && ink[2] != ink[3]
+            {
+                break ink;
+            }
+            assert!(
+                Instant::now() < until,
+                "Java keyword, comment, string and number ink: {ink:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let original = read(&mut app);
+    for family in [Some("Cascadia Mono"), None] {
+        app.update(|shell, _| shell.show_settings());
+        app.update(move |shell, _| {
+            assert!(
+                shell
+                    .settings
+                    .apply(settings::FONT_FAMILY, None, family.map(Into::into))
+            );
+        });
+        app.update(|shell, _| shell.dismiss_settings(true));
+        assert_eq!(read(&mut app), original, "family={family:?}");
+    }
 }

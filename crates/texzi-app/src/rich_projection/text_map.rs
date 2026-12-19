@@ -14,18 +14,31 @@ pub(super) struct TextMap {
     pub(super) wiki: Vec<super::wiki_projection::VisibleWiki>,
 }
 
+fn prose(text: &mdast::Text, source: &str) -> Option<DecodedLeaf> {
+    let at = text.position.as_ref()?;
+    let mut start = at.start.offset;
+    // markdown 1.0 starts a new Text at CharacterEscapeValue, after its
+    // backslash. Interior escapes are already in the span. Recover exactly
+    // the missing marker, then verify the entire decoded leaf as usual.
+    if start > 0
+        && source.as_bytes().get(start - 1) == Some(&b'\\')
+        && source
+            .as_bytes()
+            .get(start)
+            .is_some_and(u8::is_ascii_punctuation)
+        && source.as_bytes().get(start) == text.value.as_bytes().first()
+    {
+        start -= 1;
+    }
+    DecodedLeaf::prose(source.get(start..at.end.offset)?, &text.value, start)
+}
+
 /// Source and rendered byte boundaries for unescaped syntax within one text leaf.
 pub(super) fn text_units(
     text: &mdast::Text,
     source: &str,
 ) -> Option<Vec<(Range<usize>, Range<usize>)>> {
-    let at = text.position.as_ref()?;
-    DecodedLeaf::prose(
-        source.get(at.start.offset..at.end.offset)?,
-        &text.value,
-        at.start.offset,
-    )
-    .map(DecodedLeaf::into_byte_units)
+    prose(text, source).map(DecodedLeaf::into_byte_units)
 }
 
 fn atoms(
@@ -41,14 +54,7 @@ fn atoms(
             let raw = source.get(p.start.offset..p.end.offset)?;
             Some(DecodedLeaf::literal(raw, p.start.offset)?)
         }
-        mdast::Node::Text(t) => {
-            let p = p?;
-            Some(DecodedLeaf::prose(
-                source.get(p.start.offset..p.end.offset)?,
-                &t.value,
-                p.start.offset,
-            )?)
-        }
+        mdast::Node::Text(t) => Some(prose(t, source)?),
         mdast::Node::InlineCode(c) => {
             let p = p?;
             Some(DecodedLeaf::inline_code(
@@ -194,6 +200,23 @@ impl TextMap {
                 rich: 2..2,
                 source: byte..byte,
             });
+        }
+        if !opaque && node.ty().name() == "blockquote" {
+            super::quote_edges::map(node, &span, &source[span.clone()], &mut units);
+            // One more open node than a bare quote. Only this explicitly
+            // authored nested prefix owns the inner empty paragraph.
+            if source.get(span.clone()) == Some("> > ")
+                && node.child_count() == 1
+                && node.child(0).ty().name() == "blockquote"
+                && node.child(0).child_count() == 1
+                && node.child(0).child(0).ty().name() == "paragraph"
+                && node.child(0).child(0).content().size() == 0
+            {
+                units.push(Unit {
+                    rich: 3..3,
+                    source: span.end..span.end,
+                });
+            }
         }
         let inline_start = units.len();
         if !opaque {

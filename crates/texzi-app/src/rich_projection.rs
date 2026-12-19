@@ -35,6 +35,7 @@ mod heading_gaps;
 mod heading_import;
 mod heading_spaces;
 mod input_markers;
+mod quote_edges;
 pub(crate) use heading_spaces::GeneratedSpaces;
 pub(crate) mod image_width;
 mod list_items;
@@ -54,6 +55,8 @@ mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
+mod terminal_break;
+pub(crate) use terminal_break::PendingBreak;
 mod text_breaks;
 mod text_map;
 mod underline;
@@ -155,6 +158,10 @@ pub struct Projection {
     authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
+    // Only while verifying a transaction which still contains note atoms
+    // after their definition disappeared. Never part of published state.
+    pub(crate) unbound_atoms: Vec<usize>,
+    pub(crate) pending_break: Option<PendingBreak>,
 }
 pub(crate) use resources::new_image_source;
 pub(crate) fn headerless_table_marker() -> &'static str {
@@ -565,6 +572,10 @@ impl Projection {
                 }
             }
         }
+        if let Some((edit, verified)) = wiki_projection::inherited_label(self, next, applied) {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let Some(result) = self.shared_link_label_edit(next, applied) {
             let (edit, verified) = result?;
             *projection = Some(verified);
@@ -685,6 +696,10 @@ impl Projection {
                         return Ok(vec![edit]);
                     }
                     if let Some((edit, verified)) = local_patch::text_step(self, next, step) {
+                        *projection = Some(verified);
+                        return Ok(vec![edit]);
+                    }
+                    if let Some((edit, verified)) = quote_edges::insert_marked(self, next, step)? {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }
@@ -889,14 +904,38 @@ impl Projection {
         Ok(edits)
     }
     pub fn parse(schema: &Schema, source: String) -> Result<Self, String> {
+        Self::parse_for_view(schema, source, None)
+    }
+    pub(crate) fn parse_for_view(
+        schema: &Schema,
+        source: String,
+        pending: Option<PendingBreak>,
+    ) -> Result<Self, String> {
         #[cfg(test)]
         FULL_PARSE_COUNT.set(FULL_PARSE_COUNT.get() + 1);
-        Self::parse_with_literal_notes(schema, source, Vec::new())
+        Self::parse_session(schema, source, Vec::new(), pending)
     }
     pub(crate) fn parse_with_literal_notes(
         schema: &Schema,
         source: String,
         literal_footnotes: Vec<usize>,
+    ) -> Result<Self, String> {
+        Self::parse_session(schema, source, literal_footnotes, None)
+    }
+    pub(crate) fn parse_session(
+        schema: &Schema,
+        source: String,
+        literal_footnotes: Vec<usize>,
+        pending: Option<PendingBreak>,
+    ) -> Result<Self, String> {
+        Self::parse_notes(schema, source, literal_footnotes, false, pending)
+    }
+    fn parse_notes(
+        schema: &Schema,
+        source: String,
+        mut literal_footnotes: Vec<usize>,
+        verify_transaction: bool,
+        pending_break: Option<PendingBreak>,
     ) -> Result<Self, String> {
         let trace =
             std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -914,11 +953,18 @@ impl Projection {
             .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
         list_items::align_list_families(&mut tree, &source);
+        let mut unbound_atoms = Vec::new();
         if source.contains("[^") {
             footnotes::expose_definitions(&mut tree, &source);
             footnotes::recognize_unresolved(&mut tree, &source);
             if !literal_footnotes.is_empty() {
                 footnotes::keep_literal(&mut tree, &source, &literal_footnotes);
+            }
+            unbound_atoms = footnotes::unbound_in_paragraphs(&tree, &source);
+            if !verify_transaction && !unbound_atoms.is_empty() {
+                footnotes::keep_literal(&mut tree, &source, &unbound_atoms);
+                literal_footnotes.append(&mut unbound_atoms);
+                literal_footnotes.sort_unstable();
             }
         }
         let mut blocks = Vec::new();
@@ -1048,6 +1094,9 @@ impl Projection {
                 node = ordinary;
                 block_source.start = start;
             }
+            if !opaque && node.ty().name() == "blockquote" {
+                quote_edges::restore(&mut node, raw);
+            }
             let mut text_map =
                 text_map::TextMap::build(&node, child, &source, opaque, span, has_underline);
             if !opaque && raw.contains("[[") {
@@ -1067,6 +1116,12 @@ impl Projection {
                 frontmatter: None,
             });
         }
+        // A session-owned terminal break consumes its physical newline before
+        // any remaining separator pairs are counted as empty paragraphs.
+        if let Some(edge) = pending_break {
+            edge.bind(schema, &source, &mut blocks)
+                .ok_or("该富文本操作不能保真往返；请在纯文本视图编辑此结构")?;
+        }
         // Markdown discards blank paragraphs. Project pairs of otherwise unused
         // LF separators as empty top-level paragraphs without changing source.
         // A normal single terminal LF remains trivia, not an extra paragraph.
@@ -1076,6 +1131,11 @@ impl Projection {
             let gap = &source[previous_end..block.source.start];
             let reserved = if gap.bytes().all(|b| b == b'\n') {
                 if spaced.is_empty() { 0 } else { 2 }
+            } else if let Some((anchor, end)) =
+                block_deletion::padded_blank(gap, spaced.last(), Some(&block))
+            {
+                spaced.push(empty_block(schema, previous_end + anchor)?);
+                end
             } else if spaced
                 .last()
                 .is_some_and(|b| b.node.ty().name() == "heading")
@@ -1100,6 +1160,10 @@ impl Projection {
             for i in 0..tail.len() / 2 {
                 spaced.push(empty_block(schema, previous_end + 2 * (i + 1))?);
             }
+        } else if previous_end != 0
+            && let Some((anchor, _)) = block_deletion::padded_blank(tail, spaced.last(), None)
+        {
+            spaced.push(empty_block(schema, previous_end + anchor)?);
         }
         let mut blocks = spaced;
         if blocks.is_empty() {
@@ -1155,6 +1219,8 @@ impl Projection {
             resources: OnceCell::new(),
             authored_resources: Default::default(),
             literal_footnotes,
+            unbound_atoms,
+            pending_break,
             generated_spaces: Default::default(),
         })
     }

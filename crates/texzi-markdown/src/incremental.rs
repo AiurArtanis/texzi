@@ -73,14 +73,26 @@ fn container_word(text: &str) -> bool {
     chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) && chars.all(diacritic)
 }
 
-// An isolated single line cannot gain a GFM delimiter row from an insertion
-// inside a word. Require the pipes and both flanking spaces to survive verbatim.
-fn literal_pipe_insert(raw: &str, left: &str, right: &str, inserted: &str) -> bool {
-    container_word(inserted)
-        && left
-            .trim_end_matches(diacritic)
-            .ends_with(char::is_alphanumeric)
-        && right.starts_with(char::is_alphanumeric)
+// An isolated line cannot gain a delimiter row from a word-interior edit.
+// For erasure, keep a letter on both sides and never remove a delimiter,
+// whitespace or part of an unverified non-ASCII cluster.
+fn literal_pipe_edit(raw: &str, left: &str, removed: &str, right: &str, inserted: &str) -> bool {
+    let inside_word = if removed.is_empty() {
+        container_word(inserted)
+            && left
+                .trim_end_matches(diacritic)
+                .ends_with(char::is_alphanumeric)
+            && right.starts_with(char::is_alphanumeric)
+    } else {
+        inserted.is_empty()
+            && matches!(removed.as_bytes(), [c] if c.is_ascii_alphabetic())
+            && left.as_bytes().last().is_some_and(u8::is_ascii_alphabetic)
+            && right
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+    };
+    inside_word
         && raw.contains(" | ")
         && raw.split(" | ").all(|part| {
             !part.trim().is_empty() && part.chars().all(|ch| BlockKind::Paragraph.allows(ch))
@@ -130,8 +142,7 @@ impl<'a> BlockEdit<'a> {
         });
         if !ordinary
             && (kind != BlockKind::Paragraph
-                || !removed.is_empty()
-                || !literal_pipe_insert(raw, left, right, inserted)
+                || !literal_pipe_edit(raw, left, removed, right, inserted)
                 // Projected blank paragraphs alone are no saving over a full import.
                 || (before.trim().is_empty() && after.trim().is_empty()))
         {
@@ -181,7 +192,7 @@ impl<'a> BlockEdit<'a> {
     }
 
     /// Require a single unmarked leaf matching the old source verbatim, and
-    /// grapheme boundaries at both the old and the new insertion seams.
+    /// grapheme boundaries at both the old and the new edit seams.
     pub fn requires_literal_paragraph(&self) -> bool {
         self.literal_paragraph
     }

@@ -7,7 +7,9 @@ pub(super) fn rich_keys(table: &Shortcuts) -> Vec<SharedString> {
     let mut keys = crate::native_menu::application_shortcuts();
     keys.push("mod+e".into());
     for (&id, strokes) in &table.0 {
-        if FIND.iter().chain(SOURCE).any(|&(_, command)| id == command) {
+        if id != "texzi.selection.line"
+            && FIND.iter().chain(SOURCE).any(|&(_, command)| id == command)
+        {
             continue;
         }
         if RICH.iter().any(|&(_, command)| id == command) && defaults()[id] == *strokes {
@@ -28,7 +30,10 @@ pub(super) fn retired_editor_keys(table: &Shortcuts) -> Vec<SharedString> {
         .collect()
 }
 
-fn accepts_source_key(shell: &Shell) -> bool {
+fn accepts_source_key(shell: &Shell, id: &str) -> bool {
+    if id == "texzi.selection.line" && shell.current().is_some_and(|d| d.displayed_rich()) {
+        return !shell.settings_active() && shell.markdown_body_accepts_mode_key();
+    }
     !shell.settings_active()
         && !shell.modal.get()
         && shell.panel.with(String::is_empty)
@@ -55,6 +60,7 @@ pub(super) fn binding_options(id: &str, changed: bool, body_only: bool) -> KeyOp
         for_focus: body_only,
         over_focused: changed
             || id == MODE
+            || id == "texzi.selection.line"
             || matches!(
                 id,
                 "texzi.find.next"
@@ -88,10 +94,14 @@ pub(super) fn install(shell: &Rc<Shell>) {
                 let changed = *strokes != defaults()[id];
                 let rich = RICH.iter().any(|&(_, owner)| owner == id);
                 let source = SOURCE.iter().any(|&(_, owner)| owner == id);
-                if (rich || source || id == MODE) != body_only || ((rich || source) && !changed) {
+                let transfer = id == "texzi.selection.line"
+                    && target.current().is_some_and(|doc| doc.displayed_rich());
+                if (rich || source || id == MODE) != body_only
+                    || ((rich || source) && !changed && !transfer)
+                {
                     continue;
                 }
-                if source && !accepts_source_key(&target) {
+                if source && !accepts_source_key(&target, id) {
                     continue;
                 }
                 if (rich || id == MODE)
@@ -117,7 +127,7 @@ pub(super) fn install(shell: &Rc<Shell>) {
                         } else if (id != "texzi.navigation.spotlight"
                             || run.open_title_menu.with(Option::is_none))
                             && (!(rich || id == MODE) || run.markdown_body_accepts_mode_key())
-                            && (!source || accepts_source_key(&run))
+                            && (!source || accepts_source_key(&run, id))
                         {
                             run.run(id);
                         }

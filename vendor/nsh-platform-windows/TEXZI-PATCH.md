@@ -131,6 +131,33 @@ requests. Unmatched offsets, interrupted bursts and known competing scroll
 routes reject the trial. The active sample uses the edited fixture digest.
 The trace cannot establish exclusive physical input or continuous focus.
 
+For isolated launchers without a stderr pipe, the additional opt-in file
+mirror in `src/performance/file_sink.rs` pins the directory chain and creates
+only a fresh events.txt under the guarded test root. A separate single-CJK
+fixture pairs the original input view and its editor scope with the exact
+updated document row. See `scripts/windows-performance.md` for validation,
+including the terminal count and checksum. Run the platform `performance::`
+tests for directory, control, scope and frame rejection cases.
+
+The separate PERF3 sequential-edit fixture requires the same isolated
+environment and opt-in file sink. It observes a single editor, application
+revision receipts and updated text mounts, and checks the changed glyph
+against the current frame clip and damage before counting a main-window
+Present. For both editor modes it verifies a single expected append between
+successive sink values, allowing a reset between keys. Source Backspace
+can leave the previous insertion in the sink. The probe checks that exact
+prefix against the fixed insertion sequence and retained length separately
+from the document selection, revision and paint. Only the key path
+can begin a deletion. It never dispatches input or stores text. See the protocol and
+exclusions in `scripts/windows-performance.md` and the offline controls in
+`scripts/test_windows_edit_trace.py`.
+
+A separate opt-in diagnostic run checks the complete fixed fixture before
+observing the main window. It writes only categorical thread layout and IMM
+state, composition/commit presence, or vertical wheel receipt, bound routing
+and motion to a new diagnostics.txt. No input text, keys or identifiers are
+recorded. It does not activate an input service or qualify a timing sample.
+
 ## Workbench tab middle click (#180)
 
 Only views opting in with `texzi.tab.middle-close` and a native listener receive
@@ -143,7 +170,11 @@ policy for the captured document, secondary view or settings tab.
 ## Win10 Blitz outline (#189)
 
 Only the opted-in `texzi-blitz` AppWindow on builds 10240–21999 uses a
-window region matching its resting 12-DIP paper radius. The region follows
+transparent frameless composition without the rectangular DWM shadow or
+system backdrop. The client sheet supplies its border. The native style keeps
+resizing, activation and the custom draggable title. See
+`win10_blitz_region_has_no_rectangular_caption_backdrop_or_shadow`.
+The window region matches its resting 12-DIP paper radius and follows
 the client origin, size and monitor DPI. Windows owns it after a successful
 transfer. A failed resize clears the stale clip. An inner 3-DIP rim keeps
 the sides and bottom resizable when the invisible frame is clipped.
@@ -169,3 +200,15 @@ the Windows modal move loop, snapping or a physical double click.
 The checked Shell action also accepts a pinned file. PreDeleteItem refuses a
 transfer lacking TSF_DELETE_RECYCLE_IF_POSSIBLE. The original identity and
 post-operation Recycle Bin item requirements still apply.
+
+UI Automation exposes dismissible single-default-button Core alerts without input as a same-window notice and acknowledgement button. Cached background providers are unavailable until dismissal. The Core still owns the reply, including window closure. Test: ordinary_acknowledgement_shields_the_window_until_the_core_answer.
+
+## Isolated calibration (#226)
+
+Only the declared synthetic 20 MiB launch with explicit load-v1 or wheel-v1
+can emit TEXZI_CAL1 to a new calibration.txt. The app reports the first
+preview read, page installation and full document replacement. Only the
+background page worker waits for a successful placeholder Present. A separate
+wheel run delays one matched moving frame before Present. Both keep actual
+QPC samples and never emit normal benchmark records. See
+scripts/windows-performance.md and performance::calibration::tests.

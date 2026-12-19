@@ -203,6 +203,31 @@
     "finalDisk": "﻿顶\r\n先 __be__\\\r\n__ta__ &amp;\r\n\r\n尾\n"
   },
   {
+    "id": "underline-midpoint-enter",
+    "source": "<u>A|B</u>\n",
+    "steps": [{"key": "enter", "path": "doc/paragraph", "offset": 0, "selection": [4, 4], "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "<u>A</u>\n\n<u>B</u>\n"
+  },
+  {
+    "id": "underline-enter-keeps-authored-neighbors",
+    "source": "__前__ &amp; <u>A|B</u> [尾](url 'title')\n\n尾段\n",
+    "steps": [{"key": "enter", "path": "doc/paragraph", "offset": 0, "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "__前__ &amp; <u>A</u>\n\n<u>B</u> [尾](url 'title')\n\n尾段\n"
+  },
+  {
+    "id": "underline-enter-exact-nested-delimiters",
+    "source": "<u>__甲𠀀|乙__</u> <u>CD</u>\n\n尾 __哨兵__\n",
+    "steps": [{"key": "enter", "path": "doc/paragraph", "offset": 0, "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "originalDisk": "\ufeff<u>__甲𠀀乙__</u> <u>CD</u>\r\n\r\n尾 __哨兵__\n",
+    "finalDisk": "\ufeff<u>__甲𠀀__</u>\r\n\r\n<u>__乙__</u> <u>CD</u>\r\n\r\n尾 __哨兵__\n"
+  },
+  {
     "id": "atx-protected",
     "source": "### Ti|tle ###\n\nTail __keep__\n",
     "steps": [{"key": "shift+enter", "preserveEditorState": true, "statusContains": "保真"}],

@@ -54,6 +54,10 @@ mod native;
 mod navigation;
 mod notifications;
 mod performance;
+#[doc(hidden)]
+pub use performance::FirstPage as SyntheticFirstPage;
+#[doc(hidden)]
+pub use performance::edits as synthetic_edits;
 mod picker;
 mod presence;
 mod render;

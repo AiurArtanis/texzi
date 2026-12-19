@@ -186,6 +186,46 @@ struct Edges {
     open: Vec<Range<usize>>,
     close: Vec<Range<usize>>,
 }
+
+/// At a caret strictly inside a run, the same authored edges used by
+/// Markdown copy can close the left paragraph and reopen the right one.
+/// A split must never duplicate an unrelated link, HTML or code delimiter.
+pub(super) fn underline_split(raw: &str, at: usize, marks: usize) -> Option<String> {
+    let ast = super::import_format()
+        .parse_mdast(raw, &parse_options())
+        .ok()?;
+    let [mdast::Node::Paragraph(_)] = ast.children()?.as_slice() else {
+        return None;
+    };
+    let mut edges = Edges::default();
+    edges.collect(&ast, raw, 0, &(at..at));
+    if edges.open.len() != marks || edges.close.len() != marks {
+        return None;
+    }
+    edges.open.sort_by_key(|s| s.start);
+    edges.close.sort_by_key(|s| s.start);
+    let mut underlined = false;
+    for (left, right) in edges.open.iter().zip(edges.close.iter().rev()) {
+        match (raw.get(left.clone())?, raw.get(right.clone())?) {
+            ("<u>", "</u>") => underlined = true,
+            (a @ ("*" | "**" | "_" | "__"), b) if a == b => (),
+            _ => return None,
+        }
+    }
+    if !underlined {
+        return None;
+    }
+    let mut separator = String::new();
+    for close in edges.close {
+        separator.push_str(raw.get(close)?);
+    }
+    separator.push_str("\n\n");
+    for open in edges.open {
+        separator.push_str(raw.get(open)?);
+    }
+    Some(separator)
+}
+
 impl Edges {
     fn mark(&mut self, left: Range<usize>, right: Range<usize>, sel: &Range<usize>) {
         if left.end <= sel.start && sel.start < right.start {

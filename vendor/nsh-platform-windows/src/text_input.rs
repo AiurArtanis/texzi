@@ -1477,6 +1477,16 @@ pub(crate) fn focus_witness(
     })
 }
 
+pub(crate) fn diagnostic_target(surface: &Surface, view: &NshView) -> bool {
+    view.attached()
+        && FOCUS.with(|f| {
+            f.try_borrow().is_ok_and(|all| {
+                all.get(&surface.key())
+                    .is_some_and(|focus| !focus.inactive && focus.view.as_ref() == Some(view))
+            })
+        })
+}
+
 /// The field that has the keyboard focus.
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let view = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))?;
@@ -1924,12 +1934,14 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState, ime: bool)
     }
     let count = input.count.get() + 1;
     input.count.set(count);
-    input.reported_text.replace(text.clone());
+    let previous = input.reported_text.replace(text.clone());
     if let Some(trace) = &surface.performance
         && trace.owns_input(view)
     {
-        trace.input(&text, ime);
+        trace.input(view, &previous, &text, ime);
+        trace.observe_composition(surface, view, false, Some(ime));
     }
+    drop(previous);
     // Always reported: the engine keeps the text for layout and for
     // dropping stale values, whether JS listens or not.
     surface.event(
@@ -1950,6 +1962,12 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     let started = notes
         .composition_start
         .map(|(start, end, len)| (start, len.saturating_sub(end)));
+    if (started.is_some() || notes.preedit)
+        && !input.programmatic.get()
+        && let Some(trace) = &surface.performance
+    {
+        trace.observe_composition(surface, view, true, None);
+    }
     let mut changed = false;
     if notes.composition_end {
         // The commit's `onChangeText`, then the composition's end; any
