@@ -26,16 +26,70 @@ fn mounted_word_erase_preserves_authored_neighbors_and_history() {
             eol,
             nsh_core::platform::Os::Windows,
             Some(|_, gate, step, full| {
-                // Inspect is 0. Each explicit Save is also observed and cold-parses.
-                if matches!(step, 1 | 3) {
+                // Inspect is 0. Save returns before the observer, excluding cold opens.
+                if matches!(step, 1 | 2) {
                     let byte = SOURCE.find("phabet").unwrap() + usize::from(step == 1);
                     let snap = gate.selection_view().snapshot().unwrap();
                     assert_eq!(snap.selections.ranges, [(byte, byte)]);
                     eprintln!("PIPE_KEY step={step} byte={byte} full={full}");
+                    assert_eq!(full, 0);
                 }
             }),
         );
     }
+}
+
+fn short_document() -> String {
+    let raw = format!("中文 English 😀 | 0123456789 {}\n\n", "x".repeat(24)).repeat(20_000);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(raw.as_bytes())),
+        "49094af107c5bd8078ec1c02f854ea840c3e5173bc8d7c8542c20fcc2fe3596c"
+    );
+    raw
+}
+
+#[test]
+#[ignore = "explicit #129 ten mounted edits, per-key history and cold file reads"]
+fn short_first_mounted_edit_cycle() {
+    const WORDS: [&str; 11] = ["", "X", "", "A", "AB", "ABC", "ABCD", "ABC", "AB", "A", ""];
+    const BYTE: usize = 34;
+    let raw = short_document();
+    let mut steps = vec![];
+    for (index, pair) in WORDS.windows(2).enumerate() {
+        let mut step = if let Some(text) = pair[1].strip_prefix(pair[0]) {
+            serde_json::json!({"text":text})
+        } else {
+            serde_json::json!({"key":"backspace"})
+        };
+        step["ownUndo"] = true.into();
+        step["save"] = matches!(index + 1, 6 | 10).into();
+        steps.push(step);
+    }
+    let case = serde_json::json!({
+        "id":"pipe-word-cycle", "source":raw, "caretByte":BYTE,
+        "steps":steps, "exactKeySequence":true, "final":raw
+    });
+    crate::quiet_input_tests::run_observed_case(
+        &case,
+        "\n",
+        nsh_core::platform::Os::Windows,
+        Some(|_, gate, step, full| {
+            let Some(word) = WORDS.get(step) else { return };
+            let view = gate.selection_view();
+            let snap = view.snapshot().unwrap();
+            let at = BYTE + word.len();
+            assert_eq!(snap.selections.ranges, [(at, at)]);
+            let mut expected = short_document();
+            expected.insert_str(BYTE, word);
+            assert!(view.current_body().unwrap().to_utf8() == expected.as_bytes());
+            assert_eq!(snap.revision, step as u64);
+            eprintln!("PIPE_CYCLE step={step} byte={at} full={full}");
+            assert_eq!(full, 0);
+            // Separate history entries without a timer or remount. The common
+            // replay checks both selection spaces, each Undo/Redo and cold opens.
+            view.fence();
+        }),
+    );
 }
 
 #[test]
@@ -152,11 +206,7 @@ fn check_large(gate: &ModeGate, cold: &Projection, caret: usize, depth: (usize, 
 #[ignore = "explicit #129 short-first two-key proof with cold projections"]
 fn short_first_insert_and_backspace_import_only_the_changed_paragraph() {
     // scripts/windows_performance_fixtures.py, short-first-rich, steps 1–2.
-    let raw = format!("中文 English 😀 | 0123456789 {}\n\n", "x".repeat(24)).repeat(20_000);
-    assert_eq!(
-        format!("{:x}", Sha256::digest(raw.as_bytes())),
-        "49094af107c5bd8078ec1c02f854ea840c3e5173bc8d7c8542c20fcc2fe3596c"
-    );
+    let raw = short_document();
     let at = 34;
     assert_eq!(raw.get(at - 1..at + 1), Some("xx"));
     let mut inserted = raw.clone();
