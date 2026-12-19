@@ -504,3 +504,77 @@ fn text_transforms_reject_invalid_empty_and_cancelled_scopes_and_leave_noop_unpr
     assert!(no_change.prepared.is_none());
     assert_eq!(no_change.stats, Stats::default());
 }
+
+#[test]
+fn format_document_previews_preserve_spelling_and_undo_once() {
+    use formatter::Format::*;
+    for (format, source, expected) in [
+        (
+            Json(true),
+            "{\"x\":1,\"x\":2}",
+            "{\n  \"x\": 1,\n  \"x\": 2\n}",
+        ),
+        (
+            Json(false),
+            "{ \"z\" : 1.2300e+28, \"a\": \"a, b\\\"\" }\n",
+            "{\"z\":1.2300e+28,\"a\":\"a, b\\\"\"}\n",
+        ),
+        (
+            JsonLines,
+            "\u{feff}{ \"a\": 1 }\r\n[ 2 ]\n",
+            "\u{feff}{\"a\":1}\r\n[2]\n",
+        ),
+        (
+            Toml,
+            "# 说明\n[config]\nname='a=b' # keep\n",
+            "# 说明\n[config]\nname = 'a=b' # keep\n",
+        ),
+        (
+            Xml,
+            "<?xml version=\"1.0\"?>\n<p a = '1'> 中 <b/> 文 <!--ok--></p>",
+            "<?xml version=\"1.0\"?>\n<p a='1'> 中 <b /> 文 <!--ok--></p>",
+        ),
+    ] {
+        let op = Operation::Format(format);
+        let (mut store, snapshot, preview) = prepare(source, Scope::Document, op.clone(), 8);
+        assert!(!preview.rows.is_empty());
+        apply_and_undo(&mut store, &snapshot, preview.prepared.unwrap(), expected);
+        assert!(
+            prepare(expected, Scope::Document, op, 8)
+                .2
+                .prepared
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn format_document_rejects_bad_syntax_before_writing() {
+    use formatter::Format::*;
+    for (format, source, line) in [
+        (Json(true), "{]", 1),
+        (JsonLines, "{ \"x\": 3 }\n[}", 2),
+        (Toml, "[t]\nx=@", 2),
+        (Xml, "<a>\n</b>", 2),
+        (Xml, "<!DOCTYPE a SYSTEM 'external'><a/>", 1),
+    ] {
+        let mut store = Store::new(Default::default());
+        let snap = store.open_utf8(source, Profile::default(), true).unwrap();
+        let result = preview(
+            snap.clone(),
+            Scope::Document,
+            Operation::Format(format),
+            8,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(
+            matches!(result,Err(Error::Format(_,l,c)) if l==line && c>0),
+            "{source}"
+        );
+        assert_eq!(store.history_depth(snap.doc).unwrap(), (0, 0));
+        assert_eq!(
+            store.snapshot(snap.doc).unwrap().body.to_utf8(),
+            source.as_bytes()
+        );
+    }
+}

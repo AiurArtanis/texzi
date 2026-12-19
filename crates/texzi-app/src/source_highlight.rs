@@ -28,7 +28,11 @@ const fn language(
 const LANGUAGES: &[(&[&str], SourceLanguage)] = &[
     (&["md", "markdown"], MARKDOWN),
     (&["rs"], language("Rust", "RS", "rust")),
-    (&["json", "jsonc"], language("JSON", "JSON", "json")),
+    (&["java"], language("Java", "JAVA", "java")),
+    (
+        &["json", "jsonc", "jsonl"],
+        language("JSON", "JSON", "json"),
+    ),
     (&["toml"], language("TOML", "TOML", "toml")),
     (&["yaml", "yml"], language("YAML", "YAML", "yaml")),
     (&["ini", "cfg", "env"], language("INI", "INI", "ini")),
@@ -125,6 +129,7 @@ mod tests {
     fn aliases_keep_their_display_group_and_select_the_matching_syntax() {
         for (path, label, badge, syntax) in [
             ("notes.MARKDOWN", "Markdown", "MD", "markdown"),
+            ("Main.JAVA", "Java", "JAVA", "java"),
             ("main.RS", "Rust", "RS", "rust"),
             ("config.JSONC", "JSON", "JSON", "json"),
             ("Cargo.toml", "TOML", "TOML", "toml"),

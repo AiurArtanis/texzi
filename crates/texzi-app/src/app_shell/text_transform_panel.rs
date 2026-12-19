@@ -21,6 +21,8 @@ use std::{
 };
 use texzi_document::{PreparedBulk, Revision, Snapshot};
 
+use crate::text_transforms::formatter::Format;
+pub(super) const FORMAT: &str = "texzi.tools.formatDocument";
 pub(super) const COMMAND: &str = "texzi.text.transform";
 pub(super) const PANEL: &str = "text-transform";
 pub(super) const UNDO_NOTICE: &str = "已应用文本处理，可按 Ctrl+Z 一次撤销";
@@ -35,6 +37,7 @@ enum Kind {
     Deduplicate,
     Whitespace,
     Regex,
+    Format(Format),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +69,7 @@ impl Form {
             Kind::Sort => Operation::Sort(self.sort),
             Kind::Deduplicate => Operation::Deduplicate(self.dedup),
             Kind::Whitespace => Operation::Whitespace(self.whitespace),
+            Kind::Format(format) => Operation::Format(format),
             Kind::Regex => Operation::Regex(self.regex.clone()),
         }
     }
@@ -116,6 +120,7 @@ impl Stamp {
 struct Target {
     document: Weak<Document>,
     name: String,
+    format: Option<Format>,
     second: bool,
     split: bool,
     stamp: Signal<Stamp>,
@@ -127,6 +132,9 @@ impl Target {
         (self.second == shell.second_active.get()
             && self.split == shell.split.with(Option::is_some)
             && Weak::ptr_eq(&self.document, &Rc::downgrade(&current))
+            && self
+                .format
+                .is_none_or(|format| document_format(&current) == Some(format))
             && current.editable_body_ready()
             && current.pending_mode.get().is_none())
         .then_some(current)
@@ -298,7 +306,36 @@ pub(super) fn install(shell: &Rc<Shell>) {
     });
 }
 
+fn document_format(doc: &Document) -> Option<Format> {
+    doc.path
+        .with(|path| Format::extension(path.as_deref()?.extension()?.to_str()?))
+}
+
+pub(super) fn format_block_reason(shell: &Shell) -> Option<String> {
+    command_block_reason(shell).or_else(|| {
+        shell
+            .current()
+            .and_then(|doc| document_format(&doc))
+            .is_none()
+            .then(|| crate::i18n::text("transform.unsupported").into())
+    })
+}
+
+pub(super) fn open_format(shell: &Rc<Shell>) {
+    let Some(format) = shell.current().and_then(|doc| document_format(&doc)) else {
+        shell
+            .notice
+            .set(crate::i18n::text("transform.unsupported").into());
+        return;
+    };
+    open_with(shell, Some(format))
+}
+
 pub(super) fn open(shell: &Rc<Shell>) {
+    open_with(shell, None)
+}
+
+fn open_with(shell: &Rc<Shell>, format: Option<Format>) {
     if let Some(reason) = command_block_reason(shell) {
         shell.notice.set(reason);
         return;
@@ -311,10 +348,11 @@ pub(super) fn open(shell: &Rc<Shell>) {
             return;
         }
     };
-    let selected_only = stamp.has_selection();
+    let selected_only = format.is_none() && stamp.has_selection();
     let target = Rc::new(Target {
         document: Rc::downgrade(&doc),
         name: doc.name(),
+        format,
         second: shell.second_active.get(),
         split: shell.split.with(Option::is_some),
         stamp: signal(stamp),
@@ -329,6 +367,7 @@ pub(super) fn open(shell: &Rc<Shell>) {
         state.stale.set(false);
         state.form.set(Form {
             selected_only,
+            kind: format.map_or(Kind::Sort, Kind::Format),
             ..Form::default()
         });
         state.pattern_composing.set(false);
@@ -840,6 +879,22 @@ fn option_row() -> View {
 
 fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
     let options = match kind {
+        Kind::Format(Format::Json(_)) => option_row()
+            .child(option(
+                &shell,
+                &target,
+                crate::i18n::text("transform.pretty"),
+                |f| f.kind == Kind::Format(Format::Json(true)),
+                |f| f.kind = Kind::Format(Format::Json(true)),
+            ))
+            .child(option(
+                &shell,
+                &target,
+                crate::i18n::text("transform.minify"),
+                |f| f.kind == Kind::Format(Format::Json(false)),
+                |f| f.kind = Kind::Format(Format::Json(false)),
+            )),
+        Kind::Format(format) => option_row().child(text(format.name())),
         Kind::Sort => option_row()
             .child(option(
                 &shell,
@@ -1126,7 +1181,7 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
     let stamp = target.stamp;
     view()
         .gap(px(7.0))
-        .child(
+        .child(target.format.is_none().then(|| {
             option_row()
                 .child(option(
                     &shell,
@@ -1155,9 +1210,9 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                     crate::i18n::text("transform.replace"),
                     |f| f.kind == Kind::Regex,
                     |f| f.kind = Kind::Regex,
-                )),
-        )
-        .child(
+                ))
+        }))
+        .child(target.format.is_none().then(|| {
             option_row()
                 .child(option(
                     &shell,
@@ -1175,8 +1230,8 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                         |f| f.selected_only = true,
                     )
                     .disabled(move || !stamp.with(Stamp::has_selection)),
-                ),
-        )
+                )
+        }))
         .child(when(
             move || form.with(|f| f.selected_only) && kind.get() != Kind::Regex,
             || text(crate::i18n::text("transform.lineScope")).text_size(px(11.0)),

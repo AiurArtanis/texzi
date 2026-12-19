@@ -32,6 +32,14 @@ The Rust EditorApi and RichEditorApi expose only the mounted input NodeId for th
 - The read-only large-file preview opts into four-digit, zero-padded page-local line numbers. The gutter reserves the padded width, and the default editor keeps its regular numbering.
 - `editor/languages.rs` exposes the existing language classifier for texzi's word-wrap preference. Focus and native input selection use the v0.7.1 field's own handling.
 
+### Source token colors (#175)
+
+The built-in syntax mapper recognizes Java type and annotation scopes and
+retains symbolic operators for the optional editor-syntax-operator color.
+Unstyled operators keep the default foreground. Language lookup, parse
+budgets, editing rules and the Markdown model stay unchanged. Check
+java_emits_distinct_source_tokens and source_syntax_contrast_over_workbench_backgrounds.
+
 ### Windowed source highlighting
 
 Texzi selects the locked native grammar by file type. The color override preserves the editor's indentation, bracket handling and existing editing language. Unrecognized file types use plain text. The native two-face Oniguruma dataset includes the PowerShell grammar and uses the existing locked Oniguruma dependency.

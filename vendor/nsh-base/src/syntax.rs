@@ -48,7 +48,7 @@ pub(crate) enum Token {
     Italic,
     MarkdownQuote,
     /// An operator: a keyword when it is a word (Rust's `as`), else
-    /// plain. Settled by its text ([`Token::settle`]).
+    /// a symbol. Settled by its text ([`Token::settle`]).
     Operator,
     /// A grammar's plain `storage.type`, which some give declarations
     /// and types alike (Rust's `let` and `f32`). Settled by its text.
@@ -81,6 +81,7 @@ impl Token {
         let name = match self {
             Self::Comment => "editor-syntax-comment",
             Self::Keyword => "editor-syntax-keyword",
+            Self::Operator => "editor-syntax-operator",
             Self::String => "editor-syntax-string",
             Self::Number => "editor-syntax-number",
             Self::Title => "editor-syntax-title",
@@ -124,10 +125,7 @@ impl Token {
             "async",
         ];
         match self {
-            Self::Operator => text
-                .chars()
-                .all(|c| c.is_ascii_alphabetic())
-                .then_some(Self::Keyword),
+            Self::Operator if text.chars().all(|c| c.is_ascii_alphabetic()) => Some(Self::Keyword),
             Self::Storage if DECLARING.contains(&text) => Some(Self::Keyword),
             Self::Storage => Some(Self::Built),
             token => Some(token),
@@ -306,7 +304,14 @@ mod syntect_syntaxes {
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         };
-        let token = if is("meta.object-literal.key") || is("meta.mapping.key") {
+        let token = if is("entity.name.type.class.java")
+            || is("entity.name.class.java")
+            || is("support.class.java")
+        {
+            Token::Built
+        } else if is("storage.type.annotation.java") || is("variable.annotation.java") {
+            Token::Attr
+        } else if is("meta.object-literal.key") || is("meta.mapping.key") {
             Token::Attr
         } else if is("punctuation") || is("invalid") || is("meta") || is("source") || is("text") {
             // Delimiters belong to what they delimit; the rest are
@@ -339,7 +344,7 @@ mod syntect_syntaxes {
         } else if is("support.function.builtin") || is("support.type") || is("entity.name.tag") {
             Token::Built
         } else if is("keyword.operator") {
-            // Words are keywords (`as`, `typeof`, `in`), symbols are plain.
+            // Words are keywords (`as`, `typeof`, `in`), symbols can opt into a source color.
             Token::Operator
         } else if is("storage.type") {
             // `storage.type.function.rust` declares, `storage.type.numeric.go`

@@ -1668,6 +1668,21 @@ mod tests {
                 .collect()
         }
 
+        #[test]
+        fn java_emits_distinct_source_tokens() {
+            let code = "public class Sample {\n    int count = 42; // note\n    String label = \"abc\";\n}";
+            let h = highlighted("java", code);
+            for (line, word, expected) in [
+                (0, "public", Token::Keyword),
+                (1, "int", Token::Built),
+                (1, "42", Token::Number),
+                (1, "note", Token::Comment),
+                (2, "abc", Token::String),
+            ] {
+                assert_eq!(token_of(&h, code, line, word), Some(expected), "{word}");
+            }
+        }
+
         /// The token covering `word` on `line`.
         fn token_of(
             highlighter: &Highlighter,
