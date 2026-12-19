@@ -99,6 +99,41 @@ fn literal_pipe_edit(raw: &str, left: &str, removed: &str, right: &str, inserted
         })
 }
 
+/// Prove a word edit in the only visible line, without reparsing the line.
+/// The adapter must validate the paragraph, the immutable source including
+/// any trailing spaces/EOL, both grapheme seams and the actual rich target.
+/// No punctuation that can introduce Markdown is admitted. A literal pipe
+/// cannot introduce a table without a second line.
+pub fn literal_line_edit(
+    previous: &str,
+    range: Range<usize>,
+    inserted: &str,
+    target: &std::sync::Arc<str>,
+) -> Option<crate::mapping::SharedUnits> {
+    let left = previous.get(..range.start)?;
+    let right = previous.get(range.end..)?;
+    let removed = previous.get(range)?;
+    if removed.is_empty() == inserted.is_empty()
+        || !left
+            .trim_end_matches(diacritic)
+            .ends_with(char::is_alphabetic)
+        || !right.starts_with(char::is_alphabetic)
+        || !container_word(inserted)
+        || !container_word(removed)
+        || target.strip_prefix(left)?.strip_prefix(inserted)? != right
+    {
+        return None;
+    }
+    if previous.contains('|') {
+        if !literal_pipe_edit(previous, left, removed, right, inserted) {
+            return None;
+        }
+    } else if !previous.chars().all(|c| BlockKind::Paragraph.allows(c)) {
+        return None;
+    }
+    Some(crate::mapping::SharedUnits::literal_line(target.clone()))
+}
+
 impl<'a> BlockEdit<'a> {
     pub fn plan(
         kind: BlockKind,

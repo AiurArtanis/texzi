@@ -7,6 +7,7 @@ use texzi_markdown::{
     mapping::shifted_range,
 };
 
+mod single_line;
 mod table_word;
 
 fn boundary(s: &str, byte: usize) -> bool {
@@ -89,6 +90,11 @@ pub(super) fn project(
     }
     let at = block.unique_text_source(offset)?;
     let to = block.unique_text_source(end)?;
+    if kind == BlockKind::Paragraph
+        && let Some(change) = single_line::project(current, next, step, at..to, text)
+    {
+        return Some(change);
+    }
     let plan = BlockEdit::plan(kind, &current.source, span.clone(), at..to, text).ok()?;
     let paragraph = plan.replacement();
     if plan.requires_literal_paragraph()

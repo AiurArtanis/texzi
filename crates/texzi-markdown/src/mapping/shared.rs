@@ -1,25 +1,48 @@
 //! Reuse an unchanged block's mappings as edits move its absolute source
 //! position. Rich coordinates remain local to the same block.
-use super::{Position, Unit, UnitEdges, Unmapped, shifted_range};
+use super::{Position, Unit, UnitEdges, Unmapped, line::LineIndex, shifted_range};
 use std::{
     ops::{Deref, Range},
     slice,
     sync::{Arc, OnceLock},
 };
 
+#[derive(Clone, Debug)]
+enum Buffer {
+    Dense(Vec<Unit>),
+    Line(Box<LineIndex>),
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::Dense(Vec::new())
+    }
+}
+
+impl Deref for Buffer {
+    type Target = [Unit];
+
+    fn deref(&self) -> &[Unit] {
+        match self {
+            Self::Dense(units) => units,
+            Self::Line(line) => line.units(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SharedUnits {
-    original: Arc<Vec<Unit>>,
+    original: Arc<Buffer>,
     original_start: usize,
     current: Range<usize>,
-    absolute: OnceLock<Arc<Vec<Unit>>>,
+    absolute: OnceLock<Arc<Buffer>>,
 }
 
 impl From<Vec<Unit>> for SharedUnits {
     fn from(units: Vec<Unit>) -> Self {
         let current = extent(&units);
         Self {
-            original: Arc::new(units),
+            original: Arc::new(Buffer::Dense(units)),
             original_start: current.start,
             current,
             absolute: OnceLock::new(),
@@ -40,10 +63,33 @@ fn extent(units: &[Unit]) -> Range<usize> {
 }
 
 impl SharedUnits {
+    /// Only for one verified, nonempty, unmarked paragraph at byte zero.
+    pub(crate) fn literal_line(text: Arc<str>) -> Self {
+        debug_assert!(!text.is_empty());
+        Self {
+            original_start: 0,
+            current: 0..text.len(),
+            original: Arc::new(Buffer::Line(Box::new(LineIndex::new(text)))),
+            absolute: OnceLock::new(),
+        }
+    }
+
+    fn line(&self, split: usize) -> Option<&LineIndex> {
+        match &*self.original {
+            Buffer::Line(line) if split == line.len() => Some(line),
+            _ => None,
+        }
+    }
+
+    /// Number of sparse offset pairs while no complete unit array is cached.
+    pub fn sparse_checkpoints(&self) -> Option<usize> {
+        self.line(self.len())?.checkpoint_count()
+    }
+
     /// Both extrema are known when a block is built. The complete result fits
     /// if and only if both bounds do, even across repeated changes of direction.
     pub fn shift_source_between(&mut self, old: usize, new: usize) -> Option<()> {
-        if old != new && !self.original.is_empty() {
+        if old != new && !self.is_empty() {
             let next = shifted_range(&self.current, old, new)?;
             self.current = next;
             self.absolute.take();
@@ -76,7 +122,15 @@ impl SharedUnits {
     }
 
     pub fn to_source(&self, split: usize, rich: usize) -> Position {
-        match self.edges(split).to_source(rich) {
+        let position = if let Some(line) = self.line(split) {
+            let Some(unit) = line.edge(rich, true) else {
+                return Position::Unmappable(Unmapped::NoOwnedBoundary);
+            };
+            UnitEdges::new(&[unit], &[]).to_source(rich)
+        } else {
+            self.edges(split).to_source(rich)
+        };
+        match position {
             Position::Exact(byte) => Position::Exact(self.absolute_byte(byte)),
             Position::BoundaryOnly(mut bytes) => {
                 for byte in &mut bytes {
@@ -92,7 +146,14 @@ impl SharedUnits {
         if absolute < self.current.start || absolute > self.current.end {
             return Position::Unmappable(Unmapped::NoOwnedBoundary);
         }
-        self.edges(split).to_rich(self.original_byte(absolute))
+        let byte = self.original_byte(absolute);
+        if let Some(line) = self.line(split) {
+            let Some(unit) = line.edge(byte, false) else {
+                return Position::Unmappable(Unmapped::NoOwnedBoundary);
+            };
+            return UnitEdges::new(&[unit], &[]).to_rich(byte);
+        }
+        self.edges(split).to_rich(byte)
     }
 
     fn absolute_unit(&self, unit: &Unit) -> Unit {
@@ -103,6 +164,9 @@ impl SharedUnits {
     }
 
     pub fn unit_at(&self, split: usize, rich: usize) -> Option<Unit> {
+        if let Some(line) = self.line(split) {
+            return Some(self.absolute_unit(&line.unit_at(rich)?));
+        }
         self.edges(split)
             .unit_at(rich)
             .map(|unit| self.absolute_unit(unit))
@@ -119,31 +183,37 @@ impl SharedUnits {
     }
 
     pub fn len(&self) -> usize {
-        self.original.len()
+        match &*self.original {
+            Buffer::Dense(units) => units.len(),
+            Buffer::Line(line) => line.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.original.is_empty()
+        self.len() == 0
     }
 
     /// Shape-changing import operations (e.g. a displayed wiki alias) edit
     /// only this block, even if a previously built projection still holds it.
     pub fn edit(&mut self, update: impl FnOnce(&mut Vec<Unit>)) {
-        if self.current.start != self.original_start {
+        if self.current.start != self.original_start || matches!(&*self.original, Buffer::Line(_)) {
             self.original = self.absolute.take().unwrap_or_else(|| self.translated());
         }
-        update(Arc::make_mut(&mut self.original));
+        let Buffer::Dense(units) = Arc::make_mut(&mut self.original) else {
+            unreachable!("translated edit buffer must be dense");
+        };
+        update(units);
         self.current = extent(&self.original);
         self.original_start = self.current.start;
     }
 
-    fn translated(&self) -> Arc<Vec<Unit>> {
-        Arc::new(
+    fn translated(&self) -> Arc<Buffer> {
+        Arc::new(Buffer::Dense(
             self.original
                 .iter()
                 .map(|unit| self.absolute_unit(unit))
                 .collect(),
-        )
+        ))
     }
 }
 

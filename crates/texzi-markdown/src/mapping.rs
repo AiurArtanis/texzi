@@ -3,6 +3,7 @@
 //! These coordinates belong to the snapshot used to construct the leaves.
 use std::{borrow::Cow, ops::Range};
 
+mod line;
 mod shared;
 pub use shared::SharedUnits;
 
@@ -327,7 +328,7 @@ pub fn bind_verbatim_prose(
     source: &str,
     span: Range<usize>,
     parsed: &str,
-    (mut rich, visible): (usize, &str),
+    (rich, visible): (usize, &str),
 ) -> Option<Vec<Unit>> {
     let raw = source.get(span.clone())?;
     if raw.is_empty()
@@ -343,16 +344,21 @@ pub fn bind_verbatim_prose(
     // the final units, without an intermediate pair of ranges per scalar.
     rich.checked_add(raw.len())?;
     let mut units = Vec::with_capacity(raw.chars().count());
-    for (offset, ch) in raw.char_indices() {
-        let start = span.start + offset;
+    units.extend(verbatim_units(raw, span.start, rich));
+    Some(units)
+}
+
+fn verbatim_units(text: &str, byte: usize, mut rich: usize) -> impl Iterator<Item = Unit> + '_ {
+    text.char_indices().map(move |(offset, ch)| {
+        let start = byte + offset;
         let end = rich + ch.len_utf16();
-        units.push(Unit {
+        let unit = Unit {
             rich: rich..end,
             source: start..start + ch.len_utf8(),
-        });
+        };
         rich = end;
-    }
-    Some(units)
+        unit
+    })
 }
 
 /// Bind parser-owned leaves to view leaves in document order. Each view
