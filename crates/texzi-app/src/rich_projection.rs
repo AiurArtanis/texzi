@@ -35,6 +35,7 @@ mod heading_gaps;
 mod heading_import;
 mod heading_spaces;
 mod input_markers;
+mod quote_edges;
 pub(crate) use heading_spaces::GeneratedSpaces;
 pub(crate) mod image_width;
 mod list_items;
@@ -1047,6 +1048,9 @@ impl Projection {
                 blocks.pop();
                 node = ordinary;
                 block_source.start = start;
+            }
+            if !opaque && node.ty().name() == "blockquote" {
+                quote_edges::restore(&mut node, raw);
             }
             let mut text_map =
                 text_map::TextMap::build(&node, child, &source, opaque, span, has_underline);

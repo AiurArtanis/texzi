@@ -201,6 +201,9 @@ impl TextMap {
                 source: byte..byte,
             });
         }
+        if !opaque && node.ty().name() == "blockquote" {
+            super::quote_edges::map(node, &span, &source[span.clone()], &mut units);
+        }
         let inline_start = units.len();
         if !opaque {
             let mut ast_atoms = Vec::new();

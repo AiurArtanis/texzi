@@ -24,6 +24,12 @@ pub(super) fn edit(
         return None;
     };
     let caret = p.doc.resolve(step.from).ok()?;
+    if action == Break::Block && caret.depth == 2 && caret.node(1).ty().name() == "blockquote" {
+        let block = p.blocks.get(caret.index(0))?;
+        if let Some(edit) = super::quote_edges::split(p, block, &caret, next) {
+            return Some(edit);
+        }
+    }
     if caret.depth == 0
         || caret.parent_offset == 0
         || caret.parent_offset == caret.parent().content().size()
