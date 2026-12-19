@@ -43,6 +43,32 @@ fn two_quote_markers_keep_the_inner_blank_and_typed_history() {
 }
 
 #[test]
+fn pending_stars_before_text_preserve_the_unselected_suffix() {
+    for (source, head, tail) in [("|tail", "", "tail"), ("A |中", "A ", "中")] {
+        replay(json!({
+            "id":"Q-STRONG-BEFORE-WORD","source":source,
+            "steps":[{"text":"*"},{"text":"*"},{"text":"A"},{"text":"B"},
+                {"text":"*"},{"text":"*","ruleText":format!("{head}**AB**{tail}"),
+                 "textContent":format!("{head}AB{tail}")}],
+            "untouchedSuffix":tail,"final":format!("{head}**AB**{tail}")
+        }));
+    }
+}
+
+#[test]
+fn leading_angle_bracket_keeps_the_following_literal_keystrokes() {
+    for literal in ["<div>AB</div>", "<https://example.invalid/AB>"] {
+        let mut steps: Vec<_> = literal
+            .chars()
+            .map(|ch| json!({"text":ch.to_string()}))
+            .collect();
+        steps.last_mut().unwrap()["textContent"] = json!(literal);
+        replay(json!({"id":"Q-LEADING-ANGLE","source":"|","steps":steps,
+                      "requiresEdit":true,"exactKeySequence":true}));
+    }
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()

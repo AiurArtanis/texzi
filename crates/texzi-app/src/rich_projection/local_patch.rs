@@ -11,7 +11,7 @@ use std::{borrow::Cow, ops::Range};
 
 use texzi_markdown::mapping::indented_code_prefix;
 pub(super) use texzi_markdown::spelling::inline_spellings;
-use texzi_markdown::spelling::{SPACE_ENTITY, text_spellings};
+use texzi_markdown::spelling::{SPACE_ENTITY, Spelling, text_spellings};
 
 impl Projection {
     /// A deletion at the edge can expose an ordinary content space to the
@@ -216,7 +216,37 @@ pub(super) fn text_step(
             })
         })
         .flatten();
-    for spelling in text_spellings(&text, heading) {
+    // A later keystroke cannot safely go back and escape an opener that
+    // already belongs to the author. Protect only the new punctuation.
+    // Keep a pending star run literal until Quiet owns both edges; before
+    // a word, one unescaped star may otherwise form unintended emphasis.
+    let protect = step.from == step.to
+        && matches!(text.as_str(), "<" | "*")
+        && step.slice.content.child_count() == 1
+        && step.slice.content.child(0).marks().is_empty()
+        && p.doc.resolve(step.from).is_ok_and(|at| {
+            if at.depth != 1 || at.parent().ty().name() != "paragraph" {
+                return false;
+            }
+            if text == "<" {
+                return at.parent().content().size() == 0;
+            }
+            at.node_before()
+                .is_some_and(|n| n.marks().is_empty() && n.text().is_some_and(|s| s.ends_with('*')))
+                || at.node_after().is_some_and(|n| {
+                    n.marks().is_empty()
+                        && n.text()
+                            .is_some_and(|s| s.starts_with(char::is_alphanumeric))
+                })
+        });
+    let protected = protect.then(|| Spelling {
+        text: format!("\\{text}"),
+        generated_spaces: Vec::new(),
+    });
+    for spelling in protected
+        .into_iter()
+        .chain(text_spellings(&text, heading).filter(|s| !protect || s.text == text))
+    {
         let inserted = spelling.text;
         let generated = spelling.generated_spaces;
         for &a in &starts {
