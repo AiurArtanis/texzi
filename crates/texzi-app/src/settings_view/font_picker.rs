@@ -8,13 +8,44 @@ use windows::{
     core::Interface,
 };
 
+struct Family {
+    title: String,
+    mono: bool,
+}
+
+// Listbox matches its title. Keep DirectWrite's original index-zero name as
+// the sole setting value and search the other localized spelling in the same row.
+fn family_title(name: &str, aliases: impl Iterator<Item = String>) -> String {
+    let mut title = name.to_owned();
+    let mut english = name.is_ascii();
+    let mut han = name.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+    for alias in aliases {
+        if english && han {
+            break;
+        }
+        if alias.trim().is_empty() || alias.chars().any(char::is_control) {
+            continue;
+        }
+        let translated = alias
+            .chars()
+            .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+        if (!english && alias.is_ascii()) || (!han && translated) {
+            title.push_str(" · ");
+            title.push_str(&alias);
+            english |= alias.is_ascii();
+            han |= translated;
+        }
+    }
+    title
+}
+
 // Keep only family names, never share apartment-bound objects between windows.
-fn installed() -> &'static BTreeMap<String, bool> {
-    static FAMILIES: OnceLock<BTreeMap<String, bool>> = OnceLock::new();
+fn installed() -> &'static BTreeMap<String, Family> {
+    static FAMILIES: OnceLock<BTreeMap<String, Family>> = OnceLock::new();
     FAMILIES.get_or_init(|| enumerate().unwrap_or_default())
 }
 
-fn enumerate() -> Option<BTreeMap<String, bool>> {
+fn enumerate() -> Option<BTreeMap<String, Family>> {
     // SAFETY: DirectWrite owns the collection. Family indices come from that collection,
     // and GetString takes a buffer sized for its UTF-16 result including the terminator.
     unsafe {
@@ -55,7 +86,16 @@ fn enumerate() -> Option<BTreeMap<String, bool>> {
                 )
                 .and_then(|face| face.cast::<IDWriteFont1>())
                 .is_ok_and(|face| face.IsMonospacedFont().as_bool());
-            families.insert(name, mono);
+            let title = family_title(
+                &name,
+                (1..names.GetCount()).filter_map(|index| {
+                    let len = names.GetStringLength(index).ok()?;
+                    let mut buf = vec![0; len as usize + 1];
+                    names.GetString(index, &mut buf).ok()?;
+                    String::from_utf16(&buf[..len as usize]).ok()
+                }),
+            );
+            families.insert(name, Family { title, mono });
         }
         Some(families)
     }
@@ -168,9 +208,12 @@ fn picker(
     let default = settings::definition(id)["default"].as_str().unwrap();
     let default_label = i18n::text("settings.defaultFont");
     let mut items = vec![nsh_base::SelectItem::new(default, default_label)];
-    for (name, mono) in installed() {
-        if name != default && (id != settings::FONT_FAMILY || *mono) {
-            items.push(nsh_base::SelectItem::new(name.clone(), name.clone()));
+    for (name, family) in installed() {
+        if name != default && (id != settings::FONT_FAMILY || family.mono) {
+            items.push(nsh_base::SelectItem::new(
+                name.clone(),
+                family.title.clone(),
+            ));
         }
     }
     nsh_base::select()
@@ -231,6 +274,29 @@ mod tests {
     use super::*;
     use crate::{editor_owner::NativeView, rich_owner::ModeGate};
     use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+
+    #[test]
+    fn localized_font_search_shares_one_candidate_without_changing_the_setting_value() {
+        for (primary, alternative) in [
+            ("Microsoft YaHei", "微软雅黑"),
+            ("微软雅黑", "Microsoft YaHei"),
+        ] {
+            let title = family_title(
+                primary,
+                [
+                    "".to_owned(),
+                    primary.to_owned(),
+                    alternative.to_owned(),
+                    alternative.to_owned(),
+                ]
+                .into_iter(),
+            );
+            let row = nsh_base::SelectItem::new(primary, title);
+            assert_eq!(row.value.to_string(), primary);
+            assert!(row.title.to_lowercase().contains("ya"));
+            assert_eq!(row.title.matches("微软雅黑").count(), 1);
+        }
+    }
 
     #[component]
     fn MixedFonts() -> impl IntoElement {
