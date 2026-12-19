@@ -3,13 +3,13 @@ use super::*;
 use crate::{
     editor_owner::NativeView,
     rich_owner::ModeGate,
-    rich_projection::{import_format, references, text_map::TextMap},
+    rich_projection::{TABLE_AST_REUSES, import_format, references, table_rows, text_map::TextMap},
 };
 use nsh_base::editor::{ExternalDocument, ExternalSelections};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write, time::Instant};
 
-/// The old two-parse route is kept as an independent oracle in tests only.
+/// Force the original block reader as an independent oracle, even on a hit.
 /// The timings here are separate calls, not a decomposition of gate.to_rich().
 fn check_reader(p: &Projection) {
     let schema = p.doc.schema();
@@ -88,21 +88,63 @@ fn original_table_reader_and_source_map_agree() {
     ] {
         for tail in ["", "\n"] {
             let source = format!("| H | I |\n| --- | --- |\n{line}{tail}");
-            check_reader(&Projection::parse(&schema, source).unwrap());
+            let before = TABLE_AST_REUSES.get();
+            let p = Projection::parse(&schema, source.clone()).unwrap();
+            assert_eq!(TABLE_AST_REUSES.get() - before, 1);
+            assert_eq!(p.source, source);
+            check_reader(&p);
         }
     }
+}
+
+#[test]
+fn empty_cell_and_joined_text_keep_their_coordinates_on_mixed_disk() {
+    // Literal web links are flattened before both readers. Fragment joins
+    // adjacent text without collapsing authored spaces or filling empty cells.
+    let raw = "| H | I |\n| --- | --- |\n| 前  https://example.org 后 | __keep__ |\n|    | abcd |\n";
+    let before = TABLE_AST_REUSES.get();
+    let p = Projection::parse(manager().schema(), raw.into()).unwrap();
+    assert_eq!(TABLE_AST_REUSES.get() - before, 1);
+    check_reader(&p);
+    let label = p.doc.child(0).child(1).child(0).child(0);
+    assert_eq!(label.child_count(), 1);
+    assert_eq!(label.child(0).text(), Some("前  https://example.org 后"));
+    let empty = raw.find("|    |").unwrap() + 2;
+    let positions: Vec<_> = table_rows::empty_positions(&p.blocks[0], raw).collect();
+    assert_eq!(positions.len(), 1);
+    let (rich, byte) = positions[0];
+    assert_eq!(byte, empty);
+    assert_eq!(p.rich_position(empty), Some(rich));
+    assert_eq!(p.source_position(rich), Some(empty));
+
+    let disk = |s: &str| format!("\u{feff}{}", s.replacen('\n', "\r\n", 2));
+    let case = serde_json::json!({
+        "id": "table-open-mixed", "source": raw, "originalDisk": disk(raw),
+        "caretByte": raw.find("abcd").unwrap() + 2,
+        "requiresEdit": true, "exactKeySequence": true, "autoCjkSpacing": false,
+        "steps": [{"text":"𠀀","ownUndo":true,"path":"doc/table/tableRow/tableCell/paragraph",
+                   "textContent":"ab𠀀cd","offset":4}],
+        "finalDisk": disk(&raw.replace("abcd", "ab𠀀cd")),
+    });
+    crate::quiet_input_tests::run_case(&case, "\n");
 }
 
 #[test]
 fn extensions_and_context_stay_with_the_reader() {
     let schema = manager().schema().clone();
     let table = "| H | I |\n| --- | --- |\n| A | B |";
-    let mut controls = vec![
+    // The reader owns alignment, pads short rows and drops surplus cells.
+    let original_reader = [
         table.replace("| --- | --- |", "| :--- | ---: |"),
         table.replace("| A | B |", "| A |"),
         table.replace("| A | B |", "| A | B | C |"),
+    ];
+    let marker = crate::rich_projection::headerless_table_marker();
+    let mut controls = vec![
         format!("Before\n\n{table}"),
         format!("{table}\n\nAfter"),
+        format!("{table}\n\n"),
+        format!("{marker}\n{table}"),
         table.replace('\n', "\r\n"),
     ];
     for spelling in [
@@ -119,8 +161,8 @@ fn extensions_and_context_stay_with_the_reader() {
     ] {
         controls.push(table.replace(" A ", &format!(" {spelling} ")));
     }
-    for raw in controls {
-        let tree = import_format().parse_mdast(&raw, &parse_options()).unwrap();
+    for raw in original_reader.iter().chain(&controls) {
+        let tree = import_format().parse_mdast(raw, &parse_options()).unwrap();
         let table = tree
             .children()
             .unwrap()
@@ -128,9 +170,16 @@ fn extensions_and_context_stay_with_the_reader() {
             .find(|child| matches!(child, mdast::Node::Table(_)))
             .unwrap_or_else(|| panic!("not a table: {raw:?}"));
         assert!(
-            crate::rich_projection::table_import::from_ast(&schema, table, &raw).is_none(),
+            crate::rich_projection::table_import::from_ast(&schema, table, raw).is_none(),
             "{raw:?}"
         );
+        let before = TABLE_AST_REUSES.get();
+        let p = Projection::parse(&schema, raw.clone()).unwrap();
+        assert_eq!(TABLE_AST_REUSES.get(), before, "{raw:?}");
+        assert_eq!(&p.source, raw);
+        if original_reader.contains(raw) {
+            assert_eq!(p.doc, import_format().parse(&schema, raw).unwrap());
+        }
     }
 }
 
@@ -169,10 +218,13 @@ fn restored_table_at_word_keeps_the_original_import_and_history() {
     )
     .unwrap();
     let gate = ModeGate::new(view.clone(), view.sibling().unwrap());
+    let before_open = TABLE_AST_REUSES.get();
     let start = Instant::now();
     gate.to_rich();
     let open_us = start.elapsed().as_micros();
     assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    let reused = TABLE_AST_REUSES.get() - before_open;
+    assert_eq!(reused, 1);
     let session = gate.session();
     let state = session.state();
     assert_eq!(state.selection().cursor().unwrap().pos, 46);
@@ -186,7 +238,7 @@ fn restored_table_at_word_keeps_the_original_import_and_history() {
         let anchor_us = start.elapsed().as_micros();
         assert_eq!(p.blocks[0].text_map.units.len(), 879_978);
         eprintln!(
-            "TABLE_OPEN open_us={open_us} anchor_us={anchor_us} empty_cache={} byte=63 pos=46",
+            "TABLE_OPEN open_us={open_us} anchor_us={anchor_us} empty_cache={} byte=63 pos=46 reused={reused}",
             p.blocks[0].table_cells.get().is_some()
         );
         check_reader(p);

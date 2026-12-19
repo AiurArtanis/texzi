@@ -1063,6 +1063,8 @@ impl Projection {
             {
                 // No reference overlay or independent block parse is needed
                 // for this complete table. Keep the usual source map below.
+                #[cfg(test)]
+                TABLE_AST_REUSES.set(TABLE_AST_REUSES.get() + 1);
                 Some(doc)
             } else {
                 references::import_source(child, &source, &definitions)
@@ -2211,4 +2213,5 @@ fn task_selection_edits(
 #[cfg(test)]
 thread_local! {
     pub(crate) static FULL_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TABLE_AST_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
