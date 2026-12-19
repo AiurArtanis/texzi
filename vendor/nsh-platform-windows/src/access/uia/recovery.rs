@@ -332,6 +332,7 @@ mod tests {
             ..Environment::default()
         };
         let surface = Surface::new(env);
+        surface.record_events();
         let neighbor = Surface::new(env);
         let behind = body(&surface);
         let other = body(&neighbor);
