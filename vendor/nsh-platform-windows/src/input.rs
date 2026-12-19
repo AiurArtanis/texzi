@@ -292,8 +292,8 @@ pub(crate) struct Input {
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no ordinary pointer.
     mouse_buttons: Cell<u8>,
-    /// The workbench editor that captured a middle-button rectangle.
     middle_tab: RefCell<Option<(NshView, f32, f32)>>,
+    /// The workbench editor that captured a middle-button rectangle.
     editor_rectangle: RefCell<Option<EditorRectangle>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
@@ -1081,6 +1081,10 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
 
 // --- Events from the window ---------------------------------------------------------
 
+pub(crate) fn cancel_middle_tab(surface: &Surface) {
+    surface.input.middle_tab.take();
+}
+
 /// A pointer event from the window.
 pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     // Before the press acts: the focus it moves does not show
@@ -1090,6 +1094,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         surface.control(|c| c.set_input_modality(InputModality::Pointer));
     }
     let key = if event.touch || event.pen {
+        cancel_middle_tab(surface);
         Key::Touch(event.pointer)
     } else {
         Key::Mouse
@@ -1103,7 +1108,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 && shown(&tab)
                 && (event.x - x).abs() < 4.0
                 && (event.y - y).abs() < 4.0
-                && middle_tab_at(surface, &event).is_some_and(|hit| hit.id() == tab.id());
+                && middle_tab_at(surface, &event).is_some_and(|hit| hit == tab);
             match event.kind {
                 PointerKind::Move if same && event.buttons == 1 << MIDDLE_BUTTON => {
                     surface.input.middle_tab.replace(Some((tab, x, y)));
@@ -3463,8 +3468,6 @@ mod tests {
         assert_eq!(pressed(60.0), None);
     }
 
-    /// A click on blank space (no stop of the keyboard focus) blurs the
-    /// field that has the focus; a click on the field keeps it.
     #[test]
     fn middle_click_requires_the_same_tab_without_an_intervening_drag() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
@@ -3514,6 +3517,12 @@ mod tests {
         mouse(PointerKind::Up, (60.0, 60.0), 0);
         mouse(PointerKind::Down, (139.0, 60.0), held);
         mouse(PointerKind::Up, (141.0, 60.0), 0);
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Cancel, (-1.0, -1.0), 0);
+        mouse(PointerKind::Up, (60.0, 60.0), 0);
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        cancel_middle_tab(&surface);
+        mouse(PointerKind::Up, (60.0, 60.0), 0);
         assert!(surface.take_events().is_empty());
     }
 
@@ -3609,6 +3618,8 @@ mod tests {
         );
     }
 
+    /// A click on blank space (no stop of the keyboard focus) blurs the
+    /// field that has the focus; a click on the field keeps it.
     #[test]
     fn a_click_on_blank_space_blurs_the_field() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
