@@ -9,36 +9,148 @@ use nsh_base::rich_editor::{
 };
 use std::{borrow::Cow, ops::Range};
 
-fn escaped(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_punctuation() {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
+use texzi_markdown::mapping::indented_code_prefix;
+pub(super) use texzi_markdown::spelling::inline_spellings;
+use texzi_markdown::spelling::{SPACE_ENTITY, text_spellings};
 
-fn encoded(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        match ch {
-            ' ' => out.push_str("&#32;"),
-            '\t' => out.push_str("&#9;"),
-            _ => {
-                if ch.is_ascii_punctuation() {
-                    out.push('\\');
-                }
-                out.push(ch);
+impl Projection {
+    /// A deletion at the edge can expose an ordinary content space to the
+    /// Markdown parser's indentation/trailing-space trimming. Shield only the
+    /// single adjacent, mapped character. Authored indentation is not text.
+    pub(crate) fn exposed_space(&self, step: &ReplaceStep) -> Option<(Range<usize>, &'static str)> {
+        if step.from >= step.to || step.slice.size() != 0 || step.structure {
+            return None;
+        }
+        let from = self.doc.resolve(step.from).ok()?;
+        let to = self.doc.resolve(step.to).ok()?;
+        if from.depth != 1
+            || !from.same_parent(&to)
+            || !matches!(from.parent().ty().name(), "paragraph" | "heading")
+        {
+            return None;
+        }
+        let block = self.blocks.get(from.index(0))?;
+        if block.opaque {
+            return None;
+        }
+        let start = from.parent_offset + 1;
+        let end = to.parent_offset + 1;
+        let (a, z, space) = if start == 1 {
+            (start, end + 1, end)
+        } else if to.parent_offset == to.parent().content().size() {
+            (start.checked_sub(1)?, end, start - 1)
+        } else {
+            return None;
+        };
+        let mut at = a;
+        let mut bytes: Option<Range<usize>> = None;
+        for unit in block
+            .text_map
+            .units
+            .iter()
+            .filter(|u| u.rich.end > a && u.rich.start < z)
+        {
+            if unit.rich.start != at || unit.rich.end > z {
+                return None;
             }
+            if at == space && self.source.get(unit.source.clone())? != " " {
+                return None;
+            }
+            if let Some(r) = bytes.as_mut() {
+                if r.end != unit.source.start {
+                    return None;
+                }
+                r.end = unit.source.end;
+            } else {
+                bytes = Some(unit.source.clone());
+            }
+            at = unit.rich.end;
         }
+        if at != z || space == 0 {
+            return None;
+        }
+        Some((bytes?, SPACE_ENTITY))
     }
-    out
 }
 
-pub(super) fn inline_spellings(text: &str) -> [String; 3] {
-    [text.to_owned(), escaped(text), encoded(text)]
+/// Deleting a space on either side of an underscore span can leave a
+/// delimiter inside a word. Change just that pair, after the literal
+/// deletion failed to represent the requested tree.
+pub(super) fn underscore_seam(
+    p: &Projection,
+    next: &Node,
+    step: &ReplaceStep,
+) -> Option<(Vec<SourceEdit>, Projection)> {
+    if step.to != step.from + 1 || step.slice.size() != 0 {
+        return None;
+    }
+    let a = p.doc.resolve(step.from).ok()?;
+    let b = p.doc.resolve(step.to).ok()?;
+    if a.depth != 1
+        || !a.same_parent(&b)
+        || !matches!(a.parent().ty().name(), "heading" | "paragraph")
+    {
+        return None;
+    }
+    let block = p.blocks.get(a.index(0))?;
+    if block.opaque {
+        return None;
+    }
+    let left = a.node_before()?;
+    let right = b.node_after()?;
+    let before = left.marks().is_empty();
+    let marked = if before && b.text_offset() == 0 && left.text()?.ends_with(char::is_alphanumeric)
+    {
+        right
+    } else if !before
+        && a.text_offset() == 0
+        && right.marks().is_empty()
+        && right.text()?.starts_with(char::is_alphanumeric)
+    {
+        left
+    } else {
+        return None;
+    };
+    let [mark] = marked.marks() else { return None };
+    let (old, new) = match mark.ty.name() {
+        "bold" => ("__", "**"),
+        "italic" => ("_", "*"),
+        _ => return None,
+    };
+    let space = block
+        .text_map
+        .units
+        .iter()
+        .find(|u| u.rich == (a.parent_offset + 1..b.parent_offset + 1))?
+        .source
+        .clone();
+    let text = marked.text()?;
+    let width = old.len();
+    let begin = if before {
+        space.end
+    } else {
+        space.start.checked_sub(2 * width + text.len())?
+    };
+    let end = begin + width + text.len();
+    if begin < block.source.start
+        || end + width > block.source.end
+        || p.source.get(space.clone())? != " "
+        || p.source.get(begin..begin + width)? != old
+        || p.source.get(begin + width..end)? != text
+        || p.source.get(end..end + width)? != old
+    {
+        return None;
+    }
+    let edits = vec![
+        (begin.min(space.start)..begin + width, new.to_owned()),
+        (end..(end + width).max(space.end), new.to_owned()),
+    ];
+    let mut raw = p.source.clone();
+    for (range, text) in edits.iter().rev() {
+        raw.replace_range(range.clone(), text);
+    }
+    let projected = Projection::parse_live(next, raw).ok()?;
+    (&projected.doc == next).then_some((edits, projected))
 }
 
 fn candidates(p: &Projection, pos: usize) -> Vec<usize> {
@@ -104,34 +216,9 @@ pub(super) fn text_step(
             })
         })
         .flatten();
-    let [literal, escaped, encoded] = inline_spellings(&text);
-    let edges = [false, true].into_iter().filter_map(|escape| {
-        let bounds = heading?;
-        if escape && !text.bytes().any(|b| b.is_ascii_punctuation()) {
-            return None;
-        }
-        super::heading_spaces::edge_spelling(&text, bounds, escape)
-    });
-    // Both candidates have no generated offsets. Keep the heading edge
-    // and encoded candidates distinct, even when their bytes coincide.
-    let distinct_escape = (escaped != literal).then_some((escaped, Vec::new()));
-    let spellings = std::iter::once((literal, Vec::new()))
-        .chain(distinct_escape)
-        .chain(edges)
-        .chain(std::iter::once_with(|| {
-            // The general encoder escapes all literal ASCII punctuation, so
-            // these tokens can only have come from its input spaces.
-            let offsets = if heading.is_some() {
-                encoded
-                    .match_indices(super::heading_spaces::ENTITY)
-                    .map(|(at, _)| at)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (encoded, offsets)
-        }));
-    for (inserted, generated) in spellings {
+    for spelling in text_spellings(&text, heading) {
+        let inserted = spelling.text;
+        let generated = spelling.generated_spaces;
         for &a in &starts {
             for &z in &ends {
                 if a > z || (step.from == step.to && a != z) {
@@ -145,7 +232,7 @@ pub(super) fn text_step(
                 let counts = |n| std::iter::once(n).chain((n != 0).then_some(0));
                 for (before, after) in counts(left).flat_map(|l| counts(right).map(move |r| (l, r)))
                 {
-                    let width = super::heading_spaces::ENTITY.len();
+                    let width = SPACE_ENTITY.len();
                     let range = a - before * width..z + after * width;
                     let replacement = if before == 0 && after == 0 {
                         Cow::Borrowed(inserted.as_str())
@@ -172,7 +259,21 @@ pub(super) fn text_step(
             }
         }
     }
-    code_line_start(p, next, step, &text)
+    if text.is_empty()
+        && let Some((range, replacement)) = p.exposed_space(step)
+    {
+        let mut raw = p.source.clone();
+        raw.replace_range(range.clone(), replacement);
+        if let Ok(mut projected) = Projection::parse_live(next, raw)
+            && &projected.doc == next
+        {
+            projected
+                .generated_spaces
+                .record_inserted(range.start, &[0]);
+            return Some(((range, replacement.to_owned()), projected));
+        }
+    }
+    code_line_edit(p, next, step, &text)
 }
 
 // The full parse above remains authoritative. Only transfer already computed
@@ -243,16 +344,15 @@ fn reuse_list_offsets(
     }
 }
 
-/// A code line may have less indentation than its opening fence. Typing a
-/// leading space there first needs the missing syntax indentation. The usual
-/// literal edit already ran and the entire proposed document must still match.
-fn code_line_start(
+/// The literal edit failed. A code block can own indentation not exposed
+/// as text. Supply only that syntax, then verify the complete next tree.
+fn code_line_edit(
     p: &Projection,
     next: &Node,
     step: &ReplaceStep,
     text: &str,
 ) -> Option<(SourceEdit, Projection)> {
-    if step.from != step.to || !text.starts_with([' ', '\t', '\n']) {
+    if step.from != step.to || text.is_empty() {
         return None;
     }
     let pos = p.doc.resolve(step.from).ok()?;
@@ -263,11 +363,11 @@ fn code_line_start(
     let indent = super::top_level_fence_indent(&p.source, block.source.start);
     let at = p.source_position(step.from)?;
     let replacement = if indent == 0 {
-        use super::text_map::indented_code_prefix;
-        // Both the block and the current line must own indentation.
-        // An unindented fence can also have a line starting with a tab.
+        // An unindented fence is not an indented block. Require the
+        // actual block opening and the current mapped line to agree.
         let opening = indented_code_prefix(p.source.get(block.source.clone())?)?;
-        let mut lines = p.source.get(block.source.start..at)?.rsplit('\n');
+        let before = p.source.get(block.source.start..at)?;
+        let mut lines = before.rsplit('\n');
         let line = lines.next()?;
         if let Some(rest) = text.strip_prefix('\n') {
             if !rest.bytes().all(|b| matches!(b, b' ' | b'\t')) {
@@ -278,6 +378,8 @@ fn code_line_start(
             && p.source.get(at..block.source.end)?.starts_with('\n')
             && !text.contains('\n')
         {
+            // A physical blank line between code lines needs a prefix
+            // only when the first character is typed.
             format!(
                 "{}{text}",
                 lines
@@ -296,6 +398,9 @@ fn code_line_start(
         // new source line before exposing the code's own indentation.
         format!("\n{}{whitespace}", " ".repeat(indent))
     } else {
+        if !text.starts_with([' ', '\t']) {
+            return None;
+        }
         let before = p.source.get(block.source.start..at)?;
         let (_, prefix) = before.rsplit_once('\n')?;
         if prefix.len() >= indent || !prefix.bytes().all(|b| b == b' ') {
@@ -631,11 +736,7 @@ fn text_leaf(block: &Block, next: &Node, verify: &Verify<'_>) -> Option<(Range<u
             if a > z {
                 continue;
             }
-            for text in [
-                replacement.to_owned(),
-                escaped(replacement),
-                encoded(replacement),
-            ] {
+            for text in inline_spellings(replacement) {
                 if let Some(edit) = verified(verify, block, a..z, text) {
                     return Some(edit);
                 }

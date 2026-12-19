@@ -131,14 +131,14 @@ pub fn definition(id: &str) -> &'static Value {
                     "id": UPDATE_CHECK_ON_STARTUP,
                     "category": "关于与更新",
                     "name": "启动时检查更新",
-                    "description": "发现新版本时提醒，下载由你发起。",
+                    "description": "安装版在启用签名更新时自动下载，便携版只提醒。关闭后停止后台检查和下载。",
                     "type": "boolean",
                     "options": [
                         {"label": "on", "value": true},
                         {"label": "off", "value": false}
                     ],
                     "default": true,
-                    "apply": "下次启动",
+                    "apply": "立即生效",
                     "scope": ["user"]
                 },
             })
@@ -907,6 +907,48 @@ mod tests {
     }
 
     #[test]
+    fn folder_discovery_roundtrips_by_root_and_rejects_a_stale_window() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory = std::env::temp_dir().join(format!("texzi-rules-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let a = directory.join("one");
+        let b = directory.join("two");
+        let left = Settings::with_path(Some(path.clone()));
+        let stale = Settings::with_path(Some(path.clone()));
+        let value = crate::quick_open::FolderRules {
+            max_scan_files: 20,
+            exclude_globs: vec!["*.json".into()],
+        };
+        assert!(left.save_folder_rules(&a, &Default::default(), &value));
+        assert!(!stale.save_folder_rules(&a, &Default::default(), &Default::default()));
+        let reopened = Settings::with_path(Some(path.clone()));
+        assert_eq!(reopened.folder_rules(&directory.join("ONE")), value);
+        assert_eq!(reopened.folder_rules(&b), Default::default());
+        write(&path, |data| {
+            data["folderDiscovery"][discovery_key(&a)]["future"] = json!(42);
+            Ok(())
+        })
+        .unwrap();
+        assert!(reopened.save_folder_rules(&a, &value, &Default::default()));
+        assert_eq!(reopened.folder_rules(&a), Default::default());
+        assert_eq!(
+            read(&path).unwrap()["folderDiscovery"][discovery_key(&a)]["future"],
+            json!(42)
+        );
+        write(&path, |data| {
+            data["folderDiscovery"][discovery_key(&a)]["excludeGlobs"] = json!("*.json");
+            Ok(())
+        })
+        .unwrap();
+        let malformed = Settings::with_path(Some(path));
+        assert!(malformed.folder_rules(&a).compile().is_none());
+        assert_eq!(malformed.folder_rules(&b), Default::default());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn separate_writes_merge_without_dropping_unrecognized_fields() {
         let directory =
             std::env::temp_dir().join(format!("texzi-settings-test-{}", std::process::id()));
@@ -1307,6 +1349,75 @@ impl Settings {
         }
     }
 
+    pub(crate) fn folder_rules(&self, root: &Path) -> crate::quick_open::FolderRules {
+        self.data.with(|data| {
+            read_folder_rules(data, root).unwrap_or_else(|| {
+                // Malformed persisted rules must never broaden a search or a
+                // replacement to files that might have been explicitly excluded.
+                crate::quick_open::FolderRules {
+                    max_scan_files: 0,
+                    exclude_globs: Vec::new(),
+                }
+            })
+        })
+    }
+
+    pub(crate) fn save_folder_rules(
+        &self,
+        root: &Path,
+        before: &crate::quick_open::FolderRules,
+        next: &crate::quick_open::FolderRules,
+    ) -> bool {
+        if next.compile().is_none() || !root.is_absolute() {
+            self.error
+                .set(Some(crate::i18n::text("folders.invalid").into()));
+            return false;
+        }
+        let result = self.write_settings(|data| {
+            if read_folder_rules(data, root).as_ref() != Some(before) {
+                return Err(io::Error::other(crate::i18n::text("folders.changed")));
+            }
+            let map = data
+                .as_object_mut()
+                .unwrap()
+                .entry("folderDiscovery")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| io::Error::other(crate::i18n::text("folders.invalid")))?;
+            let key = discovery_key(root);
+            if next == &crate::quick_open::FolderRules::default()
+                && map.get(&key).is_none_or(|saved| {
+                    saved.as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "maxScanFiles" | "excludeGlobs"))
+                    })
+                })
+            {
+                map.remove(&key);
+            } else {
+                let value = map.entry(key).or_insert_with(|| json!({}));
+                value["maxScanFiles"] = json!(next.max_scan_files);
+                value["excludeGlobs"] = json!(next.exclude_globs);
+            }
+            Ok(())
+        });
+        match result {
+            Ok(data) => {
+                self.data.set(data);
+                self.error.set(None);
+                true
+            }
+            Err(error) => {
+                self.error.set(Some(crate::i18n::format(
+                    "settings.writeFailed",
+                    &[("error", &error)],
+                )));
+                false
+            }
+        }
+    }
+
     pub(crate) fn app_shortcuts(&self) -> crate::shortcuts::Shortcuts {
         self.shortcuts.get()
     }
@@ -1360,6 +1471,22 @@ impl Settings {
                 "未找到本机应用数据目录",
             )),
         }
+    }
+}
+
+fn discovery_key(root: &Path) -> String {
+    // Workspace roots are canonical when opened. Match the existing recent
+    // workspace identity, including a round-trip key for non-Unicode paths.
+    let normalized: PathBuf = root.components().collect();
+    folder_key(&normalized).to_ascii_lowercase()
+}
+fn read_folder_rules(data: &Value, root: &Path) -> Option<crate::quick_open::FolderRules> {
+    let Some(rules) = data.get("folderDiscovery") else {
+        return Some(Default::default());
+    };
+    match rules.as_object()?.get(&discovery_key(root)) {
+        Some(value) => serde_json::from_value(value.clone()).ok(),
+        None => Some(Default::default()),
     }
 }
 

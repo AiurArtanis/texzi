@@ -43,6 +43,84 @@ impl super::RichOwner {
     }
 }
 
+/// A reference to an existing definition can become an atom as soon as the
+/// closing bracket is committed. Keep incomplete and unresolved notes editable.
+/// This changes only the pending rich state. Store still receives the original
+/// insertion with its original intent, source caret and history grouping.
+pub(super) fn complete_reference(
+    before: &super::Projection,
+    typed: &super::Projection,
+    state: &EditorState,
+    applied: &[Transaction],
+    edits: &[texzi_markdown::change::SourceEdit],
+) -> Option<(super::Projection, EditorState, Transaction)> {
+    use nsh_base::rich_editor::{model::Fragment, state::TransactionOrigin};
+
+    let [(range, added)] = edits else { return None };
+    let [input] = applied else { return None };
+    if !range.is_empty()
+        || !added.ends_with(']')
+        || input.origin() != Some(&TransactionOrigin::Input)
+        || input.steps.len() != 1
+        || !state.selection().empty()
+        || state.selection().as_text().is_none()
+    {
+        return None;
+    }
+    let end = range.start.checked_add(added.len())?;
+    let i = typed
+        .literal_footnotes
+        .partition_point(|&pos| pos < end)
+        .checked_sub(1)?;
+    let start = typed.literal_footnotes[i];
+    let token = typed.source.get(start..end)?;
+    let (id, len) = quiet_core::paste::footnote_ref(token)?;
+    if len != token.len() {
+        return None;
+    }
+    before.footnote_destination(id)?;
+    let caret = state.selection().head();
+    let from = caret.checked_sub(token.encode_utf16().count())?;
+    let left = state.selection().resolved_from().node_before()?;
+    if !left.marks().is_empty()
+        || !left.text()?.ends_with(token)
+        || typed.rich_position(start) != Some(from)
+        || typed.rich_position(end) != Some(caret)
+    {
+        return None;
+    }
+
+    // Reuse the importer's decision on tokens, links, escapes and attributes.
+    // Other live notes retain their original literal representation.
+    let mut literals = typed.literal_footnotes.clone();
+    literals.remove(i);
+    let parsed = super::Projection::parse_with_literal_notes(
+        state.doc().ty().schema(),
+        typed.source.clone(),
+        literals,
+    )
+    .ok()?;
+    parsed.footnote_destination(id)?;
+    let atom = parsed.doc.node_at(from)?;
+    if id_of_reference(&atom) != Some(id) || parsed.rich_position(end) != Some(from + 1) {
+        return None;
+    }
+    let mut tr = state.tr();
+    tr.replace_with(from, caret, Fragment::from(vec![atom]))
+        .ok()?;
+    tr.set_selection(TextSelection::create(tr.doc(), from + 1, None));
+    tr.set_origin(TransactionOrigin::Input);
+    let (next, mut steps) = state.apply_transaction(tr).ok()?;
+    if steps.len() != 1
+        || next.doc() != &parsed.doc
+        || !next.selection().empty()
+        || next.selection().head() != from + 1
+    {
+        return None;
+    }
+    Some((parsed, next, steps.pop()?))
+}
+
 struct Footnotes(u64);
 pub(super) fn plugin(owner: u64) -> Plugin {
     Arc::new(Footnotes(owner))

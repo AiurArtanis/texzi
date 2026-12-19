@@ -10,7 +10,7 @@ use nsh_core::{
     platform::Os,
 };
 use std::{collections::HashMap, ffi::c_void, time::Instant};
-use texzi_document::files::paged::{FileSource, PAGE_BYTES};
+use texzi_document::files::paged::FileSource;
 
 const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
 const ONE_HUNDRED_MB: u64 = 100_000_000;
@@ -110,6 +110,7 @@ struct Screen {
     footer: Option<(NodeId, String)>,
     text: HashMap<NodeId, String>,
     publications: Vec<String>,
+    page_caption: Option<(NodeId, String)>,
 }
 
 impl Screen {
@@ -139,6 +140,14 @@ impl Screen {
                         MountItem::Text { id, text, .. } if footer_label(text.text.as_str()) => {
                             self.text.insert(id, text.text.as_str().to_owned());
                         }
+                        MountItem::Text { id, text, .. }
+                            if matches!(
+                                text.text.as_str(),
+                                "首页 · 1000 行" | "末页 · 1000 行"
+                            ) =>
+                        {
+                            self.page_caption = Some((id, text.text.as_str().to_owned()));
+                        }
                         // Core sends an accessibility-only delta when this same
                         // mounted Text changes its label on the next revision/page.
                         MountItem::AccessibilityLabel { id, label }
@@ -151,6 +160,13 @@ impl Screen {
                         MountItem::Delete { id } => {
                             self.actions.retain(|_, node| *node != id);
                             self.text.remove(&id);
+                            if self
+                                .page_caption
+                                .as_ref()
+                                .is_some_and(|(node, _)| *node == id)
+                            {
+                                self.page_caption = None;
+                            }
                             if self.footer.as_ref().is_some_and(|(node, _)| *node == id) {
                                 self.footer = None;
                             }
@@ -258,8 +274,11 @@ fn process_read_bytes() -> u64 {
     counters.read_bytes
 }
 
+// Use 2 GiB of 64-byte UTF-8 rows including LF, without a BOM. For example,
+// repeat ("山河 Texzi 149 ".encode().ljust(63, b'a') + b'\n') 33_554_432 times.
+// With the default 1000-line viewer the trailing LF owns an empty final row.
 #[test]
-#[ignore = "requires TEXZI_ZEN_VOLUME_FIXTURE and an isolated Windows test process"]
+#[ignore = "requires TEXZI_ZEN_VOLUME_FIXTURE (64-byte LF rows) and an isolated Windows test process"]
 fn zen_2g_choice_and_pages_show_byte_status_without_scanning() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -270,22 +289,40 @@ fn zen_2g_choice_and_pages_show_byte_status_without_scanning() {
     core.mount_root(&Root::new::<PagedWorkbench>(|| ()));
     screen.wait(&mut core, |label| label == CHOICE);
     screen.settle(&mut core);
+    let footer = screen.footer.as_ref().unwrap().0;
     let at_choice = process_read_bytes();
     screen.press(&mut core, "只读分页查看");
-    let first = screen.wait(&mut core, |label| {
-        byte_range(label).is_some_and(|(start, end)| {
-            start <= 3 && end > start && end - start <= PAGE_BYTES as u64
-        })
-    });
+    // The viewer navigates lines. PAGE_BYTES is for fixed-size byte reads.
+    // Wait for a publication, then fail immediately on an unexpected extent.
+    let first = screen.wait(&mut core, |label| byte_range(label).is_some());
+    assert_eq!(byte_range(&first), Some((0, 1000 * 64)));
+    assert_eq!(screen.footer, Some((footer, first.clone())));
+    let (caption, title) = screen.page_caption.clone().unwrap();
+    assert_eq!(title, "首页 · 1000 行");
+    assert!(
+        core.measure(caption)
+            .is_some_and(|m| m.frame.size.height.0 > 0.0)
+    );
     let at_first = process_read_bytes();
+    let button = screen.actions["末页"];
     screen.press(&mut core, "末页");
     let last = screen.wait(&mut core, |label| {
-        byte_range(label).is_some_and(|(start, end)| {
-            end == TWO_GIB && end > start && end - start <= PAGE_BYTES as u64
-        })
+        byte_range(label).is_some() && label != first
     });
+    assert_eq!(byte_range(&last), Some((TWO_GIB - 999 * 64, TWO_GIB)));
     screen.settle(&mut core);
+    assert_eq!(screen.footer, Some((footer, last.clone())));
+    assert_eq!(screen.text.get(&footer), Some(&last));
+    let (last_caption, title) = screen.page_caption.clone().unwrap();
+    assert_eq!(title, "末页 · 1000 行");
+    assert!(
+        core.measure(last_caption)
+            .is_some_and(|m| m.frame.size.height.0 > 0.0)
+    );
     let final_read = process_read_bytes();
+    eprintln!(
+        "ZEN_PAGE footer={footer:?} caption={caption:?}->{last_caption:?} press_last={button:?}"
+    );
     assert!(
         screen
             .publications

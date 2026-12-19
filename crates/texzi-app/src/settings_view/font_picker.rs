@@ -8,13 +8,58 @@ use windows::{
     core::Interface,
 };
 
+struct Family {
+    title: String,
+    mono: bool,
+}
+
+// Listbox matches its title. Keep DirectWrite's original index-zero name as
+// the sole setting value and search the other localized spelling in the same row.
+fn family_title(name: &str, aliases: impl Iterator<Item = String>) -> String {
+    let mut title = name.to_owned();
+    let mut english = name.is_ascii();
+    let mut han = name.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+    for alias in aliases {
+        if english && han {
+            break;
+        }
+        if alias.trim().is_empty() || alias.chars().any(char::is_control) {
+            continue;
+        }
+        let translated = alias
+            .chars()
+            .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+        if (!english && alias.is_ascii()) || (!han && translated) {
+            title.push_str(" · ");
+            title.push_str(&alias);
+            english |= alias.is_ascii();
+            han |= translated;
+        }
+    }
+    title
+}
+
 // Keep only family names, never share apartment-bound objects between windows.
-fn installed() -> &'static BTreeMap<String, bool> {
-    static FAMILIES: OnceLock<BTreeMap<String, bool>> = OnceLock::new();
+fn installed() -> &'static BTreeMap<String, Family> {
+    static FAMILIES: OnceLock<BTreeMap<String, Family>> = OnceLock::new();
     FAMILIES.get_or_init(|| enumerate().unwrap_or_default())
 }
 
-fn enumerate() -> Option<BTreeMap<String, bool>> {
+#[cfg(test)]
+pub(super) fn family_for_option(id: &str, title: &str) -> String {
+    // Resolve the complete accessible label against the DirectWrite catalog.
+    // A middle dot may itself be part of a registered family name.
+    let mut entries = installed().iter().filter(|(_, family)| {
+        family.title == title && (id != settings::FONT_FAMILY || family.mono)
+    });
+    let (key, _) = entries
+        .next()
+        .expect("an installed font for the UIA option");
+    assert!(entries.next().is_none(), "ambiguous font title: {title}");
+    key.clone()
+}
+
+fn enumerate() -> Option<BTreeMap<String, Family>> {
     // SAFETY: DirectWrite owns the collection. Family indices come from that collection,
     // and GetString takes a buffer sized for its UTF-16 result including the terminator.
     unsafe {
@@ -55,7 +100,16 @@ fn enumerate() -> Option<BTreeMap<String, bool>> {
                 )
                 .and_then(|face| face.cast::<IDWriteFont1>())
                 .is_ok_and(|face| face.IsMonospacedFont().as_bool());
-            families.insert(name, mono);
+            let title = family_title(
+                &name,
+                (1..names.GetCount()).filter_map(|index| {
+                    let len = names.GetStringLength(index).ok()?;
+                    let mut buf = vec![0; len as usize + 1];
+                    names.GetString(index, &mut buf).ok()?;
+                    String::from_utf16(&buf[..len as usize]).ok()
+                }),
+            );
+            families.insert(name, Family { title, mono });
         }
         Some(families)
     }
@@ -168,9 +222,12 @@ fn picker(
     let default = settings::definition(id)["default"].as_str().unwrap();
     let default_label = i18n::text("settings.defaultFont");
     let mut items = vec![nsh_base::SelectItem::new(default, default_label)];
-    for (name, mono) in installed() {
-        if name != default && (id != settings::FONT_FAMILY || *mono) {
-            items.push(nsh_base::SelectItem::new(name.clone(), name.clone()));
+    for (name, family) in installed() {
+        if name != default && (id != settings::FONT_FAMILY || family.mono) {
+            items.push(nsh_base::SelectItem::new(
+                name.clone(),
+                family.title.clone(),
+            ));
         }
     }
     nsh_base::select()
@@ -182,10 +239,19 @@ fn picker(
         .offset(px(4.0))
         .margin(px(8.0))
         .popup_class("rounded-[10px] border border-(--chrome-edge) bg-(--glass-solid) text-(--glass-label)")
-        .list_class("max-h-64 p-1")
-        .item_class("min-h-7 rounded-md px-2 py-1 text-xs selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground")
+        .search_test_id(format!("texzi.settings.fontSearch.{id}"))
+        .search_class("h-[30px] shrink-0 pl-[14px] pr-2 text-xs border-b border-(--chrome-edge)")
+        .search_placeholder(i18n::text("settings.fontFilter"))
+        .empty(view().px(px(14.0)).py(px(8.0)).child(text(i18n::text("settings.fontEmpty"))))
+        .list_class("max-h-64 pl-1 pr-[14px] py-1")
+        .render_item(|entry: &nsh_base::SelectEntry| {
+            view().w_full().min_w(px(0.0)).overflow_hidden()
+                .tooltip(nsh_base::tooltip().child(text(entry.title.clone()).max_w(px(320.0))))
+                .child(text(entry.title.clone()).number_of_lines(1).text_overflow(nsh_core::EllipsizeMode::Tail).line_height(px(20.0)).text_size(px(12.0)))
+        })
+        .item_class("h-[30px] items-center rounded-md px-2 text-xs selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground")
         .trigger(view()
-            .min_h(px(31.0))
+            .h(px(32.0))
             .min_w(px(128.0))
             .max_w(relative(1.0))
             .px(px(10.0))
@@ -204,7 +270,7 @@ fn picker(
                 } else {
                     SharedString::from(i18n::format("settings.fontUnavailable", &[("font", &value.to_string())]))
                 }
-            }).flex_shrink(1.0).min_w(px(0.0)).text_size(px(12.0)))
+            }).number_of_lines(1).text_overflow(nsh_core::EllipsizeMode::Tail).flex_shrink(1.0).min_w(px(0.0)).text_size(px(12.0)))
             .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)))
         .on_change(move |value: &Option<SharedString>| {
             let Some(value) = value else { return };
@@ -222,6 +288,29 @@ mod tests {
     use super::*;
     use crate::{editor_owner::NativeView, rich_owner::ModeGate};
     use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+
+    #[test]
+    fn localized_font_search_shares_one_candidate_without_changing_the_setting_value() {
+        for (primary, alternative) in [
+            ("Microsoft YaHei", "微软雅黑"),
+            ("微软雅黑", "Microsoft YaHei"),
+        ] {
+            let title = family_title(
+                primary,
+                [
+                    "".to_owned(),
+                    primary.to_owned(),
+                    alternative.to_owned(),
+                    alternative.to_owned(),
+                ]
+                .into_iter(),
+            );
+            let row = nsh_base::SelectItem::new(primary, title);
+            assert_eq!(row.value.to_string(), primary);
+            assert!(row.title.to_lowercase().contains("ya"));
+            assert_eq!(row.title.matches("微软雅黑").count(), 1);
+        }
+    }
 
     #[component]
     fn MixedFonts() -> impl IntoElement {

@@ -24,7 +24,7 @@ pub(super) struct Fluid {
 include!("../../assets/origami-icons/motion/editions.rs");
 
 type Frames = Vec<Vec<&'static str>>;
-static CHANNELS: [OnceLock<Frames>; 21] = [const { OnceLock::new() }; 21];
+static CHANNELS: [OnceLock<Frames>; 27] = [const { OnceLock::new() }; 27];
 
 impl Fluid {
     fn frame(self, size: f32, pose: Pose) -> &'static str {
@@ -177,6 +177,17 @@ impl Player {
     }
 }
 
+pub(super) fn folder_frame(progress: f32) -> ImageSrc {
+    static FRAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let frames = FRAMES.get_or_init(|| {
+        include_str!("../../assets/origami-icons/motion/folder-disclosure.frames")
+            .lines()
+            .collect()
+    });
+    let index = tokens().number("origami-palette").unwrap_or(0.) as usize * 2 + usize::from(dark());
+    ImageSrc::svg_markup(&theme(frames[(progress * 32.).round() as usize], index))
+}
+
 fn theme(mut svg: &str, index: usize) -> String {
     let mut out = String::with_capacity(svg.len() + 40);
     while let Some((prefix, rest)) = svg.split_once('@') {
@@ -196,12 +207,12 @@ mod tests {
 
     #[test]
     fn fluid_pilots_resolve_all_palette_pairs_and_explicit_fallbacks() {
-        assert_eq!(EDITIONS.len(), 101);
-        assert_eq!(EDITIONS.iter().filter(|item| item.1.is_some()).count(), 21);
+        assert_eq!(EDITIONS.len(), 146);
+        assert_eq!(EDITIONS.iter().filter(|item| item.1.is_some()).count(), 27);
         assert!(
             EDITIONS
                 .iter()
-                .any(|item| item.0 == "folder-open" && item.1.is_none())
+                .any(|item| item.0 == "folder-open" && item.1.is_some())
         );
         for ((id, pilot), (line, _, _)) in EDITIONS.iter().zip(catalog::ASSETS) {
             assert_eq!(id, line);

@@ -133,81 +133,65 @@ fn search_hint(content: impl IntoElement) -> nsh_base::TooltipElement {
 }
 
 fn header(s: &Rc<Shell>) -> impl IntoElement {
-    let scope_shell = s.clone();
-    let folder = computed(move || folder_scope(&scope_shell));
+    let scope = s.clone();
+    let folder = computed(move || folder_scope(&scope));
     let flags = s.search_flags;
-    let help = signal(false);
+    let help = s.search_help;
     let close = s.clone();
+    let count = s.hits;
+    let explain = s.clone();
+    let label = crate::i18n::registry_text("search.help", SEARCH_HELP);
     view()
-        .h(px(32.0))
         .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .child(
-            text(move || {
-                if folder.get() {
-                    crate::i18n::text("titlemenu.folderSearch")
-                } else {
-                    crate::i18n::text("shell.searchCurrentFile")
-                }
-            })
-            .role(AccessibilityRole::Text)
-            .accessible(true)
-            .text_size(px(14.0))
-            .font_weight(FontWeight::SEMIBOLD),
-        )
+        .gap(px(4.0))
         .child(
             view()
+                .h(px(36.0))
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(2.0))
                 .child(
-                    view()
-                        .role(AccessibilityRole::Button)
-                        .label(crate::i18n::registry_text("search.help", SEARCH_HELP))
-                        .focusable(true)
-                        .items_center()
-                        .justify_center()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex_shrink_0()
-                        .rounded(px(6.0))
-                        .app_class(CONTROL_STATES)
+                    text(move || {
+                        if folder.get() {
+                            crate::i18n::text("titlemenu.folderSearch")
+                        } else {
+                            crate::i18n::text("shell.searchCurrentFile")
+                        }
+                    })
+                    .role(AccessibilityRole::Text)
+                    .accessible(true)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(when(
+                    move || folder.get(),
+                    move || {
+                        text(move || {
+                            count.with(|rows| {
+                                crate::i18n::format("search.count", &[("count", &rows.len())])
+                            })
+                        })
+                        .number_of_lines(1)
+                        .text_size(px(10.0))
                         .text_color(secondary_foreground)
-                        .on_press(move || help.set(true))
-                        .child(text("ⓘ").text_size(px(14.0)).accessible(false))
-                        .tooltip(
-                            search_hint(
-                                view()
-                                    .gap(px(5.0))
-                                    .child(text(move || {
-                                        if folder.get() {
-                                            crate::i18n::text(
-                                                "search.searchSupportedUtf8FilesThisFolder",
-                                            )
-                                        } else {
-                                            crate::i18n::text(
-                                                "search.searchTheWholeDocumentOrPlainText",
-                                            )
-                                        }
-                                    }))
-                                    .child(text(move || {
-                                        crate::i18n::format(
-                                            "search.flags",
-                                            &[("flags", &flags.get().description())],
-                                        )
-                                    })),
-                            )
-                            .open(move || Some(help.get()))
-                            .on_open_change(
-                                move |event: &nsh_base::TooltipEvent| {
-                                    if let nsh_base::TooltipEvent::OpenChange(open, _) = event {
-                                        help.set(*open);
-                                    }
-                                },
-                            ),
-                        ),
+                        .max_w(px(50.))
+                        .px(px(4.))
+                        .rounded(px(5.))
+                        .bg(recessed_surface)
+                    },
+                ))
+                .child(
+                    icon_button_base(26.0)
+                        .accessibility_label(label)
+                        .child(search_hint(text(label)))
+                        .selected(move || help.get())
+                        .on_press(move |_: &()| help.update(|open| *open = !*open))
+                        .child(crate::origami_icons::glyph("info-help", 15.0)),
                 )
                 .child(dynamic(move || {
                     let close = close.clone();
@@ -216,10 +200,119 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
                     } else {
                         crate::i18n::text("search.closeFileSearch")
                     };
-                    icon_button(CLOSE_ICON, label, 24.0, 12.0)
+                    icon_button_base(26.0)
+                        .accessibility_label(label)
+                        .child(search_hint(text(label)))
+                        .child(crate::origami_icons::glyph("close", 14.0))
                         .on_press(move |_: &()| close.close_panel())
                 })),
         )
+        .child(when(
+            move || help.get(),
+            move || {
+                let explain = explain.clone();
+                scroll().max_h(px(150.0)).child(
+                    view()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border(border_width)
+                        .border_color(quiet_control_edge)
+                        .bg(|| color("paper-subtle"))
+                        .text_size(px(font_size("meta")))
+                        .text_color(secondary_foreground)
+                        .child(text(move || {
+                            if let Some(root) = explain.root.get().filter(|_| folder.get()) {
+                                let rules = explain.settings.folder_rules(&root);
+                                let globs = rules.exclude_globs.join(", ");
+                                crate::i18n::format(
+                                    "search.rules",
+                                    &[("max", &rules.max_scan_files), ("globs", &globs)],
+                                )
+                            } else {
+                                crate::i18n::text("search.searchTheWholeDocumentOrPlainText")
+                                    .to_owned()
+                            }
+                        }))
+                        .child(text(move || {
+                            crate::i18n::format(
+                                "search.flags",
+                                &[("flags", &flags.get().description())],
+                            )
+                        })),
+                )
+            },
+        ))
+}
+
+// A current-file preview is independent from the match already selected in
+// the editor (for example by F3). Merely counting results never arms Enter.
+type LocalPreview = Signal<Option<(PathBuf, Range<usize>)>>;
+
+fn step_preview(s: &Rc<Shell>, backwards: bool, local: LocalPreview) {
+    if s.search_composing.get_untracked() {
+        return;
+    }
+    let (rows, selected) = if folder_current(s) {
+        (s.hits.get_untracked(), s.sidebar_selected)
+    } else if let Some((rows, _)) = find_panel::sidebar_rows(s) {
+        (rows, local)
+    } else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let current = selected.get_untracked();
+    let at = rows.iter().position(|hit| {
+        current
+            .as_ref()
+            .is_some_and(|(path, range)| hit.path == *path && hit.source_match == *range)
+    });
+    let i = match (at, backwards) {
+        (Some(i), true) => i.saturating_sub(1),
+        (Some(i), false) => (i + 1).min(rows.len() - 1),
+        (None, true) => rows.len() - 1,
+        (None, false) => 0,
+    };
+    selected.set(Some((rows[i].path.clone(), rows[i].source_match.clone())));
+}
+
+fn jump_preview(s: &Rc<Shell>, local: LocalPreview) -> bool {
+    if s.search_composing.get_untracked() {
+        return false;
+    }
+    if !folder_scope(s) {
+        let Some((path, range)) = local.get_untracked() else {
+            return false;
+        };
+        local.set(None);
+        if let Some((rows, choose)) = find_panel::sidebar_rows(s)
+            && let Some(hit) = rows
+                .iter()
+                .find(|h| h.path == path && h.source_match == range)
+        {
+            choose(hit);
+        }
+        // A stale pending row cannot fall through to a different document.
+        return true;
+    }
+    if !folder_current(s) {
+        return false;
+    }
+    let Some((path, range)) = s.sidebar_selected.get_untracked() else {
+        return false;
+    };
+    let Some(hit) = s.hits.with_untracked(|hits| {
+        hits.iter()
+            .find(|hit| hit.path == path && hit.source_match == range)
+            .cloned()
+    }) else {
+        return false;
+    };
+    open_folder_result(s, &hit);
+    true
 }
 
 fn scope_segments(s: &Rc<Shell>) -> impl IntoElement {
@@ -363,7 +456,12 @@ fn scope_summary(s: &Rc<Shell>) -> impl IntoElement {
     })
 }
 
-fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> impl IntoElement {
+fn query_field(
+    s: &Rc<Shell>,
+    available: Memo<bool>,
+    invalid: Memo<bool>,
+    local: LocalPreview,
+) -> impl IntoElement {
     let scope_shell = s.clone();
     let folder = computed(move || folder_scope(&scope_shell));
     let query = s.search_query;
@@ -371,6 +469,8 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
     let query_focused = signal(false);
     let input_shell = s.clone();
     let clear = s.clone();
+    let arrows = s.clone();
+    let hits = s.hits;
     let composing = s.search_composing;
     view()
         .w_full()
@@ -403,6 +503,28 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
                 }
             })
         })
+        .capture_keys(move || {
+            if query_focused.get()
+                && !composing.get()
+                && (if folder.get() {
+                    hits.with(|rows| !rows.is_empty())
+                } else {
+                    available.get() && query.with(|q| !q.is_empty())
+                })
+            {
+                nsh_core::KeyCapture::keys(
+                    ["up", "down"]
+                        .map(|key| nsh_core::keymap::Keystroke::parse_with(key, false).unwrap()),
+                )
+            } else {
+                nsh_core::KeyCapture::None
+            }
+        })
+        .on_key_down(move |event: &nsh_core::KeyEvent| {
+            if event.default_prevented && matches!(event.key.as_ref(), "ArrowUp" | "ArrowDown") {
+                step_preview(&arrows, event.key.as_ref() == "ArrowUp", local);
+            }
+        })
         .style_when(move || query_focused.get(), input_focus)
         .bg(recessed_surface)
         .child(dynamic(move || {
@@ -413,6 +535,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
             let auto_focus = !input_shell.zen_window.restoring_folder_search();
             input()
                 .element_ref(&search_input)
+                .pl(px(10.0))
                 .h(px(28.0))
                 .flex_1()
                 .min_w(px(0.0))
@@ -442,7 +565,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
                 })
                 .auto_focus(auto_focus)
                 .on_submit(move |_: &str| {
-                    if available.get() && !composing.get() {
+                    if available.get() && !composing.get() && !jump_preview(&submit, local) {
                         submit.search_folder();
                     }
                 })
@@ -616,6 +739,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         String::new()
     });
     let invalid = computed(move || message.with(|status| invalid_search_pattern(status)));
+    let local = signal(None::<(PathBuf, Range<usize>)>);
     let selected = s.sidebar_selected;
     let file_matches = move || !folder.get() && selected.with(Option::is_some);
     let shortcuts = s.settings.clone();
@@ -628,7 +752,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         .child(header(&s))
         .child(scope_segments(&s))
         .child(scope_summary(&s))
-        .child(query_field(&s, available, invalid))
+        .child(query_field(&s, available, invalid, local))
         .child(operations(&s, busy, available))
         .child(replace.view(&s))
         .child(
@@ -682,7 +806,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
             scroll()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(grouped_results(&s, replace)),
+                .child(grouped_results(&s, replace, local)),
         )
         .child(
             scroll()
@@ -721,7 +845,11 @@ fn root_name(path: &Path) -> String {
         .unwrap_or_else(|| display_path(path))
 }
 
-fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl IntoElement {
+fn grouped_results(
+    s: &Rc<Shell>,
+    replace: super::replace::Controller,
+    local: LocalPreview,
+) -> impl IntoElement {
     let results = s.clone();
     let selected = s.sidebar_selected;
     dynamic(move || {
@@ -740,13 +868,37 @@ fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl I
                         && folder_current(s)
                         && s.search_origin.with(|v| v.as_ref() == Some(&origin))
                     {
-                        open_folder_result(s, hit);
+                        let target = (hit.path.clone(), hit.source_match.clone());
+                        if s.sidebar_selected
+                            .with_untracked(|selection| selection.as_ref() == Some(&target))
+                        {
+                            open_folder_result(s, hit);
+                        } else {
+                            s.sidebar_selected.set(Some(target));
+                            s.folder_search_input.focus();
+                        }
                     }
                 }),
             )
         } else {
             let (hits, choose) = find_panel::sidebar_rows(&results)?;
-            (hits, Rc::new(move |_, hit| choose(hit)))
+            // Reset with the owning index on document, mode, scope or query changes.
+            cleanup(move || {
+                let _ = local.try_set(None);
+            });
+            (
+                hits,
+                Rc::new(move |s, hit| {
+                    let target = (hit.path.clone(), hit.source_match.clone());
+                    if local.with_untracked(|selected| selected.as_ref() == Some(&target)) {
+                        local.set(None);
+                        choose(hit);
+                    } else if !s.search_composing.get_untracked() {
+                        local.set(Some(target));
+                        s.folder_search_input.focus();
+                    }
+                }),
+            )
         };
         if hits.is_empty() {
             return None;
@@ -833,109 +985,166 @@ fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl I
                             let open = choose.clone();
                             let picked_path = hit.path.clone();
                             let picked_range = hit.source_match.clone();
-                            let is_picked = move || {
-                                selected.with(|v| {
+                            let folder_hit = root.is_some();
+                            let is_preview = move || {
+                                let chosen = if folder_hit { selected } else { local };
+                                chosen.with(|v| {
                                     v.as_ref().is_some_and(|(p, r)| {
                                         *p == picked_path && *r == picked_range
                                     })
                                 })
                             };
+                            let is_picked = {
+                                let is_preview = is_preview.clone();
+                                let target = (hit.path.clone(), hit.source_match.clone());
+                                move || {
+                                    is_preview()
+                                        || (!folder_hit
+                                            && local.with(Option::is_none)
+                                            && selected.with(|v| v.as_ref() == Some(&target)))
+                                }
+                            };
                             let marker = is_picked.clone();
                             let row_selected = is_picked.clone();
                             let active_hit = is_picked.clone();
+                            let preview = is_preview;
+                            let jump = open.clone();
+                            let target = hit.clone();
+                            let destination = shell.clone();
                             view()
                                 .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .bg(move || {
-                                    color(if row_selected() {
-                                        "selected-bg"
-                                    } else {
-                                        "paper"
-                                    })
-                                })
                                 .child(
                                     view()
-                                        .w(px(2.5))
-                                        .h(px(19.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(1.0))
-                                        .bg(move || {
-                                            if marker() {
-                                                color("iris")
-                                            } else {
-                                                AdaptiveColor::TRANSPARENT
-                                            }
-                                        }),
-                                )
-                                .child(root.as_ref().map(|_| replace.check(&hit)))
-                                .child(
-                                    nsh_base::button()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .min_h(px(27.0))
-                                        .selected(is_picked)
                                         .w_full()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .pr(px(6.0))
-                                        .py(px(3.0))
-                                        .app_class(CONTROL_STATES)
-                                        .accessibility_label(crate::i18n::format(
-                                            "folderSearch.hit",
-                                            &[
-                                                ("path", &display_path(relative)),
-                                                ("line", &hit.line),
-                                                ("column", &hit.column),
-                                                ("text", &hit.text),
-                                            ],
-                                        ))
+                                        .bg(move || {
+                                            color(if row_selected() {
+                                                "selected-bg"
+                                            } else {
+                                                "paper"
+                                            })
+                                        })
                                         .child(
-                                            text(hit.line.to_string())
-                                                .w(px(28.0))
+                                            view()
+                                                .w(px(2.5))
+                                                .h(px(19.0))
                                                 .flex_shrink_0()
+                                                .rounded(px(1.0))
+                                                .bg(move || {
+                                                    if marker() {
+                                                        color("iris")
+                                                    } else {
+                                                        AdaptiveColor::TRANSPARENT
+                                                    }
+                                                }),
+                                        )
+                                        .child(root.as_ref().map(|_| replace.check(&hit)))
+                                        .child(
+                                            nsh_base::button()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .min_h(px(27.0))
+                                                .selected(is_picked)
+                                                .w_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .pr(px(6.0))
+                                                .py(px(3.0))
+                                                .app_class(CONTROL_STATES)
+                                                .accessibility_label(crate::i18n::format(
+                                                    "folderSearch.hit",
+                                                    &[
+                                                        ("path", &display_path(relative)),
+                                                        ("line", &hit.line),
+                                                        ("column", &hit.column),
+                                                        ("text", &hit.text),
+                                                    ],
+                                                ))
+                                                .child(
+                                                    text(hit.line.to_string())
+                                                        .w(px(28.0))
+                                                        .flex_shrink_0()
+                                                        .number_of_lines(1)
+                                                        .text_overflow(EllipsizeMode::Head)
+                                                        .tabular_nums()
+                                                        .text_size(px(font_size("meta")))
+                                                        .text_color(secondary_foreground),
+                                                )
+                                                .child(
+                                                    text("")
+                                                        .child(text(
+                                                            hit.text[..hit.matched.start]
+                                                                .to_owned(),
+                                                        ))
+                                                        .child(
+                                                            text(if !hit.matched.is_empty() {
+                                                                hit.text[hit.matched.clone()]
+                                                                    .to_owned()
+                                                            } else if hit.source_match.is_empty() {
+                                                                "│".into()
+                                                            } else {
+                                                                "↵".into()
+                                                            })
+                                                            .bg(move || {
+                                                                color(if active_hit() {
+                                                                    "active-hit-bg"
+                                                                } else {
+                                                                    "apricot-soft"
+                                                                })
+                                                            })
+                                                            .text_color(|| color("warning-fg"))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .underline(),
+                                                        )
+                                                        .child(text(
+                                                            hit.text[hit.matched.end..].to_owned(),
+                                                        ))
+                                                        .min_w(px(0.0))
+                                                        .flex_1()
+                                                        .text_size(px(font_size("meta")))
+                                                        .font_family(
+                                                            "Cascadia Mono, Consolas, monospace",
+                                                        )
+                                                        .number_of_lines(2)
+                                                        .text_overflow(EllipsizeMode::Tail),
+                                                )
+                                                .on_press(move |_: &()| open(&shell, &hit)),
+                                        ),
+                                )
+                                .child(when(preview, move || {
+                                    let open = jump.clone();
+                                    let shell = destination.clone();
+                                    let hit = target.clone();
+                                    let (before, after) = hit.adjacent.clone().unwrap_or_default();
+                                    view()
+                                        .test_id("texzi.search.preview")
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .gap(px(3.0))
+                                        .bg(|| color("paper-subtle"))
+                                        .text_size(px(font_size("meta")))
+                                        .child(
+                                            text(before)
                                                 .number_of_lines(1)
-                                                .text_overflow(EllipsizeMode::Head)
-                                                .tabular_nums()
-                                                .text_size(px(font_size("meta")))
+                                                .text_color(secondary_foreground),
+                                        )
+                                        .child(text(hit.text.clone()).number_of_lines(2))
+                                        .child(
+                                            text(after)
+                                                .number_of_lines(1)
                                                 .text_color(secondary_foreground),
                                         )
                                         .child(
-                                            text("")
-                                                .child(text(
-                                                    hit.text[..hit.matched.start].to_owned(),
-                                                ))
-                                                .child(
-                                                    text(if !hit.matched.is_empty() {
-                                                        hit.text[hit.matched.clone()].to_owned()
-                                                    } else if hit.source_match.is_empty() {
-                                                        "│".into()
-                                                    } else {
-                                                        "↵".into()
-                                                    })
-                                                    .bg(move || {
-                                                        color(if active_hit() {
-                                                            "active-hit-bg"
-                                                        } else {
-                                                            "apricot-soft"
-                                                        })
-                                                    })
-                                                    .text_color(|| color("warning-fg"))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .underline(),
-                                                )
-                                                .child(text(hit.text[hit.matched.end..].to_owned()))
-                                                .min_w(px(0.0))
-                                                .flex_1()
-                                                .text_size(px(font_size("meta")))
-                                                .font_family("Cascadia Mono, Consolas, monospace")
-                                                .number_of_lines(2)
-                                                .text_overflow(EllipsizeMode::Tail),
+                                            folder_search_button(
+                                                crate::i18n::text("search.jump"),
+                                                false,
+                                            )
+                                            .on_press(move |_: &()| open(&shell, &hit)),
                                         )
-                                        .on_press(move |_: &()| open(&shell, &hit)),
-                                )
+                                }))
                         }))
                 })),
         )

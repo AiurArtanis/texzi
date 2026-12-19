@@ -8,10 +8,13 @@ mod bookshelf;
 mod bookshelf_new_file;
 mod breadcrumbs;
 mod caption_art;
+mod directory_watch;
 mod draft_close;
 mod external_change;
+mod file_actions;
 mod file_location;
 pub(crate) mod find_panel;
+mod folder_motion;
 mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
@@ -58,6 +61,7 @@ mod text_transform_panel;
 mod title_menu;
 mod toolbox;
 mod update_msix;
+mod update_native;
 mod update_release;
 mod updates;
 mod wiki_navigation;
@@ -170,6 +174,7 @@ struct SearchHit {
     text: String,
     matched: Range<usize>,
     source_match: Range<usize>,
+    adjacent: Option<(String, String)>,
     stamp: Option<Arc<sidebar_search::FileStamp>>,
 }
 
@@ -236,7 +241,8 @@ impl SearchStatus {
                 ("files", &limits.max_files),
             ],
         );
-        let mut detail = String::from(crate::i18n::text("shell.linksAreSkipped"));
+        let mut detail = crate::i18n::format("folders.quickDetail", &[("count", &report.excluded)]);
+        detail.push_str(crate::i18n::text("shell.linksAreSkipped"));
         if !report.errors.is_empty() {
             detail.push('\n');
             detail.push_str(&report.errors.join("\n"));
@@ -258,7 +264,6 @@ impl SearchStatus {
     }
 }
 
-const FOLDER_SEARCH_ENTRIES: usize = 2000;
 const FOLDER_SEARCH_HITS: usize = 200;
 const FOLDER_SEARCH_BYTES: usize = 1024 * 1024;
 
@@ -352,6 +357,38 @@ struct Document {
     page_zoom: workspace_motion::PageZoom,
     auxiliary: outline_panel::PaneState,
 }
+// Use the tested, opaque contrast pair only on syntax-highlighted source.
+// Plain buffers, other inputs and Windows contrast schemes retain their own selection.
+fn code_overlays(syntax: &str) -> bool {
+    syntax != "plaintext"
+        && nsh_core::element::tokens().number("workbench-high-contrast") != Some(1.0)
+}
+
+fn source_selection_style(syntax: &str) -> nsh_base::editor::EditorStyles {
+    let mut styles = nsh_base::editor::EditorStyles::default();
+    if code_overlays(syntax) {
+        styles.selection = Some(
+            nsh_core::element::Style::default()
+                .with(
+                    nsh_core::StyleKey::BackgroundColor,
+                    nsh_core::PropertyValue::Color(Some(
+                        crate::origami::current_color("selected-bg").into(),
+                    )),
+                )
+                .into(),
+        );
+    }
+    styles
+}
+
+fn code_hit_class(current: bool) -> &'static str {
+    if current {
+        "bg-(--active-hit-bg) underline decoration-(--apricot) decoration-2"
+    } else {
+        "bg-(--active-hit-bg) underline decoration-(--apricot) decoration-1"
+    }
+}
+
 impl Document {
     fn editable_body_ready(&self) -> bool {
         self.large.is_none()
@@ -496,6 +533,17 @@ enum FormatAction {
 }
 
 impl FormatAction {
+    fn resolve_indent(self, code_block: bool) -> Self {
+        match self {
+            Self::Indent(outdent) if !code_block => Self::Command(if outdent {
+                crate::rich_commands::OUTDENT_LIST
+            } else {
+                crate::rich_commands::INDENT_LIST
+            }),
+            other => other,
+        }
+    }
+
     fn command_id(self) -> Option<&'static str> {
         match self {
             Self::Command(id) => Some(id),
@@ -687,6 +735,7 @@ struct Shell {
     text_transform: text_transform_panel::State,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
+    quick_all_miss: Signal<bool>,
     quick_generation: Cell<u64>,
     quick_focus_origin: RefCell<Option<QuickFocusOrigin>>,
     quick_command: ComponentRef<nsh_base::Command>,
@@ -709,6 +758,7 @@ struct Shell {
     split: Signal<Option<Rc<Document>>>,
     shelf_pair: Signal<Option<split_tabs::ShelfPair>>,
     tab_actions: tab_actions::State,
+    files: file_actions::State,
     tab_drag: tab_drag::State,
     handoff_pending: Signal<bool>,
     handoff_resume: RefCell<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -729,12 +779,16 @@ struct Shell {
     split_share: Signal<f32>,
     second_active: Signal<bool>,
     expanded: Signal<Vec<PathBuf>>,
+    folder_transitions: Signal<Vec<folder_motion::Transition>>,
     hits: Signal<Vec<SearchHit>>,
     search_scope: Signal<sidebar_search::SearchScope>,
     search_query: Signal<String>,
     search_origin: Signal<Option<(PathBuf, String, SearchFlags)>>,
     search_flags: Signal<SearchFlags>,
     search_generation: Cell<u64>,
+    search_snapshot: RefCell<Option<sidebar_search::SearchReport>>,
+    search_rules: Signal<crate::quick_open::FolderRules>,
+    search_help: Signal<bool>,
     search_composing: Signal<bool>,
     sidebar_selected: Signal<Option<(PathBuf, Range<usize>)>>,
     search_notice: Signal<SearchStatus>,
@@ -748,6 +802,9 @@ struct Shell {
     quick_notice: Signal<SearchStatus>,
     quick_scanning: Signal<bool>,
     quick_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    quick_rules: RefCell<crate::quick_open::FolderRules>,
+    discovery_epoch: Signal<u64>,
+    discovery_watch: RefCell<Option<directory_watch::Watch>>,
 }
 enum ClosedTab {
     Document(Rc<Document>),
@@ -1227,6 +1284,7 @@ impl Shell {
             text_transform: text_transform_panel::State::new(),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
+            quick_all_miss: signal(false),
             quick_generation: Cell::new(0),
             quick_focus_origin: RefCell::new(None),
             quick_command: component_ref(),
@@ -1249,6 +1307,7 @@ impl Shell {
             split: signal(None),
             shelf_pair: signal(None),
             tab_actions: tab_actions::State::new(),
+            files: file_actions::State::new(),
             tab_drag: tab_drag::State::new(),
             handoff_pending: signal(false),
             handoff_resume: RefCell::new(None),
@@ -1269,12 +1328,16 @@ impl Shell {
             split_share: signal(splitter::EQUAL_SHARE),
             second_active: signal(false),
             expanded: signal(vec![]),
+            folder_transitions: signal(vec![]),
             hits: signal(vec![]),
             search_scope: signal(sidebar_search::SearchScope::Folder),
             search_query: signal(String::new()),
             search_origin: signal(None),
             search_flags: signal(SearchFlags::default()),
             search_generation: Cell::new(0),
+            search_snapshot: RefCell::default(),
+            search_rules: signal(Default::default()),
+            search_help: signal(false),
             search_composing: signal(false),
             sidebar_selected: signal(None),
             search_notice: signal(SearchStatus::default()),
@@ -1288,12 +1351,21 @@ impl Shell {
             quick_notice: signal(SearchStatus::default()),
             quick_scanning: signal(false),
             quick_cancel: RefCell::new(None),
+            quick_rules: RefCell::new(Default::default()),
+            discovery_epoch: signal(0),
+            discovery_watch: RefCell::new(None),
         });
         let split_preference = s.clone();
         effect(move || {
             split_preference
                 .preferred_split
                 .set(split_preference.preference(settings::SPLIT_DIRECTION) == "down");
+        });
+        let policy = s.clone();
+        effect(move || {
+            if policy.preference(settings::UPDATE_CHECK_ON_STARTUP) == false {
+                untracked(|| policy.updates.cancel_background());
+            }
         });
         s.track_zen_window_placement();
         let preferences = s.clone();
@@ -1363,42 +1435,53 @@ impl Shell {
             }
         });
         let quick = s.clone();
-        effect(move || {
-            let root = quick.root.get();
-            if quick
-                .limited_scan
-                .borrow()
-                .as_ref()
-                .is_some_and(|(old, _)| Some(old) != root.as_ref())
-            {
-                quick.limited_scan.take();
-            }
-            let panel = quick.panel.get();
-            if quick_lists_files(&panel) {
-                quick.resume_quick(root);
-            } else {
-                quick.cancel_quick(false);
-            }
-            if !is_quick_panel(&panel) {
-                quick.quick_composing.set(false);
-            }
+        let policy_owner = s.clone();
+        let policy = computed(move || {
+            policy_owner.root.get().map(|root| {
+                let rules = policy_owner.settings.folder_rules(&root);
+                (root, rules)
+            })
         });
-        // A command-only visit must not relaunch a capped scan, even after
-        // the file cache expires. Refresh when the user actually asks for files.
-        let files = s.clone();
         effect(move || {
-            let scope = files.quick_scope.get();
-            let panel = files.panel.get();
-            if panel == "files" || (panel == SPOTLIGHT_PANEL && scope == QuickScope::Files) {
-                let expired = files
-                    .limited_scan
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(_, when)| when.elapsed() >= std::time::Duration::from_secs(30));
-                if expired {
-                    files.start_quick(files.root.get_untracked());
+            let scope = policy.get();
+            quick.discovery_epoch.get();
+            let panel = quick.panel.get();
+            let files = panel == "files"
+                || (panel == SPOTLIGHT_PANEL
+                    && match quick.quick_scope.get() {
+                        QuickScope::Files => true,
+                        QuickScope::All => {
+                            quick.quick_all_miss.get() && !quick.quick_composing.get()
+                        }
+                        QuickScope::History | QuickScope::Commands => false,
+                    });
+            untracked(|| {
+                let root = scope.as_ref().map(|(p, _)| p.clone());
+                let rules = scope.map(|(_, rules)| rules).unwrap_or_default();
+                let changed = quick.quick_origin.get_untracked() != root
+                    || *quick.quick_rules.borrow() != rules;
+                if changed {
+                    quick.cancel_quick(false);
+                    quick.limited_scan.take();
+                    quick.quick_files.set(vec![]);
+                    quick.quick_notice.set(SearchStatus::default());
+                    quick.quick_origin.set(root.clone());
+                    quick.quick_rules.replace(rules);
+                    quick
+                        .discovery_watch
+                        .replace(root.as_deref().and_then(directory_watch::Watch::new));
                 }
-            }
+                if files {
+                    if changed || !quick.quick_scanning.get_untracked() {
+                        quick.resume_quick(root);
+                    }
+                } else {
+                    quick.cancel_quick(false);
+                }
+                if !is_quick_panel(&panel) {
+                    quick.quick_composing.set(false);
+                }
+            });
         });
         s.add_blank();
         let mut attributes = WindowAttributes::default();
@@ -1641,6 +1724,21 @@ impl Shell {
         self.panel.get() == "folder" && !self.zen_window.folder_search_suspended()
     }
 
+    // Match the mount predicates, including panels which temporarily own the rail.
+    fn sidebar_actually_visible(&self) -> bool {
+        self.folder_search_visible()
+            || self.toolbox_visible()
+            || (self.drawer().get() && !self.zen.get())
+    }
+
+    fn sidebar_action(&self) -> &'static str {
+        crate::i18n::text(if self.sidebar_actually_visible() {
+            "shell.collapseSidebar"
+        } else {
+            "shell.expandSidebar"
+        })
+    }
+
     fn inline_sidebar_open(&self) -> bool {
         self.folder_search_visible()
             || self.toolbox_visible()
@@ -1839,6 +1937,7 @@ impl Shell {
         self.owner.run(|| {
             set_timeout(std::time::Duration::from_millis(950), move || {
                 if let Some(shell) = weak.upgrade() {
+                    shell.poll_discovery_changes();
                     shell.check_open_file_locations();
                     shell.poll_external_changes();
                     shell.watch_open_file_locations();
@@ -1956,6 +2055,9 @@ impl Shell {
     }
 
     fn blocked(&self, id: &str) -> Option<String> {
+        if id == text_transform_panel::FORMAT {
+            return text_transform_panel::format_block_reason(self);
+        }
         if id == text_transform_panel::COMMAND {
             return text_transform_panel::command_block_reason(self);
         }
@@ -2073,6 +2175,14 @@ impl Shell {
             paths.truncate(50);
         });
     }
+    fn warn_scan_limit(&self, root: PathBuf) {
+        self.notifications.post_scoped_warning(
+            "quick-scan-limit",
+            root,
+            crate::i18n::Message::Resource("shell.folderScanLimitReached"),
+            crate::i18n::Message::Resource("shell.folderScanLimitReachedSomeWereOmitted"),
+        );
+    }
     fn cancel_quick(&self, explain: bool) {
         if let Some(cancel) = self.quick_cancel.borrow_mut().take() {
             cancel.store(true, Ordering::Relaxed);
@@ -2085,19 +2195,35 @@ impl Shell {
         }
     }
     fn resume_quick(self: &Rc<Self>, root: Option<PathBuf>) {
-        // A capped report is expensive. Reopening the command palette should
-        // retain its incomplete-results indicator without reposting the toast.
-        if self
-            .limited_scan
+        let monitored = self
+            .discovery_watch
             .borrow()
             .as_ref()
-            .is_some_and(|(path, _)| root.as_ref() == Some(path))
+            .is_some_and(directory_watch::Watch::active);
+        let cached = self.limited_scan.borrow().clone();
+        if let Some((path, when)) = cached
+            && root.as_ref() == Some(&path)
         {
+            // Retry only on fresh file demand. A missing/broken watcher
+            // must neither pin a stale snapshot nor cause a timed background scan.
+            if monitored || when.elapsed() < std::time::Duration::from_secs(30) {
+                return;
+            }
+            self.discovery_watch
+                .replace(directory_watch::Watch::new(&path));
+            self.start_quick_for(root, "watch-revalidate");
             return;
         }
-        self.start_quick(root);
+        let reason = if self.panel.with_untracked(|panel| panel == SPOTLIGHT_PANEL)
+            && self.quick_scope.get_untracked() == QuickScope::All
+        {
+            "all-local-miss"
+        } else {
+            "file-scope"
+        };
+        self.start_quick_for(root, reason);
     }
-    fn start_quick(self: &Rc<Self>, root: Option<PathBuf>) {
+    fn start_quick_for(self: &Rc<Self>, root: Option<PathBuf>, reason: &'static str) {
         self.limited_scan.take();
         self.cancel_quick(false);
         self.quick_files.set(vec![]);
@@ -2114,11 +2240,34 @@ impl Shell {
             .set(crate::i18n::text("shell.scanningThisFolderOpenAndAlreadyAvailable").into());
         let worker_root = root.clone();
         let worker_cancel = cancel.clone();
-        let limits = crate::quick_open::ScanLimits::default();
-        let work = blocking(move || crate::quick_open::scan(worker_root, limits, worker_cancel));
+        let rules = self.settings.folder_rules(&root);
+        let Some(policy) = rules.compile() else {
+            self.cancel_quick(false);
+            self.quick_notice
+                .set(crate::i18n::text("folders.invalid").into());
+            return;
+        };
+        let limits = policy.limits;
+        let registration = self.watch_registration();
         let shell = self.clone();
         spawn(async move {
-            shell.finish_quick_scan(root, &cancel, limits, work.await.map_err(|e| e.to_string()));
+            let monitored = registration.await;
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let reason = if monitored {
+                reason
+            } else {
+                "watch-unavailable"
+            };
+            let result = blocking(move || {
+                crate::quick_open::discover(&worker_root, &policy, &worker_cancel, reason)
+            })
+            .await
+            .map_err(|e| e.to_string());
+            if shell.settings.folder_rules(&root) == rules {
+                shell.finish_quick_scan(root, &cancel, limits, result);
+            }
         });
     }
 
@@ -2149,17 +2298,12 @@ impl Shell {
                     self.notice
                         .set(crate::i18n::format("shell.scanError", &[("error", &error)]));
                 }
-                if report.limited && !report.cancelled {
+                if !report.cancelled && report.errors.is_empty() {
                     self.limited_scan
                         .replace(Some((root.clone(), std::time::Instant::now())));
-                    self.notifications.post_scoped_warning(
-                        "quick-scan-limit",
-                        root,
-                        crate::i18n::Message::Resource("shell.folderScanLimitReached"),
-                        crate::i18n::Message::Resource(
-                            "shell.folderScanLimitReachedSomeWereOmitted",
-                        ),
-                    );
+                }
+                if report.limited && !report.cancelled {
+                    self.warn_scan_limit(root);
                 }
                 self.quick_notice.set(SearchStatus::quick(&report, limits));
                 self.quick_files.set(report.files);
@@ -3500,14 +3644,17 @@ impl Shell {
         if self.escape_blocked() {
             return;
         }
-        if tab_drag::cancel(self)
+        if file_actions::cancel(self)
+            || tab_drag::cancel(self)
             || tab_actions::cancel_close(self)
             || workspace_motion::cancel_drop(self)
         {
             return;
         }
         let panel = self.panel.get();
-        if panel == goto_line::PANEL {
+        if panel == "folder" && self.search_help.get_untracked() {
+            self.search_help.set(false);
+        } else if panel == goto_line::PANEL {
             goto_line::escape(self);
         } else if panel == language_picker::PANEL {
             language_picker::escape(self);
@@ -3730,6 +3877,7 @@ impl Shell {
             }));
         self.quick_generation
             .set(self.quick_generation.get().wrapping_add(1));
+        self.quick_all_miss.set(false);
         self.palette_query.set(String::new());
         self.quick_scope.set(scope);
         self.quick_composing.set(false);
@@ -3902,6 +4050,7 @@ impl Shell {
             }
             "texzi.view.openPagedPreview" => large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
+            text_transform_panel::FORMAT => text_transform_panel::open_format(self),
             text_transform_panel::COMMAND => text_transform_panel::open(self),
             crate::rich_links::OPEN_COMMAND => {
                 if let Some(doc) = self.current()
@@ -4114,16 +4263,7 @@ impl Shell {
                 let code_block = doc.controls.code.can_indent_here();
                 let actions = FORMAT_ACTIONS.iter().copied().map(|(key, action)| {
                     let label = crate::i18n::text(key);
-                    let action = match action {
-                        FormatAction::Indent(outdent) if !code_block => {
-                            FormatAction::Command(if outdent {
-                                crate::rich_commands::OUTDENT_LIST
-                            } else {
-                                crate::rich_commands::INDENT_LIST
-                            })
-                        }
-                        _ => action,
-                    };
+                    let action = action.resolve_indent(code_block);
                     (label, action)
                 });
                 let ids: Vec<_> = actions
@@ -4131,7 +4271,7 @@ impl Shell {
                     .filter_map(|(_, action)| action.command_id())
                     .collect();
                 let availability = rich_toolbar::format_availability(&shell, &doc, &ids);
-                let items = actions
+                let mut items: Vec<_> = actions
                     .map(|(label, action)| {
                         let shell = shell.clone();
                         let doc = doc.clone();
@@ -4160,6 +4300,11 @@ impl Shell {
                             })
                     })
                     .collect();
+                // Keep every action accessible in one native menu even in Zen
+                // or a split too small to fit the four pinned inline buttons.
+                for boundary in [16, 14, 13, 11, 9, 6, 4] {
+                    items.insert(boundary, MenuItem::separator());
+                }
                 popup_menu_at(
                     items,
                     point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
@@ -4311,6 +4456,7 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.settings.open"
                 | "texzi.view.openPagedPreview"
                 | "texzi.navigation.gotoLine"
+                | text_transform_panel::FORMAT
                 | text_transform_panel::COMMAND
                 | crate::rich_links::OPEN_COMMAND
                 | "texzi.group.splitRight"
@@ -4349,6 +4495,7 @@ fn document_action(id: &str) -> bool {
                 | "texzi.find.selectAllMatches"
                 | "texzi.editor.toggleWrap"
                 | "texzi.navigation.gotoLine"
+                | text_transform_panel::FORMAT
                 | text_transform_panel::COMMAND
                 | crate::rich_links::OPEN_COMMAND
                 | "texzi.markdown.toggleSource"
@@ -4563,9 +4710,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         height: px(0.0),
     });
     let path_mode = computed(move || !shelf.get() && !rich_mode.get());
-    let mode_space = computed(move || {
-        paper_size.get().width.0 - 16.0 - if path_mode.get() { 30.0 } else { 0.0 }
-    });
     let table_display_width = computed(move || {
         let width = paper_size.get().width.0 - horizontal_inset.get() * 2.0 - gutter_width();
         (width > 0.0 && !zen.get()).then(|| px(width))
@@ -4882,6 +5026,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
+                    .styles(move || source_selection_style(syntax.get()))
                     .application_shortcuts(move || shortcut_table.with(shortcut_routes::retired_editor_keys))
                     .initial_scroll_offset(initial_scroll)
                     .initial_scroll_anchor(source_restore.source_anchor.get())
@@ -4931,7 +5076,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     let mut mark = nsh_base::editor::EditorDecoration::default();
                                     mark.range = found.range;
                                     mark.class = Some(
-                                        "bg-(--apricot-soft) text-(--warning-fg) underline".into(),
+                                        if code_overlays(syntax.get()) { code_hit_class(true) }
+                                        else { "bg-(--apricot-soft) text-(--warning-fg) underline" }.into(),
                                     );
                                     marks.push(mark);
                                 }
@@ -5092,7 +5238,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             move || {
                 // Move the measured hit target with the icons, including UIA bounds.
                 let in_path = mode_switch::progress(path_mode, 180);
-                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, mode_space)
+                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second)
                     .absolute()
                     .right(move || {
                         px(if shelf.get() {
@@ -5240,7 +5386,7 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
     view()
         .element_ref(&anchor)
         .role(AccessibilityRole::Button)
-        .label(crate::i18n::text("shell.formattingCommands"))
+        .label(|| crate::i18n::text("shell.formattingCommands"))
         .accessibility_state(nsh_core::AccessibilityState {
             has_popup: true,
             ..Default::default()
@@ -5248,12 +5394,16 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
         .items_center()
         .justify_center()
         .app_class(CONTROL_STATES)
-        .rounded_full()
-        .w(px(metric("modeWidth")))
-        .h(px(metric("modeHeight")))
-        .border(border_width)
-        .border_color(divider)
-        .bg(frame)
+        .rounded(px(6.0))
+        .w(px(29.0))
+        .h(px(29.0))
+        .child(hints::with_label(
+            hints::Group::Format,
+            "context-menu",
+            || crate::i18n::text("richtoolbar.moreFormatting"),
+            "",
+            || true,
+        ))
         .disabled(move || {
             state.pending_mode.get().is_some() || state.gate.busy() || state.controls.open()
         })
@@ -5267,7 +5417,7 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
             }
             shell.show_format_menu(doc.clone(), second, anchor, button_focused.clone());
         })
-        .child(shell_glyph(FORMAT_ICON, 18.0))
+        .child(shell_glyph("context-menu", 16.0))
 }
 
 fn document_paper(
@@ -5460,6 +5610,8 @@ fn title_bar(
     let search = shell.clone();
     let sidebar = shell.clone();
     let sidebar_icon = shell.clone();
+    let sidebar_hint = shell.clone();
+    let sidebar_name = shell.clone();
     let sidebar_command = shell.clone();
     let shelf_path = shell.clone();
     let shelf_switch = shell.clone();
@@ -5482,6 +5634,7 @@ fn title_bar(
             .pr(move || window.title_bar().right)
             .border_b(shell_border)
             .border_color(shell_divider)
+            .test_id("texzi.frame.caption")
             .window_drag(true)
             .child(
                 view()
@@ -5529,20 +5682,23 @@ fn title_bar(
             .child(
                 view().flex_shrink_0().window_drag(false).child(
                     icon_button_base(TITLE_WORKSPACE_BUTTON)
-                        .accessibility_label(crate::i18n::text("shell.toggleSidebar"))
-                        .child(hints::bubble(
+                        .accessibility_label(move || {
+                            Some(SharedString::from(sidebar_name.sidebar_action()))
+                        })
+                        .child(hints::with_label(
                             hints::Group::Title,
                             "sidebar-toggle",
-                            crate::i18n::text("shell.toggleSidebar"),
+                            move || sidebar_hint.sidebar_action(),
                             "texzi.sidebar.toggle",
+                            || true,
                         ))
                         .child(crate::origami_icons::state_glyph(
                             "sidebar-toggle",
                             18.0,
-                            move || !sidebar_icon.drawer().get(),
+                            move || !sidebar_icon.sidebar_actually_visible(),
                         ))
                         .style_when(
-                            move || sidebar.drawer().get(),
+                            move || sidebar.sidebar_actually_visible(),
                             |style| style.text_color(|| color("iris")),
                         )
                         .on_press(move |_: &()| {
@@ -5913,7 +6069,6 @@ fn activity_icon(
         )
 }
 
-const FOLDER_ICON: &str = "folder";
 const SPLIT_ICON: &str = "split-view";
 const OUTLINE_ICON: &str = "outline";
 const FILES_ICON: &str = "open-docs";
@@ -5922,7 +6077,6 @@ const COMMAND_ICON: &str = "command";
 const TOOLBOX_ICON: &str = "toolbox";
 const SETTINGS_ICON: &str = "settings";
 const CLOSE_ICON: &str = "close";
-const FORMAT_ICON: &str = "rich-mode";
 const SOURCE_ICON: &str = "source-mode";
 const ADD_ICON: &str = "plus";
 const CHEVRON_DOWN_ICON: &str = "chevron-down";
@@ -6728,7 +6882,8 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             {
                 let s = side.clone();
                 move || {
-                    !window_metrics::sidebar_is_drawer(s.content_width()) && s.inline_sidebar_open()
+                    !window_metrics::sidebar_is_drawer(s.content_width())
+                        && s.sidebar_actually_visible()
                 }
             },
             move || {
@@ -6963,9 +7118,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         let shell = compact_side.clone();
                         move || {
                             window_metrics::sidebar_is_drawer(shell.content_width())
-                                && (shell.folder_search_visible()
-                                    || shell.toolbox_visible()
-                                    || (shell.compact_drawer.get() && !zen.get()))
+                                && shell.sidebar_actually_visible()
                         }
                     },
                     move || {
@@ -6990,6 +7143,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .child(tab_drag::preview(s.clone()))
         .child(workspace_motion::drop_feedback(s.clone()))
         .child(goto_line::overlay(s.clone()))
+        .child(file_actions::rename_overlay(s.clone()))
         .child(when(
             move || zen.get(),
             move || zen_count::footer(zen_footer.clone()),
@@ -7427,6 +7581,10 @@ struct TreeEntry {
 }
 
 fn tree_rows(
+    workspace: &Path,
+    policy: &crate::quick_open::Policy,
+    remaining: &mut usize,
+    reads: &mut usize,
     root: &Path,
     expanded: &[PathBuf],
     depth: usize,
@@ -7444,12 +7602,27 @@ fn tree_rows(
             return;
         }
     };
+    let available = policy.limits.max_entries.saturating_sub(*reads);
     let mut entries = entries
-        .filter_map(|entry| match entry {
-            Ok(e) => Some(e),
-            Err(e) => {
-                errors.push(e.to_string());
-                None
+        .take(available + 1)
+        .filter_map(|entry| {
+            *reads += 1;
+            if *reads > policy.limits.max_entries {
+                errors.push(
+                    crate::i18n::text("shell.folderDisplayLimitReachedCollapseAndRetry").into(),
+                );
+                return None;
+            }
+            match entry {
+                Ok(e) => e
+                    .path()
+                    .strip_prefix(workspace)
+                    .is_ok_and(|p| !policy.excludes(p))
+                    .then_some(e),
+                Err(e) => {
+                    errors.push(e.to_string());
+                    None
+                }
             }
         })
         .take(1001)
@@ -7468,6 +7641,14 @@ fn tree_rows(
         let path = entry.path();
         let kind = entry.file_type().ok();
         let directory = kind.is_some_and(|t| t.is_dir());
+        if kind.is_some_and(|t| t.is_file()) {
+            if *remaining == 0 {
+                errors
+                    .push(crate::i18n::text("shell.folderScanLimitReachedSomeWereOmitted").into());
+                break;
+            }
+            *remaining -= 1;
+        }
         let size = kind
             .filter(|t| t.is_file())
             .and_then(|_| entry.metadata().ok())
@@ -7487,7 +7668,17 @@ fn tree_rows(
                     &[("path", &path.display())],
                 ));
             } else {
-                tree_rows(&path, expanded, depth + 1, rows, errors);
+                tree_rows(
+                    workspace,
+                    policy,
+                    remaining,
+                    reads,
+                    &path,
+                    expanded,
+                    depth + 1,
+                    rows,
+                    errors,
+                );
             }
         }
     }
@@ -7604,198 +7795,205 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
             );
         return empty.into_element();
     };
-    let expanded = s.expanded.get();
+    let mut expanded = s.expanded.get();
+    folder_motion::retain_closing(&s, &mut expanded);
     let mut rows = vec![];
     let mut errors = vec![];
-    tree_rows(&root, &expanded, 0, &mut rows, &mut errors);
+    let Some(policy) = s.settings.folder_rules(&root).compile() else {
+        return text(crate::i18n::text("folders.invalid")).into_element();
+    };
+    let mut remaining = policy.limits.max_files;
+    let mut reads = 0;
+    let started = std::time::Instant::now();
+    tree_rows(
+        &root,
+        &policy,
+        &mut remaining,
+        &mut reads,
+        &root,
+        &expanded,
+        0,
+        &mut rows,
+        &mut errors,
+    );
+    log::debug!(
+        "workspace enumeration reason=visible-tree root=workspace elapsed_ms={} entries={} visible={}",
+        started.elapsed().as_millis(),
+        reads,
+        rows.len()
+    );
     scroll()
         .flex_1()
         .child(
             view()
+                .child(file_actions::root_row(s.clone(), root.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
-                .child(each(
-                    move || rows.clone(),
-                    |entry| entry.path.clone(),
-                    move |row, _| {
-                        let TreeEntry {
-                            path,
-                            depth,
-                            directory,
-                            size,
-                        } = row.get_untracked();
-                        let label = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        let folder_shell = s.clone();
-                        let folder_path = path.clone();
-                        let opened = move || {
-                            folder_shell
-                                .expanded
-                                .with(|paths| paths.contains(&folder_path))
-                        };
-                        let disclosure = opened.clone();
-                        let kind = (!directory).then(|| file_kind(&path)).flatten();
-                        let s = s.clone();
-                        let dirty_shell = s.clone();
-                        let dirty_path = path.clone();
-                        let dirty = computed(move || {
-                            !directory
-                                && save_status::opened_document(&dirty_shell, &dirty_path)
-                                    .is_some_and(|doc| save_status::is_dirty(&doc))
-                        });
-                        let opened_in_desk = computed({
-                            let shell = s.clone();
-                            let path = path.clone();
-                            move || {
-                                bookshelf
-                                    && !directory
-                                    && save_status::opened_document(&shell, &path).is_some()
-                            }
-                        });
-                        let accessible_name = label.clone();
-                        let highlighted = s.clone();
-                        let drop_shell = s.clone();
-                        let drop_path = path.clone();
-                        let row_path = path.clone();
-                        let selected = computed(move || {
-                            highlighted.current().is_some_and(|d| {
-                                d.path.with(|p| {
-                                    p.as_ref().is_some_and(|current| {
-                                        save_status::same_path(current, &row_path)
-                                    })
+                .children(folder_motion::rows(&s, &rows, &|row| {
+                    let TreeEntry {
+                        path,
+                        depth,
+                        directory,
+                        size,
+                    } = row;
+                    let label = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let opened = folder_motion::progress(&s, &path);
+                    let disclosure = opened.clone();
+                    let kind = (!directory).then(|| file_kind(&path)).flatten();
+                    let s = s.clone();
+                    let dirty_shell = s.clone();
+                    let dirty_path = path.clone();
+                    let dirty = computed(move || {
+                        !directory
+                            && save_status::opened_document(&dirty_shell, &dirty_path)
+                                .is_some_and(|doc| save_status::is_dirty(&doc))
+                    });
+                    let opened_in_desk = computed({
+                        let shell = s.clone();
+                        let path = path.clone();
+                        move || {
+                            bookshelf
+                                && !directory
+                                && save_status::opened_document(&shell, &path).is_some()
+                        }
+                    });
+                    let accessible_name = label.clone();
+                    let highlighted = s.clone();
+                    let drop_shell = s.clone();
+                    let drop_path = path.clone();
+                    let row_path = path.clone();
+                    let selected = computed(move || {
+                        highlighted.current().is_some_and(|d| {
+                            d.path.with(|p| {
+                                p.as_ref().is_some_and(|current| {
+                                    save_status::same_path(current, &row_path)
                                 })
                             })
-                        });
-                        let button = nsh_base::button()
-                            .w_full()
-                            .h(px(28.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .justify_start()
-                            .pl(px(16.0 + depth as f32 * 14.0))
-                            .pr(px(8.0))
-                            .rounded(px(7.0))
-                            .app_class(CONTROL_STATES)
-                            .accessibility_label(move || {
-                                Some(SharedString::from(if dirty.get() {
-                                    crate::i18n::format(
-                                        "shell.accessDirty",
-                                        &[("accessible_name", &accessible_name)],
-                                    )
-                                } else if opened_in_desk.get() {
-                                    crate::i18n::format(
-                                        "shell.onDesk",
-                                        &[("accessible_name", &accessible_name)],
-                                    )
-                                } else {
-                                    accessible_name.clone()
-                                }))
-                            })
-                            .selected(selected)
-                            .bg(move || {
-                                if selected.get() {
-                                    selected_surface()
-                                } else {
-                                    rgba(0).into()
-                                }
-                            })
-                            .child(directory.then(|| {
-                                crate::origami_icons::state_glyph("chevron-right", 12.0, disclosure)
-                            }))
-                            .child(directory.then(|| {
-                                dynamic(move || {
-                                    crate::origami_icons::glyph(
-                                        if opened() { "folder-open" } else { FOLDER_ICON },
-                                        16.0,
-                                    )
-                                })
-                            }))
-                            .child(
-                                kind.and_then(|kind| kind.tree_icon)
-                                    .map(|icon| crate::origami_icons::glyph(icon, 15.0)),
-                            )
-                            .child((!bookshelf).then(|| kind.map(file_type_chip)).flatten())
-                            .child(
-                                text(label)
-                                    .text_color(move || {
-                                        color(if selected.get() {
-                                            "selected-text"
-                                        } else {
-                                            "ink-2"
-                                        })
-                                    })
-                                    .app_class(move || {
-                                        selected.get().then(|| SharedString::from("font-semibold"))
-                                    })
-                                    .text_size(px(font_size("label")))
-                                    .min_w(px(0.0))
-                                    .flex_1()
-                                    .number_of_lines(1)
-                                    .text_overflow(EllipsizeMode::Tail),
-                            )
-                            .child(size.filter(|&bytes| bytes >= LARGE_BYTES).map(|bytes| {
-                                let mib = bytes as f64 / (1024.0 * 1024.0);
-                                large_file_chip(if mib >= 1024.0 {
-                                    format!("{:.1} GiB", mib / 1024.0)
-                                } else {
-                                    format!("{mib:.0} MiB")
-                                })
-                            }))
-                            .child(when(
-                                move || {
-                                    if bookshelf {
-                                        opened_in_desk.get()
-                                    } else {
-                                        dirty.get()
-                                    }
-                                },
-                                move || {
-                                    view().size(px(6.0)).flex_shrink_0().rounded_full().bg(
-                                        move || {
-                                            color(if bookshelf { "iris" } else { "warning-fg" })
-                                        },
-                                    )
-                                },
-                            ))
-                            .on_press(move |_: &()| {
-                                if directory {
-                                    workspace_motion::library_transition();
-                                    s.expanded.update(|es| {
-                                        if let Some(at) = es.iter().position(|p| p == &path) {
-                                            es.remove(at);
-                                        } else {
-                                            es.push(path.clone());
-                                        }
-                                    });
-                                } else {
-                                    s.open(&path);
-                                }
-                            });
-                        if directory {
-                            let content = if bookshelf {
-                                bookshelf_new_file::directory_row(
-                                    drop_shell.clone(),
-                                    root.clone(),
-                                    drop_path.clone(),
-                                    button,
+                        })
+                    });
+                    let button = nsh_base::button()
+                        .w_full()
+                        .h(px(28.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .justify_start()
+                        .pl(px(16.0 + depth as f32 * 14.0))
+                        .pr(px(8.0))
+                        .rounded(px(7.0))
+                        .app_class(CONTROL_STATES)
+                        .accessibility_label(move || {
+                            Some(SharedString::from(if dirty.get() {
+                                crate::i18n::format(
+                                    "shell.accessDirty",
+                                    &[("accessible_name", &accessible_name)],
+                                )
+                            } else if opened_in_desk.get() {
+                                crate::i18n::format(
+                                    "shell.onDesk",
+                                    &[("accessible_name", &accessible_name)],
                                 )
                             } else {
-                                view().child(button)
-                            };
-                            workspace_motion::drop_zone(
-                                drop_shell,
-                                workspace_motion::DropTarget::Directory(drop_path),
-                                content,
-                            )
-                            .into_element()
-                        } else {
-                            button.into_element()
-                        }
-                    },
-                )),
+                                accessible_name.clone()
+                            }))
+                        })
+                        .selected(selected)
+                        .bg(move || {
+                            if selected.get() {
+                                selected_surface()
+                            } else {
+                                rgba(0).into()
+                            }
+                        })
+                        .child(directory.then(|| {
+                            crate::origami_icons::glyph("chevron-right", 12.0).rotate(move || {
+                                nsh_core::geometry::radians(
+                                    disclosure() * std::f32::consts::FRAC_PI_2,
+                                )
+                            })
+                        }))
+                        .child(directory.then(|| crate::origami_icons::folder_disclosure(opened)))
+                        .child(
+                            kind.and_then(|kind| kind.tree_icon)
+                                .map(|icon| crate::origami_icons::glyph(icon, 15.0)),
+                        )
+                        .child((!bookshelf).then(|| kind.map(file_type_chip)).flatten())
+                        .child(
+                            text(label)
+                                .text_color(move || {
+                                    color(if selected.get() {
+                                        "selected-text"
+                                    } else {
+                                        "ink-2"
+                                    })
+                                })
+                                .app_class(move || {
+                                    selected.get().then(|| SharedString::from("font-semibold"))
+                                })
+                                .text_size(px(font_size("label")))
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Tail),
+                        )
+                        .child(size.filter(|&bytes| bytes >= LARGE_BYTES).map(|bytes| {
+                            let mib = bytes as f64 / (1024.0 * 1024.0);
+                            large_file_chip(if mib >= 1024.0 {
+                                format!("{:.1} GiB", mib / 1024.0)
+                            } else {
+                                format!("{mib:.0} MiB")
+                            })
+                        }))
+                        .child(when(
+                            move || {
+                                if bookshelf {
+                                    opened_in_desk.get()
+                                } else {
+                                    dirty.get()
+                                }
+                            },
+                            move || {
+                                view()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(move || {
+                                        color(if bookshelf { "iris" } else { "warning-fg" })
+                                    })
+                            },
+                        ))
+                        .on_press(move |_: &()| {
+                            if directory {
+                                folder_motion::toggle(&s, &path);
+                            } else {
+                                s.open(&path);
+                            }
+                        });
+                    if directory {
+                        let content = file_actions::directory(
+                            drop_shell.clone(),
+                            root.clone(),
+                            drop_path.clone(),
+                            bookshelf_new_file::directory_row(
+                                drop_shell.clone(),
+                                root.clone(),
+                                drop_path.clone(),
+                                button,
+                            ),
+                        );
+                        workspace_motion::drop_zone(
+                            drop_shell,
+                            workspace_motion::DropTarget::Directory(drop_path),
+                            content,
+                        )
+                        .into_element()
+                    } else {
+                        button.into_element()
+                    }
+                })),
         )
         .into_element()
 }

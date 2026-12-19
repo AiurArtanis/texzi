@@ -1917,7 +1917,7 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
 
 /// Reports the committed text with a new edit count if it differs from what
 /// the engine has.
-fn report_text(surface: &Surface, view: &NshView, input: &InputState) -> bool {
+fn report_text(surface: &Surface, view: &NshView, input: &InputState, ime: bool) -> bool {
     let text = input.committed_text();
     if *input.reported_text.borrow() == text {
         return false;
@@ -1925,6 +1925,11 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     let count = input.count.get() + 1;
     input.count.set(count);
     input.reported_text.replace(text.clone());
+    if let Some(trace) = &surface.performance
+        && trace.owns_input(view)
+    {
+        trace.input(&text, ime);
+    }
     // Always reported: the engine keeps the text for layout and for
     // dropping stale values, whether JS listens or not.
     surface.event(
@@ -1950,7 +1955,7 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         // The commit's `onChangeText`, then the composition's end; any
         // composition started since belongs to the next span, not the commit.
         input.composing.set(started);
-        changed = report_text(surface, view, input);
+        changed = report_text(surface, view, input, true);
         input.composing.set(None);
         report_composition(surface, view, input);
     }
@@ -1963,7 +1968,7 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         {
             report_composition(surface, view, input);
         } else if notes.changed && input.composing.get().is_none() {
-            changed |= report_text(surface, view, input);
+            changed |= report_text(surface, view, input, false);
         }
     }
     if input.composing.get().is_none() {
@@ -2322,6 +2327,9 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
 /// The window got (or lost) the keyboard focus: the focused field keeps
 /// the focus (an app in the background keeps its field), without a caret.
 pub(crate) fn window_focus(surface: &Rc<Surface>, focused_window: bool) {
+    if !focused_window {
+        crate::input::cancel_middle_tab(surface);
+    }
     FOCUS.with(|f| {
         let mut all = f.borrow_mut();
         let focus = all.entry(surface.key()).or_default();

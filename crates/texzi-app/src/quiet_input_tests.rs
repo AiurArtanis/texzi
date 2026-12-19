@@ -86,6 +86,15 @@ pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
 }
 
 pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) {
+    run_observed_case(case, eol, os, None);
+}
+
+pub(crate) fn run_observed_case(
+    case: &serde_json::Value,
+    eol: &str,
+    os: Os,
+    observer: Option<fn(&NativeView, &ModeGate, usize, usize)>,
+) {
     let id = case["id"].as_str().unwrap();
     let marked = case["source"].as_str().unwrap();
     let (byte, end, raw) = if let Some(byte) = case["caretByte"].as_u64() {
@@ -263,7 +272,9 @@ pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) 
     if case.get("steps").is_some() {
         let exact_keys = case["exactKeySequence"] == true;
         let mut sink_value = String::new();
+        let mut step = 0;
         parity::replay(case, &file, eol, &original, |command| {
+            let before = observer.map(|_| crate::rich_projection::FULL_PARSE_COUNT.get());
             use parity::Command;
             match command {
                 Command::Equation(args) => {
@@ -374,6 +385,12 @@ pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) 
                     });
                 }
                 Command::Inspect => (),
+            }
+            if let (Some(observe), Some(before)) = (observer, before) {
+                eprintln!("PARITY_CHECK seed={id} eol={eol:?} step={step}");
+                let count = crate::rich_projection::FULL_PARSE_COUNT.get() - before;
+                owner!(move |s: &NativeView, g: &ModeGate| observe(s, g, step, count));
+                step += 1;
             }
             owner!(move |s: &NativeView, g: &ModeGate| parity::observe_for_replay(s, g, exact_keys))
         });

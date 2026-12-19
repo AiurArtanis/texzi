@@ -368,24 +368,37 @@ pub(crate) fn transaction(
     Ok(tr)
 }
 
+// Both the edit planner and the independently derived grant must bind to the
+// same old spelling. Borrow the payload so deriving a scope does not clone it.
+pub(crate) fn typed_source<'a>(
+    p: &Projection,
+    tr: &'a Transaction,
+) -> Option<Result<(Range<usize>, &'a str), String>> {
+    let meta = tr.get_meta(TYPED)?;
+    Some((|| {
+        let (range, expected, text): (Range<usize>, &str, &str) =
+            serde::Deserialize::deserialize(meta).map_err(super::message)?;
+        if p.source.get(range.clone()) != Some(expected) {
+            return Err(UNSAFE.into());
+        }
+        Ok((range, text))
+    })())
+}
+
 pub(super) fn verify(
     p: &Projection,
     next: &Node,
     trs: &[Transaction],
 ) -> Result<Option<(SourceEdit, Projection)>, String> {
-    if let Some(meta) = trs.iter().find_map(|t| t.get_meta(TYPED)) {
-        let (range, expected, text): (Range<usize>, String, String) =
-            serde_json::from_value(meta.clone()).map_err(super::message)?;
-        if p.source.get(range.clone()) != Some(expected.as_str()) {
-            return Err(UNSAFE.into());
-        }
+    if let Some(payload) = trs.iter().find_map(|tr| typed_source(p, tr)) {
+        let (range, text) = payload?;
         let mut source = p.source.clone();
-        source.replace_range(range.clone(), &text);
+        source.replace_range(range.clone(), text);
         let result = Projection::parse_live(next, source)?;
         if &result.doc != next {
             return Err(UNSAFE.into());
         }
-        return Ok(Some(((range, text), result)));
+        return Ok(Some(((range, text.to_owned()), result)));
     }
     let mut metas = trs.iter().filter_map(|t| t.get_meta(META));
     let Some(meta) = metas.next() else {

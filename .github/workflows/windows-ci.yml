@@ -21,6 +21,7 @@ jobs:
       - name: Test, build and package the checked-out commit
         shell: pwsh
         env:
+          TEXZI_NSH_PUBLIC_KEY: ${{ vars.TEXZI_NSH_PUBLIC_KEY }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -46,7 +47,31 @@ jobs:
           Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath dist/unpacked
           python scripts/verify-windows-identity.py --exe dist/unpacked/texzi-app.exe --cli-exe dist/unpacked/texzi.exe --ico crates/texzi-app/assets/app.ico --report windows-identity.json
           ./scripts/test-cli-powershell.ps1 -PackageDir dist/unpacked
-          ./scripts/test-windows-startup.ps1 -Exe dist/unpacked/texzi-app.exe
+          python scripts/test_windows_installer.py -v
+          python scripts/test_windows_performance.py -v
+          rustc --edition 2024 --test vendor/nsh-platform-windows/src/performance/recorder.rs -o "$env:RUNNER_TEMP/recorder.exe"
+          & "$env:RUNNER_TEMP/recorder.exe" --nocapture
+          $sha = ((Get-Content -LiteralPath dist/SHA256SUMS.txt -First 1) -split '\s+')[0]
+          $candidate = @($archives[0].FullName, 'dist/unpacked/texzi-app.exe', $sha, '--commit', $env:GITHUB_SHA, '--run', $env:GITHUB_RUN_ID, '--attempt', $env:GITHUB_RUN_ATTEMPT)
+          python scripts/windows_performance.py @candidate
+          New-Item -ItemType Directory -Path performance | Out-Null
+          try {
+            ./scripts/test-windows-startup.ps1 -Exe $candidate[1] -Archive $candidate[0] -Trace performance/raw.json -Device "hosted-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          } finally {
+            if (Test-Path -LiteralPath performance/raw.json) {
+              python scripts/windows_performance.py @candidate --trace performance/raw.json --out performance
+            }
+          }
+      - name: Keep synthetic measurements separate from the portable package
+        if: always() && hashFiles('performance/raw.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-performance-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            performance/raw.json
+            performance/samples.csv
+            performance/summary.json
+          retention-days: 14
       - name: Upload the verified Windows x64 candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -54,5 +79,19 @@ jobs:
           path: |
             dist/texzi-*-win-x64.zip
             dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build per-user installer and NSH signing inputs from the verified ZIP
+        shell: pwsh
+        env:
+          TEXZI_NSH_PUBLIC_KEY: ${{ vars.TEXZI_NSH_PUBLIC_KEY }}
+        run: |
+          ./scripts/package-windows-installer.ps1 -CandidateDirectory dist -Work installer-work -OutputDirectory installer-out
+      - name: Keep installer review and signing inputs separate from the portable candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: texzi-installer-x64-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: installer-out/
           if-no-files-found: error
           retention-days: 14

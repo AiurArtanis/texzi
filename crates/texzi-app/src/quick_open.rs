@@ -1,6 +1,8 @@
 //! Bounded, cancellable root-file discovery for Quick Open. This module reads
 //! directory entries and metadata only; opening/decoding a chosen file belongs
 //! to the shell's existing document path.
+mod discovery;
+pub use discovery::{FolderRules, Policy, discover};
 use std::{
     fs::{self, Metadata},
     io,
@@ -43,13 +45,14 @@ pub struct ScanReport {
     pub scanned: usize,
     /// Observed links, special files and failures; not an estimate of unseen files.
     pub skipped: usize,
+    pub excluded: usize,
     pub limited: bool,
     pub cancelled: bool,
     pub errors: Vec<String>,
     pub errors_omitted: usize,
 }
 
-pub(crate) fn linked(metadata: &Metadata) -> bool {
+pub fn linked(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

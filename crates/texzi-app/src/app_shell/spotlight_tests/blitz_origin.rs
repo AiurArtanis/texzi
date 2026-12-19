@@ -5,17 +5,27 @@ use nsh_base::{
 };
 use std::time::Instant;
 
-fn exercise(rich: bool, shortcut: bool, right: bool) {
-    scenario(rich, shortcut, right, false)
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Normal,
+    CancelledPress,
+    SelectionRoundtrip,
+    LostForeground,
+    SecondCaret,
 }
-fn scenario(rich: bool, shortcut: bool, right: bool, stale: bool) {
-    run(rich, shortcut, right, stale, false)
+
+fn exercise(rich: bool, shortcut: bool, right: bool) {
+    run(rich, shortcut, right, Scenario::Normal)
 }
 #[test]
 fn cancelled_unfocused_blitz_press_does_not_shadow_semantic_invoke() {
-    run(false, false, false, false, true)
+    run(false, false, false, Scenario::CancelledPress)
 }
-fn run(rich: bool, shortcut: bool, right: bool, stale: bool, invoke: bool) {
+#[test]
+fn second_rich_caret_invalidates_an_already_bound_draft_without_touching_either_range() {
+    run(true, true, false, Scenario::SecondCaret)
+}
+fn run(rich: bool, shortcut: bool, right: bool, scenario: Scenario) {
     use nsh_core::{
         desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState},
         prelude::*,
@@ -81,7 +91,7 @@ fn run(rich: bool, shortcut: bool, right: bool, stale: bool, invoke: bool) {
             .expect("rail")
             .0;
         assert_eq!(h.frame_regions["texzi.blitz.launch"], button);
-        if invoke {
+        if scenario == Scenario::CancelledPress {
             h.core.set_states(id, 0);
             h.core
                 .component_event(id, EventKind::Blur, &EventPayload::None);
@@ -100,7 +110,7 @@ fn run(rich: bool, shortcut: bool, right: bool, stale: bool, invoke: bool) {
             !h.frame_regions.contains_key("blitz-window"),
             "cancel never opens"
         );
-        if invoke {
+        if scenario == Scenario::CancelledPress {
             h.core.set_states(id, nsh_core::tailwind::state::FOCUSED);
             h.core
                 .component_event(id, EventKind::Focus, &EventPayload::None);
@@ -144,9 +154,29 @@ fn run(rich: bool, shortcut: bool, right: bool, stale: bool, invoke: bool) {
         },
     );
     h.settle();
-    if stale && rich {
+    if scenario == Scenario::SecondCaret {
+        checked(&mut h, |s| {
+            let d = s.current().unwrap();
+            let session = d.gate.session();
+            let state = session.state();
+            let mut click = nsh_base::rich_editor::state::ClickEvent::default();
+            click.alt = true;
+            assert!(state.plugins().iter().any(|plugin| plugin.handle_click(
+                &state,
+                5,
+                &click,
+                &mut |tr| {
+                    session.dispatch(tr).unwrap();
+                }
+            )));
+            assert_eq!(session.state().selection().ranges().len(), 2);
+            let snap = d.gate.selection_view().snapshot().unwrap();
+            assert_eq!(snap.selections.ranges, [(7, 7), (10, 10)]);
+            assert_eq!(snap.revision, 0);
+        });
+    } else if scenario == Scenario::LostForeground {
         checked(&mut h, |s| s.blitz.test_lose_foreground_after_projection());
-    } else if stale {
+    } else if scenario == Scenario::SelectionRoundtrip {
         checked(&mut h, |s| {
             let d = s.current().unwrap();
             let api = d.reference.api::<EditorApi>().unwrap();
@@ -222,15 +252,26 @@ fn run(rich: bool, shortcut: bool, right: bool, stale: bool, invoke: bool) {
             d.gate.capture_focus_selection().is_some(),
             "rendered projection agrees with Store"
         );
-        if stale {
+        if matches!(
+            scenario,
+            Scenario::SelectionRoundtrip | Scenario::LostForeground | Scenario::SecondCaret
+        ) {
             assert_eq!(end.rope.to_string(), "左🧭右乙");
             assert_eq!(end.revision, 0);
-            assert_eq!(end.selections.ranges, [(7, 7)]);
+            if scenario == Scenario::SecondCaret {
+                assert_eq!(end.selections.ranges, [(7, 7), (10, 10)]);
+                assert_eq!(d.gate.session().state().selection().ranges().len(), 2);
+            } else {
+                assert_eq!(end.selections.ranges, [(7, 7)]);
+            }
             if !rich {
                 assert!(end.view_epoch > 1);
             }
             assert_eq!(v.can_history(), (false, false));
-            assert!(s.blitz.test_refused("星A😀", rich));
+            assert!(
+                s.blitz
+                    .test_refused("星A😀", scenario == Scenario::LostForeground)
+            );
             return;
         }
         assert_eq!(end.rope.to_string(), "左🧭星A😀右乙");
@@ -262,11 +303,11 @@ fn rich_hotkey_blitz() {
 }
 #[test]
 fn selection_roundtrip_invalidates_blitz() {
-    scenario(false, true, false, true)
+    run(false, true, false, Scenario::SelectionRoundtrip)
 }
 #[test]
 fn last_foreground_check_follows_rich_projection() {
-    scenario(true, true, false, true)
+    run(true, true, false, Scenario::LostForeground)
 }
 #[test]
 fn right_rich_group_blitz() {

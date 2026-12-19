@@ -1345,6 +1345,50 @@ fn right(node: &Measurement) -> f32 {
 }
 
 #[test]
+fn spotlight_all_discovers_only_after_a_committed_local_miss() {
+    let mut harness = Harness::new_at(Size::new(px(960.0), px(640.0)));
+    let shell = harness.shell.clone().unwrap();
+    let job = || shell.quick_cancel.borrow().clone();
+    let root = std::env::temp_dir().join(format!("texzi-spotlight-missing-{}", std::process::id()));
+    let scope = root.clone();
+    harness.with_shell(move |shell| shell.root.set(Some(scope.clone())));
+    assert!(job().is_none());
+    for query in ["   ", "打字机模式", "appearance.theme", QUERY] {
+        harness.query(query);
+        assert!(job().is_none(), "{query}");
+    }
+    assert_eq!(harness.results.map(|(_, count)| count), Some(2));
+    harness.with_shell(move |shell| {
+        let name = "scope-key-fixture-c.txt";
+        shell.quick_files.set(vec![crate::quick_open::Candidate {
+            path: root.join(name),
+            display: name.into(),
+        }]);
+    });
+    assert_eq!(harness.results.map(|(_, count)| count), Some(3));
+    assert!(job().is_none());
+    harness.focus_query();
+    harness.composition(true);
+    harness.query("cold-file-no-match");
+    assert!(job().is_none());
+    harness.composition(false);
+    harness.query("cold-file-no-match");
+    let first = job().expect("an All miss must request disk results");
+    harness.query("cold-file-no-match-continued");
+    assert!(Arc::ptr_eq(&first, &job().unwrap()));
+    harness.query(QUERY);
+    assert!(first.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(job().is_none());
+    harness.query("different-cold-file-no-match");
+    let second = job().expect("local hits must not suppress future discovery");
+    assert!(!Arc::ptr_eq(&first, &second));
+    harness.query(">missing-command");
+    assert_eq!(harness.state().scope, QuickScope::Commands);
+    assert!(second.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(job().is_none());
+}
+
+#[test]
 fn spotlight_shows_the_current_scan_limit_only_with_file_results() {
     use crate::quick_open::{ScanLimits, ScanReport};
     use std::sync::atomic::AtomicBool;
@@ -1435,7 +1479,19 @@ fn spotlight_shows_the_current_scan_limit_only_with_file_results() {
     harness.reopen();
     let scope = root.clone();
     harness.with_shell(move |shell| {
-        shell.start_quick(Some(scope.clone()));
+        // No watcher could be established for this synthetic missing root.
+        // Command-only entries above must not rescan it. Explicit Files after
+        // the fallback interval must invalidate even a capped snapshot.
+        assert!(
+            !shell
+                .discovery_watch
+                .borrow()
+                .as_ref()
+                .is_some_and(super::directory_watch::Watch::active)
+        );
+        shell.resume_quick(Some(scope.clone()));
+        assert!(shell.quick_cancel.borrow().is_some());
+        assert!(shell.limited_scan.borrow().is_none());
         shell.finish_quick_scan(
             scope,
             &first,

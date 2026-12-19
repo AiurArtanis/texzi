@@ -64,6 +64,8 @@ mod entity_position_tests;
 mod heading_input_regression_tests;
 #[cfg(all(test, windows))]
 mod list_structural_tests;
+#[cfg(windows)]
+mod markdown_adapter;
 #[cfg(all(test, windows))]
 mod quiet_input_tests;
 #[cfg(windows)]

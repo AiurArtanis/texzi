@@ -1,6 +1,6 @@
 [package]
 name = "texzi-app"
-version = "0.6.6"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,21 +16,25 @@ name = "texzi"
 path = "src/bin/texzi.rs"
 
 [dependencies]
+texzi-markdown = { path = "../texzi-markdown" }
 quiet_core.workspace = true
 log.workspace = true
 texzi-document = { path = "../texzi-document" }
 texzi-search = { path = "../texzi-search" }
 markdown = "=1.0.0"
+toml_edit = "=0.22.27"
+roxmltree = "=0.21.2"
 serde_json = "=1.0.154"
 imara-diff = "=0.2.0"
 unicode-segmentation = "=1.13.3"
 
 [target.'cfg(windows)'.dependencies]
+globset = "=0.4.21"
 nsh-core.workspace = true
+nsh-updater = { git = "https://github.com/longbridge/nsh", rev = "f78eace7af23a9c1c72605c7ee46204f57f3e8e6" }
 nsh-platform-windows.workspace = true
 nsh-base = { path = "../../vendor/nsh-base", default-features = false, features = ["editor", "highlight", "rich-editor"] }
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
-roxmltree = "=0.21.2"
 serde = { version = "=1.0.229", features = ["derive", "rc"] }
 semver = "=1.0.28"
 sha2 = "=0.10.9"

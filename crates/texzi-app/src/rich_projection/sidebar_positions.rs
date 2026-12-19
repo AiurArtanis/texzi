@@ -1,7 +1,8 @@
 use super::*;
 
 impl Block {
-    pub(super) fn source_byte(&self, source: &str, position: usize) -> Option<usize> {
+    pub(super) fn source_byte(&self, projection: &Projection, position: usize) -> Option<usize> {
+        let source = &projection.source;
         if position == 0 {
             return Some(self.source.start);
         }
@@ -13,8 +14,7 @@ impl Block {
             .last()
             .copied()
             .or_else(|| {
-                list_items::empty_positions(self, source)
-                    .into_iter()
+                list_items::empty_positions(self)
                     .chain(table_rows::empty_positions(self, source))
                     .find_map(|(at, byte)| (at == position).then_some(byte))
             })
@@ -38,7 +38,7 @@ impl Projection {
                 while let Some(block) = blocks.peek() {
                     let end = base + block.node.node_size();
                     if pos <= end {
-                        return block.source_byte(&self.source, pos.checked_sub(base)?);
+                        return block.source_byte(self, pos.checked_sub(base)?);
                     }
                     base = end;
                     blocks.next();

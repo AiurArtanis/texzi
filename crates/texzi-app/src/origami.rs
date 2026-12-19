@@ -146,9 +146,21 @@ const ALIASES: &[(&str, &str)] = &[
 static PALETTES: [OnceLock<Tokens>; PaletteId::ALL.len()] =
     [const { OnceLock::new() }; PaletteId::ALL.len()];
 
-fn palette_tokens(id: PaletteId) -> &'static Tokens {
+pub(super) fn palette_tokens(id: PaletteId) -> &'static Tokens {
     PALETTES[id as usize].get_or_init(|| build_palette(id))
 }
+
+// Separate from prose-code tokens and from the workbench accent.
+const SOURCE_INKS: [(&str, u32, u32); 8] = [
+    ("editor-syntax-keyword", 0x2D3FC7, 0x9DB8FF),
+    ("editor-syntax-built-in", 0x0B6678, 0x6CD6E3),
+    ("editor-syntax-title", 0x6B2FA0, 0xD5A6FF),
+    ("editor-syntax-string", 0x146B43, 0x7AE0AC),
+    ("editor-syntax-number", 0x9E4B0C, 0xF5BD78),
+    ("editor-syntax-attribute", 0x8F2968, 0xF79BC8),
+    ("editor-syntax-comment", 0x596373, 0xADB7C7),
+    ("editor-syntax-operator", 0x465063, 0xC4CDD9),
+];
 
 fn build_palette(id: PaletteId) -> Tokens {
     let mut palette = nsh_base::tokens_of(None).expect("NSH defaults");
@@ -198,23 +210,17 @@ fn build_palette(id: PaletteId) -> Tokens {
     for (alias, name) in ALIASES {
         palette.set_color(alias, required(&palette, name));
     }
-    let keyword = required(&palette, "syn-kw");
-    let selection = required(&palette, "selected-bg");
-    let selection_ink = required(&palette, "selected-text");
-    let readable = |original: Hsla, background: Hsla, fallback: Hsla| {
-        if original.contrast_ratio(background) < 4.5 {
-            fallback
-        } else {
-            original
-        }
-    };
-    let selected_keyword = AdaptiveColor::new(
-        readable(keyword.light, selection.light, selection_ink.light),
-        readable(keyword.dark, selection.dark, selection_ink.dark),
-    );
-    if selected_keyword != keyword {
-        palette.set_color("editor-syntax-selected-keyword", selected_keyword);
+    for (name, light, dark) in SOURCE_INKS {
+        palette.set_color(name, AdaptiveColor::rgb(light, dark));
     }
+    palette.set_color(
+        "editor-syntax-macro",
+        required(&palette, "editor-syntax-attribute"),
+    );
+    palette.set_color(
+        "editor-syntax-type",
+        required(&palette, "editor-syntax-built-in"),
+    );
     palette.set_font("font-body", "system-ui");
     palette.set_font(
         "font-sans",
@@ -801,6 +807,7 @@ impl SystemVisuals {
             for (alias, name) in ALIASES {
                 palette.set_color(alias, required(&palette, name));
             }
+            palette.set_color("editor-syntax-operator", rgb(system.text).into());
             palette.set_color("editor-syntax-attribute", rgb(system.text).into());
             palette.set_color("editor-syntax-built-in", rgb(system.text).into());
             palette.set_color("editor-syntax-emphasis", rgb(system.text).into());
@@ -1028,16 +1035,27 @@ mod tests {
     }
 
     #[test]
-    fn workbench_palette_soft_ribbon_uses_readable_keyword_ink_only_when_selected() {
-        let palette = palette_tokens(PaletteId::SoftRibbon);
-        let keyword = required(palette, "syn-kw");
-        let selected = required(palette, "editor-syntax-selected-keyword");
-        let normal = required(palette, "editor-syntax-keyword");
-        let bg = required(palette, "selected-bg");
-        assert_eq!(normal, keyword);
-        assert_eq!(selected.light, required(palette, "selected-text").light);
-        assert!(selected.light.contrast_ratio(bg.light) >= 4.5);
-        assert!(selected.dark.contrast_ratio(bg.dark) >= 4.5);
+    fn source_syntax_contrast_over_workbench_backgrounds() {
+        let mut checks = 0;
+        for id in PaletteId::ALL {
+            let palette = palette_tokens(id);
+            let paper = required(palette, "paper");
+            for background in ["paper", "paper-active-line", "selected-bg", "active-hit-bg"] {
+                let bg = required(palette, background);
+                for (name, light, dark) in SOURCE_INKS {
+                    let ink = required(palette, name);
+                    assert_eq!(ink, AdaptiveColor::rgb(light, dark));
+                    for ratio in [
+                        ink.light.contrast_ratio(paper.light.blend(bg.light)),
+                        ink.dark.contrast_ratio(paper.dark.blend(bg.dark)),
+                    ] {
+                        assert!(ratio >= 4.5, "{} {background} {name}: {ratio}", id.key());
+                        checks += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checks, 320);
     }
 
     #[test]

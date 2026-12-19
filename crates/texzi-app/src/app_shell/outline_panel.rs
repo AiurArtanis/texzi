@@ -1,10 +1,11 @@
 use super::*;
 use crate::editor_owner::SearchScope;
-use markdown::{ParseOptions, mdast};
-use std::{collections::BTreeSet, ops::Range, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use texzi_markdown::{
+    analysis::OutlineResult,
+    outline::{Entry, OutlineError},
+};
 
-const MAX_BYTES: usize = 256 * 1024;
-const MAX_ITEMS: usize = 512;
 const OUTLINE_BREAKPOINT: f32 = 600.0;
 const OUTLINE_MIN_WIDTH: f32 = 180.0;
 const OUTLINE_MAX_WIDTH: f32 = 340.0;
@@ -15,119 +16,25 @@ const OUTLINE_HEADER: f32 = 30.0;
 const RAIL_WIDTH: f32 = 40.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    title: String,
-    span: Range<usize>,
-    content: usize,
-    level: u8,
-    parent: Option<usize>,
-    depth: usize,
-    branch: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 enum Outline {
     Loading,
     Limited,
     Unavailable,
-    Ready(u64, Vec<Entry>, bool),
+    Ready(u64, Arc<[Entry]>, bool),
 }
 
-fn walk(root: &mdast::Node, mut visit: impl FnMut(&mdast::Node) -> bool) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if !visit(node) {
-            break;
-        }
-        if let Some(children) = node.children() {
-            stack.extend(children.iter().rev());
+impl Outline {
+    fn analyzed(revision: u64, result: OutlineResult) -> Self {
+        match result {
+            Ok((entries, truncated)) => Self::Ready(revision, entries, truncated),
+            Err(OutlineError::Limited) => Self::Limited,
+            Err(OutlineError::Unavailable) => Self::Unavailable,
         }
     }
 }
 
-fn heading_text(heading: &mdast::Heading, source: &str) -> (String, Option<usize>) {
-    let mut title = String::new();
-    let mut first = None;
-    for child in &heading.children {
-        walk(child, |node| {
-            let (label, skip) = match node {
-                mdast::Node::Text(node) => (node.value.as_str(), 0),
-                mdast::Node::InlineCode(node) => {
-                    let start = node.position.as_ref().map(|p| p.start.offset);
-                    let skip = start
-                        .and_then(|start| source.get(start..))
-                        .map_or(0, |raw| raw.bytes().take_while(|&ch| ch == b'`').count());
-                    (node.value.as_str(), skip)
-                }
-                mdast::Node::Image(node) => (node.alt.as_str(), 0),
-                mdast::Node::Break(_) => (" ", 0),
-                _ => return true,
-            };
-            if first.is_none() && !label.trim().is_empty() {
-                first = node.position().map(|position| position.start.offset + skip);
-            }
-            title.push_str(label);
-            true
-        });
-    }
-    let caption = title
-        .split(['\r', '\n'])
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    (caption, first)
-}
-
-fn extract(source: &str) -> Result<(Vec<Entry>, bool), Outline> {
-    if source.len() > MAX_BYTES {
-        return Err(Outline::Limited);
-    }
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut truncated = false;
-    let mut options = ParseOptions::gfm();
-    options.constructs.frontmatter = true;
-    options.constructs.math_flow = true;
-    let ast = markdown::to_mdast(source, &options).map_err(|_| Outline::Unavailable)?;
-    let mut ancestors = Vec::<(u8, usize)>::new();
-    walk(&ast, |node| {
-        let mdast::Node::Heading(heading) = node else {
-            return true;
-        };
-        let Some(pos) = &heading.position else {
-            return true;
-        };
-        if entries.len() >= MAX_ITEMS {
-            truncated = true;
-            return false;
-        }
-        let (title, first) = heading_text(heading, source);
-        while ancestors
-            .last()
-            .is_some_and(|(level, _)| *level >= heading.depth)
-        {
-            ancestors.pop();
-        }
-        let parent = ancestors.last().map(|(_, index)| *index);
-        if let Some(index) = parent {
-            entries[index].branch = true;
-        }
-        let span = pos.start.offset..pos.end.offset;
-        let content = first.unwrap_or(span.start);
-        ancestors.push((heading.depth, entries.len()));
-        entries.push(Entry {
-            title,
-            span,
-            content,
-            level: heading.depth,
-            parent,
-            depth: ancestors.len() - 1,
-            branch: false,
-        });
-        true
-    });
-    Ok((entries, truncated))
-}
+#[cfg(test)]
+use texzi_markdown::outline::extract;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -670,7 +577,6 @@ fn outline_ruler(
             }
             let available = ((pane.outline_limit() - 16.0) / 9.0) as usize;
             let count = entries.len().min(available.clamp(1, 24));
-            let entries = Rc::new(entries);
             let headings = entries.clone();
             let active = computed(move || {
                 let byte = active_byte.get()?;
@@ -933,14 +839,7 @@ impl ClosedBranch {
 
 fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
     let target = doc.clone();
-    let revision = computed(move || {
-        let _ = target.source.has_selection();
-        target
-            .source
-            .search_snapshot()
-            .ok()
-            .map(|(snap, _)| snap.revision.0)
-    });
+    let revision = computed(move || target.source.body_snapshot().map(|snap| snap.revision.0));
     let target = doc.clone();
     let outline = signal(Outline::Loading);
     let request_id = Rc::new(Cell::new(0_u64));
@@ -953,29 +852,38 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
             outline.set(Outline::Unavailable);
             return;
         };
-        let Ok((snapshot, _)) = target.source.search_snapshot() else {
+        let Ok(analysis) = target.source.markdown_analysis() else {
             outline.set(Outline::Unavailable);
             return;
         };
-        if snapshot.body.source().len_bytes() > MAX_BYTES {
+        if analysis.outline_exceeds_budget() {
             outline.set(Outline::Limited);
+            return;
+        }
+        if let Some(ready) = analysis.ready_outline() {
+            outline.set(Outline::analyzed(revision, ready));
             return;
         }
         if !matches!(outline.get_untracked(), Outline::Ready(..)) {
             outline.set(Outline::Loading);
         }
-        let text = snapshot.body.source().clone();
+        let source = Rc::downgrade(&target.source);
         let current = request_id.clone();
         spawn(async move {
             timer(Duration::from_millis(90)).await;
             if current.get() != id {
                 return;
             }
-            let result = blocking(move || extract(&text.to_string())).await;
-            if current.get() == id {
+            let result = blocking(move || analysis.outline()).await;
+            if current.get() == id
+                && source.upgrade().is_some_and(|source| {
+                    source
+                        .search_snapshot()
+                        .is_ok_and(|(s, _)| s.revision.0 == revision)
+                })
+            {
                 outline.set(match result {
-                    Ok(Ok((entries, truncated))) => Outline::Ready(revision, entries, truncated),
-                    Ok(Err(state)) => state,
+                    Ok(result) => Outline::analyzed(revision, result),
                     Err(error) => {
                         log::warn!("文档大纲任务失败：{error}");
                         Outline::Unavailable
@@ -1071,7 +979,7 @@ fn document_outline(
 fn outline_rows(
     scope: Scope,
     revision: u64,
-    entries: Vec<Entry>,
+    entries: Arc<[Entry]>,
     active_byte: Memo<Option<usize>>,
     branches: Rc<RefCell<Vec<ClosedBranch>>>,
     truncated: bool,
@@ -1083,7 +991,6 @@ fn outline_rows(
             .filter_map(|branch| branch.entry(&entries, revision))
             .collect::<BTreeSet<_>>(),
     );
-    let entries = Rc::new(entries);
     let tree = entries.clone();
     let active = computed(move || {
         let byte = active_byte.get()?;

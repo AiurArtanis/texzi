@@ -2,49 +2,49 @@ use super::{Projection, SourceEdit, parse_options, text_map::TextMap};
 use markdown::mdast;
 use nsh_base::rich_editor::{formats::DocFormat, model::Node, transform::ReplaceStep};
 
-fn literal_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control())
+use texzi_markdown::{
+    incremental::{BlockEdit, BlockKind},
+    mapping::shifted_range,
+};
+
+mod table_word;
+
+fn boundary(s: &str, byte: usize) -> bool {
+    unicode_segmentation::GraphemeCursor::new(byte, s.len(), true)
+        .is_boundary(s, 0)
+        .unwrap_or(false)
 }
 
-fn strip_eol(text: &str) -> Option<&str> {
-    text.strip_prefix("\r\n")
-        .or_else(|| text.strip_prefix('\n'))
-}
-
-fn isolated_paragraph(before: &str, after: &str) -> bool {
-    let starts_block = before.is_empty() || before.ends_with("\n\n") || before.ends_with("\n\r\n");
-    starts_block
-        && (after.is_empty()
-            || strip_eol(after).is_some_and(|tail| tail.is_empty() || strip_eol(tail).is_some()))
-}
-
-/// Reparse only an isolated, literal top-level paragraph. Excluding ASCII
-/// Markdown punctuation also rules out definitions, references and autolinks
-/// that could depend on text beyond this paragraph.
+/// Reimport a complete isolated block. A container edit must keep the same
+/// literal word in the same unmarked text leaf, with no global dependencies.
 pub(super) fn project(
     current: &Projection,
     next: &Node,
     step: &ReplaceStep,
 ) -> Option<(SourceEdit, Projection)> {
-    if step.from != step.to
-        || step.slice.content.child_count() != 1
+    if step.structure
+        || step.slice.open_start != 0
+        || step.slice.open_end != 0
         || next.child_count() != current.blocks.len()
         || !current.doc.same_markup(next)
     {
         return None;
     }
-    let leaf = step.slice.content.child(0);
-    let text = leaf.text()?;
-    if !leaf.marks().is_empty()
-        || text.is_empty()
-        || (text != " "
-            && !text
-                .chars()
-                .all(|ch| literal_char(ch) && !ch.is_whitespace()))
+    // An apparent leading rule may become YAML when a later line crosses the
+    // property reader's byte limit. Only a recognized, immutable header can
+    // be carried unchanged past a body edit without a fresh document parse.
+    if current.blocks.first()?.frontmatter.is_none()
+        && super::frontmatter::opening_end(&current.source).is_some()
     {
         return None;
     }
-
+    let text = match step.slice.content.child_count() {
+        0 => "",
+        1 if step.slice.content.child(0).marks().is_empty() => {
+            step.slice.content.child(0).text()?
+        }
+        _ => return None,
+    };
     let mut base = 0;
     let (index, offset, block) = current
         .blocks
@@ -55,53 +55,85 @@ pub(super) fn project(
             base += block.node.node_size();
             (start < step.from && step.from < base).then(|| (index, step.from - start, block))
         })?;
-    if block.opaque || block.node.ty().name() != "paragraph" {
+    if block.opaque {
         return None;
+    }
+    let kind = match block.node.ty().name() {
+        "paragraph" => BlockKind::Paragraph,
+        "orderedList" | "bulletList" => BlockKind::List,
+        "blockquote" => BlockKind::Quote,
+        "table" => BlockKind::Table,
+        _ => return None,
+    };
+    if kind != BlockKind::Paragraph {
+        let start = current.doc.resolve(step.from).ok()?;
+        let finish = current.doc.resolve(step.to).ok()?;
+        let parent = start.parent();
+        if !start.same_parent(&finish)
+            || parent.ty().name() != "paragraph"
+            || parent.child_count() != 1
+            || !parent.child(0).is_text()
+            || !parent.child(0).marks().is_empty()
+        {
+            if kind == BlockKind::Table && step.from == step.to && parent.child_count() > 1 {
+                return table_word::insert(current, next, &start, text);
+            }
+            return None;
+        }
     }
     let span = &block.source;
-    let raw = current.source.get(span.clone())?;
-    if !isolated_paragraph(&current.source[..span.start], &current.source[span.end..])
-        || !raw.split('\n').all(|line| {
-            line.strip_suffix('\r')
-                .unwrap_or(line)
-                .chars()
-                .all(|ch| ch == ' ' || literal_char(ch))
-        })
+    let end = offset.checked_add(step.to.checked_sub(step.from)?)?;
+    if end >= block.node.node_size() {
+        return None;
+    }
+    let at = block.unique_text_source(offset)?;
+    let to = block.unique_text_source(end)?;
+    let plan = BlockEdit::plan(kind, &current.source, span.clone(), at..to, text).ok()?;
+    let paragraph = plan.replacement();
+    if plan.requires_literal_paragraph()
+        || kind != BlockKind::Paragraph
+            && (!text.is_ascii() || !current.source.get(at..to)?.is_ascii())
     {
-        return None;
-    }
-    let positions = block.text_map.source_positions(offset);
-    let [at] = positions.as_slice() else {
-        return None;
-    };
-    let local = at.checked_sub(span.start)?;
-    if !raw.is_char_boundary(local) {
-        return None;
-    }
-    // Keep whitespace at line, markup and non-ASCII boundaries on the
-    // full path. Both neighbours must belong to this mapped paragraph.
-    if text == " " {
-        let (before, after) = raw.as_bytes().split_at(local);
-        if !before.last().is_some_and(u8::is_ascii_alphanumeric)
-            || !after.first().is_some_and(u8::is_ascii_alphanumeric)
+        // Some combining marks are themselves alphabetic. A scalar word
+        // check cannot prove that a seam is outside a neighbouring cluster.
+        let old = current.source.get(span.clone())?;
+        if plan.requires_literal_paragraph()
+            && (block.node.child_count() != 1
+                || block.node.child(0).text() != Some(old)
+                || !block.node.child(0).marks().is_empty())
+        {
+            return None;
+        }
+        let start = at - span.start;
+        if !boundary(old, start)
+            || !boundary(old, to - span.start)
+            || !boundary(paragraph, start)
+            || !boundary(paragraph, plan.caret())
         {
             return None;
         }
     }
-    let mut paragraph = raw.to_owned();
-    paragraph.insert_str(local, text);
     let ast = super::import_format()
-        .parse_mdast(&paragraph, &parse_options())
+        .parse_mdast(paragraph, &parse_options())
         .ok()?;
-    let [plain @ mdast::Node::Paragraph(_)] = ast.children()?.as_slice() else {
+    let [plain] = ast.children()?.as_slice() else {
         return None;
     };
+    if !matches!(
+        (kind, plain),
+        (BlockKind::Paragraph, mdast::Node::Paragraph(_))
+            | (BlockKind::List, mdast::Node::List(_))
+            | (BlockKind::Quote, mdast::Node::Blockquote(_))
+            | (BlockKind::Table, mdast::Node::Table(_))
+    ) {
+        return None;
+    }
     let position = plain.position()?;
     if position.start.offset != 0 || position.end.offset != paragraph.len() {
         return None;
     }
     let imported = super::import_format()
-        .parse(next.ty().schema(), &paragraph)
+        .parse(next.ty().schema(), paragraph)
         .ok()?;
     if imported.child_count() != 1
         || imported.child(0) != next.child(index)
@@ -114,47 +146,75 @@ pub(super) fn project(
         return None;
     }
     let node = next.child(index);
-    let mut map = TextMap::build(node, plain, &paragraph, false, 0..paragraph.len(), false);
-    if map.rich_position(local + text.len()) != Some(offset + text.encode_utf16().count()) {
+    let mut map = TextMap::build(node, plain, paragraph, false, 0..paragraph.len(), false);
+    if map.rich_position(plan.caret()) != Some(offset + text.encode_utf16().count()) {
         return None;
     }
     map.shift_source(span.start);
     let mut blocks = current.blocks.clone();
     blocks[index].node = node.clone();
-    blocks[index].source.end += text.len();
+    let new_end = at.checked_add(text.len())?;
+    // A container replacement can move an empty child or change the byte
+    // prefix of a nested list. Never carry its old local witnesses across.
+    if kind != BlockKind::Paragraph {
+        let block = &mut blocks[index];
+        block.list_item_offsets.take();
+        block.table_cells.take();
+        block.list_empty_offsets = None;
+        if kind == BlockKind::List {
+            block.source = 0..paragraph.len();
+            super::list_items::index_empty_items(
+                std::slice::from_mut(block),
+                paragraph,
+                &ast,
+                false,
+            );
+        }
+    }
+    blocks[index].source = span.start..span.start + paragraph.len();
     blocks[index].text_map = map;
     for later in &mut blocks[index + 1..] {
-        later.source.start += text.len();
-        later.source.end += text.len();
-        later.text_map.shift_source(text.len());
+        later.source = shifted_range(&later.source, to, new_end)?;
+        later.text_map.shift_source_between(to, new_end)?;
     }
-    let mut source = current.source.clone();
-    source.insert_str(*at, text);
+    let literal_footnotes = current
+        .literal_footnotes
+        .iter()
+        .map(|&start| {
+            if start >= to {
+                start.checked_sub(to)?.checked_add(new_end)
+            } else {
+                (start < at).then_some(start)
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let source = plan.materialize();
     if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
         log::info!("RICH_PROJECTION action=local_insert bytes={}", text.len());
     }
     Some((
-        (*at..*at, text.into()),
-        Projection {
-            source,
-            doc: next.clone(),
-            blocks,
-            handle_siblings: Default::default(),
-            resources: Default::default(),
-            literal_footnotes: current
-                .literal_footnotes
-                .iter()
-                .map(|&start| {
-                    if start >= *at {
-                        start + text.len()
-                    } else {
-                        start
-                    }
-                })
-                .collect(),
-            generated_spaces: Default::default(),
-        },
+        (at..to, text.into()),
+        rebuilt(next, source, blocks, literal_footnotes),
     ))
+}
+
+fn rebuilt(
+    next: &Node,
+    source: String,
+    blocks: Vec<super::Block>,
+    literal_footnotes: Vec<usize>,
+) -> Projection {
+    Projection {
+        source,
+        doc: next.clone(),
+        blocks,
+        handle_siblings: Default::default(),
+        footnote_index: Default::default(),
+        resources: Default::default(),
+        authored_resources: Default::default(),
+        literal_footnotes,
+        generated_spaces: Default::default(),
+    }
 }
 
 impl Projection {
@@ -216,6 +276,9 @@ impl Projection {
         (range == (at..at) && inserted == text && projected.source == source).then_some(projected)
     }
 }
+
+#[cfg(test)]
+mod container_tests;
 
 #[cfg(test)]
 mod tests {
@@ -303,6 +366,145 @@ mod tests {
                             .iter()
                             .map(|unit| (&unit.rich, &unit.source)))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn shifting_a_list_reuses_its_empty_anchor_without_a_hidden_parse() {
+        use super::super::list_items::ITEM_SOURCE_INPUT;
+        let schema = super::super::manager().schema().clone();
+        for context in [
+            "",
+            "$x$\n\n",
+            "---\ntitle: a\n---\n\n",
+            "Ref[^n]\n\n[^n]: note\n\n",
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = format!("{context}Alphabet\n\n- first\n- \n\nTail").replace('\n', eol);
+                ITEM_SOURCE_INPUT.set((0, 0));
+                let old = Projection::parse(&schema, src.clone()).unwrap();
+                // Math, metadata and footnotes deliberately take the separate
+                // source-list dialect once when importing an actual empty item.
+                assert_eq!(
+                    ITEM_SOURCE_INPUT.take(),
+                    if context.is_empty() {
+                        (0, 0)
+                    } else {
+                        (1, src.len())
+                    }
+                );
+                let anchor = src.find("- \n").or_else(|| src.find("- \r\n")).unwrap() + 2;
+                let before = old.rich_position(anchor).unwrap();
+                let mut expected = src;
+                let at = expected.find("Alphabet").unwrap() + 3;
+                expected.insert(at, '中');
+                let state = EditorState::create(
+                    EditorStateConfig::new(schema.clone()).doc(old.doc.clone()),
+                )
+                .unwrap();
+                let pos = old.rich_position(at).unwrap();
+                let mut tr = state.tr();
+                tr.insert_text("中", Some(pos), Some(pos));
+                let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+                let (_, updated) = project(&old, tr.doc(), step).expect("plain paragraph insert");
+                assert_eq!(updated.source, expected);
+                let moved = updated.rich_position(anchor + 3).unwrap();
+                assert_eq!(moved, before + 1);
+                assert_eq!(updated.source_position(moved), Some(anchor + 3));
+                let offsets = |p: &Projection| {
+                    p.blocks
+                        .iter()
+                        .find_map(|b| b.list_empty_offsets.clone())
+                        .unwrap()
+                };
+                assert!(std::sync::Arc::ptr_eq(&offsets(&old), &offsets(&updated)));
+                assert_eq!(ITEM_SOURCE_INPUT.take(), (0, 0));
+                let oracle = Projection::parse(&schema, expected).unwrap();
+                assert_eq!(updated.doc, oracle.doc);
+                assert_eq!(oracle.rich_position(anchor + 3), Some(moved));
+                assert_eq!(oracle.source_position(moved), Some(anchor + 3));
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_replacements_and_deletions_match_fresh_projection_at_every_boundary() {
+        let schema = super::super::manager().schema().clone();
+        for eol in ["\n", "\r\n"] {
+            let mut raw = "repeat\n\nAabcdefghijZ\n\nrepeat\n\n[[Page|字🙂]] ![alt](p.png)\n\n[Go][ref]\n\n- first\n- \n\n[ref]: ./x 'title'\n".replace('\n', eol);
+            let mut current = Projection::parse(&schema, raw.clone()).unwrap();
+            let mut seed = 0x1490_7001_u32;
+            for turn in 0..72 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let word = &raw[current.blocks[1].source.clone()];
+                let points: Vec<_> = word.char_indices().map(|p| p.0).collect();
+                let i = 1 + seed as usize % (points.len() - 2);
+                let (number, insert) = match turn % 4 {
+                    0 => (1, "中"),
+                    1 => (0, "α"),
+                    2 => (1, ""),
+                    _ => (1, "字"),
+                };
+                let at = current.blocks[1].source.start;
+                let range = at + points[i]..at + points[i + number];
+                let from = current.rich_position(range.start).unwrap();
+                let to = current.rich_position(range.end).unwrap();
+                let state = EditorState::create(
+                    EditorStateConfig::new(schema.clone()).doc(current.doc.clone()),
+                )
+                .unwrap();
+                let mut tr = state.tr();
+                let insert = if &raw[range.clone()] == insert {
+                    "q"
+                } else {
+                    insert
+                };
+                tr.insert_text(insert, Some(from), Some(to));
+                let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+                let (edit, local) =
+                    project(&current, tr.doc(), step).expect("literal interior edit");
+                assert_eq!(edit, (range.clone(), insert.to_owned()));
+                raw.replace_range(range, insert);
+                let full = Projection::parse(&schema, raw.clone()).unwrap();
+                assert_eq!(local.source, raw);
+                assert_eq!(local.doc, full.doc);
+                assert_eq!(local.blocks.len(), full.blocks.len());
+                for (a, b) in local.blocks.iter().zip(&full.blocks) {
+                    assert_eq!((a.opaque, &a.source), (b.opaque, &b.source));
+                    assert_eq!(&a.text_map.units[..], &b.text_map.units[..]);
+                }
+                for pos in 0..=local.doc.content().size() {
+                    assert_eq!(
+                        local.source_position(pos),
+                        full.source_position(pos),
+                        "rich={pos} seed={seed}"
+                    );
+                }
+                for at in 0..=raw.len() {
+                    assert_eq!(
+                        local.rich_position(at),
+                        full.rich_position(at),
+                        "byte={at} seed={seed}"
+                    );
+                }
+                current = local;
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_replacements_use_one_history_entry_and_preserve_the_authored_tail() {
+        for reverse in [false, true] {
+            let case = serde_json::json!({
+                "id":format!("core-literal-replace-{reverse}"),
+                "source":"first\n\nA‹替换›b\n\nTail __keep__ &amp;\n",
+                "final":"first\n\nA字b\n\nTail __keep__ &amp;\n",
+                "bom":true, "reverseSelection":reverse, "requiresEdit":true,
+                "steps":[{"text":"字","ownUndo":true,"path":"doc/paragraph"}],
+            });
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(&case, eol);
             }
         }
     }

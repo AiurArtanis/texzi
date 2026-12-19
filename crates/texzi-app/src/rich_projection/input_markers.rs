@@ -1,6 +1,7 @@
 //! Publish a typed block marker without reserializing the text after the caret.
 use super::{Projection, SourceEdit};
 use nsh_base::rich_editor::model::Node;
+use std::ops::Range;
 
 impl Projection {
     pub(crate) fn empty_exit(&self, next: &Node, index: usize) -> Option<(Vec<SourceEdit>, Self)> {
@@ -50,6 +51,51 @@ impl Projection {
         None
     }
 
+    fn delimiter_edges<'a>(
+        &self,
+        delims: &'a serde_json::Value,
+        close_end: usize,
+    ) -> Option<([Range<usize>; 2], &'a str)> {
+        let source =
+            |i: usize| self.source_position(usize::try_from(delims.get(i)?.as_u64()?).ok()?);
+        let left = source(0)?..source(1)?;
+        let right = source(2)?..self.source_position(close_end)?;
+        if left.end > right.start {
+            return None;
+        }
+        Some(([left, right], delims.get(3)?.as_str()?))
+    }
+
+    /// A real input rule recognizes either a pair of delimiters, or a block
+    /// marker ending at the newly typed caret. Its trailing content is not a
+    /// rewrite target. Entering a fence can add its closer at the far edge.
+    pub(crate) fn rule_scope(
+        &self,
+        target: &Node,
+        meta: &serde_json::Value,
+        caret: usize,
+    ) -> Option<Vec<Range<usize>>> {
+        let at = self.doc.resolve(caret).ok()?;
+        if let Some(delimiters) = meta.get("quietDelimiter") {
+            let (edges, _) = self.delimiter_edges(delimiters, caret)?;
+            return Some(edges.into());
+        }
+        let end = self.source_position(caret)?;
+        let index = at.index(0);
+        let block = self.blocks.get(index)?;
+        if block.opaque || at.parent().ty().name() != "paragraph" {
+            return None;
+        }
+        let mut scopes = vec![block.source.start..end];
+        if target
+            .maybe_child(index)
+            .is_some_and(|n| n.ty().name() == "codeBlock")
+        {
+            scopes.push(block.source.end..block.source.end);
+        }
+        Some(scopes)
+    }
+
     pub(crate) fn rule_edits(
         &self,
         next: &Node,
@@ -62,17 +108,9 @@ impl Projection {
             }
             return self.input_marker_edits(next);
         };
-        let point = |v: &serde_json::Value| usize::try_from(v.as_u64()?).ok();
-        let marker = delims.get(3)?.as_str()?;
-        let from = point(meta.get("from")?)?;
+        let from = usize::try_from(meta.get("from")?.as_u64()?).ok()?;
         let close_end = from.checked_add(usize::from(inserted))?;
-        let left = self.source_position(point(delims.get(0)?)?)?
-            ..self.source_position(point(delims.get(1)?)?)?;
-        let right =
-            self.source_position(point(delims.get(2)?)?)?..self.source_position(close_end)?;
-        if left.end > right.start {
-            return None;
-        }
+        let ([left, right], marker) = self.delimiter_edges(delims, close_end)?;
         let exact = |raw: &str, expected: &str| {
             let mut rest = raw;
             for ch in expected.chars() {
@@ -108,18 +146,96 @@ impl Projection {
         (&projection.doc == next).then_some((edits, projection))
     }
 
+    // CommonMark coalesces adjacent bullet lists with the same marker even
+    // across a blank line. Preserve that spelling, including a following
+    // list's padding, instead of serializing two independent lists.
+    pub(crate) fn join_neighbor_bullets(
+        &self,
+        from: usize,
+        tr: &mut nsh_base::rich_editor::state::Transaction,
+    ) {
+        let Ok(at) = self.doc.resolve(from) else {
+            return;
+        };
+        let index = at.index(0);
+        if at.depth != 1
+            || at.parent().ty().name() != "paragraph"
+            || at.parent_offset != 1
+            || tr.doc().child_count() != self.blocks.len()
+            || tr.doc().child(index).ty().name() != "bulletList"
+        {
+            return;
+        }
+        let marker = at
+            .parent()
+            .child(0)
+            .text()
+            .and_then(|s| s.as_bytes().first())
+            .copied();
+        let same = |i: usize| {
+            self.blocks.get(i).is_some_and(|block| {
+                block.node.ty().name() == "bulletList"
+                    && !block.opaque
+                    && self.source[block.source.clone()]
+                        .trim_start_matches(' ')
+                        .as_bytes()
+                        .first()
+                        .copied()
+                        == marker
+            })
+        };
+        let seam = at.start(1) - 1;
+        if same(index + 1) {
+            let right = seam + tr.doc().child(index).node_size();
+            if nsh_base::rich_editor::transform::can_join(tr.doc(), right) {
+                let _ = tr.join(right, 1);
+            }
+        }
+        if index > 0
+            && same(index - 1)
+            && nsh_base::rich_editor::transform::can_join(tr.doc(), seam)
+        {
+            let _ = tr.join(seam, 1);
+        }
+    }
+
     fn continued_marker(
         &self,
         next: &Node,
         meta: &serde_json::Value,
         inserted: bool,
     ) -> Option<(Vec<SourceEdit>, Self)> {
-        if self.blocks.len() != next.child_count() + 1 {
+        if self.blocks.len() <= next.child_count() {
             return None;
         }
         let from = usize::try_from(meta.get("from")?.as_u64()?).ok()?;
         let at = self.doc.resolve(from).ok()?;
         let i = at.index(0);
+        if at.depth == 1
+            && at.parent().ty().name() == "paragraph"
+            && at.parent_offset == 1
+            && let Some(marker @ ('-' | '+' | '*')) =
+                at.parent().maybe_child(0)?.text()?.chars().next()
+        {
+            let block = self.blocks.get(i)?;
+            if block.opaque {
+                return None;
+            }
+            let range = block.source.start..self.source_position(from + usize::from(inserted))?;
+            let raw = self.source.get(range.clone())?;
+            let tail = raw.strip_prefix('\\').unwrap_or(raw).strip_prefix(marker)?;
+            if !matches!(tail, "" | " " | "&#32;") {
+                return None;
+            }
+            let spelling = format!("{marker} ");
+            let mut source = self.source.clone();
+            source.replace_range(range.clone(), &spelling);
+            let p = Self::parse_live(next, source).ok()?;
+            return (&p.doc == next).then_some((vec![(range, spelling)], p));
+        }
+        if self.blocks.len() != next.child_count() + 1 {
+            return None;
+        }
         let old = self.blocks.get(i.checked_sub(1)?)?;
         let new = next.maybe_child(i - 1)?;
         if old.node.ty().name() != "orderedList"

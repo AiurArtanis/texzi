@@ -1,0 +1,185 @@
+[
+  {
+    "id": "MD01-a-ctrl",
+    "source": "QA beta 文\n\n\nQA-tail\n",
+    "caretByte": 5,
+    "steps": [
+      {
+        "key": "ctrl+enter",
+        "save": true,
+        "raw": "QA be\\\nta 文\n\n\nQA-tail\n",
+        "path": "doc/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "final": "QA be\\\nta 文\n\n\nQA-tail\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "MD01-b-ctrl",
+    "source": "QA softword  \nnext\\\nlast\nwrap\n\nQA-tail\n",
+    "caretByte": 7,
+    "steps": [
+      {
+        "key": "ctrl+enter",
+        "save": true,
+        "raw": "QA soft\\\nword  \nnext\\\nlast\nwrap\n\nQA-tail\n",
+        "path": "doc/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "final": "QA soft\\\nword  \nnext\\\nlast\nwrap\n\nQA-tail\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "MD09-fence-tick-ctrl",
+    "source": "```RuSt   QA-Info\nQA beta\n```  \n\nQA-tail\n",
+    "caretByte": 23,
+    "steps": [
+      {
+        "key": "tab",
+        "save": true,
+        "raw": "```RuSt   QA-Info\nQA be    ta\n```  \n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "raw": "```RuSt   QA-Info\nQA be    ta\n```  \n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": false
+      },
+      {
+        "key": "ctrl+enter",
+        "save": true,
+        "raw": "```RuSt   QA-Info\nQA be    ta\n```  \n\n\n\nQA-tail\n",
+        "path": "doc/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "final": "```RuSt   QA-Info\nQA be    ta\n```  \n\n\n\nQA-tail\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "MD09-fence-tilde-ctrl",
+    "source": "  ~~~JSON   QA-Info\n    beta\n  ~~~~  \n\nQA-tail\n",
+    "caretByte": 26,
+    "steps": [
+      {
+        "key": "tab",
+        "save": true,
+        "raw": "  ~~~JSON   QA-Info\n    be    ta\n  ~~~~  \n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "raw": "  ~~~JSON   QA-Info\n  be    ta\n  ~~~~  \n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": true
+      },
+      {
+        "key": "ctrl+enter",
+        "save": true,
+        "raw": "  ~~~JSON   QA-Info\n  be    ta\n  ~~~~  \n\n\n\nQA-tail\n",
+        "path": "doc/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "final": "  ~~~JSON   QA-Info\n  be    ta\n  ~~~~  \n\n\n\nQA-tail\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "MD09-indent-ctrl",
+    "source": "    beta\n\tother\n\nQA-tail\n",
+    "caretByte": 6,
+    "steps": [
+      {
+        "key": "tab",
+        "save": true,
+        "raw": "    be    ta\n\tother\n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "raw": "    be    ta\n\tother\n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": false
+      },
+      {
+        "key": "ctrl+enter",
+        "save": true,
+        "raw": "    be    ta\n\tother\n\n\n\nQA-tail\n",
+        "path": "doc/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "final": "    be    ta\n\tother\n\n\n\nQA-tail\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "MD09-unclosed-ctrl",
+    "source": "QA-before\n\n```rust\nbeta",
+    "caretByte": 21,
+    "steps": [
+      {
+        "key": "tab",
+        "save": true,
+        "raw": "QA-before\n\n```rust\nbe    ta",
+        "path": "doc/codeBlock",
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "raw": "QA-before\n\n```rust\nbe    ta",
+        "path": "doc/codeBlock",
+        "ownUndo": false
+      },
+      {
+        "key": "ctrl+enter",
+        "save": true,
+        "raw": "QA-before\n\n```rust\nbe    ta",
+        "path": "doc/codeBlock",
+        "preserveEditorState": true,
+        "statusContains": "不能保真"
+      }
+    ],
+    "final": "QA-before\n\n```rust\nbe    ta",
+    "requiresEdit": true
+  },
+  {
+    "id": "MD15-mermaid-ctrl",
+    "source": "```mermaid\ngraph TD\n  A[beta] --> B\n```\n\nQA-tail\n",
+    "caretByte": 26,
+    "steps": [
+      {
+        "key": "tab",
+        "save": true,
+        "raw": "```mermaid\ngraph TD\n  A[be    ta] --> B\n```\n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "raw": "```mermaid\ngraph TD\nA[be    ta] --> B\n```\n\nQA-tail\n",
+        "path": "doc/codeBlock",
+        "ownUndo": true
+      },
+      {
+        "key": "ctrl+enter",
+        "save": true,
+        "raw": "```mermaid\ngraph TD\nA[be    ta] --> B\n```\n\n\n\nQA-tail\n",
+        "path": "doc/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "final": "```mermaid\ngraph TD\nA[be    ta] --> B\n```\n\n\n\nQA-tail\n",
+    "requiresEdit": true
+  }
+]

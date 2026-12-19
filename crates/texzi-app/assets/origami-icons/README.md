@@ -40,21 +40,14 @@ Color tuples in `motion/editions.rs` follow PaletteId order, light then dark.
 
 Fluid is the default. Line uses duotone, Outline uses monochrome, and Windows
 high contrast forces Outline. Reduced motion keeps the committed state.
-The 80 explicit Line fallbacks in Fluid are listed below.
 
-- `align-center`, `align-left`, `align-right`, `arrow-down`, `arrow-up`
-- `bold`, `breadcrumb-path`, `check-confirm`, `chevron-down`, `chevron-right`
-- `close`, `code-block`, `col-delete`, `col-insert-left`, `col-insert-right`
-- `command-spotlight`, `context-menu`, `cut`, `divider-hr`, `drag-handle`
-- `error-octagon`, `file-code`, `file-plus`, `folder-open`, `folder-plus`
-- `formula-math`, `goto-line`, `heading`, `history`, `info-help`
-- `inline-code`, `italic`, `language-code`, `layout-modern`, `layout-switch`
-- `link`, `list-ordered`, `list-unordered`, `match-case`, `mobile-device`
-- `moon-dark`, `open-docs`, `outline`, `paste`, `plus`
-- `redo`, `refresh`, `regex`, `replace`, `restore-draft`
-- `rich-mode`, `row-delete`, `row-insert-above`, `row-insert-below`, `save`
-- `select-all`, `selection-filter`, `settings-files`, `settings-general`, `sidebar-toggle`
-- `source-mode`, `split-vertical`, `spotlight-writing`, `strikethrough`, `sun-light`
-- `table-grid`, `theme-mode-toggle`, `trash`, `typewriter-mode`, `ui-language`
-- `undo`, `update-download`, `update-restart`, `warning-draft`, `whole-word`
-- `window-close`, `window-maximize`, `window-minimize`, `yaml-frontmatter`, `zen-focus`
+## 0.7.0 native catalog
+
+Pinned upstream f26f03cb4fe2400922248f01de8574c121b39675 supersedes the
+earlier export for Blitz, the 27 Fluid pilots and the 45 new command icons.
+Run `node scripts/import-origami-icons.mjs <origami-icon checkout> --check`.
+The importer checks the MIT license, reads Git objects, verifies the canonical
+24 DIP tracks, and generates all 146 rows. The 119 explicit Line fallbacks
+are the None entries in motion/editions.rs. New Line animations sample
+src/motion.css into SVG strips at 60 Hz. commands.rs contains the 91 upstream
+commandId/iconId pairs and the local formatDocument reuse of file-code.

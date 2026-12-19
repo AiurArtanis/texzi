@@ -840,6 +840,7 @@ pub(in crate::app_shell) fn source_marks(s: &Shell, doc: &Rc<Document>) -> Vec<E
     let ranges = st.visible.borrow();
     let outline = current_color("apricot");
     let point_outline = outline.opacity(0.72);
+    let code = super::super::code_overlays(doc.source_syntax());
     ranges
         .iter()
         .filter(|r| Some(*r) != current.as_ref())
@@ -851,7 +852,14 @@ pub(in crate::app_shell) fn source_marks(s: &Shell, doc: &Rc<Document>) -> Vec<E
             let to = position(rope, r.end);
             d.range = EditorRange::new(from, to);
             if !r.is_empty() {
-                d.class = Some(highlight_class(is_current).into());
+                d.class = Some(
+                    if code {
+                        super::super::code_hit_class(is_current)
+                    } else {
+                        highlight_class(is_current)
+                    }
+                    .into(),
+                );
             }
             if is_current || r.is_empty() {
                 d.outline_color = Some(if is_current { outline } else { point_outline });

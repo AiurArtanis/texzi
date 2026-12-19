@@ -1,15 +1,28 @@
 use super::{Document, EditorApi, LARGE_BYTES, RichEditorApi, Shell};
 use crate::{
     editor_owner::PreparedFile,
-    rich_owner::{WikiDestination, WikiError, WikiIndex, WikiLink},
+    rich_owner::{WikiDestination, WikiError, WikiLink},
+    rich_projection::markdown_wiki::WikiTarget,
 };
 use nsh_base::rich_editor::state::TextSelection;
 use nsh_core::prelude::*;
-use std::{path::Path, rc::Rc, sync::atomic::AtomicBool};
+use std::{cell::Cell, path::Path, rc::Rc, sync::atomic::AtomicBool};
 use texzi_document::files::paged::FileSource;
 
 pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
+    let second_active = shell.second_active;
     let (shell, document) = (Rc::downgrade(shell), Rc::downgrade(document));
+    let latest = Rc::new(Cell::new(0_u64));
+    let retired = latest.clone();
+    cleanup(move || retired.set(retired.get().wrapping_add(1)));
+    // Both panes can stay mounted across Ctrl+2, Ctrl+1. Retire on departure
+    // even if the native focus callbacks have not arrived yet.
+    let group_request = latest.clone();
+    effect(move || {
+        if second_active.get() != second {
+            group_request.set(group_request.get().wrapping_add(1));
+        }
+    });
     effect(move || {
         let Some(document) = document.upgrade() else {
             return;
@@ -21,14 +34,24 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
             return;
         };
         let shell = shell.clone();
+        let generation = latest.get().wrapping_add(1);
+        latest.set(generation);
+        let latest = latest.clone();
+        let focus_epoch = window.goto_line.focus_epoch();
         // Consuming the request reruns this effect. The window owns the
         // dispatch so the effect's cleanup cannot cancel its own request.
         window.owner.run(|| {
             spawn(async move {
                 let Some(shell) = shell.upgrade() else { return };
-                if active(&shell, &document, second)
-                    && document.gate.accepts_wiki_activation(&activation)
-                    && let Err(error) = open(&shell, &document, second, &activation.link)
+                let current = || {
+                    latest.get() == generation
+                        && shell.goto_line.focus_epoch() == focus_epoch
+                        && active(&shell, &document, second)
+                        && document.gate.accepts_wiki_activation(&activation)
+                };
+                if current()
+                    && let Err(error) =
+                        open(&shell, &document, second, &activation.link, current).await
                 {
                     shell.notice.set(error);
                 }
@@ -50,13 +73,15 @@ fn active(shell: &Shell, document: &Rc<Document>, second: bool) -> bool {
             .is_some_and(|active| Rc::ptr_eq(&active, document))
 }
 
-fn open(
+async fn open(
     shell: &Rc<Shell>,
     origin: &Rc<Document>,
     second: bool,
     link: &WikiLink,
+    current: impl Fn() -> bool,
 ) -> Result<(), String> {
     let origin_path = origin.path.get();
+    let current = || current() && origin.path.get_untracked() == origin_path;
     let destination = link
         .destination(origin_path.as_deref())
         .map_err(|error| match error {
@@ -73,7 +98,10 @@ fn open(
 
     let target = match destination {
         WikiDestination::Current => {
-            place_at_heading(origin, link.heading())?;
+            let Some(destination) = resolve_heading(origin, link.heading(), current).await? else {
+                return Ok(());
+            };
+            destination.apply(origin)?;
             origin.clone()
         }
         WikiDestination::ExternalPdf(path) => {
@@ -93,17 +121,7 @@ fn open(
             return Ok(());
         }
         WikiDestination::File(path) => {
-            let registered = shell.docs.with(|docs| {
-                docs.iter()
-                    .find(|document| {
-                        document.path.with(|known| {
-                            known
-                                .as_deref()
-                                .is_some_and(|known| same_open_path(known, &path))
-                        })
-                    })
-                    .cloned()
-            });
+            let registered = listed_at(shell, &path);
             let new = registered.is_none();
             let listed = match registered {
                 Some(document) => document,
@@ -112,6 +130,21 @@ fn open(
             if !listed.editable_body_ready() {
                 return Err(crate::i18n::text("wiki.theDestinationTextIsNotAvailableYet").into());
             }
+            // Resolve the heading in the live Store before changing either group.
+            let target_current = || {
+                current()
+                    && match listed_at(shell, &path) {
+                        Some(doc) => !new && Rc::ptr_eq(&doc, &listed),
+                        None => new,
+                    }
+            };
+            // A sibling allocates two Store views. Never provision it for
+            // unresolved headings or requests retired during the async read.
+            let Some(destination) =
+                resolve_heading(&listed, link.heading(), target_current).await?
+            else {
+                return Ok(());
+            };
             let target = if second {
                 let view = shell.secondary_document_view(&listed)?;
                 if listed.displayed_rich() {
@@ -121,8 +154,7 @@ fn open(
             } else {
                 listed.clone()
             };
-            // Resolve the heading in the live Store before changing either group.
-            place_at_heading(&target, link.heading())?;
+            destination.apply(&target)?;
             batch(|| {
                 if new {
                     shell.docs.update(|docs| docs.push(listed));
@@ -164,6 +196,20 @@ fn open(
     Ok(())
 }
 
+fn listed_at(shell: &Shell, path: &Path) -> Option<Rc<Document>> {
+    shell.docs.with(|docs| {
+        docs.iter()
+            .find(|document| {
+                document.path.with(|known| {
+                    known
+                        .as_deref()
+                        .is_some_and(|known| same_open_path(known, path))
+                })
+            })
+            .cloned()
+    })
+}
+
 fn same_open_path(known: &Path, canonical: &Path) -> bool {
     known == canonical
         || (super::save_status::same_path(known, canonical)
@@ -181,37 +227,80 @@ fn read_document(shell: &Shell, path: &Path) -> Result<Rc<Document>, String> {
     Ok(shell.unlisted_document(native, Some(path.to_owned()), None))
 }
 
-fn place_at_heading(document: &Document, heading: Option<&str>) -> Result<(), String> {
+enum HeadingDestination {
+    Unspecified,
+    At { revision: u64, byte: usize },
+}
+
+// None means the request was retired. A link to a file without a fragment
+// deliberately keeps the existing selection.
+async fn resolve_heading(
+    document: &Document,
+    heading: Option<&str>,
+    current: impl Fn() -> bool,
+) -> Result<Option<HeadingDestination>, String> {
     let Some(heading) = heading else {
-        return Ok(());
+        return Ok(Some(HeadingDestination::Unspecified));
     };
     if document.gate.busy() {
         return Err(crate::i18n::text("transform.finishOrCancelTextCompositionFirst").into());
     }
-    let (snapshot, _) = document.source.search_snapshot()?;
-    let source = snapshot.body.source().to_string();
-    let byte = WikiIndex::new(&source)
-        .heading(heading)
-        .ok_or_else(|| crate::i18n::format("wiki.heading", &[("heading", &heading)]))?;
-    if !document.displayed_rich() {
-        return document
-            .source
-            .find_select(snapshot.revision.0, &[byte..byte]);
+    let rich = document.displayed_rich();
+    let view = document.gate.selection_view();
+    let (snapshot, epoch) = view.search_snapshot()?;
+    let analysis = view.markdown_analysis()?;
+    let byte = if let Some(wiki) = analysis.ready_wiki() {
+        wiki.heading(heading)
+    } else {
+        let name = heading.to_owned();
+        let lookup = blocking(move || analysis.wiki().map(|wiki| wiki.heading(&name))).await;
+        if !current()
+            || rich != document.displayed_rich()
+            || document.gate.busy()
+            || !view.search_snapshot().is_ok_and(|(live, live_epoch)| {
+                live.doc == snapshot.doc
+                    && live.revision == snapshot.revision
+                    && live_epoch == epoch
+            })
+        {
+            return Ok(None);
+        }
+        lookup
+            .map_err(|error| error.to_string())?
+            .ok_or(crate::i18n::text(
+                "wiki.theDestinationTextIsNotAvailableYet",
+            ))?
+    };
+    let byte = byte.ok_or_else(|| crate::i18n::format("wiki.heading", &[("heading", &heading)]))?;
+    Ok(Some(HeadingDestination::At {
+        revision: snapshot.revision.0,
+        byte,
+    }))
+}
+
+impl HeadingDestination {
+    fn apply(self, document: &Document) -> Result<(), String> {
+        let Self::At { revision, byte } = self else {
+            return Ok(());
+        };
+        if !document.displayed_rich() {
+            document.source.find_select(revision, &[byte..byte])?;
+            return Ok(());
+        }
+        let pos = document
+            .gate
+            .with_visible_projection(revision, |projection| projection.rich_position(byte))
+            .flatten()
+            .ok_or(crate::i18n::text("wiki.cannotNavigateToThisHeadingTextYet"))?;
+        let session = document.gate.session();
+        let state = session.state();
+        let mut transaction = state.tr();
+        transaction.set_selection(TextSelection::create(state.doc(), pos, None));
+        session
+            .dispatch(transaction)
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
-    let pos = document
-        .gate
-        .with_visible_projection(snapshot.revision.0, |projection| {
-            projection.rich_position(byte)
-        })
-        .flatten()
-        .ok_or(crate::i18n::text("wiki.cannotNavigateToThisHeadingTextYet"))?;
-    let session = document.gate.session();
-    let state = session.state();
-    let mut transaction = state.tr();
-    transaction.set_selection(TextSelection::create(state.doc(), pos, None));
-    session
-        .dispatch(transaction)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -231,6 +320,7 @@ mod tests {
         path::PathBuf,
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
+    use texzi_markdown::wiki::WikiIndex;
 
     #[cfg(windows)]
     mod actual_gestures;
@@ -247,8 +337,10 @@ mod tests {
     #[component]
     fn WikiWorkbench() -> impl IntoElement {
         let root = FIXTURE.with(|slot| slot.take().expect("Wiki fixture directory"));
-        let completed = exercise_navigation(&root);
-        COMPLETED.with(|slot| slot.replace(Some(completed)));
+        spawn(async move {
+            let completed = exercise_navigation(&root).await;
+            COMPLETED.with(|slot| slot.replace(Some(completed)));
+        });
         view()
     }
 
@@ -262,7 +354,7 @@ mod tests {
             .with(|docs| docs.iter().map(|doc| doc.id).collect())
     }
 
-    fn exercise_navigation(root: &Path) -> Result<(), String> {
+    async fn exercise_navigation(root: &Path) -> Result<(), String> {
         let origin_path = root.join("来源.md");
         let target_path = root
             .join("文档 空间/同 名.md")
@@ -304,6 +396,17 @@ mod tests {
             edited_revision != body.revision,
             "editing must advance the live revision",
         )?;
+        let before_request = existing.source.snapshot()?;
+        require(
+            resolve_heading(&existing, Some("活跃 标题"), || false)
+                .await?
+                .is_none(),
+            "a retired cold heading request must be discarded",
+        )?;
+        require(
+            existing.source.snapshot()?.selections == before_request.selections,
+            "a stale heading completion changed the target selection",
+        )?;
 
         let left = shell.add_with_mode(
             NativeView::open_file(&origin_path).map_err(|error| error.to_string())?,
@@ -323,24 +426,38 @@ mod tests {
         let keeps_left = || shell.primary().is_some_and(|doc| Rc::ptr_eq(&doc, &left));
         let current_is_origin = || shell.current().is_some_and(|doc| Rc::ptr_eq(&doc, &origin));
 
+        let view_count = || {
+            existing.source.inspect(|store, id| {
+                store
+                    .read_document(store.view(id).unwrap().doc)
+                    .unwrap()
+                    .views
+                    .len()
+            })
+        };
+        let before_views = view_count();
         for position in [2, 3, 5] {
             let link = &index.links()[position];
             require(
-                open(&shell, &origin, true, link).is_err(),
+                open(&shell, &origin, true, link, || true).await.is_err(),
                 "invalid Wiki target opened",
             )?;
             require(
                 current_is_origin() && keeps_left(),
                 "invalid target changed either pane",
             )?;
+            require(
+                view_count() == before_views,
+                "invalid navigation leaked a Store view",
+            )?;
         }
-        open(&shell, &origin, true, &index.links()[4])?;
+        open(&shell, &origin, true, &index.links()[4], || true).await?;
         require(
             current_is_origin() && keeps_left(),
             "PDF activation changed either pane",
         )?;
 
-        open(&shell, &origin, true, &index.links()[0])?;
+        open(&shell, &origin, true, &index.links()[0], || true).await?;
         let first = shell.current().ok_or("reopened the active edited target")?;
         require(
             shell.second_active.get() && keeps_left(),
@@ -371,7 +488,7 @@ mod tests {
 
         let returned = shell.secondary_document_view(&left)?;
         shell.split.set(Some(returned.clone()));
-        open(&shell, &returned, true, &index.links()[1])?;
+        open(&shell, &returned, true, &index.links()[1], || true).await?;
         let second = shell.current().ok_or("opened the other same-name file")?;
         require(
             second.path.get().as_ref() == Some(&second_path),
@@ -390,6 +507,54 @@ mod tests {
         require(
             listed(&shell) == after,
             "jump must add exactly the other target to the original tabs",
+        )?;
+        queued_navigation_after_refocus(&shell, &left, &second, &existing, start).await
+    }
+
+    async fn queued_navigation_after_refocus(
+        shell: &Rc<Shell>,
+        left: &Rc<Document>,
+        right: &Rc<Document>,
+        target: &Rc<Document>,
+        heading: usize,
+    ) -> Result<(), String> {
+        // Use the now warm heading so the only suspension is the dispatch
+        // queued by bind. No timing assumptions about the analysis worker.
+        target.source.go_to_line_column(3, 2)?;
+        let before = target.source.snapshot()?;
+        let alias = LINKS.find("前往").unwrap() + "前".len();
+        left.source
+            .find_select(left.source.snapshot()?.revision, &[alias..alias])?;
+        left.gate.to_rich();
+        shell.focus_group(1);
+        shell.body_focused(left, false, true);
+        shell.owner.run(|| bind(shell, left, false));
+        let source = left.gate.selection_view().snapshot()?;
+        for switch_groups in [true, false] {
+            left.gate.open_current_link()?;
+            if switch_groups {
+                shell.focus_group(2);
+                require(active(shell, right, true), "second group never took over")?;
+                shell.focus_group(1);
+            } else {
+                // A later body focus also supersedes the request if the
+                // selected pane never changed.
+                shell.body_focused(left, false, true);
+            }
+            let _ = next_frame().await;
+            require(
+                active(shell, left, false)
+                    && left.gate.selection_view().snapshot()?.selections == source.selections
+                    && target.source.snapshot()?.selections == before.selections,
+                "returning to the same pane revived an obsolete Wiki request",
+            )?;
+        }
+        left.gate.open_current_link()?;
+        let _ = next_frame().await;
+        require(
+            active(shell, target, false)
+                && target.source.snapshot()?.selections.ranges == [(heading, heading)],
+            "a fresh Wiki request must still navigate to the live heading",
         )
     }
 
@@ -436,21 +601,29 @@ mod tests {
         });
         core.set_task_runtime(runtime.handle().clone());
         core.mount_root(&Root::new::<WikiWorkbench>(|| ()));
-        core.run_component_tasks();
-        core.run_frame(Instant::now());
-        let requests = core
-            .commit()
-            .unwrap()
-            .items
-            .into_iter()
-            .filter_map(|item| match item {
-                MountItem::Command {
-                    command: Command::FileRequest { id, request },
-                    ..
-                } => Some((id, *request)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut requests = Vec::new();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            core.run_component_tasks();
+            core.run_frame(Instant::now());
+            if let Some(batch) = core.commit() {
+                requests.extend(batch.items.into_iter().filter_map(|item| match item {
+                    MountItem::Command {
+                        command: Command::FileRequest { id, request },
+                        ..
+                    } => Some((id, *request)),
+                    _ => None,
+                }));
+            }
+            if COMPLETED.with(|slot| slot.borrow().is_some()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Wiki heading lookup did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         COMPLETED.with(|slot| {
             slot.take()
                 .expect("the Wiki workbench ran every navigation step")

@@ -1,6 +1,5 @@
 //! UI-thread dispatcher: rich states are projections, never a second history.
 mod block_actions;
-mod cell_history;
 pub(crate) use block_actions::RichBlockAction;
 mod copy_markdown;
 pub(crate) use copy_markdown::ID as COPY_MARKDOWN;
@@ -13,26 +12,30 @@ mod footnotes;
 #[cfg(all(test, windows))]
 pub(crate) use footnotes::activate_test_reference;
 mod paragraph_drop;
+mod parallel;
 #[cfg(windows)]
 mod pasted_images;
+mod prepared;
 mod quiet_clipboard;
 mod quiet_edit;
 pub(crate) use quiet_edit::list_indentation;
 pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_quiet_tasks};
 mod quiet_move;
 mod wiki;
-pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiIndex, WikiLink};
+pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiLink};
 pub(crate) mod mark_preview;
 mod reading_marks;
+mod selection_history;
 mod slash;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
+    markdown_adapter::InputBasis,
     rich_links::{self, LinkTarget},
     rich_projection::{FrontmatterField, Projection, manager},
 };
-pub(crate) use find::RenderedText;
+pub(crate) use find::rendered_text;
 use nsh_base::{
-    editor::{ExternalDocument, ExternalEditKind, ExternalSelections, ExternalSnapshot},
+    editor::{ExternalDocument, ExternalSelections, ExternalSnapshot},
     rich_editor::{
         commands::BoxCommand,
         extensions::{ExtensionManager, keymap::keymap},
@@ -73,7 +76,7 @@ pub struct RichOwner {
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
-    cell_history: RefCell<HashMap<texzi_document::StateToken, (usize, usize)>>,
+    selection_history: RefCell<HashMap<texzi_document::StateToken, selection_history::Witness>>,
     note_history: RefCell<HashMap<texzi_document::StateToken, Vec<usize>>>,
     slash: Signal<Option<SlashMenu>>,
     slash_serial: Cell<u64>,
@@ -209,6 +212,7 @@ impl RichOwner {
         ];
         plugins.insert(0, slash::plugin(id));
         plugins.insert(0, equations::plugin(id));
+        plugins.insert(0, parallel::plugin(id));
         plugins.push(footnotes::plugin(id));
         plugins.push(wiki::plugin(id));
         plugins.push(quiet_edit::plugin(id));
@@ -236,7 +240,7 @@ impl RichOwner {
             slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),
-            cell_history: Default::default(),
+            selection_history: Default::default(),
             note_history: Default::default(),
             slash: signal(None),
             slash_serial: Cell::new(0),
@@ -311,6 +315,17 @@ impl RichOwner {
         let notes = self.history_literal_notes();
         let spaces = self.native.generated_heading_spaces(current.revision);
         let mapped = |p: &Projection| {
+            // A peer can rebase all positions without changing which view
+            // owns them. Do not publish a primary-only preview as a new
+            // selection over the Store's rebased secondary positions.
+            if previous
+                .selection()
+                .as_custom::<parallel::Multi>()
+                .is_some()
+                && current.selections.ranges.len() > 1
+            {
+                return parallel::restore(p, &current.selections);
+            }
             crate::rich_projection::table_alignment::restore(
                 p,
                 previous.selection(),
@@ -546,7 +561,7 @@ impl RichOwner {
         } else {
             None
         };
-        let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
+        let (mut next, mut applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         if self.commit_paragraph_drop(&current, &old, &next, &applied)? {
             return Ok(());
         }
@@ -557,17 +572,27 @@ impl RichOwner {
         if !p.verified_resource_transaction(next.doc(), &applied)? {
             protect_raw_blocks(&p, &applied)?;
         }
-        let (mut edits, verified_projection) = match soft_join
-            .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())
-            .or_else(|| empty_exit.and_then(|i| p.empty_exit(next.doc(), i)))
-            .or_else(|| {
-                rule_input
-                    .as_ref()
-                    .and_then(|meta| p.rule_edits(next.doc(), meta, false))
-            }) {
-            Some((edits, verified)) => (edits, Some(verified)),
-            None => p.transaction_edits_with_projection(next.doc(), &applied)?,
-        };
+        let mut multi_scope = None;
+        let (mut edits, verified_projection) =
+            if old.selection().as_custom::<parallel::Multi>().is_some()
+                && applied.iter().any(|tr| tr.doc_changed())
+            {
+                let plan = parallel::prepare(&p, &old, &next, &applied)?;
+                multi_scope = Some(plan.scopes);
+                (plan.edits, Some(plan.projection))
+            } else {
+                match soft_join
+                    .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())
+                    .or_else(|| empty_exit.and_then(|i| p.empty_exit(next.doc(), i)))
+                    .or_else(|| {
+                        rule_input
+                            .as_ref()
+                            .and_then(|meta| p.rule_edits(next.doc(), meta, false))
+                    }) {
+                    Some((edits, verified)) => (edits, Some(verified)),
+                    None => p.transaction_edits_with_projection(next.doc(), &applied)?,
+                }
+            };
         if edits.is_empty() && old.doc() != next.doc() {
             return Err("该结构变更不能映射到原文，已保留原状态".into());
         }
@@ -594,6 +619,25 @@ impl RichOwner {
             if &projected.doc != next.doc() {
                 return Err("该富文本操作不能保真往返；请在纯文本视图编辑此结构".into());
             }
+            // Establish write authority from the input, before resolving
+            // a completed footnote to its one-position display object.
+            let mut scope = multi_scope.or_else(|| {
+                crate::markdown_adapter::intent_scope(
+                    &p,
+                    next.doc(),
+                    &applied,
+                    InputBasis::Selection(old.selection()),
+                )
+            });
+            if !projected.literal_footnotes.is_empty()
+                && rule_input.is_none()
+                && let Some((resolved, state, conversion)) =
+                    footnotes::complete_reference(&p, &projected, &next, &applied, &edits)
+            {
+                projected = resolved;
+                next = state;
+                applied.push(conversion);
+            }
             projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
             let mut after = source_selection(&projected, next.selection(), |pos| {
@@ -601,20 +645,21 @@ impl RichOwner {
             })
             .ok_or("选区暂不能保真映射，请切换到纯文本后编辑此范围")?;
             let kind = if applied.iter().any(|t| t.get_meta("composition").is_some()) {
-                ExternalEditKind::ImeCommit
+                texzi_document::InputKind::ImeCommit
             } else if applied
                 .iter()
                 .all(|t| matches!(t.origin(), Some(TransactionOrigin::Input)))
             {
-                ExternalEditKind::Typing
+                texzi_document::InputKind::Typing
             } else {
-                ExternalEditKind::Other
+                texzi_document::InputKind::Structural
             };
             // A text input and its automatic formatting are distinct commands.
             // Publish the typed spelling first so one Undo of the conversion
             // restores it (including the trigger space), using the same Store.
             // Validate both source projections before the first mutation.
-            let previous_cells = self.selected_cells_checkpoint(old.selection());
+            let previous_selection = self.selection_checkpoint(old.selection());
+            let mut binding = self.change_base(&current)?;
             let mut typed_fallback = None;
             'input_format: {
                 let Some(meta) =
@@ -655,14 +700,32 @@ impl RichOwner {
                             caret.or_else(|| typed_projection.source_position(pos))
                         })
                         .ok_or("格式位置不能映射")?;
+                        scope = crate::markdown_adapter::intent_scope(
+                            &p,
+                            typed_state.doc(),
+                            &typed_applied,
+                            InputBasis::Rule(from..to),
+                        );
                         edits = input_edits;
                         projected = typed_projection;
                         break 'input_format;
                     }
                     let (format_edits, mut final_projection) =
                         match typed_projection.rule_edits(next.doc(), &meta, true) {
-                            Some(verified) => verified,
+                            Some(verified) => {
+                                scope = Some(
+                                    typed_projection
+                                        .rule_scope(
+                                            next.doc(),
+                                            &meta,
+                                            typed_state.selection().head(),
+                                        )
+                                        .ok_or("输入规则的原文范围无法确认，原文未变")?,
+                                );
+                                verified
+                            }
                             None => {
+                                scope = None;
                                 let (range, text) = typed_projection
                                     .patch(next.doc())?
                                     .ok_or("输入规则没有可提交的格式变化")?;
@@ -696,17 +759,36 @@ impl RichOwner {
                         primary: 0,
                         ranges: vec![(a, h)],
                     };
-                    let accepted = self.native.edit(
-                        current.revision,
-                        current.view_epoch,
+                    let accepted = match self.commit_projected(
+                        binding,
+                        &current,
+                        &p,
+                        &typed_projection,
+                        crate::markdown_adapter::intent_scope(
+                            &p,
+                            typed_state.doc(),
+                            &typed_applied,
+                            InputBasis::Rule(from..to),
+                        ),
                         input_edits,
                         ExternalSelections {
                             primary: 0,
                             ranges: vec![(typed_a, typed_h)],
                         },
-                        ExternalEditKind::Typing,
-                    )?;
+                        texzi_document::InputKind::Typing,
+                    ) {
+                        Ok(update) => update,
+                        Err(prepared::Failure::Rejected(error)) => return Err(error),
+                        Err(prepared::Failure::Accepted) => {
+                            drop(p);
+                            return Err(self.recover_accepted(
+                                "文字输入已提交，回执与预期不符；自动格式未执行",
+                            ));
+                        }
+                    };
                     current = accepted.snapshot;
+                    binding.revision = current.revision;
+                    binding.view_epoch = current.view_epoch;
                     self.record_literal_notes(&typed_projection.literal_footnotes);
                     self.native.record_heading_spaces(
                         current.revision,
@@ -728,26 +810,37 @@ impl RichOwner {
             let field = self.field_session(&applied);
             let ordinary = plain_candidate
                 && field.is_none()
-                && matches!(kind, ExternalEditKind::Typing)
+                && matches!(kind, texzi_document::InputKind::Typing)
                 && !session.composing()
                 && !self.native.is_composing();
-            let update_result = if let Some(id) = field {
-                self.native.edit_scoped(
-                    current.revision,
-                    current.view_epoch,
-                    edits,
-                    after,
-                    texzi_document::InputKind::ObjectField(id),
-                )
-            } else {
-                self.native
-                    .edit(current.revision, current.view_epoch, edits, after, kind)
-            };
+            let before = typed_fallback.as_ref().map_or(&*p, |(_, _, typed)| typed);
+            let update_result = self.commit_projected(
+                binding,
+                &current,
+                before,
+                &projected,
+                scope,
+                edits,
+                after,
+                field.map_or(kind, texzi_document::InputKind::ObjectField),
+            );
             let update = match update_result {
                 Ok(update) => update,
-                Err(error) => {
+                Err(prepared::Failure::Accepted) => {
+                    drop(p);
+                    return Err(self.recover_accepted("正文已提交，回执与预期不符"));
+                }
+                Err(prepared::Failure::Rejected(error)) => {
                     if let Some((typed_state, typed_applied, typed_projection)) = typed_fallback {
                         drop(p);
+                        let live = self.native.snapshot()?;
+                        if live.revision != current.revision
+                            || live.view_epoch != current.view_epoch
+                        {
+                            return Err(self.recover_accepted(&format!(
+                                "文字输入已提交，原文或选区随后已变化；自动格式未执行：{error}"
+                            )));
+                        }
                         self.publish_edit(
                             session,
                             &current,
@@ -761,13 +854,12 @@ impl RichOwner {
                     return Err(error);
                 }
             };
-            if let Some((token, cells)) = previous_cells {
-                self.record_selected_cells(token, cells);
+            if let Some((token, witness)) = previous_selection {
+                self.record_selection(token, witness);
             }
-            // A table move can finish with a different cell rectangle. Redo needs
-            // its own witness just as Undo needs the rectangle before the edit.
-            if let Some((token, cells)) = self.selected_cells_checkpoint(next.selection()) {
-                self.record_selected_cells(token, cells);
+            // Redo can have a different structural selection than Undo.
+            if let Some((token, witness)) = self.selection_checkpoint(next.selection()) {
+                self.record_selection(token, witness);
             }
             self.record_literal_notes(&projected.literal_footnotes);
             self.native
@@ -870,9 +962,16 @@ impl RichOwner {
                         state.selection(),
                         &u.snapshot.selections,
                     )
-                    .or_else(|| self.history_cells(&p, &u.snapshot.selections))
+                    .or_else(|| self.history_selection(&p, &u.snapshot.selections))
                     .or_else(|| restored_selection(&p, &u.snapshot.selections))
-                    {
+                    .or_else(|| {
+                        // A raw divider edge has no text leaf. Use the same
+                        // neighboring caret as a mode switch, not document start.
+                        let [(a, h)] = u.snapshot.selections.ranges.as_slice() else {
+                            return None;
+                        };
+                        (a == h).then(|| p.divider_caret(*a)).flatten()
+                    }) {
                         config = config.selection(selection);
                     }
                     let new = EditorState::create(config).map_err(|e| e.to_string())?;
@@ -915,6 +1014,9 @@ impl RichOwner {
 }
 
 fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<Selection> {
+    if let Some(multi) = parallel::restore(p, s) {
+        return Some(multi);
+    }
     if p.blocks
         .first()
         .is_some_and(|block| block.frontmatter.is_some())
@@ -1060,6 +1162,9 @@ fn block_node_range(p: &Projection, selection: &Selection) -> Option<ExternalSel
 }
 
 fn selection_matches(p: &Projection, state: &EditorState, s: &ExternalSelections) -> bool {
+    if let Some(multi) = state.selection().as_custom::<parallel::Multi>() {
+        return multi.external(p).as_ref() == Some(s);
+    }
     if let Some(exact) = block_node_range(p, state.selection()) {
         return &exact == s;
     }
@@ -1092,6 +1197,9 @@ pub(crate) fn source_selection(
     selection: &Selection,
     point: impl Fn(usize) -> Option<usize>,
 ) -> Option<ExternalSelections> {
+    if let Some(multi) = selection.as_custom::<parallel::Multi>() {
+        return multi.external(p);
+    }
     if let Some(exact) = block_node_range(p, selection) {
         return Some(exact);
     }
@@ -1743,6 +1851,17 @@ impl ModeGate {
                         == Some(saved.source_byte)
             });
             cell.map(|saved| TextSelection::create(state.doc(), saved.rich_cell, None))
+                // A multi-range from this rich view can survive a roundtrip.
+                // Unrelated source ranges (including rectangles) keep their
+                // primary-only preview and the unchanged source checkpoint.
+                .or_else(|| {
+                    let saved = self.rich.snapshot().ok()?;
+                    (saved.revision == origin.revision
+                        && !origin.rectangular
+                        && saved.selections == origin.selections)
+                        .then(|| parallel::restore(&projection, &origin.selections))
+                        .flatten()
+                })
                 .or_else(|| mode_selection(&projection, &origin.selections))
                 .ok_or("当前源码位置不能映射到正文，已保留纯文本视图")?
         };
@@ -1770,7 +1889,7 @@ impl ModeGate {
                 rich.selections.ranges
             );
         }
-        let multiple = source.selections.ranges.len() > 1;
+        let multiple = source.selections.ranges.len() > 1 && source.selections != rich.selections;
         *self.source_roundtrip.borrow_mut() =
             (source.selections != rich.selections).then_some(SourceRoundtrip {
                 revision: source.revision,
@@ -2004,6 +2123,7 @@ mod mode_selection_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_base::editor::ExternalEditKind;
     use nsh_base::rich_editor::state::TextSelection;
     fn run(f: impl FnOnce()) {
         let runtime = nsh_core::element::Runtime::default();
@@ -4014,6 +4134,130 @@ mod tests {
             "input {text:?}: {}",
             owner.status.get()
         );
+    }
+    #[test]
+    fn a_selection_only_change_after_accepted_typing_keeps_the_new_direction_and_body() {
+        run(|| {
+            let source = NativeView::fixture("Alpha\r\n\r\n");
+            let rich = source.sibling().unwrap();
+            let owner = RichOwner::new(rich.clone(), signal(String::new())).unwrap();
+            owner.activate().unwrap();
+            select(&owner, owner.session.state().doc().child(0).node_size() + 1);
+            type_text(&owner, "#");
+            let captured = Rc::new(RefCell::new(None));
+            let seen = captured.clone();
+            *owner.input_rule_checkpoint.borrow_mut() = Some(Box::new(move |view| {
+                let typed = view.snapshot().unwrap();
+                let next = view
+                    .select(
+                        typed.revision,
+                        typed.view_epoch,
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(4, 1)],
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(next.revision, typed.revision);
+                assert_ne!(next.view_epoch, typed.view_epoch);
+                *seen.borrow_mut() = Some((typed, md08_depth(view)));
+            }));
+            let state = owner.session.state();
+            let caret = state.selection().head();
+            let mut trigger = None;
+            assert!(state.plugins().iter().any(|p| p.handle_text_input(
+                &state,
+                caret,
+                caret,
+                " ",
+                &mut |tr| trigger = Some(tr)
+            )));
+            owner.session.dispatch(trigger.unwrap()).unwrap();
+            let (typed, history) = captured.borrow_mut().take().unwrap();
+            let live = rich.snapshot().unwrap();
+            assert!(
+                owner.status.get().contains("自动格式未执行"),
+                "{}",
+                owner.status.get()
+            );
+            assert_eq!(typed.rope, live.rope);
+            assert_eq!(live.revision, typed.revision);
+            assert_eq!(live.selections.ranges, [(4, 1)]);
+            assert_eq!(owner.epoch.get(), live.view_epoch);
+            assert_eq!(owner.projection.borrow().source, typed.rope.to_string());
+            let state = owner.session.state();
+            assert_eq!(state.doc().child(1).text_content(), "# ");
+            assert_eq!(
+                (state.selection().anchor(), state.selection().head()),
+                (5, 2)
+            );
+            assert_eq!(md08_depth(&source), history);
+        });
+    }
+
+    #[test]
+    fn an_edit_between_typed_input_and_automatic_format_rebuilds_from_the_latest_store() {
+        run(|| {
+            let source = NativeView::fixture("# 首段\r\n\r\n");
+            let rich = source.sibling().unwrap();
+            let owner = RichOwner::new(rich.clone(), signal(String::new())).unwrap();
+            owner.activate().unwrap();
+            let pos = owner.session.state().doc().child(0).node_size() + 1;
+            select(&owner, pos);
+            type_text(&owner, "#");
+            let external = source.clone();
+            let captured = Rc::new(RefCell::new(None));
+            let seen = captured.clone();
+            *owner.input_rule_checkpoint.borrow_mut() = Some(Box::new(move |_| {
+                let typed = external.snapshot().unwrap();
+                let end = typed.rope.len_bytes();
+                let suffix = "\n\n邻段";
+                let after = end + suffix.len();
+                external
+                    .edit(
+                        typed.revision,
+                        typed.view_epoch,
+                        vec![(end..end, suffix.into())],
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(after, after)],
+                        },
+                        ExternalEditKind::Other,
+                    )
+                    .unwrap();
+                *seen.borrow_mut() = Some((typed.rope, md08_depth(&external)));
+            }));
+            let state = owner.session.state();
+            let caret = state.selection().head();
+            let mut trigger = None;
+            assert!(state.plugins().iter().any(|p| p.handle_text_input(
+                &state,
+                caret,
+                caret,
+                " ",
+                &mut |tr| trigger = Some(tr)
+            )));
+            owner.session.dispatch(trigger.unwrap()).unwrap();
+            assert!(
+                owner.status.get().contains("自动格式未执行"),
+                "{}",
+                owner.status.get()
+            );
+            let (typed, history) = captured.borrow_mut().take().unwrap();
+            let live = rich.snapshot().unwrap();
+            assert_eq!(live.rope.to_string(), format!("{typed}\n\n邻段"));
+            assert_eq!(owner.projection.borrow().source, live.rope.to_string());
+            assert_eq!(owner.revision.get_untracked(), live.revision);
+            assert_eq!(owner.epoch.get(), live.view_epoch);
+            assert_eq!(
+                owner.session.state().doc().child(1).ty().name(),
+                "paragraph"
+            );
+            assert_eq!(owner.session.state().doc().child(2).text_content(), "邻段");
+            assert_eq!(md08_depth(&source), history);
+            owner.history(true);
+            assert_eq!(rich.snapshot().unwrap().rope, typed);
+        });
     }
     #[test]
     fn chinese_heading_and_next_paragraph_hashes_type_per_key_then_convert_and_undo() {

@@ -1380,6 +1380,30 @@ pub(super) fn claim_update_fixture(shell: &Shell, directory: &Path) -> io::Resul
     Ok(record)
 }
 
+#[cfg(test)]
+pub(super) fn checkpoint_idle_fixture(shell: &Shell) -> bool {
+    let session = shell.session.borrow();
+    let active = session.as_ref().unwrap();
+    !active.writing.get() && !active.closing_with_drafts.get()
+}
+
+// Test startup skips system directories. Reclaim the actual, isolated window record instead.
+#[cfg(test)]
+pub(super) fn resume_window_fixture(shell: &Rc<Shell>, path: &Path) {
+    let id = path.file_stem().unwrap().to_str().unwrap();
+    let startup = select_startup(
+        path.parent().unwrap(),
+        &StartupMode::RestoreWindow(id.to_owned()),
+        enabled(shell),
+    )
+    .unwrap();
+    assert_eq!(startup.disk.path, path);
+    shell
+        .session
+        .replace(Some(Rc::new(Session::new(startup.disk))));
+    restore(shell, startup.record.expect("persisted draft"));
+}
+
 pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<bool> {
     if shell.docs.with(|docs| {
         docs.iter()

@@ -1,0 +1,217 @@
+[
+  {
+    "id": "MD01-b-shift-enter",
+    "source": "QA soft|word  \nnext\\\nlast\nwrap\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA soft\\\nword  \nnext\\\nlast\nwrap\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-atx-seven-shift-enter",
+    "source": "####### Ti|tle\n\n   ### Real heading ###\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "####### Ti\\\ntle\n\n   ### Real heading ###\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-atx-h1-enter",
+    "source": "QA-before\n\n# Ti|tle #\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA-before\n\n# Ti\n\n# tle #\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-atx-h6-enter",
+    "source": "QA-before\n\n###### Ti|tle ######\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA-before\n\n###### Ti\n\n###### tle ######\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-setext1-enter",
+    "source": "QA-before\n\nTi|tle\n=====\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA-before\n\nTi\n=====\n\ntle\n=====\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-setext1-shift-enter",
+    "source": "QA-before\n\nTi|tle\n=====\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA-before\n\nTi\\\ntle\n=====\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-setext2-enter",
+    "source": "QA-before\n\nTi|tle\n-----\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA-before\n\nTi\n-----\n\ntle\n-----\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-setext2-shift-enter",
+    "source": "QA-before\n\nTi|tle\n-----\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA-before\n\nTi\\\ntle\n-----\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-setext-rule-enter",
+    "source": "Ti|tle\n---\n\nNot-heading\n\n---\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "Ti\n---\n\ntle\n---\n\nNot-heading\n\n---\n\nQA-tail\n"
+  },
+  {
+    "id": "MD02-setext-rule-shift-enter",
+    "source": "Ti|tle\n---\n\nNot-heading\n\n---\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "Ti\\\ntle\n---\n\nNot-heading\n\n---\n\nQA-tail\n"
+  },
+  {
+    "id": "MD03-bold-under-shift-enter",
+    "source": "QA __bo|ld__ plain\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA __bo__\\\n__ld__ plain\n\nQA-tail\n"
+  },
+  {
+    "id": "MD03-italic-under-shift-enter",
+    "source": "QA _ita|lic_ plain\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA _ita_\\\n_lic_ plain\n\nQA-tail\n"
+  },
+  {
+    "id": "MD03-strike-shift-enter",
+    "source": "QA ~~old|text~~ plain\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA ~~old~~\\\n~~text~~ plain\n\nQA-tail\n"
+  },
+  {
+    "id": "MD08-reference-enter",
+    "source": "[la|bel][target] [fold][] [shortcut]\n\n[target]: ./qa-neighbor.md\n[fold]: ./qa-neighbor.md\n[shortcut]: ./qa-neighbor.md\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "[la][target]\n\n[bel][target] [fold][] [shortcut]\n\n[target]: ./qa-neighbor.md\n[fold]: ./qa-neighbor.md\n[shortcut]: ./qa-neighbor.md\n\nQA-tail\n"
+  },
+  {
+    "id": "MD08-inline-enter",
+    "source": "QA [la|bel](./qa-neighbor.md \"QA title\")\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA [la](./qa-neighbor.md \"QA title\")\n\n[bel](./qa-neighbor.md \"QA title\")\n\nQA-tail\n"
+  },
+  {
+    "id": "MD08-reference-shift-enter",
+    "source": "[la|bel][target] [fold][] [shortcut]\n\n[target]: ./qa-neighbor.md\n[fold]: ./qa-neighbor.md\n[shortcut]: ./qa-neighbor.md\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "[la][target]\\\n[bel][target] [fold][] [shortcut]\n\n[target]: ./qa-neighbor.md\n[fold]: ./qa-neighbor.md\n[shortcut]: ./qa-neighbor.md\n\nQA-tail\n"
+  },
+  {
+    "id": "MD08-inline-shift-enter",
+    "source": "QA [la|bel](./qa-neighbor.md \"QA title\")\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA [la](./qa-neighbor.md \"QA title\")\\\n[bel](./qa-neighbor.md \"QA title\")\n\nQA-tail\n"
+  },
+  {
+    "id": "MD16-footnote-shift-enter",
+    "source": "QA note[^qa]\n\n[^qa]: be|ta text\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA note[^qa]\n\n[^qa]: be\\\nta text\n\nQA-tail\n"
+  },
+  {
+    "id": "X04-ENTITIES-shift-enter",
+    "source": "QA \\* &amp;amp; **be|ta** &#32; &#x1F600;\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA \\* &amp;amp; **be**\\\n**ta** &#32; &#x1F600;\n\nQA-tail\n"
+  },
+  {
+    "id": "MD07-quote-shift-enter",
+    "source": "> QA quote\n> > be|ta\n> trailing\n\nQA-tail\n",
+    "steps": [{"key": "shift+enter", "path": "doc/blockquote/blockquote/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "> QA quote\n> > be\\\n> > ta\n> trailing\n\nQA-tail\n"
+  },
+  {
+    "id": "MD07-quote-enter",
+    "source": "> QA quote\n> > be|ta\n> trailing\n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/blockquote/blockquote/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "> QA quote\n> > be\n> >\n> > ta\n> trailing\n\nQA-tail\n"
+  },
+  {
+    "id": "inline-quoted-shift-enter",
+    "source": "QA [la|bel](./a%20b 'kept') [other][id]\n\n[id]: next\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "bom": true,
+    "final": "QA [la](./a%20b 'kept')\\\n[bel](./a%20b 'kept') [other][id]\n\n[id]: next\n"
+  },
+  {
+    "id": "nested-marks-shift-enter",
+    "source": "QA _**be|ta**_ __keep__ &amp;\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "bom": true,
+    "final": "QA _**be**_\\\n_**ta**_ __keep__ &amp;\n"
+  },
+  {
+    "id": "multi-underline-enter",
+    "source": "QA-before\n\nTi|tle\n  ===  \n\nQA-tail\n",
+    "steps": [{"key": "enter", "path": "doc/heading", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "final": "QA-before\n\nTi\n  ===  \n\ntle\n  ===  \n\nQA-tail\n"
+  },
+  {
+    "id": "mixed-shift-enter",
+    "source": "顶\n先 __be|ta__ &amp;\n\n尾\n",
+    "steps": [{"key": "shift+enter", "path": "doc/paragraph", "ownUndo": true}],
+    "requiresEdit": true,
+    "exactKeySequence": true,
+    "originalDisk": "﻿顶\r\n先 __beta__ &amp;\r\n\r\n尾\n",
+    "finalDisk": "﻿顶\r\n先 __be__\\\r\n__ta__ &amp;\r\n\r\n尾\n"
+  },
+  {
+    "id": "atx-protected",
+    "source": "### Ti|tle ###\n\nTail __keep__\n",
+    "steps": [{"key": "shift+enter", "preserveEditorState": true, "statusContains": "保真"}],
+    "final": "### Title ###\n\nTail __keep__\n"
+  },
+  {
+    "id": "list-guard-protected",
+    "source": "+ item\n\n  > real |quote\n+ next",
+    "steps": [{"key": "shift+enter", "preserveEditorState": true, "statusContains": "保真"}],
+    "final": "+ item\n\n  > real quote\n+ next"
+  }
+]

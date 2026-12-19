@@ -131,6 +131,13 @@ fn settle_events(
                     MountItem::ViewStyle { id, style } => {
                         labels.styles.insert(id, style);
                     }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        if let Some(label) = label {
+                            labels.names.insert(id, label.to_string());
+                        } else {
+                            labels.names.remove(&id);
+                        }
+                    }
                     MountItem::Keymap(keys) => labels.keys = Some(keys),
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = props
@@ -317,6 +324,15 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
     let width = TOOLBOX_WIDTH.take().unwrap();
     let cut = labels.one("剪切");
     let copy = labels.one("复制");
+    let format = labels.one("格式化文档");
+    assert!(labels.button_state(format).disabled);
+    for id in [cut, copy, format] {
+        let widths = &labels.styles[&id].borders.widths;
+        assert_eq!(
+            [widths.top, widths.right, widths.bottom, widths.left],
+            [px(1.0); 4]
+        );
+    }
     let cut_key = crate::native_menu::commands()
         .iter()
         .find(|command| command.id == "texzi.edit.cut")
@@ -823,6 +839,10 @@ fn restored_selection_keeps_mounted_format_buttons_enabled_for_two_semantic_pres
     let expected = |markdown: &str| RESTORED_SOURCE.replacen("Only", markdown, 1).into_bytes();
     assert_eq!(history(&doc), (0, 0));
 
+    let anchors = ["粗体", "斜体"].map(|label| {
+        let button = labels.one(label);
+        (button, core.measure(button).unwrap().page.x)
+    });
     for (label, command, spelling, depth) in [
         ("粗体", BOLD_COMMAND, "**Only**", 1),
         ("斜体", ITALIC_COMMAND, "***Only***", 2),
@@ -842,6 +862,9 @@ fn restored_selection_keeps_mounted_format_buttons_enabled_for_two_semantic_pres
         // UIA Invoke supplies Press without a paired pointer-down event.
         assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
         settle(&mut core, &mut labels);
+        for (node, x) in anchors {
+            assert_eq!(core.measure(node).expect("same toolbar button").page.x, x);
+        }
         let after = format_context(&mut core, &shell, &doc);
         eprintln!("{label} after Press: {after:?}");
         assert_eq!(after.selected, (5, 1), "{after:?}");

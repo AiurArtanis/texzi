@@ -1,0 +1,2 @@
+rich_projection::core_contract_tests::angle_mail_and_mixed_case_scheme_keep_the_original_target
+rich_projection::resources::tests::inferred_reference_edits_keep_the_definition_even_when_a_new_id_has_the_same_href

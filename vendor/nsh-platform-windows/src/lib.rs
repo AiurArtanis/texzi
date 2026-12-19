@@ -53,6 +53,7 @@ mod mount;
 mod native;
 mod navigation;
 mod notifications;
+mod performance;
 mod picker;
 mod presence;
 mod render;

@@ -3,6 +3,8 @@
 use markdown::mdast;
 use std::ops::Range;
 
+pub(super) type Definitions<'a> =
+    texzi_markdown::references::DefinitionIndex<&'a mdast::Definition>;
 type SourceEdit = (Range<usize>, String);
 
 fn overlay(source: &str, span: Range<usize>, mut edits: Vec<SourceEdit>) -> Option<String> {
@@ -22,7 +24,7 @@ fn overlay(source: &str, span: Range<usize>, mut edits: Vec<SourceEdit>) -> Opti
 pub(super) fn import_source(
     node: &mdast::Node,
     source: &str,
-    definitions: &[&mdast::Definition],
+    definitions: &Definitions<'_>,
 ) -> Option<String> {
     import_with_source_edits(node, source, definitions, Vec::new())
 }
@@ -30,13 +32,13 @@ pub(super) fn import_source(
 pub(super) fn import_with_source_edits(
     node: &mdast::Node,
     source: &str,
-    definitions: &[&mdast::Definition],
+    definitions: &Definitions<'_>,
     mut edits: Vec<SourceEdit>,
 ) -> Option<String> {
     fn walk(
         node: &mdast::Node,
         source: &str,
-        definitions: &[&mdast::Definition],
+        definitions: &Definitions<'_>,
         edits: &mut Vec<SourceEdit>,
     ) -> Option<()> {
         let reference = match node {
@@ -49,9 +51,7 @@ pub(super) fn import_with_source_edits(
             _ => None,
         };
         if let Some((id, image, children, alt)) = reference {
-            let def = definitions
-                .iter()
-                .find(|d| d.identifier.to_lowercase() == id.to_lowercase())?;
+            let def = definitions.get(id)?;
             let position = node.position()?;
             let label = if image {
                 alt?.replace('\\', "\\\\")
@@ -108,4 +108,28 @@ pub(super) fn import_with_source_edits(
         start -= super::top_level_fence_indent(source, start);
     }
     overlay(source, start..p.end.offset, edits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_and_images_use_first_definition_and_leave_unresolved_spelling_literal() {
+        let raw = "[A][Id] ![B][ID] [C][unknown]\n\n[id]: first 'original'\n[ID]: second\n";
+        let ast = super::super::parse_import_gfm(raw).unwrap();
+        let children = ast.children().unwrap();
+        let index = Definitions::from_iter(children.iter().filter_map(|node| match node {
+            mdast::Node::Definition(d) => Some((d.identifier.as_str(), d)),
+            _ => None,
+        }));
+        let block = &children[0];
+        assert_eq!(
+            import_source(block, raw, &index).as_deref(),
+            Some("[A](<first> \"original\") ![B](<first> \"original\") [C][unknown]"),
+        );
+        // An actual parsed reference whose binding is unavailable must still
+        // fail this overlay, while the parser's literal unknown reference stays text.
+        assert_eq!(import_source(block, raw, &Definitions::default()), None);
+    }
 }

@@ -96,6 +96,15 @@ impl PluginSpec for QuietInput {
             .then(|| block_shortcut(state, from, false))
             .flatten();
         if let Some(tr) = block.or_else(|| inline::shortcut(state, from, text)) {
+            let mut tr = tr;
+            if text == " "
+                && let Some(owner) = super::owner(self.0)
+            {
+                owner
+                    .projection
+                    .borrow()
+                    .join_neighbor_bullets(from, &mut tr);
+            }
             dispatch(tr);
             return true;
         }
@@ -156,6 +165,15 @@ impl PluginSpec for QuietInput {
             && !event.shift
             && event.key == "Enter"
             && let Some(tr) = todo::toggle_selected(state)
+        {
+            dispatch(tr);
+            return true;
+        }
+        if matches!(event.key.as_str(), "Delete" | "Backspace")
+            && !event.ctrl
+            && !event.mod_key
+            && !event.shift
+            && let Some(tr) = list::delete_items(state)
         {
             dispatch(tr);
             return true;

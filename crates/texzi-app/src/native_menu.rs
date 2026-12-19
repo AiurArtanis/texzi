@@ -52,7 +52,10 @@ pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
             "texzi.edit.selectAll",
         ],
     ),
-    ("文内查找替换", &["texzi.find.open"]),
+    (
+        "文内查找替换",
+        &["texzi.find.open", "texzi.tools.formatDocument"],
+    ),
 ];
 pub(super) const ZEN_STROKE: &str = "f11";
 pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
@@ -144,7 +147,12 @@ pub struct Command {
     pub keys: Vec<String>,
 }
 
-pub fn commands() -> Vec<Command> {
+#[cfg(test)]
+static REGISTRY_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn bundled_commands() -> Vec<Command> {
+    #[cfg(test)]
+    REGISTRY_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let registry: serde_json::Value =
         serde_json::from_str(include_str!("../../../docs/design-v1/data/commands.json"))
             .expect("bundled command registry");
@@ -194,6 +202,13 @@ pub fn commands() -> Vec<Command> {
     }
     commands.extend([
         Command {
+            id: "texzi.tools.formatDocument".into(),
+            name: "格式化文档".into(),
+            group: "文本处理".into(),
+            keywords: vec!["JSON JSONL TOML XML".into()],
+            keys: vec![],
+        },
+        Command {
             id: "texzi.text.transform".into(),
             name: "文本处理：预览批量更改".into(),
             group: "文本处理".into(),
@@ -208,6 +223,14 @@ pub fn commands() -> Vec<Command> {
             keys: vec!["Ctrl+Enter".into()],
         },
     ]);
+    commands
+}
+
+pub fn commands() -> Vec<Command> {
+    // Only the bundled templates are process-wide. Localize each request
+    // before its caller applies the current window's shortcut overrides.
+    static TEMPLATES: std::sync::OnceLock<Vec<Command>> = std::sync::OnceLock::new();
+    let mut commands = TEMPLATES.get_or_init(bundled_commands).clone();
     for command in &mut commands {
         match command.id.as_str() {
             "texzi.sidebar.toggle" => command.name = "显示／隐藏侧边栏".into(),
@@ -399,6 +422,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_rebuilds_parse_once_without_sharing_shortcut_overrides() {
+        let defaults = crate::shortcuts::Shortcuts::default();
+        let mut changed = defaults.clone();
+        changed.0.insert("texzi.file.save", vec!["ctrl+q".into()]);
+        let save = |bindings: &crate::shortcuts::Shortcuts| {
+            bindings
+                .commands()
+                .into_iter()
+                .find(|command| command.id == "texzi.file.save")
+                .unwrap()
+                .keys
+        };
+        assert_eq!(save(&defaults), ["Ctrl+S"]);
+        assert_eq!(save(&changed), ["Ctrl+Q"]);
+        assert_eq!(save(&defaults), ["Ctrl+S"]);
+        assert_eq!(
+            REGISTRY_PARSES.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
     fn workbench_shortcuts_use_the_final_single_strokes() {
         let required = [
             ("mod+k", "texzi.navigation.spotlight", "Ctrl+K"),
@@ -557,6 +602,7 @@ mod tests {
                 "texzi.edit.paste",
                 "texzi.edit.selectAll",
                 "texzi.find.open",
+                "texzi.tools.formatDocument",
             ]
         );
         assert_eq!(keys("texzi.find.open"), ["Ctrl+F"]);

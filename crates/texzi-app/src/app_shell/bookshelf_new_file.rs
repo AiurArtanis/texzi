@@ -43,7 +43,13 @@ pub(super) fn directory_row(
                 .group_hover_named(ROW, |style| style.opacity(1.0))
                 .group_focus_within_named(ROW, |style| style.opacity(1.0))
                 .child(shell_glyph(ADD_ICON, 14.0))
-                .on_press(move |_: &()| start(&shell, root.clone(), folder.clone(), trigger)),
+                .on_press(move |_: &()| {
+                    if shell.is_bookshelf() {
+                        start(&shell, root.clone(), folder.clone(), trigger)
+                    } else {
+                        file_actions::new_file(&shell, &root, &folder)
+                    }
+                }),
         )
 }
 
@@ -103,11 +109,34 @@ async fn create_file(shell: &Rc<Shell>, root: PathBuf, folder: PathBuf) -> Resul
     if !current_workspace(shell, &root) {
         return Err(crate::i18n::text("library.workspaceChangedSelectAFolderAgain").into());
     }
+    save_new(shell, root, destination, chosen).await
+}
+
+pub(super) async fn inline(
+    shell: &Rc<Shell>,
+    root: PathBuf,
+    folder: PathBuf,
+    name: String,
+) -> Result<bool, String> {
+    let chosen = folder.join(name);
+    let destination = Destination::capture(&root, &folder).map_err(|e| e.to_string())?;
+    save_new(shell, root, destination, chosen).await
+}
+
+async fn save_new(
+    shell: &Rc<Shell>,
+    root: PathBuf,
+    destination: Destination,
+    chosen: PathBuf,
+) -> Result<bool, String> {
     let (path, _directories) = blocking(move || destination.approve(&chosen))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
-    if !current_workspace(shell, &root) || shell.folder_replace.reserves(&path, None) {
+    if shell.root.get_untracked().as_ref() != Some(&root)
+        || shell.folder_replace.reserves(&path, None)
+        || save_status::opened_document(shell, &path).is_some()
+    {
         return Err(crate::i18n::text("library.workspaceOrTargetChangedSelectFolderAgain").into());
     }
 

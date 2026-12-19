@@ -337,22 +337,24 @@ pub(super) fn display(ast: &mdast::Node, source: &str, node: &mut Node, map: &mu
     let mut text_count = 0;
     let mut i = 0;
     let split = map.inline_start;
-    map.units.retain_mut(|u| {
-        let is_text = i < split;
-        i += 1;
-        let n = edits.partition_point(|(r, _)| r.end <= u.rich.start);
-        if edits.get(n).is_some_and(|(r, _)| r.start < u.rich.end) {
-            return false;
-        }
-        let by = n.checked_sub(1).map_or(0, |p| edits[p].1);
-        u.rich.start -= by;
-        u.rich.end -= by;
-        text_count += usize::from(is_text);
-        true
+    map.units.edit(|units| {
+        units.retain_mut(|u| {
+            let is_text = i < split;
+            i += 1;
+            let n = edits.partition_point(|(r, _)| r.end <= u.rich.start);
+            if edits.get(n).is_some_and(|(r, _)| r.start < u.rich.end) {
+                return false;
+            }
+            let by = n.checked_sub(1).map_or(0, |p| edits[p].1);
+            u.rich.start -= by;
+            u.rich.end -= by;
+            text_count += usize::from(is_text);
+            true
+        });
+        units.extend(new_atoms);
+        units[text_count..].sort_by_key(|u| u.rich.start);
     });
     map.inline_start = text_count;
-    map.units.extend(new_atoms);
-    map.units[text_count..].sort_by_key(|u| u.rich.start);
 }
 
 #[cfg(test)]

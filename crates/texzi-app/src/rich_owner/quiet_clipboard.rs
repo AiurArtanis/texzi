@@ -18,6 +18,10 @@ use std::sync::Arc;
 mod tests;
 
 #[cfg(all(test, windows))]
+#[path = "quiet_clipboard/tail_tests.rs"]
+mod tail_tests;
+
+#[cfg(all(test, windows))]
 #[path = "quiet_clipboard/matrix_tests.rs"]
 mod matrix_tests;
 
@@ -203,12 +207,9 @@ impl PluginSpec for QuietClipboard {
         let selection = state.selection();
         let from = selection.resolved_from();
         let parent = from.parent();
-        if selection.as_text().is_none() || !parent.is_textblock() {
-            return None;
-        }
-
+        let text_target = selection.as_text().is_some() && parent.is_textblock();
         if plain || parent.ty().spec().code {
-            if text.is_empty() {
+            if !text_target || text.is_empty() {
                 return None;
             }
             let literal = Block::new(
@@ -240,14 +241,33 @@ impl PluginSpec for QuietClipboard {
                 )
             })
         };
-        if table_cell(from) || table_cell(last) {
+        let native_target = !text_target || table_cell(from) || table_cell(last);
+        let compare_text = !html.is_empty() && !text.is_empty();
+        if native_target && !compare_text {
             return None;
         }
         let blocks = if html.is_empty() {
             Vec::new()
         } else {
+            // None delegates native slices (including their private metadata).
             quiet_core::paste::external_html_to_blocks(html, 256)?
         };
+        if compare_text && missing_plain_tail(&blocks, text) {
+            // None would let the native parser insert the same short fragment.
+            // Consume the paste without dispatching even a selection deletion.
+            if let Some(owner) = super::owner(self.owner) {
+                owner.status.set(
+                    crate::i18n::text(
+                        "richCommand.cannotPreserveTheOriginalSourceOriginalUnchanged",
+                    )
+                    .into(),
+                );
+            }
+            return Some(Slice::empty());
+        }
+        if native_target {
+            return None;
+        }
         // Pasting one URL onto selected text is the existing link command.
         // Its options and URI checks remain authoritative.
         if !selection.empty()
@@ -426,6 +446,101 @@ fn clipboard_core(blocks: Vec<Block>) -> Core {
     });
     core.sel = Selection::caret(Pos::new(first, 0));
     core
+}
+
+/// Compare only a nonempty prefix of visible characters. The formats may
+/// differ, but a shorter external fragment must not silently drop a suffix.
+/// Private slices, media labels and inline objects are not comparable text.
+fn missing_plain_tail(blocks: &[Block], text: &str) -> bool {
+    // A divider has no text in Quiet. Its plain flavor may omit it or
+    // spell it as a Markdown thematic break on a line of its own.
+    fn divider(plain: &mut std::str::Chars<'_>, original_len: usize) {
+        let raw = plain.as_str();
+        let rest = raw.trim_start();
+        if raw.len() != original_len && !raw[..raw.len() - rest.len()].contains(['\r', '\n']) {
+            return;
+        }
+        let Some(marker @ ('-' | '_' | '*')) = rest.chars().next() else {
+            return;
+        };
+        let line = rest.split(['\r', '\n']).next().unwrap_or_default();
+        let mut count = 0usize;
+        for ch in line.chars() {
+            if ch == marker {
+                count += 1;
+            } else if !matches!(ch, ' ' | '\t') {
+                return;
+            }
+        }
+        if count >= 3 {
+            *plain = rest[line.len()..].chars();
+        }
+    }
+
+    fn consume<'a>(
+        blocks: &'a [Block],
+        plain: &mut std::str::Chars<'_>,
+        original_len: usize,
+        last_link: &mut Option<&'a str>,
+    ) -> bool {
+        for block in blocks {
+            if matches!(block.kind, BlockKind::Image { .. }) || block.text.text.contains('\u{fffc}')
+            {
+                return false;
+            }
+            if matches!(block.kind, BlockKind::Divider) {
+                divider(plain, original_len);
+                *last_link = None;
+            }
+            if !block.text.text.trim().is_empty() {
+                *last_link = block
+                    .text
+                    .spans()
+                    .last()
+                    .and_then(|(_, marks)| marks.link.as_deref());
+            }
+            for ch in block.text.text.chars().filter(|c| !c.is_whitespace()) {
+                if plain.find(|c| !c.is_whitespace()) != Some(ch) {
+                    return false;
+                }
+            }
+            if !consume(&block.children, plain, original_len, last_link) {
+                return false;
+            }
+            if let BlockKind::Table(table) = &block.kind {
+                for cell in table.rows.iter().flatten() {
+                    if !consume(&cell.blocks, plain, original_len, last_link) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    let mut plain = text.chars();
+    let mut last_link = None;
+    if !consume(blocks, &mut plain, text.len(), &mut last_link)
+        || plain.as_str().len() == text.len()
+    {
+        return false;
+    }
+    let rest = plain.as_str();
+    let tail = rest.trim();
+    if tail.is_empty() {
+        return false;
+    }
+    // A plain representation can repeat the final link's destination.
+    // Only that exact address can account for the *entire* remaining text.
+    if let Some(url) = last_link.filter(|url| !url.is_empty()) {
+        if (rest.starts_with(char::is_whitespace) && tail == url)
+            || tail.strip_prefix('(').and_then(|s| s.strip_suffix(')')) == Some(url)
+            || tail.strip_prefix('<').and_then(|s| s.strip_suffix('>')) == Some(url)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn html_restates_text(blocks: &[Block], text: &str) -> bool {

@@ -234,6 +234,7 @@ fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
 pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let query = s.palette_query;
     let scope = s.quick_scope;
+    let all_miss = s.quick_all_miss;
     let panel = s.panel;
     let command = s.quick_command;
     let composing = s.quick_composing;
@@ -429,6 +430,17 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                 })
                 .on_result_count_change(move |count: &u32| {
+                    // Command reports the filtered count on every query and scope change.
+                    // Check the merged rows (including any existing index) before asking for
+                    // disk discovery. Consecutive misses share a single scan, even on error.
+                    let miss = *count == 0 && scope.get_untracked() == QuickScope::All
+                        && query.with_untracked(|text| {
+                            let text = text.trim();
+                            !text.is_empty() && !text.starts_with('>')
+                        });
+                    if all_miss.get_untracked() != miss {
+                        all_miss.set(miss);
+                    }
                     if result_count.get_untracked() != Some(*count) {
                         result_count.set(Some(*count));
                     }
@@ -536,22 +548,22 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     let is_setting = entry.id.starts_with("setting:");
                     let is_history = entry.id.starts_with("history:");
                     let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
+                    let command = entry.id.strip_prefix("action:").unwrap_or(entry.id.as_ref());
                     let glyph = if is_history {
                         "history"
                     } else if is_setting {
                         SETTINGS_ICON
                     } else if is_file {
                         FILES_ICON
-                    } else if matches!(entry.id.as_ref(), "texzi.file.save" | "texzi.file.saveAs") {
-                        "save"
-                    } else if entry.id.starts_with("texzi.group.") || entry.id.starts_with("texzi.window.") {
-                        SPLIT_ICON
                     } else {
-                        SOURCE_ICON
+                        crate::origami_icons::command_icon(command).unwrap_or("command")
                     };
-                    let icon = if let Some(mode) = writing_modes::Mode::ALL
+                    let icon = if command == "texzi.sidebar.toggle" {
+                        let shell = icon_shell.clone();
+                        crate::origami_icons::state_glyph(glyph, 16.0, move || !shell.sidebar_actually_visible())
+                    } else if let Some(mode) = writing_modes::Mode::ALL
                         .into_iter()
-                        .find(|mode| mode.command() == entry.id.as_ref())
+                        .find(|mode| mode.command() == command)
                     {
                         let shell = icon_shell.clone();
                         crate::origami_icons::state_glyph(mode.icon(), 16.0, move || {

@@ -276,7 +276,13 @@ fn with_root(width: f32, root: Root, test: impl FnOnce(&mut Workbench)) {
 fn mounted_title_workspace_and_modern_tab_strip_follow_visible_sidebar() {
     fn chrome(w: &mut Workbench, stage: &str, slot: f32, compact: bool) {
         let workspace_id = w.labels.one("工作区菜单");
-        let toggle_id = w.labels.one("切换侧边栏");
+        let host = w.shell.sidebar_host;
+        let shown = inspect(&mut w.core, move || host.node().is_some());
+        let toggle_id = w.labels.one(if shown {
+            "收起侧边栏"
+        } else {
+            "展开侧边栏"
+        });
         let strip_ref = w.shell.tab_drag.strip;
         let strip_id = inspect(&mut w.core, move || strip_ref.node().unwrap());
         let tab_id = w.labels.one("sidebar-drag.md（已保存）");
@@ -339,7 +345,7 @@ fn mounted_title_workspace_and_modern_tab_strip_follow_visible_sidebar() {
             "restored Explorer",
         );
         chrome(w, "restored Explorer", 296.0, false);
-        press(w, "切换侧边栏");
+        press(w, "收起侧边栏");
         chrome(w, "collapsed Explorer", 296.0, false);
     });
     with_root(600.0, Root::of::<FullSidebarWorkbench>(), |w| {
@@ -362,7 +368,14 @@ fn mounted_title_workspace_and_modern_tab_strip_follow_visible_sidebar() {
                 "{stage}"
             );
             chrome(w, stage, 106.0, true);
-            press(w, "切换侧边栏");
+            press(
+                w,
+                if open {
+                    "收起侧边栏"
+                } else {
+                    "展开侧边栏"
+                },
+            );
         }
     });
 }

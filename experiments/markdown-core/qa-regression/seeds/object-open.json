@@ -1,0 +1,51 @@
+[
+  {
+    "id": "MD11-image-0",
+    "source": "![altext](./qa-pixel.png \"QA title\")\n\nQA-tail\n",
+    "caretByte": 39,
+    "steps": [],
+    "final": "![altext](./qa-pixel.png \"QA title\")\n\nQA-tail\n"
+  },
+  {
+    "id": "MD12-image-0",
+    "source": "![altext](https://example.invalid/qa.png)\n\nQA-tail\n",
+    "caretByte": 44,
+    "steps": [],
+    "final": "![altext](https://example.invalid/qa.png)\n\nQA-tail\n"
+  },
+  {
+    "id": "MD14-inline-0",
+    "source": "QA $x+y$ end\n\nQA-tail\n",
+    "caretByte": 15,
+    "steps": [],
+    "final": "QA $x+y$ end\n\nQA-tail\n"
+  },
+  {
+    "id": "MD14-block-0",
+    "source": "$$\nQA + xy\n$$\n\nQA-tail\n",
+    "caretByte": 16,
+    "steps": [],
+    "final": "$$\nQA + xy\n$$\n\nQA-tail\n"
+  },
+  {
+    "id": "MD14-display-single-0",
+    "source": "$$x$$\n\nQA-tail\n",
+    "caretByte": 8,
+    "steps": [],
+    "final": "$$x$$\n\nQA-tail\n"
+  },
+  {
+    "id": "MD14-formula-neighbor-0",
+    "source": "QA $x$ and $$q$$ end\n\nQA-tail\n",
+    "caretByte": 23,
+    "steps": [],
+    "final": "QA $x$ and $$q$$ end\n\nQA-tail\n"
+  },
+  {
+    "id": "MD16-meta-0",
+    "source": "---\nqa: beta\n---\n\nQA-body\n\nQA-tail\n",
+    "caretByte": 28,
+    "steps": [],
+    "final": "---\nqa: beta\n---\n\nQA-body\n\nQA-tail\n"
+  }
+]

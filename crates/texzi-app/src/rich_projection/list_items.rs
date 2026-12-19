@@ -159,7 +159,7 @@ pub(super) fn import_empty_tasks(
     schema: &Schema,
     ast: &mdast::Node,
     source: &str,
-    definitions: &[&mdast::Definition],
+    definitions: &super::references::Definitions<'_>,
 ) -> Option<Node> {
     const PLACEHOLDER: &str = "\u{e000}";
     fn positions(node: &mdast::Node, source: &str, out: &mut Vec<usize>) -> Option<()> {
@@ -246,18 +246,16 @@ pub(super) fn import_empty_tasks(
     Some(imported.copy(Fragment::from(vec![node])))
 }
 
+use texzi_markdown::list::{ItemHead, indentation, starts_literal_block_marker};
+
 struct ItemSource {
-    prefix: Range<usize>,
-    body: Range<usize>,
+    head: ItemHead,
     paragraph_source_end: usize,
     first_code: Option<Range<usize>>,
     last_code: Option<Range<usize>>,
     span: Range<usize>,
     rich: Range<usize>,
     paragraph: Range<usize>,
-    indent: usize,
-    marker: Range<usize>,
-    checked: Option<usize>,
     parent: Option<usize>,
     previous: Option<usize>,
     movable: bool,
@@ -314,57 +312,9 @@ fn collect(
         }
         let position = item.position.as_ref()?;
         let at = position.start.offset;
-        let start = source.get(..at)?.rfind('\n').map_or(0, |n| n + 1);
-        let end = source
-            .get(at..)?
-            .find('\n')
-            .map_or(source.len(), |n| at + n);
-        let end = end - usize::from(source.get(..end)?.ends_with('\r'));
-        let line = source.get(start..end)?;
-        let indent = line.bytes().take_while(|b| *b == b' ').count();
-        if at > start + indent {
-            return None;
-        }
-        let mut marker_end = indent;
-        if ast.ordered {
-            while line
-                .as_bytes()
-                .get(marker_end)
-                .is_some_and(u8::is_ascii_digit)
-            {
-                marker_end += 1;
-            }
-            if marker_end == indent || !matches!(line.as_bytes().get(marker_end), Some(b'.' | b')'))
-            {
-                return None;
-            }
-            marker_end += 1;
-        } else if matches!(line.as_bytes().get(marker_end), Some(b'-' | b'+' | b'*')) {
-            marker_end += 1;
-        } else {
-            return None;
-        }
-        // Marker-only imports deliberately have no editable source boundary.
-        if !matches!(line.as_bytes().get(marker_end), Some(b' ' | b'\t')) {
-            return None;
-        }
-        let mut body = marker_end;
-        while matches!(line.as_bytes().get(body), Some(b' ' | b'\t')) {
-            body += 1;
-        }
-        let checked = if item.checked.is_some() {
-            if !matches!(line.get(body..body + 3), Some("[ ]" | "[x]" | "[X]")) {
-                return None;
-            }
-            let at = start + body + 1;
-            body += 3;
-            while matches!(line.as_bytes().get(body), Some(b' ' | b'\t')) {
-                body += 1;
-            }
-            Some(at)
-        } else {
-            None
-        };
+        let head = ItemHead::read(source, at, ast.ordered, item.checked.is_some())?;
+        let start = head.prefix.start;
+        let end = head.body.end;
         let index = out.len();
         let paragraph_source_end = item
             .children
@@ -379,17 +329,13 @@ fn collect(
             _ => (None, None),
         };
         out.push(ItemSource {
-            prefix: start..start + body,
-            body: start + body..end,
+            head,
             paragraph_source_end,
             first_code,
             last_code,
             span: start..position.end.offset,
             rich: before..before + node.node_size(),
             paragraph: before + 2..before + 2 + p.content().size(),
-            indent,
-            marker: start + indent..start + marker_end,
-            checked,
             parent,
             previous,
             movable: true,
@@ -431,6 +377,22 @@ fn collect(
     Some(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ITEM_SOURCE_INPUT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn source_lists(source: &str) -> Option<mdast::Node> {
+    #[cfg(test)]
+    ITEM_SOURCE_INPUT.set({
+        let (calls, bytes) = ITEM_SOURCE_INPUT.get();
+        (calls + 1, bytes + source.len())
+    });
+    let mut tree = super::parse_import_gfm(source).ok()?;
+    align_list_families(&mut tree, source);
+    Some(tree)
+}
+
 fn item_sources(
     block: &Block,
     source: &str,
@@ -439,8 +401,7 @@ fn item_sources(
     if block.opaque || !list_name(&block.node) {
         return None;
     }
-    let mut tree = super::parse_import_gfm(source).ok()?;
-    align_list_families(&mut tree, source);
+    let tree = source_lists(source)?;
     let ast = tree.children()?.iter().find(|n| {
         n.position()
             .is_some_and(|p| p.start.offset == block.source.start)
@@ -448,6 +409,15 @@ fn item_sources(
     let mdast::Node::List(list) = ast else {
         return None;
     };
+    collect_item_sources(block, source, list, later_paragraphs)
+}
+
+fn collect_item_sources(
+    block: &Block,
+    source: &str,
+    list: &mdast::List,
+    later_paragraphs: LaterParagraphs,
+) -> Option<Vec<ItemSource>> {
     let mut result = Vec::new();
     collect(
         list,
@@ -461,13 +431,83 @@ fn item_sources(
     Some(result)
 }
 
-pub(super) fn empty_positions(block: &Block, source: &str) -> Vec<(usize, usize)> {
-    item_sources(block, source, LaterParagraphs::Reject)
+/// Empty paragraphs have no text units. Record their two local coordinates while
+/// importing the list, so hit testing and sibling shifts never parse the document.
+/// Structural commands still obtain their own strict GFM witnesses.
+pub(super) fn index_empty_items(
+    blocks: &mut [Block],
+    source: &str,
+    imported: &mdast::Node,
+    frontmatter: bool,
+) {
+    fn needs_anchor(block: &Block) -> bool {
+        if block.opaque || !list_name(&block.node) {
+            return false;
+        }
+        let mut found = false;
+        block.node.descendants(&mut |node, _, _, _| {
+            found |= node.ty().name() == "paragraph" && node.content().size() == 0;
+            !found
+        });
+        found
+    }
+
+    let mut pending = blocks.iter_mut().filter(|b| needs_anchor(b)).peekable();
+    if pending.peek().is_none() {
+        return;
+    }
+    // The rich importer additionally enables math and may have consumed a
+    // header or rewritten footnotes. Never infer GFM item spans from those.
+    let gfm;
+    let tree = if frontmatter || source.contains('$') || source.contains("[^") {
+        let Some(parsed) = source_lists(source) else {
+            return;
+        };
+        gfm = parsed;
+        &gfm
+    } else {
+        imported
+    };
+    let Some(children) = tree.children() else {
+        return;
+    };
+    for node in children {
+        let mdast::Node::List(list) = node else {
+            continue;
+        };
+        let Some(position) = &list.position else {
+            continue;
+        };
+        let start = position.start.offset;
+        while pending.peek().is_some_and(|b| b.source.start < start) {
+            pending.next();
+        }
+        let Some(block) = pending.next_if(|b| b.source.start == start) else {
+            continue;
+        };
+        if let Some(items) = collect_item_sources(block, source, list, LaterParagraphs::Reject) {
+            let offsets = items
+                .into_iter()
+                .filter(|item| item.paragraph.is_empty() && item.head.body.is_empty())
+                .map(|item| {
+                    Some((
+                        item.paragraph.start,
+                        item.head.body.start.checked_sub(start)?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>();
+            block.list_empty_offsets = offsets.filter(|v| !v.is_empty()).map(Into::into);
+        }
+    }
+}
+
+pub(super) fn empty_positions(block: &Block) -> impl Iterator<Item = (usize, usize)> + '_ {
+    block
+        .list_empty_offsets
+        .as_deref()
         .unwrap_or_default()
-        .into_iter()
-        .filter(|item| item.paragraph.is_empty() && item.body.is_empty())
-        .map(|item| (item.paragraph.start, item.body.start))
-        .collect()
+        .iter()
+        .map(|&(pos, offset)| (pos, block.source.start + offset))
 }
 
 fn verified(projection: &Projection, next: &Node, mut edits: Vec<Edit>) -> Option<Vec<Edit>> {
@@ -484,32 +524,6 @@ fn verified(projection: &Projection, next: &Node, mut edits: Vec<Edit>) -> Optio
         .ok()
         .filter(|p| &p.doc == next)
         .map(|_| edits)
-}
-
-fn continuation(item: &ItemSource, source: &str) -> Option<String> {
-    let mut prefix = source.get(item.prefix.clone())?.to_owned();
-    if let Some(at) = item.checked {
-        prefix.replace_range(at - item.prefix.start..at - item.prefix.start + 1, " ");
-    }
-    let marker = source.get(item.marker.clone())?;
-    if marker.as_bytes().first()?.is_ascii_digit() {
-        let number: u64 = marker.get(..marker.len() - 1)?.parse().ok()?;
-        let at = item.marker.start - item.prefix.start;
-        prefix.replace_range(
-            at..at + marker.len() - 1,
-            &number.checked_add(1)?.to_string(),
-        );
-    }
-    Some(prefix)
-}
-
-fn starts_atx_heading(text: &str) -> bool {
-    let count = text.bytes().take(7).take_while(|&b| b == b'#').count();
-    (1..=6).contains(&count)
-        && matches!(
-            text.as_bytes().get(count),
-            None | Some(b' ' | b'\t' | b'\n' | b'\r')
-        )
 }
 
 fn selected_break_source(
@@ -555,6 +569,133 @@ fn selected_break_source(
     None
 }
 
+/// The fitter may retain the tail of a child paragraph by moving it
+/// into the parent. Its gap starts at the original selection end, while
+/// step.to also includes the tail and the closing nodes of the quote.
+fn quoted_child_replacement(
+    projection: &Projection,
+    next: &Node,
+    step: &ReplaceAroundStep,
+) -> Option<Vec<Edit>> {
+    if step.structure
+        || step.from >= step.gap_from
+        || step.gap_from >= step.gap_to
+        || (step.slice.open_start, step.slice.open_end) != (4, 0)
+    {
+        return None;
+    }
+    let from = projection.doc.resolve(step.from).ok()?;
+    let end = projection.doc.resolve(step.gap_from).ok()?;
+    if from.depth != 4
+        || end.depth != 6
+        || from.node(1).ty().name() != "blockquote"
+        || !list_name(from.node(2))
+        || !list_name(end.node(4))
+        || from.start(3) != end.start(3)
+        || from.index(3) != 0
+        || end.index(3) != 1
+        || end.index(4) != 0
+        || end.index(5) != 0
+        || step.gap_to != end.end(6)
+        || step.to != from.after(1)
+        || projection.blocks.get(from.index(0))?.opaque
+    {
+        return None;
+    }
+    for pos in [&from, &end] {
+        let [leaf] = pos.parent().content().children() else {
+            return None;
+        };
+        if pos.parent().ty().name() != "paragraph"
+            || !leaf.is_text()
+            || !leaf.marks().is_empty()
+            || pos.text_offset() == 0
+        {
+            return None;
+        }
+    }
+    let mut inside = &step.slice.content;
+    for depth in 1..=4 {
+        let [node] = inside.children() else {
+            return None;
+        };
+        if node.ty() != from.node(depth).ty() || node.attrs() != from.node(depth).attrs() {
+            return None;
+        }
+        inside = node.content();
+    }
+    let [leaf] = inside.children() else {
+        return None;
+    };
+    let text = leaf.text()?;
+    if !leaf.marks().is_empty() || text.contains(['\n', '\r']) || leaf.node_size() != step.insert {
+        return None;
+    }
+    let start = projection.source_position(step.from)?;
+    let finish = projection.source_position(step.gap_from)?;
+    if start >= finish {
+        return None;
+    }
+    verified(projection, next, vec![(start..finish, text.to_owned())])
+}
+
+/// A list inside a quote has two independent line prefixes. Restrict
+/// this spelling to the mapped marker line of its first paragraph. A
+/// lazy continuation, nested quote or deeper sublist needs its own map.
+fn quoted_item_break(
+    projection: &Projection,
+    next: &Node,
+    caret: &ResolvedPos,
+    block: &Block,
+    split_item: bool,
+) -> Option<Edit> {
+    if block.opaque
+        || caret.depth != 4
+        || caret.node(1).ty().name() != "blockquote"
+        || !list_name(caret.node(2))
+        || caret.index(3) != 0
+        || caret.parent().ty().name() != "paragraph"
+    {
+        return None;
+    }
+    let first = block
+        .text_map
+        .unit_at(caret.start(4) - caret.before(1))?
+        .source
+        .start;
+    let start = projection
+        .source
+        .get(..first)?
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let line = projection.source.get(start..)?.split('\n').next()?;
+    let marker = line.trim_start_matches(' ');
+    if line.len() - marker.len() > 3 {
+        return None;
+    }
+    let inner = marker.strip_prefix('>')?;
+    let inner = inner.strip_prefix(' ').unwrap_or(inner);
+    let quote = &line[..line.len() - inner.len()];
+    let head = ItemHead::read(
+        inner,
+        0,
+        caret.node(2).ty().name() == "orderedList",
+        caret.node(3).ty().name() == "taskItem",
+    )?;
+    let at = projection.source_position(caret.pos)?;
+    if start + quote.len() + head.body.start != first || at < first || at > start + line.len() {
+        return None;
+    }
+    let insertion = if split_item {
+        format!("\n{quote}{}", head.continuation(inner)?)
+    } else {
+        let hard = head.hard_break(inner)?;
+        let (escape, indent) = hard.split_once('\n')?;
+        format!("{escape}\n{quote}{indent}")
+    };
+    verified(projection, next, vec![(at..at, insertion)])?.pop()
+}
+
 fn paragraph_break(
     projection: &Projection,
     next: &Node,
@@ -566,6 +707,9 @@ fn paragraph_break(
         return None;
     }
     let block = projection.blocks.get(caret.index(0))?;
+    if positions.is_empty() && block.node.ty().name() == "blockquote" {
+        return quoted_item_break(projection, next, &caret, block, split_item);
+    }
     let base = caret.before(1);
     let position = positions.start - base;
     let end_position = positions.end - base;
@@ -580,24 +724,19 @@ fn paragraph_break(
     } else {
         selected_break_source(projection, block, &caret, positions.end)?
     };
-    if range.start < item.body.start || range.end > item.paragraph_source_end {
+    if range.start < item.head.body.start || range.end > item.paragraph_source_end {
         return None;
     }
     let mut insertion = if !split_item {
-        // A hard break stays in this item. Replace the ASCII list marker with
-        // its width in spaces; preserve its padding and omit any task checkbox.
-        let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
-        let padding = projection.source.get(item.marker.end..padding_end)?;
-        let spaces = " ".repeat(item.marker.end - item.prefix.start);
-        format!("\\\n{spaces}{padding}")
+        item.head.hard_break(&projection.source)?
     } else {
-        format!("\n{}", continuation(&item, &projection.source)?)
+        format!("\n{}", item.head.continuation(&projection.source)?)
     };
     let verify = |text| verified(projection, next, vec![(range.clone(), text)])?.pop();
     let with_mark_edges = |insertion: &str| {
         // Both cuts must be inside one source text run and the same authored
         // emphasis or strong delimiters. Keep those delimiters on both sides.
-        if item.body.end != item.paragraph_source_end
+        if item.head.body.end != item.paragraph_source_end
             || caret.text_offset() == 0
             || !caret
                 .marks()
@@ -606,8 +745,8 @@ fn paragraph_break(
         {
             return None;
         }
-        let raw = projection.source.get(item.body.clone())?;
-        let local = range.start - item.body.start..range.end - item.body.start;
+        let raw = projection.source.get(item.head.body.clone())?;
+        let local = range.start - item.head.body.start..range.end - item.head.body.start;
         let (close, open) = super::paragraph_mark_edges(raw, local)?;
         verify(format!("{close}{insertion}{open}"))
     };
@@ -619,7 +758,7 @@ fn paragraph_break(
     }
     let at = range.end;
     let suffix = projection.source.get(at..)?;
-    if starts_atx_heading(suffix) || suffix.starts_with('>') {
+    if starts_literal_block_marker(suffix) {
         if selected_marked {
             return None;
         }
@@ -706,59 +845,6 @@ pub(super) fn split_edit(projection: &Projection, next: &Node, step: &ReplaceSte
     split_candidate(projection, next, step)
 }
 
-fn indentation(
-    span: Range<usize>,
-    source: &str,
-    amount: usize,
-    add: bool,
-    required_indent: &str,
-    lazy_lines: Option<Range<usize>>,
-) -> Option<Vec<Edit>> {
-    let mut edits = Vec::new();
-    let mut at = span.start;
-    let padding = " ".repeat(amount);
-    loop {
-        let line = source.get(at..span.end)?.split('\n').next()?;
-        if line.starts_with(required_indent) && !line.trim_matches([' ', '\t']).is_empty() {
-            if add {
-                edits.push((at..at, padding.clone()));
-            } else if line.starts_with(&padding) {
-                edits.push((at..at + amount, String::new()));
-            } else if line.trim_start_matches(' ').starts_with('\t')
-                || !lazy_lines.as_ref().is_some_and(|lines| lines.contains(&at))
-            {
-                // Only a continuation inside the item's first Markdown paragraph
-                // may keep fewer spaces than the lift. Never guess tab columns.
-                return None;
-            }
-        }
-        at += line.len() + 1;
-        if at >= span.end {
-            break;
-        }
-    }
-    Some(edits)
-}
-
-/// The continuation column includes the actual marker padding; the task
-/// checkbox, when present, is inline content. Markdown tab stops are four.
-fn content_column(source: &str, item: &ItemSource) -> usize {
-    let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
-    let marker_column = item.marker.end - item.prefix.start;
-    let column = source[item.marker.end..padding_end].bytes().fold(
-        marker_column,
-        |column, byte| match byte {
-            b'\t' => column + (4 - column % 4),
-            _ => column + 1,
-        },
-    );
-    if column - marker_column > 4 {
-        marker_column + 1
-    } else {
-        column
-    }
-}
-
 /// Try preserving the original marker before changing it to join an existing
 /// destination list, or to start a new nested ordered list at one.
 fn indent_candidates(
@@ -768,8 +854,8 @@ fn indent_candidates(
     destination: Option<&ItemSource>,
     candidates: &mut Vec<Vec<Edit>>,
 ) {
-    let original = &source[item.marker.clone()];
-    let target = destination.map_or(original, |d| &source[d.marker.clone()]);
+    let original = &source[item.head.marker.clone()];
+    let target = destination.map_or(original, |d| &source[d.head.marker.clone()]);
     let delimiter = &target[target.len() - 1..];
     let marker = if matches!(delimiter, "." | ")") {
         let number = if destination.is_some() {
@@ -797,9 +883,9 @@ fn with_indented_marker(
 ) -> Vec<Edit> {
     // Keep indentation and marker in one edit if they share an offset.
     let (prefix, replacement) = &mut edits[0];
-    replacement.push_str(&source[prefix.end..item.marker.start]);
+    replacement.push_str(&source[prefix.end..item.head.marker.start]);
     replacement.push_str(marker);
-    prefix.end = item.marker.end;
+    prefix.end = item.head.marker.end;
     edits
 }
 
@@ -808,13 +894,13 @@ fn separate_empty_task_marker(
     item: &ItemSource,
     last_child: &ItemSource,
 ) -> Option<&'static str> {
-    let marker = source.get(item.marker.clone())?;
+    let marker = source.get(item.head.marker.clone())?;
     if !item.paragraph.is_empty()
-        || !item.body.is_empty()
+        || !item.head.body.is_empty()
         || item.paragraph.end + 2 != item.rich.end
-        || source.as_bytes().get(item.checked?) != Some(&b' ')
-        || last_child.checked.is_some()
-        || source.get(last_child.marker.clone())? != marker
+        || source.as_bytes().get(item.head.checked?) != Some(&b' ')
+        || last_child.head.checked.is_some()
+        || source.get(last_child.head.marker.clone())? != marker
     {
         return None;
     }
@@ -885,7 +971,7 @@ fn hoist_branching_list(
     let index = items
         .iter()
         .position(|item| item.parent.is_none() && item.rich.start == host_start)?;
-    let amount = content_column(&projection.source, &items[index]) - items[index].indent;
+    let amount = items[index].head.content_column - items[index].head.indent;
     let mut edits = Vec::new();
     for item in items.iter().filter(|item| item.parent == Some(index)) {
         if !item.movable {
@@ -936,11 +1022,14 @@ fn join_adjacent_items(
     // now-redundant right list prefix, after the left author's closing marks.
     let gap = projection
         .source
-        .get(left.paragraph_source_end..right.prefix.start)?;
+        .get(left.paragraph_source_end..right.head.prefix.start)?;
     if !gap.contains('\n') || !gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) {
         return None;
     }
-    let mut edits = vec![(left.paragraph_source_end..right.body.start, String::new())];
+    let mut edits = vec![(
+        left.paragraph_source_end..right.head.body.start,
+        String::new(),
+    )];
     if let Some(edits) = verified(projection, next, edits.clone()) {
         return Some(edits);
     }
@@ -954,9 +1043,9 @@ fn join_adjacent_items(
     // column its explicitly indented lines are relative to. Leave lazy
     // continuations and empty lines at their original source indentation.
     let source = &projection.source;
-    let left_column = content_column(source, left);
-    let right_column = content_column(source, right);
-    let remainder = right.body.end + 1..right.span.end;
+    let left_column = left.head.content_column;
+    let right_column = right.head.content_column;
+    let remainder = right.head.body.end + 1..right.span.end;
     if left_column == right_column || remainder.is_empty() {
         return None;
     }
@@ -983,10 +1072,10 @@ fn code_join_seam(
     let left_span = left.last_code.as_ref()?;
     let right_span = right.first_code.as_ref()?;
     if left_span.end != left.paragraph_source_end
-        || left_span.start < left.body.start
-        || left_span.end != left.body.end
-        || right_span.start != right.body.start
-        || right_span.end > right.body.end
+        || left_span.start < left.head.body.start
+        || left_span.end != left.head.body.end
+        || right_span.start != right.head.body.start
+        || right_span.end > right.head.body.end
     {
         return None;
     }
@@ -1012,6 +1101,55 @@ fn code_join_seam(
     let width = exact_fence_len(left_span, left_text.text()?)?;
     (width == exact_fence_len(right_span, right_text.text()?)?)
         .then_some(left_span.end - width..right_span.start + width)
+}
+
+/// Only the keyboard command for whole siblings owns the marker-to-marker
+/// source range. Never infer this permission from a generic text deletion.
+pub(super) fn delete_items(
+    p: &Projection,
+    next: &Node,
+    applied: &[Transaction],
+) -> Option<(Edit, Projection)> {
+    let [tr] = applied else { return None };
+    let [step] = tr.steps.as_slice() else {
+        return None;
+    };
+    let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+    if step.from >= step.to || step.slice.size() != 0 || step.structure {
+        return None;
+    }
+    let a = p.doc.resolve(step.from).ok()?;
+    let b = p.doc.resolve(step.to).ok()?;
+    if a.depth != 1 || b.depth != 1 || a.index(0) != b.index(0) {
+        return None;
+    }
+    let block = p.blocks.get(a.index(0))?;
+    let items = item_sources(block, &p.source, LaterParagraphs::MapMovableItems)?;
+    let base = a.start(1) - 1;
+    let i = items
+        .iter()
+        .position(|it| it.rich.start + base == step.from && it.parent.is_none())?;
+    let j = items
+        .iter()
+        .position(|it| it.rich.start + base == step.to && it.parent.is_none())?;
+    // Never consume a hidden reference definition, another block, or its trivia.
+    for pair in items.get(i..=j)?.windows(2) {
+        if pair[0].parent.is_some()
+            || p.source.get(pair[0].span.clone())?.contains('\n')
+            || !p
+                .source
+                .get(pair[0].span.end..pair[1].span.start)?
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t' | '\n'))
+        {
+            return None;
+        }
+    }
+    let range = items[i].span.start..items[j].span.start;
+    let mut raw = p.source.clone();
+    raw.replace_range(range.clone(), "");
+    let projected = Projection::parse_live(next, raw).ok()?;
+    (&projected.doc == next).then_some(((range, String::new()), projected))
 }
 
 pub(super) fn transaction_edits(
@@ -1084,6 +1222,16 @@ pub(super) fn transaction_edits(
             return Ok(Some(vec![edit]));
         }
     }
+    if let Some(step) = around
+        && applied.iter().any(|tr| {
+            tr.origin() == Some(&nsh_base::rich_editor::state::TransactionOrigin::Input)
+                && tr.steps.len() == 1
+                && tr.docs.first() == Some(&projection.doc)
+        })
+        && let Some(edits) = quoted_child_replacement(projection, next, step)
+    {
+        return Ok(Some(edits));
+    }
     let (from, to) = around
         .map(|s| (s.from, s.to))
         .or_else(|| replace.map(|s| (s.from, s.to)))
@@ -1128,15 +1276,13 @@ pub(super) fn transaction_edits(
                     child.parent == Some(previous) && child.rich.end + 2 == parent.rich.end
                 });
                 let existing = last_child.filter(|child| {
-                    child.checked.is_some() == item.checked.is_some()
-                        && projection.source.as_bytes()[child.marker.start].is_ascii_digit()
-                            == projection.source.as_bytes()[item.marker.start].is_ascii_digit()
+                    child.head.checked.is_some() == item.head.checked.is_some()
+                        && projection.source.as_bytes()[child.head.marker.start].is_ascii_digit()
+                            == projection.source.as_bytes()[item.head.marker.start].is_ascii_digit()
                 });
-                let column = existing.map_or_else(
-                    || content_column(&projection.source, parent),
-                    |child| child.indent,
-                );
-                if let Some(amount) = column.checked_sub(item.indent).filter(|n| *n > 0) {
+                let column =
+                    existing.map_or_else(|| parent.head.content_column, |child| child.head.indent);
+                if let Some(amount) = column.checked_sub(item.head.indent).filter(|n| *n > 0) {
                     if let Some(edits) = indentation(
                         item.span.clone(),
                         &projection.source,
@@ -1157,7 +1303,7 @@ pub(super) fn transaction_edits(
                         // list. Try it after preserving the original spelling.
                         if moves_this_item
                             && existing.is_none()
-                            && parent.checked.is_some()
+                            && parent.head.checked.is_some()
                             && let Some(marker) = last_child.and_then(|child| {
                                 separate_empty_task_marker(&projection.source, item, child)
                             })
@@ -1174,10 +1320,10 @@ pub(super) fn transaction_edits(
                         // list of a plain item directly above the empty item.
                         if moves_this_item
                             && existing.is_none()
-                            && item.checked.is_none()
-                            && parent.checked.is_none()
+                            && item.head.checked.is_none()
+                            && parent.head.checked.is_none()
                             && item.paragraph.is_empty()
-                            && item.body.is_empty()
+                            && item.head.body.is_empty()
                             && !parent.paragraph.is_empty()
                             && parent.paragraph_source_end == parent.span.end
                             && let Some(separator @ ("\n" | "\r\n")) =
@@ -1202,14 +1348,19 @@ pub(super) fn transaction_edits(
             }
             if let Some(parent) = item.parent {
                 let parent = &items[parent];
-                if let Some(amount) = item.indent.checked_sub(parent.indent).filter(|n| *n > 0) {
+                if let Some(amount) = item
+                    .head
+                    .indent
+                    .checked_sub(parent.head.indent)
+                    .filter(|n| *n > 0)
+                {
                     if let Some(edits) = indentation(
                         item.span.clone(),
                         &projection.source,
                         amount,
                         false,
                         "",
-                        Some(item.body.end + 1..item.paragraph_source_end),
+                        Some(item.head.body.end + 1..item.paragraph_source_end),
                     ) {
                         indent_candidates(
                             &projection.source,
@@ -1220,10 +1371,13 @@ pub(super) fn transaction_edits(
                         );
                     }
                 }
-                if item.paragraph.is_empty() && item.body.is_empty() {
+                if item.paragraph.is_empty() && item.head.body.is_empty() {
                     candidates.push(vec![(
-                        item.prefix.clone(),
-                        continuation(parent, &projection.source).ok_or("列表前缀无效")?,
+                        item.head.prefix.clone(),
+                        parent
+                            .head
+                            .continuation(&projection.source)
+                            .ok_or("列表前缀无效")?,
                     )]);
                 }
             } else {
@@ -1231,7 +1385,7 @@ pub(super) fn transaction_edits(
                 // account for the parser's projected empty paragraphs.
                 for before in 0..=2 {
                     for after in 0..=2 {
-                        let mut edits = vec![(item.prefix.clone(), "\n".repeat(before))];
+                        let mut edits = vec![(item.head.prefix.clone(), "\n".repeat(before))];
                         if after > 0 {
                             edits.push((item.span.end..item.span.end, "\n".repeat(after)));
                         }
@@ -1369,6 +1523,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_item_index_agrees_with_structural_mapping_after_source_shifts() {
+        let inputs = [
+            "- a\n- \n\n1. b\n2. \n\nend",
+            "- [X] a\n- [ ] \n  - b\n  - \n\ntail",
+            "---\ntitle: value\n---\n\n1) a\n2) \n\n> - held\n\n[ref]: ./guard",
+            "- item\n  ~~~\n  keep\n  ~~~\n- \n",
+        ];
+        let manager = manager();
+        for source in inputs {
+            for prefix in ["", "前😀文\n\n"] {
+                let source = format!("{prefix}{source}");
+                let projection = Projection::parse(manager.schema(), source.clone()).unwrap();
+                for block in &projection.blocks {
+                    let old: Vec<_> =
+                        super::item_sources(block, &source, super::LaterParagraphs::Reject)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|item| item.head.body.is_empty() && item.paragraph.is_empty())
+                            .map(|item| (item.paragraph.start, item.head.body.start))
+                            .collect();
+                    assert_eq!(
+                        super::empty_positions(block).collect::<Vec<_>>(),
+                        old,
+                        "{source:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn empty_nested_list_item_needs_a_separator_after_the_parent_paragraph() {
         let manager = manager();
         for (source, old, expected) in [
@@ -1385,7 +1570,7 @@ mod tests {
         ] {
             let input = Projection::parse(manager.schema(), source.into()).unwrap();
             let empty_byte = source.find("\n\n尾").unwrap();
-            let (caret, _) = super::empty_positions(&input.blocks[0], &input.source)
+            let (caret, _) = super::empty_positions(&input.blocks[0])
                 .into_iter()
                 .find(|&(_, byte)| byte == empty_byte)
                 .expect("empty list item maps to its original marker line");

@@ -96,6 +96,11 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         move || shell.primary().unwrap()
     });
     let height = |core: &Core<ApproxTextEngine>, id| core.measure(id).unwrap().frame.size.height.0;
+    let outer = parent_of[&parent_of[&parent_of[&desk]]];
+    near(
+        core.measure(desk).unwrap().page.y.0 - core.measure(outer).unwrap().page.y.0,
+        8.0,
+    );
     let upper = height(&core, desk);
     let total = upper + height(&core, library);
     near(height(&core, grip), HANDLE);

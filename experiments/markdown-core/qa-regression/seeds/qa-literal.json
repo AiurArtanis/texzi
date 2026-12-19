@@ -1,0 +1,223 @@
+[
+  {
+    "id": "P0-FENCE-LIVE-BACKSPACE",
+    "source": "\n\nQA-tail\n",
+    "caretByte": 0,
+    "endByte": 0,
+    "steps": [
+      {
+        "text": "```"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "```\n\nQA-tail\n"
+  },
+  {
+    "id": "P0-UL-PREFIX-BACKSPACE",
+    "source": "\n\nQA-tail\n",
+    "caretByte": 0,
+    "endByte": 0,
+    "steps": [
+      {
+        "text": "- "
+      }
+    ],
+    "requiresEdit": true,
+    "final": "- \n\nQA-tail\n"
+  },
+  {
+    "id": "P0-FENCE-KEYS",
+    "source": "\n\nQA-tail\n",
+    "caretByte": 0,
+    "endByte": 0,
+    "steps": [
+      {
+        "text": "```\n"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "```\n\n\nQA-tail\n"
+  },
+  {
+    "id": "P0-FENCE-EMPTY-ENTER",
+    "source": "```\n\n```\n\nQA-tail\n",
+    "caretByte": 4,
+    "endByte": 4,
+    "steps": [
+      {
+        "text": "\n"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "```\n\n\n```\n\nQA-tail\n"
+  },
+  {
+    "id": "P0-FENCE-MULTILINE-BACKSPACE",
+    "source": "```\n\n```\n\nQA-tail\n",
+    "caretByte": 4,
+    "endByte": 4,
+    "steps": [
+      {
+        "text": "\n"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "```\n\n\n```\n\nQA-tail\n"
+  },
+  {
+    "id": "P0-FENCE-TILDE-CASE",
+    "source": "~~~RuSt   QA-info\n\n~~~~  \n\nQA-tail\n",
+    "caretByte": 18,
+    "endByte": 18,
+    "steps": [
+      {
+        "text": "q\n"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "~~~RuSt   QA-info\nq\n\n~~~~  \n\nQA-tail\n"
+  },
+  {
+    "id": "P0-UL-LIVE-BACKSPACE",
+    "source": "- QA-item\n\nQA-tail\n",
+    "caretByte": 9,
+    "endByte": 9,
+    "steps": [
+      {
+        "text": "\n- "
+      }
+    ],
+    "requiresEdit": true,
+    "final": "- QA-item\n- \n\nQA-tail\n"
+  },
+  {
+    "id": "P0-OL-DOT-SPACE",
+    "source": "\n\nQA-tail\n",
+    "caretByte": 0,
+    "endByte": 0,
+    "steps": [
+      {
+        "text": "1. q"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "1. q\n\nQA-tail\n"
+  },
+  {
+    "id": "P0-OL-DOT-SPACE-MID",
+    "source": "QA-text  punctuation\n\nQA-tail\n",
+    "caretByte": 8,
+    "endByte": 8,
+    "steps": [
+      {
+        "text": "1. "
+      }
+    ],
+    "requiresEdit": true,
+    "final": "QA-text 1.  punctuation\n\nQA-tail\n"
+  },
+  {
+    "id": "P0-EMPTY-PARAGRAPH-CONTROL",
+    "source": "QA-start\n\nQA-tail\n",
+    "caretByte": 8,
+    "endByte": 8,
+    "steps": [
+      {
+        "text": "\n"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "QA-start\n\n\nQA-tail\n"
+  },
+  {
+    "id": "P0-CROSS-LINK-BACKSPACE",
+    "source": "**ab** [x](target.txt) cd",
+    "caretByte": 3,
+    "endByte": 24,
+    "steps": [
+      {
+        "key": "backspace"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "**ad"
+  },
+  {
+    "id": "P0-OL-ADJACENT-SPACE",
+    "source": "1. old\n\n2.next",
+    "caretByte": 10,
+    "endByte": 10,
+    "steps": [
+      {
+        "text": " "
+      }
+    ],
+    "requiresEdit": true,
+    "final": "1. old\n\n2. next"
+  },
+  {
+    "id": "P0-SLASH-NO-MATCH",
+    "source": "A tail\n\nEND",
+    "caretByte": 2,
+    "endByte": 2,
+    "steps": [
+      {
+        "text": "/unrelatedword\nQ"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "A /unrelatedword\nQtail\n\nEND"
+  },
+  {
+    "id": "P0-INPUT-CJK-SPACING",
+    "source": "用\n\n不改既有iPhone\n\n```text\n中a文\n```\n",
+    "caretByte": 3,
+    "endByte": 3,
+    "steps": [
+      {
+        "text": "iPhone拍了3张"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "用iPhone拍了3张\n\n不改既有iPhone\n\n```text\n中a文\n```\n"
+  },
+  {
+    "id": "P0-MARKUP-NEIGHBORS",
+    "source": "A [link][Ref] beta $x+y$[^QA]，再引 [again][ref] 与脚注[^QA]。\n\n$$\ny=2x\n$$\n\n[Ref]: ./qa-neighbor.md \"QA author title\"\n\n[^QA]: authored line\n    continuation\n",
+    "caretByte": 16,
+    "endByte": 18,
+    "steps": [
+      {
+        "text": "q"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "A [link][Ref] beq $x+y$[^QA]，再引 [again][ref] 与脚注[^QA]。\n\n$$\ny=2x\n$$\n\n[Ref]: ./qa-neighbor.md \"QA author title\"\n\n[^QA]: authored line\n    continuation\n"
+  },
+  {
+    "id": "P0-FOOTNOTE-LITERAL",
+    "source": "QA tail\n\n[^qa]: beta definition\n",
+    "caretByte": 3,
+    "endByte": 3,
+    "steps": [
+      {
+        "text": "[^qa]"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "QA [^qa]tail\n\n[^qa]: beta definition\n"
+  },
+  {
+    "id": "P0-CALLOUT-LITERAL",
+    "source": "\n\nQA-tail\n",
+    "caretByte": 0,
+    "endByte": 0,
+    "steps": [
+      {
+        "text": "> [!tip]+ QA title"
+      }
+    ],
+    "requiresEdit": true,
+    "final": "> [!tip]+ QA title\n\nQA-tail\n"
+  }
+]

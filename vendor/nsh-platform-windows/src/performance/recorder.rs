@@ -1,0 +1,341 @@
+//! The recorder belongs to one Surface. Only a successful main-window draw
+//! returns its Frame to the swap-chain submission path.
+use std::collections::VecDeque;
+
+#[derive(Default)]
+pub(crate) struct Recorder {
+    readable: bool,
+    pending: Option<(i64, &'static str)>,
+    sequence: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Frame {
+    body: bool,
+    row: Option<&'static str>,
+    sequence: u64,
+}
+
+impl Frame {
+    pub(crate) fn painted(&mut self, text: &str) {
+        if text.len() > 256 {
+            return;
+        }
+        let text = text.trim_matches('\u{200b}');
+        self.body |= text == "TEXZI-STARTUP-BODY";
+        match text {
+            "~# TEXZI-STARTUP-HEADING" => self.row = Some("source"),
+            "# ~TEXZI-STARTUP-HEADING" => self.row = Some("heading"),
+            "~TEXZI-LARGE-BODY...." => self.row = Some("large"),
+            _ => {}
+        }
+    }
+}
+
+impl Recorder {
+    pub(crate) fn input(
+        &mut self,
+        text: &str,
+        ime: bool,
+        start: i64,
+        mut emit: impl FnMut(&str, i64, i64),
+    ) {
+        self.sequence = self.sequence.wrapping_add(1);
+        if let Some((before, _)) = self.pending.take() {
+            emit("superseded", before, start);
+        }
+        if text == "~" {
+            let kind = if ime { "ime" } else { "change" };
+            self.pending = Some((start, kind));
+            emit(kind, start, start);
+        }
+    }
+
+    pub(crate) fn frame(&self) -> Frame {
+        Frame {
+            sequence: self.sequence,
+            ..Frame::default()
+        }
+    }
+
+    pub(crate) fn presented(
+        &mut self,
+        frame: Frame,
+        end: i64,
+        mut emit: impl FnMut(&str, i64, i64),
+    ) {
+        if frame.body && !self.readable {
+            self.readable = true;
+            emit("body", 0, end);
+        }
+        if frame.sequence == self.sequence
+            && let Some(row) = frame.row
+            && let Some((start, kind)) = self.pending.take()
+        {
+            emit(&format!("{kind}_{row}"), start, end);
+        }
+    }
+}
+
+/// Pending host offsets in one direction. The editor can paint an older
+/// offset after the hit layer has moved again, or coalesce several requests.
+#[derive(Default)]
+pub(crate) struct Motion {
+    last: Option<i64>,
+    pending: VecDeque<f32>,
+    shown: f32,
+    scale: f32,
+    requested: f32,
+}
+
+impl Motion {
+    pub(crate) fn bind_scale(&mut self, scale: f32) -> bool {
+        self.scale = scale;
+        scale.is_finite() && scale > 0.
+    }
+
+    pub(crate) fn same_scale(&self, scale: f32) -> bool {
+        self.scale == scale
+    }
+
+    // NSH rounds each absolute edge to a device pixel. Without the
+    // unrounded parent origin only the two adjacent pixels are possible.
+    fn matches_pixel(&self, requested: f32, painted: f32) -> bool {
+        let scale = f64::from(self.scale);
+        let pixels = f64::from(requested) * scale;
+        [pixels.floor(), pixels.ceil()]
+            .into_iter()
+            .any(|px| (px / scale) as f32 == painted)
+    }
+
+    pub(crate) fn requested(&self) -> f32 {
+        self.requested
+    }
+
+    fn active(&self, tick: i64, frequency: i64) -> bool {
+        self.last
+            .is_some_and(|last| tick >= last && (tick - last).saturating_mul(4) < frequency)
+    }
+
+    pub(crate) fn notch(&mut self, tick: i64, frequency: i64) -> &'static str {
+        let continuing = self.active(tick, frequency);
+        if !self.pending.is_empty() {
+            return "interrupted";
+        }
+        self.last = Some(tick);
+        if continuing { "notch" } else { "wheel" }
+    }
+
+    pub(crate) fn moved(&mut self, y: f32, tick: i64, frequency: i64) -> Option<&'static str> {
+        if !self.active(tick, frequency)
+            || !y.is_finite()
+            || y <= self.requested
+            || self.pending.len() >= 256
+        {
+            return Some("foreign");
+        }
+        self.requested = y;
+        // Forward requests between a submitted fractional offset and its
+        // already painted pixel cannot advance that pixel. Keep the raw
+        // high-water mark for direction checks, but never open a motion
+        // for this tail. A different paint still has to match a request.
+        if self.pending.is_empty() && y <= self.shown && self.matches_pixel(y, self.shown) {
+            return None;
+        }
+        self.pending.push_back(y);
+        (self.pending.len() == 1).then_some("motion")
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        painted: f32,
+        tick: i64,
+        frequency: i64,
+    ) -> Option<&'static str> {
+        if painted == self.shown {
+            return None; // A repaint cannot consume a pending move.
+        }
+        if !self.active(tick, frequency) || !painted.is_finite() || painted < self.shown {
+            return Some("unmatched");
+        }
+        // A layout is rounded to device pixels. Prefer an exact match;
+        // refuse ambiguous neighbours instead of guessing which was drawn.
+        let index = self.pending.iter().position(|&v| v == painted).or_else(|| {
+            let mut near = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| self.matches_pixel(**v, painted));
+            let (i, _) = near.next()?;
+            near.next().is_none().then_some(i)
+        });
+        let Some(index) = index else {
+            return Some("unmatched");
+        };
+        self.pending.drain(..=index);
+        self.shown = painted;
+        Some(if self.pending.is_empty() {
+            "scroll"
+        } else {
+            "scroll_more"
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_complete_marker_rows_match() {
+        let mut frame = Frame::default();
+        for wrong in [
+            "# TEXZI~STARTUP-HEADING",
+            "# TEXZI-STARTUP-HEADING~",
+            "~TEXZI-STARTUP-BODY",
+            "~TEXZI-LARGE-BODY",
+            "~TEXZI-LARGE-BODY...",
+            "~TEXZI-LARGE-BODY.....",
+        ] {
+            frame.painted(wrong);
+            assert_eq!(frame.row, None);
+        }
+        frame.painted("# ~TEXZI-STARTUP-HEADING");
+        assert_eq!(frame.row, Some("heading"));
+        frame.painted("~TEXZI-LARGE-BODY....");
+        assert_eq!(frame.row, Some("large"));
+    }
+
+    #[test]
+    fn stale_failed_and_other_surface_frames_cannot_finish_the_edit() {
+        let mut first = Recorder::default();
+        let mut second = Recorder::default();
+        let mut events = vec![];
+        let mut collect = |kind: &str, a, b| events.push((kind.to_owned(), a, b));
+        first.input("~", false, 11, &mut collect);
+        let mut old = first.frame();
+        old.painted("~# TEXZI-STARTUP-HEADING");
+        first.input("~", false, 12, &mut collect);
+        first.presented(old, 15, &mut collect);
+        for r in [&mut first, &mut second] {
+            let mut frame = r.frame();
+            frame.painted("~# TEXZI-STARTUP-HEADING");
+            if r.pending.is_none() {
+                r.presented(frame, 18, &mut collect);
+            }
+            // The first draw failed. Discard it instead of presenting.
+        }
+        let mut wrong = first.frame();
+        wrong.painted("~");
+        first.presented(wrong, 20, &mut collect);
+        let mut right = first.frame();
+        right.painted("~# TEXZI-STARTUP-HEADING");
+        first.presented(right, 25, &mut collect);
+        first.presented(first.frame(), 30, &mut collect);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[3], ("change_source".into(), 12, 25));
+    }
+
+    #[test]
+    fn delay_before_loading_and_during_motion_reaches_the_recorder() {
+        let mut r = Recorder::default();
+        let start = Instant::now();
+        let now = || start.elapsed().as_millis() as i64;
+        let mut events = vec![];
+        let mut collect = |kind: &str, _, b| events.push((kind.to_owned(), b));
+        let mut frame = r.frame();
+        frame.painted("loading");
+        r.presented(frame, now(), &mut collect);
+        std::thread::sleep(Duration::from_millis(45));
+        let mut frame = r.frame();
+        frame.painted("TEXZI-STARTUP-BODY");
+        r.presented(frame, now(), &mut collect);
+        let mut motion = Motion::default();
+        assert_eq!(motion.notch(now(), 1000), "wheel");
+        assert_eq!(motion.moved(8., now(), 1000), Some("motion"));
+        assert_eq!(motion.submit(8., now(), 1000), Some("scroll"));
+        let first = now();
+        assert_eq!(motion.moved(18., now(), 1000), Some("motion"));
+        std::thread::sleep(Duration::from_millis(45));
+        assert_eq!(motion.submit(18., now(), 1000), Some("scroll"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "body");
+        assert!(events[0].1 >= 40 && now() - first >= 40);
+    }
+
+    #[test]
+    fn delayed_paint_is_counted_but_coalesced_requests_and_repaints_are_not() {
+        for delayed in [true, false] {
+            let mut m = Motion::default();
+            assert!(m.bind_scale(1.));
+            assert_eq!(m.notch(100, 1000), "wheel");
+            assert_eq!(m.moved(8., 101, 1000), Some("motion"));
+            assert_eq!(m.submit(8., 102, 1000), Some("scroll"));
+            assert_eq!(m.moved(16., 103, 1000), Some("motion"));
+            assert_eq!(m.moved(32., 104, 1000), None);
+            assert_eq!(m.requested(), 32.);
+            assert_eq!(m.submit(8., 105, 1000), None);
+            if delayed {
+                assert_eq!(m.submit(16., 106, 1000), Some("scroll_more"));
+                assert_eq!(m.submit(16., 107, 1000), None);
+            }
+            assert_eq!(m.submit(32., 108, 1000), Some("scroll"));
+            assert_eq!(m.submit(32., 109, 1000), None);
+            assert_eq!(m.submit(16., 110, 1000), Some("unmatched"));
+        }
+    }
+
+    #[test]
+    fn reject_unarmed_reverse_stale_or_ambiguous_offsets() {
+        let mut m = Motion::default();
+        assert!(m.bind_scale(1.));
+        assert_eq!(m.moved(1., 1, 1000), Some("foreign"));
+        assert_eq!(m.notch(100, 1000), "wheel");
+        assert_eq!(m.notch(349, 1000), "notch");
+        assert_eq!(m.notch(600, 1000), "wheel");
+        assert_eq!(m.moved(4.1, 601, 1000), Some("motion"));
+        assert_eq!(m.moved(3., 602, 1000), Some("foreign"));
+        assert_eq!(m.moved(4.8, 603, 1000), None);
+        assert_eq!(m.submit(5., 604, 1000), Some("unmatched"));
+        assert_eq!(m.notch(605, 1000), "interrupted");
+        assert_eq!(m.submit(5., 850, 1000), Some("unmatched"));
+    }
+
+    #[test]
+    fn fractional_tail_repaint_is_not_a_frame_or_unfinished_motion() {
+        for (scale, painted) in [(1., 48.), (4., 47.75)] {
+            let mut m = Motion::default();
+            assert!(m.bind_scale(scale));
+            assert_eq!(m.notch(10, 1000), "wheel");
+            assert_eq!(m.moved(47.8, 11, 1000), Some("motion"));
+            assert_eq!(m.submit(painted, 12, 1000), Some("scroll"));
+            let changed = painted != 48.;
+            assert_eq!(m.moved(48., 13, 1000), changed.then_some("motion"));
+            assert_eq!(m.submit(48., 14, 1000), changed.then_some("scroll"));
+            assert_eq!(m.notch(15, 1000), "notch");
+            assert!(!m.same_scale(scale + 1.));
+        }
+    }
+
+    #[test]
+    fn multiple_fractional_tail_requests_do_not_leave_an_open_motion() {
+        for repaint in [false, true] {
+            let mut m = Motion::default();
+            assert!(m.bind_scale(1.));
+            assert_eq!(m.notch(10, 1000), "wheel");
+            assert_eq!(m.moved(47.8, 11, 1000), Some("motion"));
+            assert_eq!(m.submit(48., 12, 1000), Some("scroll"));
+            assert_eq!(m.moved(47.9, 13, 1000), None);
+            if repaint {
+                assert_eq!(m.submit(48., 14, 1000), None);
+            }
+            assert_eq!(m.moved(48., 15, 1000), None);
+            assert_eq!(m.submit(48., 16, 1000), None);
+            assert_eq!(m.notch(17, 1000), "notch");
+            assert_eq!(m.moved(48.1, 18, 1000), Some("motion"));
+            assert_eq!(m.submit(48., 19, 1000), None);
+            assert_eq!(m.notch(20, 1000), "interrupted");
+        }
+    }
+}

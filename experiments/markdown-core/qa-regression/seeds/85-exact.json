@@ -1,0 +1,474 @@
+[
+  {
+    "id": "85-0-0",
+    "source": "- 甲\n- 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 5,
+    "endByte": 5,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "- 甲\n\n- \n- 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-0-1",
+    "source": "- 甲乙\n- 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 5,
+    "endByte": 5,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "- 甲\n- 乙\n- 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-1-0",
+    "source": "1. 甲\n2. 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 6,
+    "endByte": 6,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "1. 甲\n\n1. \n2. 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-1-1",
+    "source": "1. 甲乙\n2. 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 6,
+    "endByte": 6,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "1. 甲\n1. 乙\n2. 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-2-0",
+    "source": "09)  甲\n10)  后 __项__\n\nTail &amp;  \n",
+    "caretByte": 8,
+    "endByte": 8,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "09)  甲\n\n1)  \n10)  后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-2-1",
+    "source": "09)  甲乙\n10)  后 __项__\n\nTail &amp;  \n",
+    "caretByte": 8,
+    "endByte": 8,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "09)  甲\n1)  乙\n10)  后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-3-0",
+    "source": "*   甲\n*   后 __项__\n\nTail &amp;  \n",
+    "caretByte": 7,
+    "endByte": 7,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "*   甲\n\n*   \n*   后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-3-1",
+    "source": "*   甲乙\n*   后 __项__\n\nTail &amp;  \n",
+    "caretByte": 7,
+    "endByte": 7,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "*   甲\n*   乙\n*   后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-4-0",
+    "source": "- [ ] 甲\n- [x] 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 9,
+    "endByte": 9,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "- [ ] 甲\n- [ ] \n- [x] 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-4-1",
+    "source": "- [ ] 甲乙\n- [x] 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 9,
+    "endByte": 9,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "- [ ] 甲\n- [ ] 乙\n- [x] 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-5-0",
+    "source": "- A\n  1. 甲\n  2. 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 12,
+    "endByte": 12,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "- A\n  1. 甲\n\n  1. \n  2. 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-5-1",
+    "source": "- A\n  1. 甲乙\n  2. 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 12,
+    "endByte": 12,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "- A\n  1. 甲\n  1. 乙\n  2. 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-6-0",
+    "source": "1. A\n   - 甲\n   - 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 13,
+    "endByte": 13,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "1. A\n   - 甲\n\n   - \n   - 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-6-1",
+    "source": "1. A\n   - 甲乙\n   - 后 __项__\n\nTail &amp;  \n",
+    "caretByte": 13,
+    "endByte": 13,
+    "steps": [
+      {
+        "key": "enter",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "tab",
+        "save": true,
+        "ownUndo": true
+      },
+      {
+        "key": "shift+tab",
+        "save": true,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "1. A\n   - 甲\n   - 乙\n   - 后 __项__\n\nTail &amp;  \n"
+  },
+  {
+    "id": "85-head-0",
+    "source": "## 标题 ###\n\n正文 __保留__\n\nTail &amp;\n",
+    "caretByte": 3,
+    "endByte": 3,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true
+      },
+      {
+        "key": "delete",
+        "save": true
+      },
+      {
+        "key": "delete",
+        "save": true
+      },
+      {
+        "key": "delete",
+        "save": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "文 __保留__\n\nTail &amp;\n"
+  },
+  {
+    "id": "85-head-1",
+    "source": "## 标题 ###\n\n正文 __保留__\n\nTail &amp;\n",
+    "caretByte": 9,
+    "endByte": 9,
+    "steps": [
+      {
+        "key": "delete",
+        "save": true
+      },
+      {
+        "key": "delete",
+        "save": true
+      },
+      {
+        "key": "delete",
+        "save": true
+      },
+      {
+        "key": "delete",
+        "save": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "## 标题**保留** ###\n\nTail &amp;\n"
+  },
+  {
+    "id": "85-head-2",
+    "source": "## 标题 ###\n\n正文 __保留__\n\nTail &amp;\n",
+    "caretByte": 21,
+    "endByte": 21,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true
+      },
+      {
+        "key": "backspace",
+        "save": true
+      },
+      {
+        "key": "backspace",
+        "save": true
+      },
+      {
+        "key": "backspace",
+        "save": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "## 标&#32;__保留__ ###\n\nTail &amp;\n"
+  },
+  {
+    "id": "85-head-3",
+    "source": "## 标题 ###\n\n正文 __保留__\n\nTail &amp;\n",
+    "caretByte": 15,
+    "endByte": 15,
+    "steps": [
+      {
+        "key": "backspace",
+        "save": true
+      },
+      {
+        "key": "backspace",
+        "save": true
+      },
+      {
+        "key": "backspace",
+        "save": true
+      },
+      {
+        "key": "backspace",
+        "save": true
+      }
+    ],
+    "requiresEdit": true,
+    "bom": true,
+    "final": "## 正文 __保留__ ###\n\nTail &amp;\n"
+  }
+]

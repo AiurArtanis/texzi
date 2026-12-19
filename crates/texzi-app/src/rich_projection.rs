@@ -22,6 +22,10 @@ mod block_handles;
 mod block_styles;
 mod code_actions;
 mod copy_markdown;
+#[cfg(test)]
+mod core_contract_tests;
+#[cfg(test)]
+mod dependency_invalidation_tests;
 pub(crate) mod equations;
 mod fenced_input;
 mod folded_edits;
@@ -50,6 +54,7 @@ mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
+mod text_breaks;
 mod text_map;
 mod underline;
 pub(crate) mod wiki_images;
@@ -87,8 +92,18 @@ pub struct Block {
     text_map: text_map::TextMap,
     // Once read, clones share source-relative offsets for the same list bytes.
     list_item_offsets: ListItemOffsetCache,
+    list_empty_offsets: Option<Arc<[(usize, usize)]>>,
+    table_cells: OnceLock<Arc<[table_rows::EmptyCell]>>,
 }
 impl Block {
+    pub(crate) fn unique_text_source(&self, relative: usize) -> Option<usize> {
+        let positions = self.text_map.source_positions(relative);
+        let [byte] = positions.as_slice() else {
+            return None;
+        };
+        Some(*byte)
+    }
+
     pub(crate) fn list_item_offsets(
         &self,
         source: &str,
@@ -135,7 +150,9 @@ pub struct Projection {
     pub doc: Node,
     pub blocks: Vec<Block>,
     handle_siblings: block_handles::HandleSiblings,
+    footnote_index: OnceCell<texzi_markdown::references::FootnoteIndex>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
+    authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
 }
@@ -143,7 +160,7 @@ pub(crate) use resources::new_image_source;
 pub(crate) fn headerless_table_marker() -> &'static str {
     table_header::MARKER
 }
-type SourceEdit = (Range<usize>, String);
+use texzi_markdown::change::SourceEdit;
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -334,14 +351,10 @@ impl Projection {
             if let Some(found) = block.text_map.rich_position(byte) {
                 return Some(base + found);
             }
-            let table_positions = (block.source.start..=block.source.end)
-                .contains(&byte)
-                .then(|| table_rows::empty_positions(block, &self.source))
-                .unwrap_or_default();
-            if let Some((pos, _)) = list_items::empty_positions(block, &self.source)
-                .into_iter()
-                .chain(table_positions)
-                .find(|(_, at)| *at == byte)
+            if (block.source.start..=block.source.end).contains(&byte)
+                && let Some((pos, _)) = list_items::empty_positions(block)
+                    .chain(table_rows::empty_positions(block, &self.source))
+                    .find(|(_, at)| *at == byte)
             {
                 return Some(base + pos);
             }
@@ -366,11 +379,9 @@ impl Projection {
                 let nearest = block
                     .text_map
                     .units
-                    .iter()
-                    .flat_map(|u| [(u.source.start, u.rich.start), (u.source.end, u.rich.end)])
+                    .endpoints()
                     .chain(
-                        list_items::empty_positions(block, &self.source)
-                            .into_iter()
+                        list_items::empty_positions(block)
                             .chain(table_rows::empty_positions(block, &self.source))
                             .map(|(pos, byte)| (byte, pos)),
                     )
@@ -386,15 +397,10 @@ impl Projection {
         let mut base = 0;
         let mut nearest = None;
         for block in &self.blocks {
-            for unit in &block.text_map.units {
-                for (at, pos) in [
-                    (unit.source.start, unit.rich.start),
-                    (unit.source.end, unit.rich.end),
-                ] {
-                    let distance = at.abs_diff(byte);
-                    if nearest.is_none_or(|(best, _)| distance < best) {
-                        nearest = Some((distance, base + pos));
-                    }
+            for (at, pos) in block.text_map.units.endpoints() {
+                let distance = at.abs_diff(byte);
+                if nearest.is_none_or(|(best, _)| distance < best) {
+                    nearest = Some((distance, base + pos));
                 }
             }
             base += block.node.node_size();
@@ -466,65 +472,37 @@ impl Projection {
         }
         None
     }
-    /// A single plain-text ReplaceStep supplies the identity of the edited
-    /// source range. Validate the complete projection before preferring it to
-    /// a structural serializer/diff; never infer newline identity from a diff.
-    pub fn transaction_edits(
+    pub(crate) fn object_edits(
         &self,
         next: &Node,
         applied: &[Transaction],
-    ) -> Result<Vec<SourceEdit>, String> {
-        self.plan_transaction_edits(next, applied, &mut None)
+    ) -> Result<Option<(Vec<SourceEdit>, Self)>, String> {
+        if let Some((edit, verified)) = image_width::verify(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        if let Some((edit, verified)) = equations::verify(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        if let Some((edits, verified)) = folded_edits::verified(self, next, applied)? {
+            return Ok(Some((edits, verified)));
+        }
+        if let Some((edit, verified)) = wiki_transfer::verified(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        if let Some((edit, verified)) = selected_blocks::edit(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        Ok(None)
     }
 
-    pub fn transaction_edits_with_projection(
-        &self,
-        next: &Node,
-        applied: &[Transaction],
-    ) -> Result<(Vec<SourceEdit>, Option<Self>), String> {
-        let mut projection = None;
-        let edits = self.plan_transaction_edits(next, applied, &mut projection)?;
-        Ok((edits, projection))
-    }
-
-    fn plan_transaction_edits(
+    /// Prefer a step's actual source identity over a serializer diff. Validate
+    /// the target projection before accepting structural or literal edits.
+    pub(crate) fn step_edits(
         &self,
         next: &Node,
         applied: &[Transaction],
         projection: &mut Option<Self>,
     ) -> Result<Vec<SourceEdit>, String> {
-        if let Some((edit, verified)) = image_width::verify(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edit, verified)) = equations::verify(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edits, verified)) = folded_edits::verified(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
-        if let Some((edit, verified)) = wiki_transfer::verified(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edit, verified)) = selected_blocks::edit(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edits, verified)) = crate::rich_commands::mark_edits(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
-        if let Some((edits, verified)) = crate::rich_owner::slash_edits(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
-        if let Some((edits, verified)) = crate::rich_commands::spacing_edits(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
         if applied
             .iter()
             .any(|tr| tr.get_meta("texziQuietToggleTodos").is_some())
@@ -565,6 +543,15 @@ impl Projection {
             *projection = Some(verified);
             return Ok(vec![edit]);
         }
+        if applied
+            .iter()
+            .any(|tr| tr.get_meta("texziDeleteWholeItems").is_some())
+        {
+            let (edit, verified) = list_items::delete_items(self, next, applied)
+                .ok_or("选中的列表项无法完整映射，原文未变")?;
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let Some(edits) = list_items::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }
@@ -577,6 +564,11 @@ impl Projection {
                     table_inline::protect_html_pairs(before, step)?;
                 }
             }
+        }
+        if let Some(result) = self.shared_link_label_edit(next, applied) {
+            let (edit, verified) = result?;
+            *projection = Some(verified);
+            return Ok(vec![edit]);
         }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
@@ -632,7 +624,7 @@ impl Projection {
                 if let Some(edit) = self.delete_opaque_block(next, step)? {
                     return Ok(vec![edit]);
                 }
-                if let Some((edit, verified)) = self.paragraph_split_edit(next, step) {
+                if let Some((edit, verified)) = text_breaks::edit(self, next, step) {
                     *projection = Some(verified);
                     return Ok(vec![edit]);
                 }
@@ -696,6 +688,11 @@ impl Projection {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }
+                    if let Some((edits, verified)) = local_patch::underscore_seam(self, next, step)
+                    {
+                        *projection = Some(verified);
+                        return Ok(edits);
+                    }
                     if let Some((edits, verified)) = local_patch::cross_mark_text(self, next, step)?
                     {
                         *projection = Some(verified);
@@ -750,8 +747,7 @@ impl Projection {
                             if step.from == step.to {
                                 let mut base = 0;
                                 let empty_container = self.blocks.iter().any(|block| {
-                                    let empty = list_items::empty_positions(block, &self.source)
-                                        .into_iter()
+                                    let empty = list_items::empty_positions(block)
                                         .chain(table_rows::empty_positions(block, &self.source))
                                         .any(|(pos, _)| base + pos == step.from);
                                     base += block.node.node_size();
@@ -767,49 +763,6 @@ impl Projection {
             }
         }
         self.source_edits(next)
-    }
-    fn paragraph_split_edit(&self, next: &Node, step: &ReplaceStep) -> Option<(SourceEdit, Self)> {
-        if !step.structure
-            || step.from != step.to
-            || step.slice.open_start != 1
-            || step.slice.open_end != 1
-        {
-            return None;
-        }
-        let caret = self.doc.resolve(step.from).ok()?;
-        if caret.depth != 1
-            || caret.parent().ty().name() != "paragraph"
-            || caret.parent_offset == 0
-            || caret.parent_offset == caret.parent().content().size()
-        {
-            return None;
-        }
-        let block = self.blocks.get(caret.index(0))?;
-        let byte = self.source_position(step.from)?;
-        if block.opaque || byte <= block.source.start || byte >= block.source.end {
-            return None;
-        }
-        // Insert at the exact text boundary and prove both paragraphs against
-        // the intended tree. Keep the source spelling of any enclosing marks.
-        let verify = |separator: String| {
-            let mut source = self.source.clone();
-            source.insert_str(byte, &separator);
-            let verified = Self::parse_live(next, source).ok()?;
-            (&verified.doc == next).then_some(((byte..byte, separator), verified))
-        };
-        if let Some(plain) = verify("\n\n".into()) {
-            return Some(plain);
-        }
-        if caret.text_offset() == 0
-            || !caret
-                .marks()
-                .iter()
-                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
-        {
-            return None;
-        }
-        let raw = self.source.get(block.source.clone())?;
-        verify(paragraph_mark_separator(raw, byte - block.source.start)?)
     }
 
     /// Only an exact, closed deletion of one parser-owned raw block enters
@@ -970,11 +923,11 @@ impl Projection {
         }
         let mut blocks = Vec::new();
         let children = tree.children().ok_or("missing Markdown root")?;
-        let definitions: Vec<_> = children
+        let definitions: references::Definitions<'_> = children
             .iter()
             .filter_map(|n| {
                 if let mdast::Node::Definition(d) = n {
-                    Some(d)
+                    Some((d.identifier.as_str(), d))
                 } else {
                     None
                 }
@@ -991,6 +944,8 @@ impl Projection {
                     frontmatter: Some(header.properties),
                     text_map: text_map::TextMap::default(),
                     list_item_offsets: Default::default(),
+                    list_empty_offsets: None,
+                    table_cells: Default::default(),
                 });
                 continue;
             }
@@ -1105,6 +1060,8 @@ impl Projection {
                 source: block_source,
                 text_map,
                 list_item_offsets: Default::default(),
+                list_empty_offsets: None,
+                table_cells: Default::default(),
                 node,
                 opaque,
                 frontmatter: None,
@@ -1156,8 +1113,11 @@ impl Projection {
                 frontmatter: None,
                 text_map: text_map::TextMap::default(),
                 list_item_offsets: Default::default(),
+                list_empty_offsets: None,
+                table_cells: Default::default(),
             });
         }
+        list_items::index_empty_items(&mut blocks, &source, &tree, options.constructs.frontmatter);
         let doc = root(schema, blocks.iter().map(|b| b.node.clone()).collect())?;
         doc.check().map_err(message)?;
         if let (Some(ast), Some(import)) = (ast_started, import_started) {
@@ -1191,7 +1151,9 @@ impl Projection {
             doc,
             blocks,
             handle_siblings: Default::default(),
+            footnote_index: Default::default(),
             resources: OnceCell::new(),
+            authored_resources: Default::default(),
             literal_footnotes,
             generated_spaces: Default::default(),
         })
@@ -1202,7 +1164,7 @@ impl Projection {
         for b in &self.blocks {
             let size = b.node.node_size();
             if pos <= base + size {
-                return b.source_byte(&self.source, pos - base);
+                return b.source_byte(self, pos - base);
             }
             base += size;
         }
@@ -1361,6 +1323,8 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
         frontmatter: None,
         text_map: text_map::TextMap::default(),
         list_item_offsets: Default::default(),
+        list_empty_offsets: None,
+        table_cells: Default::default(),
     })
 }
 

@@ -1,8 +1,9 @@
 //! Native view adapter: one Store owns the body/history, NSH caches snapshots.
 use nsh_base::editor::*;
 use nsh_core::prelude::*;
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Instant};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc, time::Instant};
 use texzi_document as doc;
+use texzi_markdown::analysis::AnalysisSnapshot;
 use texzi_search::Rope;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -10,6 +11,8 @@ mod cold_history;
 mod commands;
 mod files;
 mod heading_spaces;
+#[cfg(test)]
+mod markdown_analysis_tests;
 mod reorder;
 mod search;
 pub(crate) use files::SaveError;
@@ -31,6 +34,7 @@ struct RichInsert {
 
 pub struct Owner {
     loading_history: std::cell::Cell<bool>,
+    analysis: RefCell<Option<(doc::DocId, Arc<AnalysisSnapshot>)>>,
     search_scopes: search::ScopeRegistry,
     heading_spaces: heading_spaces::History,
     store: RefCell<doc::Store>,
@@ -274,6 +278,7 @@ impl NativeView {
         Ok(Rc::new(Self {
             owner: Rc::new(Owner {
                 loading_history: std::cell::Cell::new(false),
+                analysis: RefCell::default(),
                 search_scopes: RefCell::default(),
                 heading_spaces: RefCell::default(),
                 store: RefCell::new(store),
@@ -293,6 +298,24 @@ impl NativeView {
     }
     pub(crate) fn current_body(&self) -> Option<std::sync::Arc<doc::Body>> {
         self.body_snapshot().map(|snapshot| snapshot.body)
+    }
+    /// Sibling views share this Store owner. Read the current revision here so
+    /// a caller finishing older work cannot reinstall an obsolete snapshot.
+    pub(crate) fn markdown_analysis(&self) -> Result<Arc<AnalysisSnapshot>, String> {
+        let (snapshot, _) = self.search_snapshot()?;
+        let mut slot = self.owner.analysis.borrow_mut();
+        if let Some((doc, analysis)) = slot.as_ref()
+            && *doc == snapshot.doc
+            && analysis.revision() == snapshot.revision.0
+        {
+            return Ok(analysis.clone());
+        }
+        let analysis = Arc::new(AnalysisSnapshot::new(
+            snapshot.revision.0,
+            snapshot.body.source().clone(),
+        ));
+        *slot = Some((snapshot.doc, analysis.clone()));
+        Ok(analysis)
     }
     pub(crate) fn body_snapshot(&self) -> Option<doc::Snapshot> {
         self.track();
@@ -628,7 +651,56 @@ impl ExternalDocument for NativeView {
     }
 }
 
+fn normalize_ranges(
+    s: &doc::Snapshot,
+    selections: ExternalSelections,
+    wrap_ends: Option<&[bool]>,
+) -> Result<doc::SelectionSet, String> {
+    doc::normalize_selections(
+        s,
+        doc::SelectionSet {
+            primary: selections.primary,
+            rectangular: wrap_ends.is_some(),
+            selections: selections
+                .ranges
+                .into_iter()
+                .enumerate()
+                .map(|(i, (a, h))| doc::Selection {
+                    ends_at_wrap: wrap_ends.and_then(|w| w.get(i)) == Some(&true),
+                    anchor: doc::Anchor {
+                        position: doc::SourceByte::at(s, a),
+                        affinity: doc::Affinity::After,
+                    },
+                    head: doc::Anchor {
+                        position: doc::SourceByte::at(s, h),
+                        affinity: doc::Affinity::After,
+                    },
+                })
+                .collect(),
+        },
+    )
+    .map_err(err)
+}
+
 impl NativeView {
+    /// Preview the Store's overlap and direction rules before projecting
+    /// multiple text ranges. No view epoch or history changes during planning.
+    pub(crate) fn normalized_text_selection(
+        &self,
+        selections: ExternalSelections,
+    ) -> Result<ExternalSelections, String> {
+        let snapshot = self.body_snapshot().ok_or("未能读取原稿")?;
+        let set = normalize_ranges(&snapshot, selections, None)?;
+        Ok(ExternalSelections {
+            primary: set.primary,
+            ranges: set
+                .selections
+                .into_iter()
+                .map(|s| (s.anchor.position.offset, s.head.position.offset))
+                .collect(),
+        })
+    }
+
     fn apply_selection(
         &self,
         revision: u64,
@@ -646,30 +718,7 @@ impl NativeView {
         if v.epoch != epoch {
             return Err("StaleView".into());
         }
-        let set = doc::normalize_selections(
-            &s,
-            doc::SelectionSet {
-                primary: selections.primary,
-                rectangular: wrap_ends.is_some(),
-                selections: selections
-                    .ranges
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (a, h))| doc::Selection {
-                        ends_at_wrap: wrap_ends.and_then(|w| w.get(i)) == Some(&true),
-                        anchor: doc::Anchor {
-                            position: doc::SourceByte::at(&s, a),
-                            affinity: doc::Affinity::After,
-                        },
-                        head: doc::Anchor {
-                            position: doc::SourceByte::at(&s, h),
-                            affinity: doc::Affinity::After,
-                        },
-                    })
-                    .collect(),
-            },
-        )
-        .map_err(err)?;
+        let set = normalize_ranges(&s, selections, wrap_ends)?;
         let changed = set != v.selection;
         if changed {
             store.set_selection(v.id, v.epoch, set).map_err(err)?;

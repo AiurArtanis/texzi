@@ -154,7 +154,7 @@ pub(super) fn import(
     schema: &Schema,
     ast: &mdast::Node,
     source: &str,
-    definitions: &[&mdast::Definition],
+    definitions: &references::Definitions<'_>,
     spans: &[&mdast::Node],
 ) -> Option<Node> {
     let span = ast.position()?;

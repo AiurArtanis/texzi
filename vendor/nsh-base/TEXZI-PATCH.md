@@ -32,6 +32,14 @@ The Rust EditorApi and RichEditorApi expose only the mounted input NodeId for th
 - The read-only large-file preview opts into four-digit, zero-padded page-local line numbers. The gutter reserves the padded width, and the default editor keeps its regular numbering.
 - `editor/languages.rs` exposes the existing language classifier for texzi's word-wrap preference. Focus and native input selection use the v0.7.1 field's own handling.
 
+### Source token colors (#175)
+
+The built-in syntax mapper recognizes Java type and annotation scopes and
+retains symbolic operators for the optional editor-syntax-operator color.
+Unstyled operators keep the default foreground. Language lookup, parse
+budgets, editing rules and the Markdown model stay unchanged. Check
+java_emits_distinct_source_tokens and source_syntax_contrast_over_workbench_backgrounds.
+
 ### Windowed source highlighting
 
 Texzi selects the locked native grammar by file type. The color override preserves the editor's indentation, bracket handling and existing editing language. Unrecognized file types use plain text. The native two-face Oniguruma dataset includes the PowerShell grammar and uses the existing locked Oniguruma dependency.
@@ -43,6 +51,17 @@ The source-editor ref reports the first line at which its windowed highlighter l
 The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect/tree/v5.3.0). The embedded grammars come from [two-face 0.4.5](https://github.com/CosmicHorrorDev/two-face/tree/4f766bcb4499f6340e8d6dd715ab64f52c6e8ca4). [NOTICE-two-face-syntaxes.md](NOTICE-two-face-syntaxes.md) reproduces the generated acknowledgement at that commit, with line endings and trailing whitespace normalized. The source SHA-256 is 55be6f98f911df5cecc95275d95b75a916c3f4efb5f0dd322c7f835a60aedeab. The Windows package also carries two-face's README notice and the Oniguruma COPYING file from the locked onig_sys crate.
 
 ## Rich editor
+
+- The hidden input in `rich_editor/view/controller.rs` routes a single
+  ordinary text change by extended grapheme. Replacing a selection cannot
+  leave part of a combined character in the first undo entry. Separate
+  keystrokes retain their input-rule boundaries and IME commits stay whole.
+
+- Custom selections may opt in to text range drawing. Their collapsed carets
+  and secondary selections follow the existing content geometry and clip.
+  The default remains off for table cells and other custom selections.
+  The opt-in also invalidates selection geometry when only a secondary
+  position changes. Texzi owns gestures, validation and history in the app.
 
 - Texzi reads GFM bare HTTP(S) URLs as plain text and retains other literal links and explicit Markdown links. View-only decorations share one noninteractive destination hint. The precise pointer hooks check the rendered text range and its clip. Ctrl-click opens only after a primary-button release within the original target and native drag threshold. Dragging keeps the usual editor gesture. Existing plugins keep their ordinary click callback. Ctrl+Enter activates once per hold.
 

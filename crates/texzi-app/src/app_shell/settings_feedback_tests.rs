@@ -598,12 +598,14 @@ fn settings_category_switch_keeps_first_and_settled_baselines() {
                 };
                 for &title in titles {
                     let y = line(title, 0.0);
-                    let badge = line("来源 · 默认", y - 30.0);
-                    let reset = line("重置此项", y - 30.0);
-                    eprintln!(
-                        "bookshelf={bookshelf} {phase} {title} y={y} source={badge} reset={reset}"
+                    assert!(
+                        ui.first_lines
+                            .values()
+                            .all(|(name, _)| !name.starts_with("来源 ·"))
                     );
-                    if (y - badge).abs() > 1.0 || (y - reset).abs() > 1.0 {
+                    let reset = line("重置此项", y - 30.0);
+                    eprintln!("bookshelf={bookshelf} {phase} {title} y={y} reset={reset}");
+                    if (y - reset).abs() > 1.0 {
                         failures.push((bookshelf, phase, title));
                     }
                 }

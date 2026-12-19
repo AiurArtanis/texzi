@@ -12,7 +12,8 @@ const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Distribution {
     Portable,
-    Installed,
+    Installed, // Windows MSIX identity
+    Native,    // per-user Windows installer
 }
 
 impl Distribution {
@@ -27,6 +28,8 @@ impl Distribution {
         let status = unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) };
         if status == ERROR_INSUFFICIENT_BUFFER && length > 1 {
             Self::Installed
+        } else if super::update_native::installation().is_some() {
+            Self::Native
         } else {
             Self::Portable
         }
@@ -36,6 +39,7 @@ impl Distribution {
         let extension = match self {
             Self::Portable => ".zip",
             Self::Installed => ".msix",
+            Self::Native => return false, // selected from signed manifest below
         };
         let Some(identity) = name
             .strip_prefix("texzi-")
@@ -172,6 +176,9 @@ fn read_offer(
     if !cfg!(target_arch = "x86_64") {
         return Err(CheckError::WrongPackage);
     }
+    if distribution == Distribution::Native {
+        return native_offer(&release, &version, current, read);
+    }
     let package = unique_asset(&release, |asset| distribution.matches(&asset.name))?;
     if package.size == 0 || package.size > MAX_PACKAGE {
         return Err(CheckError::WrongPackage);
@@ -201,11 +208,93 @@ fn read_offer(
     }))
 }
 
-pub(super) fn check(distribution: Distribution) -> Result<Option<Offer>, CheckError> {
+fn native_offer(
+    release: &Release,
+    version: &semver::Version,
+    current: &semver::Version,
+    read: impl Fn(&str, u64) -> Result<Vec<u8>, CheckError>,
+) -> Result<Option<Offer>, CheckError> {
+    use nsh_updater::{MANIFEST, SIGNATURE};
+    let key = super::update_native::public_key().ok_or(CheckError::InvalidChecksum)?;
+    let metadata = |name: &str, limit| {
+        let asset = unique_asset(release, |asset| asset.name == name)?;
+        if asset.size == 0 || asset.size > limit {
+            return Err(CheckError::InvalidRelease);
+        }
+        let bytes = read(&asset.expected_url(&release.tag_name)?, limit)?;
+        if bytes.len() as u64 != asset.size
+            || <[u8; 32]>::from(Sha256::digest(&bytes)) != asset.sha256()?
+        {
+            return Err(CheckError::InvalidChecksum);
+        }
+        Ok(bytes)
+    };
+    let manifest = metadata(MANIFEST, 256 * 1024)?;
+    let sig = metadata(SIGNATURE, 1024)?;
+    let mut config = nsh_updater::Config::default();
+    config.public_key = Some(key.into());
+    config.github = Some("AiurArtanis/texzi".into());
+    config.version = current.to_string();
+    config.id = super::update_native::ID.into();
+    config.validate().map_err(|_| CheckError::InvalidChecksum)?;
+    let available = config
+        .check(&manifest, Some(&sig), &nsh_updater::platform())
+        .map_err(|_| CheckError::InvalidChecksum)?
+        .ok_or(CheckError::WrongPackage)?;
+    // NSH allows changing id and relative URLs. Texzi deliberately does neither.
+    let signed: nsh_updater::Manifest =
+        serde_json::from_slice(&manifest).map_err(|_| CheckError::InvalidRelease)?;
+    let asset = signed
+        .platforms
+        .get("windows-x86_64")
+        .ok_or(CheckError::WrongPackage)?;
+    let name = format!("texzi-v{version}-win-x64.nsh.zip");
+    let package = unique_asset(release, |a| a.name == name)?;
+    let source = package.expected_url(&release.tag_name)?;
+    let sha256 = package.sha256()?;
+    if signed.platforms.len() != 1
+        || signed.id != config.id
+        || signed.version != version.to_string()
+        || signed.package.is_some()
+        || !asset.deltas.is_empty()
+        || asset.url != source
+        || available.url != source
+        || package.size == 0
+        || package.size > MAX_PACKAGE
+        || available.size != Some(package.size)
+    {
+        return Err(CheckError::WrongPackage);
+    }
+    if available.sha256.as_deref().and_then(parse_hash) != Some(sha256) {
+        return Err(CheckError::InvalidChecksum);
+    }
+    Ok(Some(Offer {
+        version: version.clone(),
+        notes: available
+            .notes
+            .unwrap_or_default()
+            .chars()
+            .take(1600)
+            .collect(),
+        source,
+        bytes: package.size,
+        sha256,
+    }))
+}
+
+pub(super) fn check(
+    distribution: Distribution,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Option<Offer>, CheckError> {
     let current =
         semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo supplies a valid version");
     let agent = client(Duration::from_secs(15));
     read_offer(&current, distribution, |url, limit| {
+        // Do not start the next metadata request when the previous one was
+        // cancelled (including a policy change while its HTTP read was pending).
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CheckError::Network);
+        }
         agent
             .get(url)
             .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
@@ -234,6 +323,30 @@ pub(super) fn client(timeout: Duration) -> ureq::Agent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn installer_does_not_accept_a_portable_or_unsigned_release() {
+        let version = semver::Version::new(0, 7, 0);
+        let release = json!({"tag_name":"v0.7.1","draft":false,"prerelease":false,"assets":[]});
+        let result = read_offer(&version, Distribution::Native, |url, _| {
+            assert_eq!(url, RELEASE_API);
+            Ok(release.to_string().into_bytes())
+        });
+        assert!(matches!(
+            result,
+            Err(CheckError::InvalidChecksum | CheckError::WrongPackage)
+        ));
+        assert_eq!(
+            read_offer(
+                &semver::Version::new(0, 7, 2),
+                Distribution::Native,
+                |_, _| Ok(release.to_string().into_bytes())
+            ),
+            Ok(None)
+        );
+        assert!(!Distribution::Portable.matches("texzi-v0.7.1-win-x64.nsh.zip"));
+        assert!(!Distribution::Native.matches("texzi-123abcd-win-x64.zip"));
+    }
 
     #[test]
     fn update_offers_only_the_newer_fixed_release_with_both_checksums() {
