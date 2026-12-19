@@ -737,6 +737,7 @@ struct Shell {
     search_origin: Signal<Option<(PathBuf, String, SearchFlags)>>,
     search_flags: Signal<SearchFlags>,
     search_generation: Cell<u64>,
+    search_snapshot: RefCell<Option<sidebar_search::SearchReport>>,
     search_rules: Signal<crate::quick_open::FolderRules>,
     search_help: Signal<bool>,
     search_composing: Signal<bool>,
@@ -1282,6 +1283,7 @@ impl Shell {
             search_origin: signal(None),
             search_flags: signal(SearchFlags::default()),
             search_generation: Cell::new(0),
+            search_snapshot: RefCell::default(),
             search_rules: signal(Default::default()),
             search_help: signal(false),
             search_composing: signal(false),
@@ -1397,6 +1399,7 @@ impl Shell {
                     quick.cancel_quick(false);
                     quick.limited_scan.take();
                     quick.quick_files.set(vec![]);
+                    quick.quick_notice.set(SearchStatus::default());
                     quick.quick_origin.set(root.clone());
                     quick.quick_rules.replace(rules);
                     quick
@@ -2109,19 +2112,31 @@ impl Shell {
         }
     }
     fn resume_quick(self: &Rc<Self>, root: Option<PathBuf>) {
-        // A cached root (including an incomplete snapshot) is reusable until a
-        // rule change or filesystem notification invalidates its generation.
-        if self
-            .limited_scan
-            .borrow()
-            .as_ref()
-            .is_some_and(|(path, _)| root.as_ref() == Some(path))
+        let monitored = self.discovery_watch.borrow().is_some();
+        let cached = self.limited_scan.borrow().clone();
+        if let Some((path, when)) = cached
+            && root.as_ref() == Some(&path)
         {
+            // Retry only on explicit entry into Files. A missing/broken watcher
+            // must neither pin a stale snapshot nor cause a timed background scan.
+            if monitored || when.elapsed() < std::time::Duration::from_secs(30) {
+                return;
+            }
+            self.discovery_watch
+                .replace(directory_watch::Watch::new(&path));
+            self.start_quick_for(root, "watch-revalidate");
             return;
         }
-        self.start_quick(root);
+        self.start_quick_for(
+            root,
+            if monitored {
+                "file-scope"
+            } else {
+                "watch-unavailable"
+            },
+        );
     }
-    fn start_quick(self: &Rc<Self>, root: Option<PathBuf>) {
+    fn start_quick_for(self: &Rc<Self>, root: Option<PathBuf>, reason: &'static str) {
         self.limited_scan.take();
         self.cancel_quick(false);
         self.quick_files.set(vec![]);
@@ -2147,7 +2162,7 @@ impl Shell {
         };
         let limits = policy.limits;
         let work = blocking(move || {
-            crate::quick_open::discover(&worker_root, &policy, &worker_cancel, "file-scope")
+            crate::quick_open::discover(&worker_root, &policy, &worker_cancel, reason)
         });
         let shell = self.clone();
         spawn(async move {
@@ -2185,7 +2200,7 @@ impl Shell {
                     self.notice
                         .set(crate::i18n::format("shell.scanError", &[("error", &error)]));
                 }
-                if !report.cancelled && (report.limited || report.errors.is_empty()) {
+                if !report.cancelled && report.errors.is_empty() {
                     self.limited_scan
                         .replace(Some((root.clone(), std::time::Instant::now())));
                 }

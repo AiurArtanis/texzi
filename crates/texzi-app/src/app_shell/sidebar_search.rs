@@ -6,7 +6,10 @@ mod view;
 use super::*;
 pub(super) use replace::Controller as ReplaceController;
 use sha2::{Digest, Sha256};
-use std::ops::ControlFlow;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 use texzi_search::{
     Literal, Navigation, Options, Rope, Scope,
     pcre::{Budget, RegexQuery, RegexSubject, SearchWindow},
@@ -87,6 +90,7 @@ pub(super) fn install(s: &Rc<Shell>) {
 }
 
 fn cancel_folder(s: &Shell) {
+    s.search_snapshot.take();
     s.search_generation
         .set(s.search_generation.get().wrapping_add(1));
     if let Some(flag) = s.search_cancel.take() {
@@ -110,6 +114,20 @@ pub(super) fn folder_current(s: &Shell) -> bool {
 }
 
 pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
+    run_folder_update(s, debounce, None);
+}
+
+type Delta = (SearchReport, BTreeSet<PathBuf>);
+pub(super) fn refresh_paths(s: &Rc<Shell>, changed: BTreeSet<PathBuf>) {
+    if !changed.is_empty() && folder_current(s) {
+        // During a pending scan there is no complete snapshot to patch. Start
+        // a new generation so neither overlapping batch can overwrite the other.
+        let previous = s.search_snapshot.take();
+        run_folder_update(s, true, previous.map(|report| (report, changed)));
+    }
+}
+
+fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
     if !folder_scope(s) {
         return;
     }
@@ -146,10 +164,9 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
         let weak = Rc::downgrade(&s);
         s.owner.run(|| {
             spawn(async move {
-                let report = blocking(move || {
-                    scan_folder_with_rules(root, query, flags, worker_cancel, rules)
-                })
-                .await;
+                let report =
+                    blocking(move || scan_update(root, query, flags, worker_cancel, rules, delta))
+                        .await;
                 let Some(s) = weak.upgrade() else { return };
                 if s.search_generation.get() != generation || !folder_current(&s) {
                     return;
@@ -164,7 +181,16 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
                             }
                         }
                         s.search_notice.set(report.status());
-                        s.hits.set(report.hits);
+                        if !report.limited
+                            && !report.cancelled
+                            && report.failure.is_none()
+                            && report.errors.is_empty()
+                        {
+                            s.hits.set(report.hits.clone());
+                            s.search_snapshot.replace(Some(report));
+                        } else {
+                            s.hits.set(report.hits);
+                        }
                     }
                     Err(e) => s
                         .search_notice
@@ -366,8 +392,17 @@ impl Matcher {
     }
 }
 
+enum Admitted {
+    Text,
+    Unsupported,
+    Large,
+}
+
 #[derive(Default)]
 pub(super) struct SearchReport {
+    admitted: BTreeMap<PathBuf, Admitted>,
+    #[cfg(test)]
+    visited: Vec<PathBuf>,
     failure: Option<String>,
     pub(super) hits: Vec<SearchHit>,
     pub(super) scanned: usize,
@@ -462,12 +497,101 @@ pub(super) fn scan_folder(
     scan_folder_with_rules(root, query, flags, cancel, Default::default())
 }
 
+#[cfg(test)]
 fn scan_folder_with_rules(
     root: PathBuf,
     query: String,
     flags: Flags,
     cancel: Arc<AtomicBool>,
     rules: crate::quick_open::FolderRules,
+) -> SearchReport {
+    scan_update(root, query, flags, cancel, rules, None)
+}
+
+// Resolve only the names supplied by the watcher. Membership is established
+// at every ancestor, never by following a junction into another workspace.
+fn patch_index(
+    root: &Path,
+    policy: &crate::quick_open::Policy,
+    mut previous: SearchReport,
+    changed: BTreeSet<PathBuf>,
+) -> Option<(SearchReport, Vec<PathBuf>)> {
+    if previous.max_files != policy.limits.max_files
+        || previous.limited
+        || previous.failure.is_some()
+        || previous.cancelled
+        || !previous.errors.is_empty()
+        || crate::quick_open::linked(&std::fs::symlink_metadata(root).ok()?)
+    {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for relative in changed {
+        if policy.pruned(&relative) {
+            continue;
+        }
+        let mut path = root.to_owned();
+        let mut present = false;
+        let mut components = relative.components().peekable();
+        while let Some(part) = components.next() {
+            if !matches!(part, std::path::Component::Normal(_)) {
+                return None;
+            }
+            path.push(part);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if crate::quick_open::linked(&meta) => return None,
+                Ok(meta) if meta.is_dir() && components.peek().is_some() => {}
+                Ok(meta) if meta.is_file() && components.peek().is_none() => present = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    present = false;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        if present {
+            paths.push(path.clone());
+        } else if previous
+            .admitted
+            .range(path.clone()..)
+            .next()
+            .is_some_and(|(old, _)| old != &path && old.starts_with(&path))
+        {
+            return None;
+        }
+        if let Some(kind) = previous.admitted.remove(&path) {
+            match kind {
+                Admitted::Text => previous.scanned -= 1,
+                Admitted::Large => {
+                    previous.large -= 1;
+                    previous.skipped -= 1;
+                }
+                Admitted::Unsupported => {
+                    previous.unsupported -= 1;
+                    previous.skipped -= 1;
+                }
+            }
+        }
+        previous.hits.retain(|hit| hit.path != path);
+    }
+    if previous.admitted.len() + paths.len() > policy.limits.max_files {
+        return None;
+    }
+    log::debug!(
+        "folder search reason=watch-delta root=workspace reread={} retained={}",
+        paths.len(),
+        previous.admitted.len()
+    );
+    Some((previous, paths))
+}
+
+fn scan_update(
+    root: PathBuf,
+    query: String,
+    flags: Flags,
+    cancel: Arc<AtomicBool>,
+    rules: crate::quick_open::FolderRules,
+    delta: Option<Delta>,
 ) -> SearchReport {
     let mut result = SearchReport {
         max_files: rules.max_scan_files,
@@ -504,14 +628,30 @@ fn scan_folder_with_rules(
             }
         }
     };
-    let discovered = crate::quick_open::discover(&root, &policy, &cancel, "folder-search");
-    result.skipped = discovered.skipped;
-    result.ignored = discovered.excluded;
-    result.limited = discovered.limited;
-    result.file_limit = discovered.limited;
-    result.errors = discovered.errors;
-    for file in discovered.files {
-        let path = file.path;
+    let reason = if delta.is_some() {
+        "delta-invalid"
+    } else {
+        "folder-search"
+    };
+    let patch = delta.and_then(|(report, names)| patch_index(&root, &policy, report, names));
+    let incremental = patch.is_some();
+    let paths = if let Some((prior, paths)) = patch {
+        result = prior;
+        paths
+    } else {
+        let discovered = crate::quick_open::discover(&root, &policy, &cancel, reason);
+        result.skipped = discovered.skipped;
+        result.ignored = discovered.excluded;
+        result.limited = discovered.limited;
+        result.file_limit = discovered.limited;
+        result.errors = discovered.errors;
+        discovered.files.into_iter().map(|file| file.path).collect()
+    };
+    #[cfg(test)]
+    result.visited.clear();
+    for path in paths {
+        #[cfg(test)]
+        result.visited.push(path.clone());
         if cancelled() {
             result.cancelled = true;
             break;
@@ -538,6 +678,7 @@ fn scan_folder_with_rules(
         if meta.len() > FOLDER_SEARCH_BYTES as u64 {
             result.skipped += 1;
             result.large += 1;
+            result.admitted.insert(path, Admitted::Large);
             continue;
         }
         let mut bytes = Vec::new();
@@ -551,16 +692,19 @@ fn scan_folder_with_rules(
         if bytes.len() > FOLDER_SEARCH_BYTES {
             result.skipped += 1;
             result.large += 1;
+            result.admitted.insert(path, Admitted::Large);
             continue;
         }
         if bytes.contains(&0) {
             result.skipped += 1;
             result.unsupported += 1;
+            result.admitted.insert(path, Admitted::Unsupported);
             continue;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             result.skipped += 1;
             result.unsupported += 1;
+            result.admitted.insert(path, Admitted::Unsupported);
             continue;
         };
         // Share the editor's byte coordinates for mixed line endings and UTF-8 BOM.
@@ -571,6 +715,7 @@ fn scan_folder_with_rules(
             Rope::from_str(text)
         };
         result.scanned += 1;
+        result.admitted.insert(path.clone(), Admitted::Text);
         match matcher.ranges(
             &rope,
             &query,
@@ -601,6 +746,15 @@ fn scan_folder_with_rules(
                 break;
             }
         }
+    }
+    if incremental && !cancelled() {
+        if result.limited {
+            // Preserve the deterministic first N matches when a delta reaches the hit limit.
+            return scan_update(root, query, flags, cancel, rules, None);
+        }
+        result
+            .hits
+            .sort_by(|left, right| left.path.cmp(&right.path));
     }
     result.cancelled |= cancelled();
     result

@@ -254,7 +254,11 @@ impl Shell {
         }
         self.expanded.update(|_| {});
         if !self.folder_replace.in_progress() && sidebar_search::folder_current(self) {
-            sidebar_search::run_folder(self, true);
+            if changes.rebuild.is_some() {
+                sidebar_search::run_folder(self, true);
+            } else {
+                sidebar_search::refresh_paths(self, changes.names);
+            }
         }
     }
 }
