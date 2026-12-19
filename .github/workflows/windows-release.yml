@@ -19,6 +19,14 @@ on:
         description: SHA-256 of the approved Windows x64 ZIP
         type: string
         required: true
+      installer_inputs_sha256:
+        description: Approved installer-inputs.json SHA-256 (omit for ZIP only)
+        type: string
+        required: false
+      nsh_signature:
+        description: Public detached NSH signature of latest.json (only with an update public key)
+        type: string
+        required: false
       create_draft:
         description: Create a Release draft after verifying the approved files
         type: boolean
@@ -32,6 +40,9 @@ env:
   RELEASE_TAG: ${{ inputs.tag }}
   SOURCE_RUN_ID: ${{ inputs.run_id }}
   SOURCE_RUN_ATTEMPT: ${{ inputs.run_attempt }}
+  APPROVED_INSTALLER_INPUTS: ${{ inputs.installer_inputs_sha256 }}
+  TEXZI_NSH_SIGNATURE: ${{ inputs.nsh_signature }}
+  TEXZI_NSH_PUBLIC_KEY: ${{ vars.TEXZI_NSH_PUBLIC_KEY }}
   APPROVED_ZIP_SHA256: ${{ inputs.zip_sha256 }}
 
 jobs:
