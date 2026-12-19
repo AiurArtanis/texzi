@@ -203,6 +203,20 @@ impl TextMap {
         }
         if !opaque && node.ty().name() == "blockquote" {
             super::quote_edges::map(node, &span, &source[span.clone()], &mut units);
+            // One more open node than a bare quote. Only this explicitly
+            // authored nested prefix owns the inner empty paragraph.
+            if source.get(span.clone()) == Some("> > ")
+                && node.child_count() == 1
+                && node.child(0).ty().name() == "blockquote"
+                && node.child(0).child_count() == 1
+                && node.child(0).child(0).ty().name() == "paragraph"
+                && node.child(0).child(0).content().size() == 0
+            {
+                units.push(Unit {
+                    rich: 3..3,
+                    source: span.end..span.end,
+                });
+            }
         }
         let inline_start = units.len();
         if !opaque {

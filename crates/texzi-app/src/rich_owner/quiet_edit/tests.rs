@@ -29,6 +29,20 @@ fn empty_document_atom_rules_keep_literal_undo_and_reopen() {
 }
 
 #[test]
+fn two_quote_markers_keep_the_inner_blank_and_typed_history() {
+    replay(json!({
+        "id":"Q-QUOTE-INNER-MARKER","source":"|\n\n__尾__\n",
+        "steps":[{"text":">"},{"text":" "},{"text":">"},
+              {"text":" ","path":"doc/blockquote/blockquote/paragraph","offset":0,
+               "raw":"> > \n\n__尾__\n","save":true},
+              {"undo":true,"path":"doc/blockquote/paragraph","textContent":"> "},
+              {"undo":false,"path":"doc/blockquote/blockquote/paragraph","offset":0},
+              {"text":"AB","textContent":"AB"}],
+        "untouchedSuffix":"\n\n__尾__\n","final":"> > AB\n\n__尾__\n"
+    }));
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()

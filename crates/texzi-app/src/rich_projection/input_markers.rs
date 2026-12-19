@@ -367,6 +367,16 @@ impl Projection {
         let kind = target.ty().name();
         let (paragraph, leader) = match (block.node.ty().name(), kind) {
             ("paragraph", _) => (&block.node, 0),
+            // The host's wrapping rule can add a second quote. Restrict
+            // the rewrite to the inner typed marker, not the outer prefix.
+            ("blockquote", "blockquote")
+                if block.node.child_count() == 1
+                    && target.child_count() == 1
+                    && target.child(0).ty().name() == "blockquote"
+                    && raw.starts_with("> ") =>
+            {
+                (block.node.child(0), 2)
+            }
             ("bulletList", "taskList")
                 if block.node.child_count() == 1 && block.node.child(0).child_count() == 1 =>
             {
