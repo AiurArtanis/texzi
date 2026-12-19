@@ -1,4 +1,6 @@
 {
+  "search.jump": "Open match ↵",
+  "search.rules": "Settings → Folder · Up to {max} files. Excludes .git, node_modules, target and custom patterns {globs}. Supported UTF-8 files only. ↑/↓ to preview, Enter to open, Esc to close.",
   "folders.quickDetail": "Excluded by rules: {count}. ",
   "folders.mute": "Don’t show again",
   "folders.save": "Save folder rules",

@@ -70,6 +70,9 @@ pub(super) fn install(s: &Rc<Shell>) {
                 }
             } else {
                 cancel_folder(&s);
+                if panel != "folder" {
+                    s.search_help.set(false);
+                }
                 if panel != "folder" && composing {
                     s.search_composing.set(false);
                 }
@@ -248,6 +251,22 @@ impl SearchHit {
             column: rope.char_to_utf16_cu(hit) - rope.char_to_utf16_cu(first) + 1,
             text: format!("{prefix}{text}"),
             matched,
+            adjacent: stamp.as_ref().map(|_| {
+                let snippet = |index: usize| {
+                    if index >= rope.len_lines() {
+                        return String::new();
+                    }
+                    rope.line(index)
+                        .chars()
+                        .take(120)
+                        .take_while(|c| !matches!(c, '\r' | '\n'))
+                        .collect::<String>()
+                };
+                (
+                    line.checked_sub(1).map(snippet).unwrap_or_default(),
+                    snippet(line + 1),
+                )
+            }),
             source_match: range,
             stamp,
         }

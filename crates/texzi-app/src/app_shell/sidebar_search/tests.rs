@@ -79,3 +79,18 @@ fn folder_rules_share_the_file_budget_but_report_decode_and_size_skips_separatel
     assert_eq!(report.hits[0].path, root.join("b.md"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn disk_preview_keeps_the_adjacent_lines_bounded_and_preserves_source_coordinates() {
+    let body = Rope::from_str(&format!("{}\n中😀 needle\nafter\n", "前".repeat(200)));
+    let from = body.to_string().find("needle").unwrap();
+    let hit = SearchHit::preview(
+        Path::new("note.md"),
+        &body,
+        from..from + 6,
+        Some(Arc::new(FileStamp::new(&body))),
+    );
+    assert_eq!(hit.adjacent, Some(("前".repeat(120), "after".into())));
+    assert_eq!(&hit.text[hit.matched], "needle");
+    assert_eq!((hit.line, hit.column), (2, 5));
+}

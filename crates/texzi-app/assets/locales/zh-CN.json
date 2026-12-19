@@ -1,4 +1,6 @@
 {
+  "search.jump": "跳转正文 ↵",
+  "search.rules": "设置 → 文件夹 · 最多 {max} 个文件。排除 .git、node_modules、target 和自定义规则 {globs}。仅搜索受支持的 UTF-8 文本。↑/↓ 预览，Enter 跳转，Esc 收起。",
   "folders.quickDetail": "规则排除 {count} 项。",
   "folders.mute": "不再显示",
   "folders.save": "保存此目录规则",
