@@ -1,4 +1,6 @@
 //! Runs the mounted Windows keymap and input sink against the real Store.
+#[path = "rich_edit_fidelity_tests/divider_paint.rs"]
+mod divider_paint;
 #[path = "rich_edit_fidelity_tests/mapped_edits.rs"]
 mod mapped_edits;
 #[path = "rich_edit_fidelity_tests/source_states.rs"]
@@ -54,6 +56,7 @@ struct Workpad {
     keys: Option<Arc<nsh_core::keymap::Keymap>>,
     sink: String,
     count: u32,
+    fills: Option<std::collections::HashMap<NodeId, nsh_core::Color>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +73,10 @@ struct Sample {
 
 impl Workpad {
     fn new(raw: &str) -> Self {
+        Self::with_palette(raw, None)
+    }
+
+    fn with_palette(raw: &str, palette: Option<(crate::origami::PaletteId, bool)>) -> Self {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -83,6 +90,14 @@ impl Workpad {
         let mut env = Environment::default();
         env.os = Os::Windows;
         env.window = size;
+        if let Some((id, dark)) = palette {
+            env.dark = dark;
+            core.set_class_environment(nsh_core::tailwind::ClassEnvironment {
+                dark,
+                ..Default::default()
+            });
+            core.set_tokens(crate::origami::palette_tokens(id).clone());
+        }
         core.set_environment(env);
         core.mount_root(&Root::new::<Workbench>(|| ()));
         let mut pad = Self {
@@ -95,6 +110,7 @@ impl Workpad {
             keys: None,
             sink: String::new(),
             count: 0,
+            fills: palette.map(|_| Default::default()),
         };
         pad.drain();
         assert!(pad.core.component_event(
@@ -112,6 +128,16 @@ impl Workpad {
             if let Some(batch) = self.core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::ViewStyle { id, style } => {
+                            if let Some(fills) = &mut self.fills {
+                                fills.insert(id, style.background_color);
+                            }
+                        }
+                        MountItem::Delete { id } => {
+                            if let Some(fills) = &mut self.fills {
+                                fills.remove(&id);
+                            }
+                        }
                         MountItem::Keymap(map) => self.keys = Some(map),
                         MountItem::Create {
                             id,
