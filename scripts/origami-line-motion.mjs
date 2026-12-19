@@ -90,6 +90,7 @@ export function lineStrip(css, source, id) {
         const fields = Object.fromEntries([...props.matchAll(/([\w-]+):\s*([^;]+)/g)].map(m => m.slice(1)));
         for (const pct of numbers(at)) keys.push({at:pct/100,...fields});
       }
+      keys.sort((a,b) => a.at - b.at);
       tracks.set(cls,{ keys, duration:+anim[2], curve:anim[3] });
     }
   }
@@ -108,5 +109,6 @@ export function lineStrip(css, source, id) {
   assert(duration > 0, id);
   const last = Math.ceil(duration*.06);
   const frames = Array.from({length:last+1},(_,i) => parts.map(fn => fn(i*duration/last)).join(''));
+  assert(new Set(frames).size >= 3, id + ' motion collapsed');
   return {svg:frames[0],frames:[duration,...frames].join('\n')+'\n'};
 }

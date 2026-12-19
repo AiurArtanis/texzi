@@ -219,7 +219,7 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                             icon,
                             16.0,
                             move || match action {
-                                Command("texzi.sidebar.toggle") => !icon_shell.drawer().get(),
+                                Command("texzi.sidebar.toggle") => !icon_shell.sidebar_actually_visible(),
                                 Command("texzi.view.toggleZen") => icon_shell.zen.get(),
                                 Command("texzi.group.splitRight") => icon_shell.second_active.get(),
                                 _ => false,

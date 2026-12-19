@@ -1165,6 +1165,8 @@
   "shell.thisDocumentIsNotInMarkdownMode": "This document is not in Markdown mode.",
   "shell.thisTabCannotBeSplitRightNow": "This tab cannot be split right now.",
   "shell.thisWindowCannotSwitchTabsRightNow": "This window cannot switch tabs right now.",
+  "shell.collapseSidebar": "Collapse Sidebar",
+  "shell.expandSidebar": "Expand Sidebar",
   "shell.toggleSidebar": "Toggle Sidebar",
   "shell.undoTransform": "Text transformed. Press Ctrl+Z to undo in one step.",
   "shell.useSettings": "Use Settings",

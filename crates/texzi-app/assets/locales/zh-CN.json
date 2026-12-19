@@ -1165,6 +1165,8 @@
   "shell.thisDocumentIsNotInMarkdownMode": "当前文档未采用 Markdown 语言模式。",
   "shell.thisTabCannotBeSplitRightNow": "所选标签当前不能拆分。",
   "shell.thisWindowCannotSwitchTabsRightNow": "当前窗口暂不能切换已打开的标签。",
+  "shell.collapseSidebar": "收起侧边栏",
+  "shell.expandSidebar": "展开侧边栏",
   "shell.toggleSidebar": "切换侧边栏",
   "shell.undoTransform": "已应用文本处理，可按 Ctrl+Z 一次撤销",
   "shell.useSettings": "继承设置",
