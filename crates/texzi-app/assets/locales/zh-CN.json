@@ -1,4 +1,7 @@
 {
+  "settings.fontEmpty": "没有匹配的字体",
+  "settings.fontFilter": "搜索字体…",
+  "settings.category.folder": "文件夹",
   "autoSave.encodingError": "当前编码无法保存部分字符，请手动保存并检查编码。",
   "autoSave.paused": "已暂停 {name} 的自动保存 · {info}",
   "blitz.aboutSafeInsertion": "查看安全回填说明",

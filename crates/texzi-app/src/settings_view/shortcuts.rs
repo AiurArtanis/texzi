@@ -128,6 +128,29 @@ impl SettingsView {
         }
     }
 }
+pub(super) fn keycap(bound: bool) -> nsh_base::ButtonElement {
+    center_action(nsh_base::button())
+        .h(px(26.0))
+        .max_w(relative(1.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .app_class(
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        )
+        .when(bound, |chip| chip.bg(|| color("surface-recessed")))
+        .when(!bound, |chip| {
+            chip.app_class("border-dashed italic")
+                .border(|| px(1.0))
+                .border_color(quiet_divider_color)
+                .text_color(secondary_foreground)
+        })
+        .hover(|style| {
+            style
+                .bg(|| color("selected-bg"))
+                .text_color(|| color("selected-text"))
+        })
+}
+
 fn button(label: String, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
     center_action(nsh_base::button())
         .app_class(CONTROL_STATES)
@@ -222,15 +245,26 @@ pub(super) fn rows(
                             )
                             .gap(px(4.0))
                             .child(
-                                button(caption.clone(), move || {
-                                    if !listen.composing()
-                                        && !listen.transfer_pending.get_untracked()
-                                    {
-                                        listen.recorder.set(Recorder::Listening(id, false));
-                                    }
-                                })
-                                .accessibility_label(format!("{name} · {caption}"))
-                                .test_id(&format!("texzi.shortcuts.record.{id}")),
+                                keycap(active || caption != i18n::text("shortcuts.unbound"))
+                                    .child(
+                                        text(caption.clone())
+                                            .number_of_lines(1)
+                                            .text_overflow(nsh_core::EllipsizeMode::Tail)
+                                            .text_size(px(font_size("label"))),
+                                    )
+                                    .tooltip(
+                                        nsh_base::tooltip()
+                                            .child(text(caption.clone()).max_w(px(320.0))),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        if !listen.composing()
+                                            && !listen.transfer_pending.get_untracked()
+                                        {
+                                            listen.recorder.set(Recorder::Listening(id, false));
+                                        }
+                                    })
+                                    .accessibility_label(format!("{name} · {caption}"))
+                                    .test_id(&format!("texzi.shortcuts.record.{id}")),
                             )
                             .child(
                                 button(crate::i18n::text("shortcuts.reset").into(), move || {

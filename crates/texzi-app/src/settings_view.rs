@@ -37,6 +37,7 @@ const CATEGORIES: &[&str] = &[
     "常用",
     "编辑器",
     "外观",
+    "文件夹",
     "文件与恢复",
     "Markdown",
     "窗口与标签",
@@ -400,33 +401,28 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
         .gap(px(2.0))
         .children(CATEGORIES.iter().copied().map(move |category| {
             let icon = match category {
-                "常用" => Some(("settings-general", 16.0)),
-                "编辑器" => Some(("settings-editor", 16.0)),
-                "文件与恢复" => Some(("settings-files", 16.0)),
-                "外观" => Some(("theme-palette", 15.0)),
-                "Markdown" => Some(("markdown-doc", 15.0)),
-                "窗口与标签" => Some(("layout-switch", 15.0)),
-                "快捷键" => Some(("keyboard", 15.0)),
-                "应用日志" => Some(("settings-logs", 16.0)),
-                "关于与更新" => Some(("update-download", 15.0)),
-                _ => None,
+                "常用" => "settings-general",
+                "编辑器" => "settings-editor",
+                "外观" => "theme-palette",
+                "文件夹" => "folder",
+                "文件与恢复" => "settings-files",
+                "Markdown" => "markdown-doc",
+                "窗口与标签" => "layout-switch",
+                "快捷键" => "keyboard",
+                "应用日志" => "settings-logs",
+                "关于与更新" => "update-download",
+                _ => unreachable!(),
             };
             nsh_base::button()
                 .disabled(transfer_pending)
                 .h(px(if compact { 28.0 } else { 27.0 }))
                 .accessibility_label(category_label(category))
                 .flex_shrink_0()
-                .px(px(12.0))
-                .justify_center()
-                .items_start()
-                .when(icon.is_some(), |button| {
-                    button
-                        .flex_row()
-                        .items_center()
-                        .justify_start()
-                        .gap(px(6.0))
-                })
-                .when(compact, center_action)
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .gap(px(6.0))
                 .rounded(px(7.0))
                 .app_class(CONTROL_STATES)
                 .bg(move || {
@@ -444,7 +440,12 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                     })
                 })
                 .selected(move || section.get() == category)
-                .child(icon.map(|(icon, size)| crate::origami_icons::glyph(icon, size)))
+                .child(
+                    view()
+                        .size(px(16.0))
+                        .flex_shrink_0()
+                        .child(crate::origami_icons::glyph(icon, 16.0)),
+                )
                 .child(
                     text(category_label(category))
                         .text_size(px(font_size("label")))
@@ -1058,9 +1059,6 @@ fn group_heading(label: &'static str, logs: bool) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .pb(px(8.0))
-        .border_b(border_width)
-        .border_color(|| color("seam-strong"))
         .child(logs.then(|| crate::origami_icons::glyph("settings-logs", 20.0)))
         .child(
             text(label)
@@ -1073,6 +1071,7 @@ fn group_heading(label: &'static str, logs: bool) -> impl IntoElement {
 
 fn category_label(category: &'static str) -> &'static str {
     match category {
+        "文件夹" => i18n::text("settings.category.folder"),
         "外观" => i18n::text("settings.category.appearance"),
         "编辑器" => i18n::text("settings.category.editor"),
         "文件与恢复" => i18n::text("settings.category.files"),
@@ -1104,7 +1103,6 @@ fn current_description(settings: &settings::Settings, id: &str) -> String {
 struct HeaderInsets {
     title: Points,
     icon: Points,
-    source: Points,
     reset: Points,
     key: Points,
 }
@@ -1124,15 +1122,13 @@ fn header_insets() -> HeaderInsets {
         (height * scale + m.ascent.0 - m.descent.0) / 2.0
     };
     let title = baseline(500, 13.5, 20.0, &family);
-    let source = 1.0 + baseline(400, 11.5, 18.0, &family);
     let reset = baseline(400, 12.0, 20.0, &family);
     let key = baseline(600, 10.0, 20.0, "Cascadia Mono, Consolas, monospace");
-    let common = title.max(source).max(reset).max(key);
+    let common = title.max(reset).max(key);
     HeaderInsets {
         title: px(common - title),
         // Anchor the fixed glyph to the scaled first line, even when the header wraps.
         icon: px(common - title + (20.0 * scale - 16.0) / 2.0),
-        source: px(common - source),
         reset: px(common - reset),
         key: px(common - key),
     }
@@ -1212,20 +1208,10 @@ fn row(
     show_key: bool,
     insets: Memo<HeaderInsets>,
 ) -> impl IntoElement {
-    let source = settings.clone();
-    let source_scope = state.clone();
-    let source = computed(move || {
-        source
-            .effective(id, selected_root(&source_scope, root).as_deref())
-            .1
-    });
     let scope = state.clone();
     let can_edit =
         computed(move || settings::folder_supported(id) || selected_root(&scope, root).is_none());
-    let inline_reset = !matches!(
-        id,
-        settings::THEME | settings::PALETTE | settings::BLITZ_SHORTCUT
-    );
+    let inline_reset = !matches!(id, settings::THEME | settings::PALETTE);
     let palette_row = id == settings::PALETTE;
     let description_settings = settings.clone();
     let reset = settings.clone();
@@ -1290,19 +1276,6 @@ fn row(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(|| color("syn-kw"))
                         }))
-                        .child(
-                            view()
-                                .mt(move || insets.get().source)
-                                .rounded_full()
-                                .px(px(7.0))
-                                .py(px(1.0))
-                                .bg(move || color(if source.get() == "默认" { "paper-subtle" } else { "selected-bg" }))
-                                .child(
-                                    text(move || i18n::format("settings.sourceLabel", &[("source",&i18n::text(match source.get() {"默认"=>"settings.source.default","当前文件夹"=>"settings.source.folder",_=>"settings.source.user"}))]))
-                                        .text_size(px(11.5)).line_height(px(18.0))
-                                        .text_color(move || color(if source.get() == "默认" { "ink-2" } else { "selected-text" })),
-                                ),
-                        )
                         .child(when(
                             move || inline_reset && can_edit.get(),
                             move || reset_action(reset.clone(), id, reset_scope.clone(), root).mt(move || insets.get().reset),
@@ -1436,10 +1409,9 @@ fn localized_content(
                 .px(move || px(if narrow.get() { 12.0 } else { 34.0 }))
                 .pt(move || px(if narrow.get() { 12.0 } else { 22.0 }))
                 .pb(move || px(if narrow.get() { 12.0 } else { 32.0 }))
-                .gap(px(18.0))
                 .child(
                     view()
-                        .pb(px(16.0))
+                        .pb(px(10.0))
                         .border_b(border_width)
                         .border_color(quiet_divider_color)
                         .flex_row()
@@ -1584,6 +1556,43 @@ fn localized_content(
                     })
                 }))
                 .child(
+                    // This sibling reserves the entire sticky strip once. The scroll
+                    // viewport starts below it, including on restored offsets.
+                    view()
+                        .w_full()
+                        .h(px(50.0))
+                        .flex_shrink_0()
+                        .test_id("texzi.settings.heading")
+                        .justify_center()
+                        .bg(|| {
+                            let paper = color("paper");
+                            if nsh_core::element::tokens().number("shell-wash") == Some(1.0) {
+                                AdaptiveColor::new(paper.light.alpha(0.86), paper.dark.alpha(0.88))
+                            } else {
+                                paper
+                            }
+                        })
+                        .style_when(
+                            || nsh_core::element::tokens().number("workbench-mica") == Some(1.0),
+                            |style| style.backdrop_blur(px(14.0)),
+                        )
+                        .border_b(|| px(1.0))
+                        .border_color(quiet_divider_color)
+                        .child(dynamic(move || {
+                            let category = section.get();
+                            let filtered = !term.get().is_empty();
+                            group_heading(
+                                if filtered {
+                                    i18n::text("settings.search")
+                                } else {
+                                    category_label(category)
+                                },
+                                !filtered && category == "应用日志",
+                            )
+                            .into_element()
+                        })),
+                )
+                .child(
                     page.flex_1()
                         .min_h(px(0.0))
                         .child(view().px(focus_gutter).child(dynamic(move || {
@@ -1646,18 +1655,8 @@ fn localized_content(
                                     no_results(term, query, transfer_pending)
                                 };
                             }
-                            let heading = || {
-                                group_heading(
-                                    if term.is_empty() {
-                                        category_label(category)
-                                    } else {
-                                        i18n::text("settings.search")
-                                    },
-                                    logs && term.is_empty(),
-                                )
-                            };
                             if let SettingsRows::Bindings(indices) = results {
-                                let mut items = view().gap(px(6.0)).child(heading());
+                                let mut items = view().gap(px(6.0));
                                 if blitz {
                                     items = items.child(row(
                                         settings.clone(),
@@ -1739,7 +1738,6 @@ fn localized_content(
                             if fonts && fonts_first {
                                 list = font_group(list);
                             }
-                            list = list.child(heading());
                             for id in fields {
                                 list = list.child(row(
                                     settings.clone(),
@@ -2245,6 +2243,7 @@ mod tests {
 
             let mut labels = BTreeMap::new();
             let mut row = None;
+            let mut heading = None;
             let mut borders = BTreeMap::new();
             for _ in 0..6 {
                 core.run_component_tasks();
@@ -2255,6 +2254,9 @@ mod tests {
                                 borders.insert(id, style.borders);
                             }
                             MountItem::ViewProps { id, props } => {
+                                if props.test_id.as_deref() == Some("texzi.settings.heading") {
+                                    heading = Some(id);
+                                }
                                 if props.test_id.as_deref() == Some("texzi.settings.row") {
                                     row = Some(id);
                                 }
@@ -2284,6 +2286,12 @@ mod tests {
                 }))
                 .unwrap()
             };
+            let strip = core.measure(heading.expect("the heading mounts")).unwrap();
+            assert_eq!(strip.frame.size.height, px(50.0));
+            assert!(
+                core.measure(row.unwrap()).unwrap().page.y
+                    >= strip.page.y + strip.frame.size.height
+            );
             let edge = borders[&row.expect("the matched setting row mounts")].widths;
             assert_eq!(
                 (edge.left, edge.right, edge.top),
