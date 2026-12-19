@@ -3791,3 +3791,129 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
             .any(|(id, label)| *id != anchor && label == super::SPOTLIGHT_LABEL)
     );
 }
+
+#[component]
+fn SelectedJavaFixture() -> impl IntoElement {
+    use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+    let reference = component_ref::<nsh_base::editor::Editor>();
+    RECTANGLE_EDITOR.set(Some(reference));
+    let source = NativeView::fixture("int value = 42;");
+    provide_context(source.buffer());
+    RECTANGLE_SOURCE.with(|slot| *slot.borrow_mut() = Some(source));
+    let mut hit = EditorDecoration::default();
+    hit.range = EditorRange::new(EditorPosition::new(0, 12), EditorPosition::new(0, 14));
+    hit.class = Some(super::code_hit_class(false).into());
+    nsh_base::editor::editor()
+        .component_ref(&reference)
+        .highlight_language(Some(SharedString::from("java")))
+        .styles(|| super::source_selection_style("java"))
+        .decorations(vec![hit])
+        .line_numbers(false)
+        .size_full()
+}
+
+#[test]
+fn selected_java_source_uses_mounted_opaque_fill_and_token_ink() {
+    use crate::origami::{PaletteId, palette_tokens};
+    use nsh_base::editor::{EditorApi, EditorPosition, EditorSelection};
+    use std::time::{Duration, Instant};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    for dark in [false, true] {
+        let size = Size::new(px(540.), px(140.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            dark,
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.set_class_environment(nsh_core::tailwind::ClassEnvironment {
+            dark,
+            ..Default::default()
+        });
+        core.set_tokens(palette_tokens(PaletteId::MistWhite).clone());
+        core.mount_root(&Root::new::<SelectedJavaFixture>(|| ()));
+        core.run_component_tasks();
+        let mut initial = core.commit();
+        let reference = RECTANGLE_EDITOR.take().unwrap();
+        let mut ink = None;
+        let mut hit = None;
+        for id in [PaletteId::MistWhite, PaletteId::SoftRibbon] {
+            let palette = palette_tokens(id);
+            let expected = |key: &str| -> nsh_core::Color {
+                let color = palette.color(key).unwrap();
+                if dark {
+                    color.dark.into()
+                } else {
+                    color.light.into()
+                }
+            };
+            core.set_tokens(palette.clone());
+            super::reading_column_tests::inspect(&mut core, move || {
+                assert!(
+                    super::source_selection_style("plaintext")
+                        .selection
+                        .is_none()
+                );
+                reference
+                    .api::<EditorApi>()
+                    .unwrap()
+                    .set_selections(vec![EditorSelection::new(
+                        EditorPosition::new(0, 0),
+                        EditorPosition::new(0, if id == PaletteId::MistWhite { 3 } else { 4 }),
+                    )]);
+            });
+            let mut fill = false;
+            let limit = Instant::now() + Duration::from_secs(5);
+            loop {
+                core.run_frame(Instant::now());
+                core.run_component_tasks();
+                if let Some(batch) = initial.take().or_else(|| core.commit()) {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewStyle { style, .. }
+                                if style.background_color == expected("selected-bg") =>
+                            {
+                                fill = true
+                            }
+                            MountItem::Text { text, .. } if text.text == "int value = 42;" => {
+                                ink = text.span_at(0).map(|s| s.style.color);
+                                hit = text.span_at(12).map(|s| {
+                                    (s.style.color, s.style.background.map(|bg| bg.color))
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if fill
+                    && ink == Some(expected("editor-syntax-built-in"))
+                    && hit
+                        == Some((
+                            expected("editor-syntax-number"),
+                            Some(expected("active-hit-bg")),
+                        ))
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < limit,
+                    "{id:?} dark={dark} selected={fill} int={ink:?} 42={hit:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut contrast = palette_tokens(PaletteId::SoftRibbon).clone();
+        contrast.set_number("workbench-high-contrast", 1.);
+        core.set_tokens(contrast);
+        super::reading_column_tests::inspect(&mut core, || {
+            assert!(super::source_selection_style("java").selection.is_none())
+        });
+        RECTANGLE_SOURCE.with(|slot| drop(slot.take()));
+    }
+}

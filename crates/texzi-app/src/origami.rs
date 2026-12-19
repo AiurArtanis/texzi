@@ -146,7 +146,7 @@ const ALIASES: &[(&str, &str)] = &[
 static PALETTES: [OnceLock<Tokens>; PaletteId::ALL.len()] =
     [const { OnceLock::new() }; PaletteId::ALL.len()];
 
-fn palette_tokens(id: PaletteId) -> &'static Tokens {
+pub(super) fn palette_tokens(id: PaletteId) -> &'static Tokens {
     PALETTES[id as usize].get_or_init(|| build_palette(id))
 }
 
