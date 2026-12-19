@@ -187,7 +187,7 @@ pub(super) fn verifier(offer: &Offer) -> nsh_updater::Download {
     nsh_updater::Download::new(&hex, Some(offer.bytes))
 }
 
-pub(super) fn verify_archive(file: &mut File, offer: &Offer) -> io::Result<()> {
+pub(super) fn verify_archive(file: &mut File, offer: &Offer) -> io::Result<Vec<u8>> {
     file.rewind()?;
     let mut verifier = verifier(offer);
     let mut buf = [0; 65536];
@@ -257,16 +257,35 @@ pub(super) fn verify_archive(file: &mut File, offer: &Offer) -> io::Result<()> {
             hashes.insert(name.into(), digest(item)?);
         }
     }
-    verify_inventory(&index, &offer.version.to_string(), &hashes)
+    verify_inventory(&index, &offer.version.to_string(), &hashes)?;
+    Ok(index)
 }
 
 // NSH swaps every entry in the root. Refuse untracked files (including a
 // document saved in the program directory) or a modified installed version.
 fn verify_current(root: &Path) -> io::Result<()> {
+    verify_tree(root, env!("CARGO_PKG_VERSION"), None)
+}
+
+fn verify_tree(root: &Path, version: &str, approved: Option<&[u8]>) -> io::Result<()> {
+    if !plain(root)?.is_dir()
+        || !plain(&root.join(INVENTORY))?.is_file()
+        || plain(&root.join(INVENTORY))?.len() > 1024 * 1024
+    {
+        return Err(invalid());
+    }
+    let index = fs::read(root.join(INVENTORY))?;
+    if approved.is_some_and(|exact| exact != index.as_slice()) {
+        return Err(invalid());
+    }
     let mut pending = vec![root.to_owned()];
     let mut hashes = BTreeMap::new();
     while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(dir)? {
+        let mut entries = fs::read_dir(dir)?.peekable();
+        if entries.peek().is_none() {
+            return Err(invalid());
+        }
+        for entry in entries {
             let path = entry?.path();
             let meta = plain(&path)?;
             let name = path
@@ -277,7 +296,8 @@ fn verify_current(root: &Path) -> io::Result<()> {
                 .replace('\\', "/");
             // NSH leaves the former running GUI locked until process exit.
             // It skips this reserved name on subsequent swaps as well.
-            if meta.is_file()
+            if approved.is_none()
+                && meta.is_file()
                 && name
                     .strip_prefix(".nsh-updater-old-")
                     .and_then(|s| s.strip_suffix("-texzi-app.exe"))
@@ -296,11 +316,7 @@ fn verify_current(root: &Path) -> io::Result<()> {
             }
         }
     }
-    verify_inventory(
-        &fs::read(root.join(INVENTORY))?,
-        env!("CARGO_PKG_VERSION"),
-        &hashes,
-    )
+    verify_inventory(&index, version, &hashes)
 }
 
 pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Staged> {
@@ -312,17 +328,28 @@ pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Staged> {
     // Deny writes/renames through extraction. The UI never owns a staged
     // directory while waiting for the user to choose when to install.
     let mut handle = File::options().read(true).share_mode(1).open(path)?;
-    verify_archive(&mut handle, offer)?;
+    let index = verify_archive(&mut handle, offer)?;
     // NSH removes a pre-existing staging directory. Never let it repurpose
     // content from a prior process or a reparse point sharing that name.
     let scratch = root
         .parent()
         .ok_or_else(invalid)?
         .join(format!(".nsh-updater-staged-{}-App", std::process::id()));
-    if !matches!(fs::symlink_metadata(scratch),Err(e) if e.kind()==io::ErrorKind::NotFound) {
+    if !matches!(fs::symlink_metadata(&scratch),Err(e) if e.kind()==io::ErrorKind::NotFound) {
         return Err(invalid());
     }
-    installation.stage(path).map_err(|_| invalid())
+    let staged = installation.stage(path).map_err(|_| invalid())?;
+    // Check NSH's actual extracted tree against the inventory read from
+    // the verified archive, not a second inventory supplied by staging.
+    if !plain(&scratch)?.is_dir() {
+        return Err(invalid());
+    }
+    verify_tree(
+        &scratch.join("App"),
+        &offer.version.to_string(),
+        Some(&index),
+    )?;
+    Ok(staged)
 }
 
 pub(super) fn alone() -> bool {
@@ -425,6 +452,19 @@ mod tests {
         )
         .unwrap();
         verify_current(&root).unwrap();
+        let original = fs::read(root.join(INVENTORY)).unwrap();
+        verify_tree(&root, env!("CARGO_PKG_VERSION"), Some(&original)).unwrap();
+        assert!(
+            verify_tree(
+                &root,
+                env!("CARGO_PKG_VERSION"),
+                Some(b"mismatched archive")
+            )
+            .is_err()
+        );
+        fs::create_dir(root.join("licenses")).unwrap();
+        assert!(verify_current(&root).is_err());
+        fs::remove_dir(root.join("licenses")).unwrap();
         fs::write(root.join("draft.md"), b"unsaved user work").unwrap();
         assert!(verify_current(&root).is_err());
         assert_eq!(

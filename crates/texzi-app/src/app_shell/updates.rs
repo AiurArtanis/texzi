@@ -807,7 +807,7 @@ impl Controller {
             return;
         }
         if let Err(message) = native_guard(shell) {
-            shell.notice.set(message.into());
+            shell.notice.set(crate::i18n::text(message).into());
             return;
         }
         let owner = shell.clone();
@@ -1976,11 +1976,16 @@ mod download_notice_tests {
             inspect(core, {
                 let model = controller.clone();
                 move || {
-                    let update = update_msix::Staged::fixture(std::env::temp_dir().join(format!(
+                    let dir = std::env::temp_dir().join(format!(
                         "texzi-native-later-{}-{}",
                         std::process::id(),
-                        now()
-                    )));
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    std::fs::create_dir(&dir).unwrap();
+                    let update = update_msix::Staged::fixture(dir);
                     model.state.set(State::Ready(Arc::new(update)));
                 }
             });
@@ -2000,9 +2005,11 @@ mod download_notice_tests {
                 .unwrap();
             assert!(core.component_event(later, EventKind::Press, &EventPayload::None));
             inspect(core, move || {
+                assert_eq!(controller.state.get_untracked(), State::Idle);
+                assert!(quietly_deferred(&shell, &semver::Version::new(0, 6, 1)));
                 assert!(controller.on_exit.get_untracked().is_none());
                 assert!(!controller.handle_close(&shell));
-                assert!(!matches!(controller.state.get_untracked(), State::Applying));
+                assert_eq!(controller.state.get_untracked(), State::Idle);
             });
         });
     }
