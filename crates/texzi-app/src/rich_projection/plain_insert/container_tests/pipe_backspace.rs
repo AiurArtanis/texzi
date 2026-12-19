@@ -328,6 +328,19 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
         let full = FULL_PARSE_COUNT.get() - start;
         let direct = VERBATIM_UNITS.get() - bound;
         assert_eq!(view.snapshot().unwrap().revision, rev + 1);
+        if blocks == 1 {
+            // Inspect before the independent full-slice oracle requests a dense array.
+            let checkpoints = gate
+                .with_visible_projection(rev + 1, |live| {
+                    live.blocks[0].text_map.units.sparse_checkpoints()
+                })
+                .flatten()
+                .expect("point queries must retain only the sparse index");
+            eprintln!(
+                "SINGLE_INDEX pairs={checkpoints} payload={}",
+                checkpoints * std::mem::size_of::<(usize, usize)>()
+            );
+        }
         check_large(&gate, expected, caret, depth);
         eprintln!(
             "PIPE_EDIT range={range:?} input={text:?} planned={plan:?} full={full} depth={depth:?}"

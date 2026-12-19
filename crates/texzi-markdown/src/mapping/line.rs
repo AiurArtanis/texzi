@@ -68,3 +68,39 @@ impl LineIndex {
         self.chunk(at, true).find(|unit| unit.rich.contains(&at))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapping::{DecodedLeaf, SharedUnits, bind_text};
+
+    #[test]
+    fn sampled_coordinates_match_dense_edges_across_checkpoints_and_surrogates() {
+        let raw = "a中𠀀e\u{301}👩‍💻".repeat(50);
+        for n in [1, STEP - 1, STEP, STEP + 1, 2 * STEP, 2 * STEP + 3] {
+            let text = raw.chars().take(n).collect::<String>();
+            let leaf = DecodedLeaf::prose(&text, &text, 0).unwrap();
+            let mut reference: SharedUnits = bind_text(&[(1, &text)], vec![leaf]).unwrap().into();
+            let mut index = SharedUnits::literal_line(Arc::from(text.as_str()));
+            for (a, b) in [(0, 0), (0, 9), (9, 2)] {
+                index.shift_source_between(a, b).unwrap();
+                reference.shift_source_between(a, b).unwrap();
+                for pos in 0..=text.encode_utf16().count() + 2 {
+                    assert_eq!(index.to_source(n, pos), reference.to_source(n, pos));
+                    assert_eq!(index.unit_at(n, pos), reference.unit_at(n, pos));
+                }
+                for byte in 0..=text.len() + b + 1 {
+                    assert_eq!(index.to_rich(n, byte), reference.to_rich(n, byte));
+                }
+                assert_eq!(index.sparse_checkpoints(), Some(n.div_ceil(STEP)));
+            }
+            let detached = index.clone();
+            assert!(index.endpoints().eq(reference.endpoints()));
+            assert_eq!(index.sparse_checkpoints(), None);
+            assert_eq!(index, reference);
+            index.edit(Vec::clear);
+            assert!(index.is_empty());
+            assert_eq!(detached, reference);
+        }
+    }
+}

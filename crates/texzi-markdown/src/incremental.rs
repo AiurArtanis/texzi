@@ -430,3 +430,31 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn literal_word_proof_excludes_structure_and_nonlocal_changes() {
+    let prove = |s: &str, range: Range<usize>, text: &str, target: &str| {
+        literal_line_edit(s, range, text, &target.into()).is_some()
+    };
+    assert!(prove("中文", 3..3, "𠀀", "中𠀀文"));
+    assert!(prove("甲𠀀乙", 3..7, "", "甲乙"));
+    assert!(prove("ab | cd", 1..1, "e\u{301}", "ae\u{301}b | cd"));
+    for s in [
+        "ab|cd",
+        "ab | cd\n",
+        "ab\\*",
+        "ab &amp;",
+        "ab __cd__",
+        "ab | [id]",
+        "ab $x$",
+        "ab🙂\t",
+    ] {
+        assert!(!prove(s, 1..1, "Z", &s.replacen("ab", "aZb", 1)), "{s:?}");
+    }
+    for inserted in ["", " ", "|", ">", "?", "\n", "[link]", "\u{301}"] {
+        assert!(!prove("ab", 1..1, inserted, &format!("a{inserted}b")));
+    }
+    assert!(!prove("aKb", 1..2, "X", "aXb"));
+    assert!(!prove("ab | cd", 1..1, "K", "aKb | cx"));
+    assert!(!prove("a中b | cd", 1..4, "", "ab | cd"));
+}
