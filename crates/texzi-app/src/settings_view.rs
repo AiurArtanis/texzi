@@ -2701,16 +2701,37 @@ mod tests {
                     options.push((id, name.to_string()));
                 }
             });
-            let (id, family) = options
+            let (id, title, family) = options
                 .into_iter()
-                .find(|(id, family)| {
+                .map(|(id, title)| {
+                    let family = font_picker::family_for_option(key, &title);
+                    (id, title, family)
+                })
+                .find(|(id, _, family)| {
                     core.measure(*id).is_some()
                         && !selected.iter().any(|(_, prior)| prior == family)
                 })
                 .expect("a distinct installed family in the opened menu");
             assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
-            settle_layout(&mut core, |_| {});
-            eprintln!("{key} selected {family}");
+            let mut chosen_title = None;
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { props, .. } = item
+                    && props.accessibility.role == AccessibilityRole::Combobox
+                    && props.accessibility.label.as_deref() == Some(setting_name(key))
+                {
+                    chosen_title = props
+                        .accessibility
+                        .value
+                        .and_then(|v| v.text)
+                        .map(|v| v.to_string());
+                }
+            });
+            assert_eq!(
+                chosen_title.as_deref(),
+                Some(title.as_str()),
+                "{key} UIA choice"
+            );
+            eprintln!("{key} selected {title} => {family}");
             selected.push((key, family));
             let again = path.clone();
             let expected = selected.clone();

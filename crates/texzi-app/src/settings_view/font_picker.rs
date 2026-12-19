@@ -45,6 +45,20 @@ fn installed() -> &'static BTreeMap<String, Family> {
     FAMILIES.get_or_init(|| enumerate().unwrap_or_default())
 }
 
+#[cfg(test)]
+pub(super) fn family_for_option(id: &str, title: &str) -> String {
+    // Resolve the complete accessible label against the DirectWrite catalog.
+    // A middle dot may itself be part of a registered family name.
+    let mut entries = installed().iter().filter(|(_, family)| {
+        family.title == title && (id != settings::FONT_FAMILY || family.mono)
+    });
+    let (key, _) = entries
+        .next()
+        .expect("an installed font for the UIA option");
+    assert!(entries.next().is_none(), "ambiguous font title: {title}");
+    key.clone()
+}
+
 fn enumerate() -> Option<BTreeMap<String, Family>> {
     // SAFETY: DirectWrite owns the collection. Family indices come from that collection,
     // and GetString takes a buffer sized for its UTF-16 result including the terminator.
