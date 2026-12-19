@@ -7,6 +7,28 @@ fn replay(case: serde_json::Value) {
 }
 
 #[test]
+fn empty_document_atom_rules_keep_literal_undo_and_reopen() {
+    for (id, input, result) in [
+        ("Q-RULE-DASH", "---", "---\n\n"),
+        ("Q-RULE-IMAGE", "![AB](missing.png)", "![AB](missing.png)"),
+        ("Q-RULE-UNDERLINE", "~AB~", "<u>AB</u>"),
+    ] {
+        let mut steps: Vec<_> = input
+            .chars()
+            .map(|ch| json!({"text":ch.to_string()}))
+            .collect();
+        steps.last_mut().unwrap()["ruleText"] = json!(input);
+        // Empty files have no author EOL and start with the Windows default.
+        crate::quiet_input_tests::run_case(
+            &json!({
+                "id":id,"source":"|","steps":steps,"final":result
+            }),
+            "\r\n",
+        );
+    }
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()

@@ -117,6 +117,55 @@ impl Projection {
         (&verified.doc == typed).then(|| (vec![(close, "&#96;".into())], verified))
     }
 
+    // The rule for three dashes inserts the atom before the now-empty
+    // paragraph. The first dash has already been escaped while typing.
+    // Keep the empty paragraph in the Markdown, including on reopen.
+    fn atom_input(
+        &self,
+        next: &Node,
+        meta: &serde_json::Value,
+        inserted: bool,
+    ) -> Option<(Vec<SourceEdit>, Self)> {
+        let from = usize::try_from(meta.get("from")?.as_u64()?).ok()?;
+        if meta.get("from")? != meta.get("to")? {
+            return None;
+        }
+        let end = from.checked_add(usize::from(inserted))?;
+        let at = self.doc.resolve(end).ok()?;
+        let index = at.index(0);
+        let block = self.blocks.get(index)?;
+        if block.opaque || at.depth != 1 || at.parent().ty().name() != "paragraph" {
+            return None;
+        }
+        let target = next.maybe_child(index)?;
+        let (range, replacement) = match meta.get("text")?.as_str()? {
+            "-" if target.ty().name() == "horizontalRule"
+                && next.child_count() == self.doc.child_count() + 1
+                && at.parent_offset == at.parent().content().size() =>
+            {
+                let raw = self.source.get(block.source.clone())?;
+                if raw.strip_prefix('\\').unwrap_or(raw) != if inserted { "---" } else { "--" } {
+                    return None;
+                }
+                (block.source.clone(), "---\n\n")
+            }
+            ")" if target.ty().name() == "paragraph"
+                && (0..target.child_count()).any(|i| target.child(i).ty().name() == "image") =>
+            {
+                let range = self.source_position(from)?..self.source_position(end)?;
+                if inserted && !matches!(self.source.get(range.clone())?, "\\)" | "&#41;") {
+                    return None;
+                }
+                (range, ")")
+            }
+            _ => return None,
+        };
+        let mut source = self.source.clone();
+        source.replace_range(range.clone(), replacement);
+        let verified = Self::parse_live(next, source).ok()?;
+        (&verified.doc == next).then(|| (vec![(range, replacement.into())], verified))
+    }
+
     pub(crate) fn rule_edits(
         &self,
         next: &Node,
@@ -124,6 +173,9 @@ impl Projection {
         inserted: bool,
     ) -> Option<(Vec<SourceEdit>, Self)> {
         let Some(delims) = meta.get("quietDelimiter") else {
+            if let Some(atom) = self.atom_input(next, meta, inserted) {
+                return Some(atom);
+            }
             if let Some(joined) = self.continued_marker(next, meta, inserted) {
                 return Some(joined);
             }
