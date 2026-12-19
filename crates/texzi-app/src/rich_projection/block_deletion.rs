@@ -77,7 +77,7 @@ impl Projection {
         }
         let leaf = block.node.child(0);
         let literal = leaf.text()?;
-        if !leaf.marks().is_empty() || literal.contains(['\r', '\n']) {
+        if !leaf.marks().is_empty() || literal.contains('\r') {
             return None;
         }
         let a = block.unique_text_source(1)?;
@@ -100,6 +100,17 @@ impl Projection {
                 self.source[b..].split('\n').next()?,
             )
         };
+        if literal.contains('\n') {
+            // A complete selection of the sole literal paragraph owns its
+            // internal soft breaks. clearDocument may append a markup step
+            // even though the empty paragraph is already the target. Keep
+            // padding and the final EOL outside this exact, reverified edit.
+            return (self.blocks.len() == 1
+                && block.node.ty().name() == "paragraph"
+                && horizontal(left)
+                && horizontal(right))
+            .then_some(a..b);
+        }
         if horizontal(left) && horizontal(right) && (!left.is_empty() || !right.is_empty()) {
             return Some(a..b);
         }
