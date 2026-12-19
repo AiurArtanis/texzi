@@ -118,7 +118,7 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
-    pub(super) fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         self.pending.is_empty()
     }
 
