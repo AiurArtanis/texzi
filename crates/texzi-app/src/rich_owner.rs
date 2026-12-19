@@ -540,6 +540,9 @@ impl RichOwner {
         if let Some(conversion) = equations::typed::on_leave(self, &old, &tr) {
             tr = conversion;
         }
+        if let Some(literal) = quiet_edit::literal_highlight(&old, &tr) {
+            tr = literal;
+        }
         let arm = tr
             .get_meta(equations::typed::ARM)
             .and_then(|v| usize::try_from(v.as_u64()?).ok());

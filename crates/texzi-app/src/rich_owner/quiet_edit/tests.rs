@@ -69,6 +69,14 @@ fn leading_angle_bracket_keeps_the_following_literal_keystrokes() {
 }
 
 #[test]
+fn unsupported_highlight_keeps_the_last_equal_as_text() {
+    replay(json!({"id":"Q-DOUBLE-EQUAL","source":"|\n\n__Keep__\n",
+        "steps":[{"text":"="},{"text":"="},{"text":"A"},{"text":"B"},{"text":"="},
+            {"text":"=","textContent":"==AB==","offset":6}],
+        "untouchedSuffix":"\n\n__Keep__\n","final":"==AB==\n\n__Keep__\n"}));
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()

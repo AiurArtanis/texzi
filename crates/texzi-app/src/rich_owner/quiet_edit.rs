@@ -32,6 +32,37 @@ pub(super) fn plugin(owner: u64) -> Plugin {
     Arc::new(QuietInput(owner))
 }
 
+/// NSH's starter kit recognizes ==text== as a highlight. Neither Quiet's
+/// input vocabulary nor our Markdown importer has that mark. Do not drop
+/// its last '=' or publish an unrepresentable format. Manual mark commands,
+/// composition and non-collapsed replacements do not enter this path.
+pub(super) fn literal_highlight(state: &EditorState, tr: &Transaction) -> Option<Transaction> {
+    use nsh_base::rich_editor::transform::AddMarkStep;
+    let meta = tr.get_meta("inputRule$")?;
+    let caret = state.selection().head();
+    if meta["text"] != "="
+        || meta["alreadyInserted"] != false
+        || !state.selection().empty()
+        || meta["from"] != caret
+        || meta["to"] != caret
+        || !tr.steps.iter().any(|step| {
+            step.as_any()
+                .downcast_ref::<AddMarkStep>()
+                .is_some_and(|s| s.mark.ty.name() == "highlight")
+        })
+    {
+        return None;
+    }
+    let at = state.doc().resolve(caret).ok()?;
+    if at.depth != 1 || at.parent().ty().name() != "paragraph" {
+        return None;
+    }
+    let mut literal = state.tr();
+    literal.insert_text("=", Some(caret), Some(caret));
+    literal.set_origin(TransactionOrigin::Input);
+    Some(literal)
+}
+
 fn session(kind: BlockKind, text: &str, caret: usize) -> Core {
     let block = Block::new(kind, RichText::plain(text));
     let pos = Pos::new(block.id, caret);
