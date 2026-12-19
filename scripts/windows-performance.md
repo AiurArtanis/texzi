@@ -64,6 +64,13 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 
 中文首笔对照单独设置 `TEXZI_SYNTHETIC_CJK=1`，关闭滚轮场，只开 `body.md`。原文为 UTF-8 无 BOM 的 `TEXZI-CJK-BODY` 加一个 LF。在 1:1 仅提交一次单字「中」。依次要求 `cjk_body 0 B`、`cjk_change S S`、`cjk_present S E`，且 0 < B <= S <= E。IME 提交另计 `cjk_ime` 和 `cjk_ime_present` 配对。另行核验保存字节。主窗 Present 成功时，同一编辑区须已绘出完整的 `中TEXZI-CJK-BODY`。此记录不能证明屏幕实际扫描输出或物理输入法预编辑，禁止混入原 `~` 场统计。
 
+### 单次现场诊断（不计入性能样本）
+
+仅在上述文件模式另设 `TEXZI_SYNTHETIC_DIAGNOSTICS=1`，中文和滚轮只开一项，移除 `TEXZI_SYNTHETIC_EDITS`。启动前核对固定合成稿，诊断轮有额外读盘，禁止用于性能分位统计。使用单一正文，每轮只做一次输入或向下滚轮，另核窗口、活动稿、动作和文件摘要。主窗成功绘出指定正文并绑定后，进程正常退出才在隔离根新文件 `diagnostics.txt` 留一行。缺行、截断、未绑定均按未知处理。原 `events.txt` 的校验、失败及呈交判据独立保留。
+
+- 中文场只认原始 `fixtures/body.md` 的 15 字节。若先切模式，须在首次输入前重新绘出同一完整标记。`TEXZI_DIAG1 cjk 语言 开关 本地转换 组合 提交` 取首次合成正文组合或变更时接收线程 HKL 的 `zh-Hans`（0804 或 1004）、`other`、`unknown`，以及本窗 IMM 开关和 native 标志（1、0 或 unknown）。最后两位分别表示有无观察到组合开始或预编辑、首次变更是否由组合结束提交。布局语言不证明启用了某个具体输入法，未观察到也不能排除其它输入通道。
+- 滚轮场仅认启动时 20 MiB 的 `fixtures/large.txt`，仍须原 `change_large` 和 `bound`。`TEXZI_DIAG1 wheel 到达 处理 位移` 依次表示主窗收到 WM_MOUSEWHEEL、已绑定纵向滚动节点进入滚轮处理、该节点报告正向滚轮或动画位移。三位均为 0 或 1。它们只证明同一轮内顺序观察到对应阶段，不能证明某一手势的因果、呈交或可见像素。不要把分流、未命中、非正文和未送达混为同一种失败。
+
 ### 单锚点顺序编辑（PERF3，仅合成稿）
 
 沿用隔离目录和文件门，不设置 `TEXZI_SYNTHETIC_WHEEL`、`TEXZI_SYNTHETIC_CJK`。每进程再单独设置 `TEXZI_SYNTHETIC_EDITS=short-first-rich-10`，四段依次从下表选择。只开 `fixtures` 内与形状同名的 .md 文件，使用 `windows_performance_fixtures.py` 的原始 UTF-8 字节。工作台只绑定匹配路径、长度和 SHA-256 的单组编辑视图。

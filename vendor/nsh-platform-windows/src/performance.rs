@@ -5,6 +5,7 @@ use std::{
     io::Write,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+mod diagnostics;
 pub mod edits;
 mod file_sink;
 mod recorder;
@@ -150,6 +151,7 @@ fn rich_document(row: &NshView) -> bool {
 
 pub(crate) struct Frame {
     cjk: bool,
+    cjk_owner: Option<WeakView>,
     target: Option<Target>,
     edit: Option<edits::Paint>,
     inner: recorder::Frame,
@@ -178,7 +180,7 @@ impl Frame {
             if !matches!(marker, "TEXZI-CJK-BODY" | "中TEXZI-CJK-BODY") {
                 return;
             }
-            let Some((_, rich)) = body_scope(row) else {
+            let Some((owner, rich)) = body_scope(row) else {
                 return;
             };
             let is_body = if rich { rich_document(row) } else { document };
@@ -187,6 +189,9 @@ impl Frame {
                     && !self.target.as_ref().is_some_and(|t| t.matches(row)))
             {
                 return;
+            }
+            if marker == "TEXZI-CJK-BODY" {
+                self.cjk_owner = Some(owner.downgrade());
             }
         }
         self.inner.painted(text);
@@ -209,6 +214,7 @@ impl Frame {
 #[derive(Default)]
 pub(crate) struct Trace {
     workbench: std::cell::OnceCell<crate::view::WeakView>,
+    diagnostics: Option<diagnostics::Diagnostics>,
     edits: Option<(&'static edits::Case, edits::Observer)>,
     state: RefCell<Recorder>,
     cjk: bool,
@@ -319,9 +325,29 @@ impl Trace {
                     trace.cjk = true;
                     trace.state = RefCell::new(Recorder::cjk());
                 }
+                if flag("TEXZI_SYNTHETIC_DIAGNOSTICS")
+                    && trace.edits.is_none()
+                    && std::env::var_os("TEXZI_SYNTHETIC_EDITS").is_none()
+                    && trace.manual != flag("TEXZI_SYNTHETIC_CJK")
+                {
+                    trace.diagnostics = trace
+                        .file_root
+                        .as_deref()
+                        .and_then(|root| diagnostics::Diagnostics::prepare(root, trace.manual));
+                }
             }
             Box::new(trace)
         })
+    }
+
+    fn arm_diagnostics(&self, owner: Option<WeakView>) {
+        if let Some(d) = &self.diagnostics
+            && let Some(root) = &self.file_root
+            && self.file.get().is_some()
+            && !self.failed.get()
+        {
+            d.arm(root, owner);
+        }
     }
 
     fn event(&self, kind: &str, start: i64, end: i64) {
@@ -395,6 +421,13 @@ impl Trace {
 
     pub(crate) fn wheel(&self, view: &NshView, vertical_notch: bool) {
         let now = tick();
+        if let Some(d) = &self.diagnostics
+            && self.manual
+            && d.received.get()
+            && self.bound(view)
+        {
+            d.handled.set(true);
+        }
         let kind = if !self.manual {
             "wheel"
         } else if !vertical_notch || !self.bound(view) || self.frequency <= 0 {
@@ -431,6 +464,14 @@ impl Trace {
     pub(crate) fn moved(&self, view: &NshView, y: f32, wheel_or_frame: bool) {
         if self.manual && self.bound(view) {
             let now = tick();
+            if let Some(d) = &self.diagnostics
+                && d.handled.get()
+                && wheel_or_frame
+                && y.is_finite()
+                && y > 0.
+            {
+                d.moved.set(true);
+            }
             let event = if wheel_or_frame {
                 self.motion.borrow_mut().moved(y, now, self.frequency)
             } else {
@@ -445,6 +486,7 @@ impl Trace {
     pub(crate) fn frame(&self, scale: f32) -> Frame {
         Frame {
             cjk: self.cjk,
+            cjk_owner: None,
             target: self.cjk.then(|| self.target.borrow().clone()).flatten(),
             edit: self.edits.as_ref().and_then(|(_, o)| o.frame()),
             inner: self.state.borrow().frame(),
@@ -462,6 +504,9 @@ impl Trace {
             self.finish_edit(frame.edit, end);
             return;
         }
+        if let Some(owner) = frame.cjk_owner {
+            self.arm_diagnostics(Some(owner));
+        }
         let mut large = false;
         self.state
             .borrow_mut()
@@ -477,6 +522,7 @@ impl Trace {
                 && self.motion.borrow_mut().bind_scale(frame.scale)
             {
                 self.binding.replace(frame.binding);
+                self.arm_diagnostics(None);
                 self.event("bound", 0, end);
             } else {
                 self.event("unbound", 0, end);

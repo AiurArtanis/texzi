@@ -1395,6 +1395,12 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    if msg == WM_MOUSEWHEEL
+        && let Some(id) = data.window
+        && let Some(trace) = &surface.performance
+    {
+        trace.wheel_received(id);
+    }
     if surface.testing() && users_pointer(msg) {
         return None;
     }

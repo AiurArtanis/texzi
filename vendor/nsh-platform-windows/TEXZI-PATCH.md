@@ -149,6 +149,12 @@ can begin a deletion. It never dispatches input or stores text. See the protocol
 exclusions in `scripts/windows-performance.md` and the offline controls in
 `scripts/test_windows_edit_trace.py`.
 
+A separate opt-in diagnostic run checks the complete fixed fixture before
+observing the main window. It writes only categorical thread layout and IMM
+state, composition/commit presence, or vertical wheel receipt, bound routing
+and motion to a new diagnostics.txt. No input text, keys or identifiers are
+recorded. It does not activate an input service or qualify a timing sample.
+
 ## Workbench tab middle click (#180)
 
 Only views opting in with `texzi.tab.middle-close` and a native listener receive

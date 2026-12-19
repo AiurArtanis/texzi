@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-pub(super) fn create(root: &Path) -> io::Result<File> {
+pub(super) fn pin(root: &Path) -> io::Result<Vec<File>> {
     if !root.is_absolute()
         || !matches!(root.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
         || root.components().any(|c| matches!(c, Component::ParentDir))
@@ -32,12 +32,50 @@ pub(super) fn create(root: &Path) -> io::Result<File> {
         }
         pins.push(pin);
     }
+    Ok(pins)
+}
+
+pub(super) fn fixture(path: &Path) -> io::Result<File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: live read handle and a writable output struct.
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || info.nNumberOfLinks != 1
+        || !file.metadata()?.is_file()
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+pub(super) fn create(root: &Path) -> io::Result<File> {
+    create_new(root, "events.txt")
+}
+
+pub(super) fn diagnostics(root: &Path) -> io::Result<File> {
+    create_new(root, "diagnostics.txt")
+}
+
+fn create_new(root: &Path, name: &str) -> io::Result<File> {
+    let _pins = pin(root)?;
     OpenOptions::new()
         .create_new(true)
         .write(true)
         .share_mode(FILE_SHARE_READ.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(root.join("events.txt"))
+        .open(root.join(name))
 }
 
 pub(super) fn write(mut file: &File, line: &str) -> io::Result<()> {
