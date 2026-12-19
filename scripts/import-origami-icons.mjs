@@ -158,3 +158,26 @@ const pairs = commands.map(({ commandId, iconId }) => {
 });
 save('commands.rs', header + 'pub(super) const COMMANDS: &[(&str, &str)] = &[\n' + pairs.sort().join('\n') + '\n];\n');
 console.log('Verified 91 + 1 commands, 146 mappings, 27 reversible pilots, 119 line fallbacks.');
+
+// #192: interpolate the two 16 DIP masters, keeping the back plate fixed.
+// Use the same palette tuple slots as the reversible Fluid catalog.
+const closed = read('motion/folder-fluid.frames').split('\n\n')[3].split('\n')[0];
+const opened = read('motion/folder-open-fluid.frames').split('\n\n')[1].split('\n')[0];
+const paths = [...opened.matchAll(/ d="([^"]+)"/g)].map(m => m[1]);
+const number = /-?\d+(?:\.\d+)?/g;
+const morph = Array.from({length:33}, (_, step) => {
+  let index = 0;
+  const frame = closed.replace(/ d="([^"]+)"/g, (attr, d) => {
+    const target = paths[index++];
+    assert.equal(d.replace(number,''),target.replace(number,''));
+    if (index === 1) { assert.equal(d,target); return attr; }
+    const values = target.match(number).map(Number);
+    let i = 0;
+    const mixed = d.replace(number, n => +(+n+(values[i++]-n)*step/32).toFixed(4));
+    assert.equal(i,values.length);
+    return ' d="' + mixed + '"';
+  });
+  assert.equal(index,paths.length);
+  return step === 32 ? opened : frame;
+});
+save('motion/folder-disclosure.frames', morph.join('\n')+'\n');
