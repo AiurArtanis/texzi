@@ -1452,8 +1452,10 @@ mod tests {
         assert_eq!(paused.0.all, 2);
         assert_eq!(paused.1, None);
         assert!(mounted.cards.is_empty());
+        assert!(mounted.label("不再显示").is_none());
 
-        inspect(&mut core, move || shell.close_panel());
+        let close = shell.clone();
+        inspect(&mut core, move || close.close_panel());
         settle(&mut core, &mut mounted);
         let visible = inspect(&mut core, {
             let center = center.clone();
@@ -1478,6 +1480,47 @@ mod tests {
         clock.advance_to(now() + Duration::from_millis(3499));
         settle(&mut core, &mut mounted);
         assert_eq!(mounted.cards.len(), 1);
+        clock.advance_to(now() + Duration::from_millis(1));
+        settle(&mut core, &mut mounted);
+        // Unlike an ordinary seven-second warning, the scan warning has
+        // an action. It must remain actionable after the previous deadline.
+        assert_eq!(mounted.cards.len(), 1);
+        assert!(mounted.label("警告：目录扫描已达上限").is_some());
+        let mute = mounted
+            .button_text("不再显示")
+            .expect("visible scan mute button");
+        assert_eq!(
+            mounted.labels.get(&mute).map(String::as_str),
+            Some("不再显示")
+        );
+        assert!(core.measure(mute).is_some());
+        inspect(&mut core, move || {
+            let queue = center.queue.borrow();
+            let warning = queue.entries.iter().find(|e| e.id == warning_id).unwrap();
+            assert!(warning.notice.action.is_some());
+            assert!(warning.deadline.is_none());
+        });
+        assert!(core.component_event(mute, EventKind::Press, &EventPayload::None));
+        settle(&mut core, &mut mounted);
+        assert!(mounted.cards.is_empty());
+        assert!(mounted.label("不再显示").is_none());
+
+        // A repeat for the same root is suppressed. A plain warning in the
+        // very same window remains visible for exactly seven seconds.
+        inspect(&mut core, move || {
+            shell.warn_scan_limit(PathBuf::from("notification-scan-fixture"));
+            assert_eq!(shell.notifications.display.get().all, 0);
+            shell
+                .notifications
+                .post("unrelated-warning", Severity::Warning, "普通警告", "", None);
+        });
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 1);
+        assert!(mounted.label("警告：普通警告").is_some());
+        assert!(mounted.label("警告：目录扫描已达上限").is_none());
+        clock.advance_to(now() + Duration::from_millis(6999));
+        settle(&mut core, &mut mounted);
+        assert!(mounted.label("警告：普通警告").is_some());
         clock.advance_to(now() + Duration::from_millis(1));
         settle(&mut core, &mut mounted);
         assert!(mounted.cards.is_empty());
