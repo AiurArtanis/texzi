@@ -1387,7 +1387,7 @@ pub(crate) fn client_point_is_content(hwnd: HWND, lparam: LPARAM) -> bool {
 /// there, when it is over the app's content in window `hwnd`: not over
 /// another window, a border, the system's title bar or a drawn caption
 /// button.
-fn content_under_pointer(surface: &Surface, hwnd: HWND) -> Option<((f32, f32), u32)> {
+pub(crate) fn content_under_pointer(surface: &Surface, hwnd: HWND) -> Option<((f32, f32), u32)> {
     let mut p = POINT::default();
     // SAFETY: a query with a local out value.
     unsafe { GetCursorPos(&mut p) }.ok()?;

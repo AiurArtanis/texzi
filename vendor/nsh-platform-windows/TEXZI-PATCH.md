@@ -238,3 +238,11 @@ and the existing source-ink and selection suites.
 Reuse line metrics only within the same Prepared DirectWrite layout after
 successful size and metrics calls at the identical effective width. Cuts
 retain separate metrics. See configured_width_follows_wrap_changes_and_return_to_previous_width.
+
+### Synthetic wheel preflight (#226)
+
+Optional pointer.txt is gated by the existing manual-wheel diagnostic
+fixture, explicit pointer opt-in and bound main window. Uses the real client
+hit test and downward scroll target on activation, paint and mouse events.
+No timers, injection, coordinates or window identifiers. Stops on first wheel.
+See pointer_receipts_stop_at_wheel_and_never_replace_a_leaf.

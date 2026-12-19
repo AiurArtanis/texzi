@@ -24,6 +24,9 @@ use windows::Win32::{
 #[derive(Default)]
 pub(super) struct Diagnostics {
     output: OnceCell<File>,
+    pointer: OnceCell<File>,
+    samples: Cell<u32>,
+    sampling: Cell<bool>,
     owner: std::cell::RefCell<Option<WeakView>>,
     context: OnceCell<Context>,
     composition: Cell<bool>,
@@ -99,6 +102,19 @@ fn matches_fixture(mut file: File, wheel: bool) -> io::Result<bool> {
 }
 
 impl Diagnostics {
+    fn report_pointer(&self, file: &File, now: i64, frequency: i64, hit: bool) {
+        if self.received.get() || now <= 0 || frequency <= 0 || self.samples.get() >= 512 {
+            return;
+        }
+        let seq = self.samples.get() + 1;
+        let line = format!("TEXZI_POINTER1 {seq} {now} {frequency} {}\n", u8::from(hit));
+        self.samples.set(if file_sink::write(file, &line).is_ok() {
+            seq
+        } else {
+            512
+        });
+    }
+
     pub(super) fn prepare(root: &Path, wheel: bool) -> Option<Self> {
         let dir = root.join("fixtures");
         let _pins = file_sink::pin(&dir).ok()?;
@@ -119,11 +135,71 @@ impl Diagnostics {
         }
         if let Ok(file) = file_sink::diagnostics(root) {
             let _ = self.output.set(file);
+            if self.owner.borrow().is_none()
+                && std::env::var_os("TEXZI_SYNTHETIC_CALIBRATION").is_none()
+                && std::env::var("TEXZI_SYNTHETIC_POINTER").as_deref() == Ok("1")
+                && let Ok(f) = file_sink::pointer(root)
+            {
+                let _ = self.pointer.set(f);
+            }
         }
     }
 }
 
 impl Trace {
+    // Event driven only. The real pointer may stay still across activation,
+    // so also sample after a window paint. Never request a frame or a timer.
+    pub(crate) fn observe_pointer(
+        &self,
+        surface: &Surface,
+        id: nsh_core::NodeId,
+        hwnd: HWND,
+        leave: bool,
+    ) {
+        let Some(d) = &self.diagnostics else { return };
+        let Some(file) = d.pointer.get() else { return };
+        if !self.manual
+            || self.failed.get()
+            || self.calibration.is_some()
+            || self.frequency <= 0
+            || d.received.get()
+            || d.samples.get() >= 512
+            || d.sampling.get()
+            || !self
+                .workbench
+                .get()
+                .and_then(|v| v.upgrade())
+                .is_some_and(|r| r.attached() && r.id() == id)
+        {
+            return;
+        }
+        let Some(_root) = crate::app_window::enter(surface, id) else {
+            return;
+        };
+        if self.workbench.get().and_then(|v| v.upgrade()).as_ref() != Some(&surface.input_root()) {
+            return;
+        }
+        d.sampling.set(true);
+        let now = super::tick();
+        // SAFETY: read-only foreground equality for our own live window.
+        let foreground =
+            || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd };
+        let hit = !leave
+            && foreground()
+            && self
+                .binding
+                .borrow()
+                .as_ref()
+                .and_then(super::Binding::at_start)
+                == Some(true)
+            && crate::chrome::content_under_pointer(surface, hwnd)
+                .and_then(|((x, y), _)| crate::input::scroll_target(surface, x, y, 0., 1.))
+                .is_some_and(|v| self.bound(&v))
+            && foreground();
+        d.sampling.set(false);
+        d.report_pointer(file, now, self.frequency, hit);
+    }
+
     pub(crate) fn wheel_received(&self, id: nsh_core::NodeId) {
         if let Some(d) = &self.diagnostics
             && self.manual
@@ -215,6 +291,30 @@ mod tests {
     use super::*;
     use nsh_core::ViewKind;
     use std::fs;
+
+    #[test]
+    fn pointer_receipts_stop_at_wheel_and_never_replace_a_leaf() {
+        let root =
+            std::env::temp_dir().join(format!("texzi-startup-pointer-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = file_sink::pointer(&root).unwrap();
+        let d = Diagnostics::default();
+        d.report_pointer(&file, 0, 1000, true);
+        d.report_pointer(&file, 1, 0, true);
+        d.report_pointer(&file, 10, 1000, false);
+        d.report_pointer(&file, 20, 1000, true);
+        d.received.set(true);
+        d.report_pointer(&file, 30, 1000, true);
+        drop(file);
+        assert!(file_sink::pointer(&root).is_err());
+        let path = root.join("pointer.txt");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "TEXZI_POINTER1 1 10 1000 0\nTEXZI_POINTER1 2 20 1000 1\n"
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn exact_cjk_fixture_and_new_sidecar_only() {

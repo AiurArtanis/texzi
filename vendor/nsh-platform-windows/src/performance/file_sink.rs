@@ -68,6 +68,10 @@ pub(super) fn diagnostics(root: &Path) -> io::Result<File> {
     create_new(root, "diagnostics.txt")
 }
 
+pub(super) fn pointer(root: &Path) -> io::Result<File> {
+    create_new(root, "pointer.txt")
+}
+
 pub(super) fn calibration(root: &Path) -> io::Result<File> {
     create_new(root, "calibration.txt")
 }
