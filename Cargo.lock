@@ -2520,6 +2520,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-windows",
+ "nsh-updater",
  "proc-macro2",
  "roxmltree 0.21.2",
  "semver",

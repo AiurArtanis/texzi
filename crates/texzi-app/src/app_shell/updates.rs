@@ -4,7 +4,7 @@
 use super::{
     Shell,
     notifications::{self, Severity, log::Event},
-    update_msix, update_release,
+    update_msix, update_native, update_release,
 };
 use crate::{
     origami::{CONTROL_STATES, color, ribbon},
@@ -71,6 +71,7 @@ pub(super) struct Controller {
     distribution: Distribution,
     state: Signal<State>,
     request: Cell<u64>,
+    automatic: Cell<bool>,
     #[cfg(test)]
     replies: RefCell<std::collections::VecDeque<tokio::sync::oneshot::Receiver<CheckResult>>>,
     cancel_download: RefCell<Option<Arc<AtomicBool>>>,
@@ -105,6 +106,7 @@ impl Controller {
             distribution,
             state: signal(State::Idle),
             request: Cell::new(0),
+            automatic: Cell::new(false),
             #[cfg(test)]
             replies: RefCell::default(),
             cancel_download: RefCell::new(None),
@@ -119,6 +121,14 @@ impl Controller {
         ) {
             return;
         }
+        if automatic
+            && (!auto_enabled(shell)
+                || (self.distribution == Distribution::Native
+                    && update_native::public_key().is_none()))
+        {
+            return;
+        }
+        self.automatic.set(automatic);
         let ticket = self.begin_request(shell);
         shell.notifications.dismiss_source("updates.check-failed");
         shell.notifications.dismiss_source("updates.available");
@@ -173,6 +183,10 @@ impl Controller {
         if self.request.get() != ticket || self.state.get_untracked() != State::Checking {
             return;
         }
+        if automatic && !auto_enabled(shell) {
+            self.cancel();
+            return;
+        }
         let (level, event) = match &result {
             Ok(Some(_)) => (Severity::Success, Event::Available),
             Ok(None) => (Severity::Success, Event::Current),
@@ -195,6 +209,11 @@ impl Controller {
         }
         let next = match result {
             Ok(Some(offer)) if automatic && quietly_deferred(shell, &offer.version) => State::Idle,
+            Ok(Some(offer)) if self.distribution == Distribution::Native => {
+                let controller = shell.updates.clone();
+                shell.owner.run(|| controller.start_download(shell, offer));
+                return;
+            }
             Ok(Some(offer)) => {
                 let goto = Rc::downgrade(shell);
                 shell.notifications.post(
@@ -218,7 +237,7 @@ impl Controller {
                 State::Available(offer)
             }
             Ok(None) => State::Current,
-            Err(_) if automatic => State::Idle,
+            Err(_) if automatic && self.distribution != Distribution::Native => State::Idle,
             Err(error) => {
                 let retry = Rc::downgrade(shell);
                 shell.notifications.post(
@@ -251,6 +270,12 @@ impl Controller {
         let ticket = self.request.get().wrapping_add(1);
         self.request.set(ticket);
         ticket
+    }
+
+    pub(super) fn cancel_background(&self) {
+        if self.automatic.get() {
+            self.cancel();
+        }
     }
 
     fn cancel(&self) {
@@ -473,20 +498,22 @@ impl Controller {
     }
 
     fn download(self: &Rc<Self>, shell: &Rc<Shell>, offer: Offer) {
-        if self.distribution != Distribution::Installed
+        if self.distribution == Distribution::Portable
             || !matches!(self.state.get_untracked(), State::Available(ref offered) if offered == &offer)
         {
             return;
         }
-        self.start_download(shell, offer);
+        self.automatic.set(false);
+        shell.owner.run(|| self.start_download(shell, offer));
     }
 
     fn retry_checksum(self: &Rc<Self>, shell: &Rc<Shell>, id: u64) {
         if self.request.get() == id
-            && self.distribution == Distribution::Installed
+            && self.distribution != Distribution::Portable
             && let State::ChecksumFailed { offer, .. } = self.state.get_untracked()
         {
-            self.start_download(shell, offer);
+            self.automatic.set(false);
+            shell.owner.run(|| self.start_download(shell, offer));
         }
     }
 
@@ -500,15 +527,17 @@ impl Controller {
             received: received.clone(),
         });
         let controller = self.clone();
+        let native = self.distribution == Distribution::Native;
         let shell = Rc::downgrade(shell);
         spawn(async move {
-            let result = blocking(move || update_msix::download(offer, &cancel, &received.bytes))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(crate::i18n::text("updates.downloadInterrupted")
-                        .to_owned()
-                        .into())
-                });
+            let result =
+                blocking(move || update_msix::download(native, offer, &cancel, &received.bytes))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(crate::i18n::text("updates.downloadInterrupted")
+                            .to_owned()
+                            .into())
+                    });
             controller.finish_download(shell.upgrade().as_ref(), id, result);
         });
     }
@@ -520,6 +549,10 @@ impl Controller {
         result: Result<update_msix::Staged, update_msix::DownloadError>,
     ) {
         if self.request.get() != id {
+            return;
+        }
+        if self.automatic.get() && shell.is_none_or(|s| !auto_enabled(s)) {
+            self.cancel();
             return;
         }
         self.cancel_download.replace(None);
@@ -585,6 +618,9 @@ impl Controller {
     }
 
     pub(super) fn handle_close(self: &Rc<Self>, shell: &Rc<Shell>) -> bool {
+        if self.distribution == Distribution::Native {
+            return false;
+        }
         let queued = self.on_exit.get_untracked();
         if let Some(update) = queued {
             self.apply(shell, update);
@@ -754,6 +790,60 @@ impl Controller {
         });
     }
 
+    fn apply_native(self: &Rc<Self>, shell: &Rc<Shell>, update: Arc<update_msix::Staged>) {
+        if self.distribution != Distribution::Native
+            || shell.modal.get()
+            || !matches!(self.state.get_untracked(), State::Ready(ref current) if Arc::ptr_eq(current,&update))
+        {
+            return;
+        }
+        if let Err(message) = native_guard(shell) {
+            shell.notice.set(message.into());
+            return;
+        }
+        let owner = shell.clone();
+        let controller = self.clone();
+        shell.modal.set(true);
+        self.state.set(State::Applying);
+        shell.owner.run(move || {
+            spawn(async move {
+                let result = async {
+                    let staged =
+                        blocking(move || update_native::prepare(&update.path(), &update.offer))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .ok_or("updates.nativeBlocked")?;
+                    native_guard(&owner)?;
+                    super::session_recovery::finish_for_update(&owner)
+                        .await
+                        .map_err(|_| "updates.nativeSave")?;
+                    // No yield after the last draft/file/activity guard. A stale
+                    // offer or a late edit cannot authorize a swap on exit.
+                    native_guard(&owner)?;
+                    if !update_native::alone() || update_native::installation().is_none() {
+                        return Err("updates.nativeBlocked");
+                    }
+                    nsh_core::restart::remember_program();
+                    staged.finish().map_err(|_| "updates.nativeBlocked")?;
+                    Ok(())
+                }
+                .await;
+                owner.notifications.dismiss_source(READY_NOTICE_KEY);
+                if let Err(key) = result {
+                    owner.modal.set(false);
+                    controller
+                        .state
+                        .set(State::Failed(crate::i18n::text(key).to_owned()));
+                    owner.notice.set(crate::i18n::text(key).into());
+                } else {
+                    owner.modal.set(false);
+                    nsh_core::element::restart();
+                }
+            })
+        });
+    }
+
     fn confirm(self: &Rc<Self>, shell: &Rc<Shell>, update: Arc<update_msix::Staged>) {
         if shell.escape_blocked() {
             return;
@@ -920,6 +1010,34 @@ pub(super) fn complete_interrupted_recovery(
     Some(recovery)
 }
 
+fn native_guard(shell: &Shell) -> Result<(), &'static str> {
+    if shell.blitz.blocks_restart() {
+        return Err("updates.resolveYourBlitzDraftAndBeforeInstalling");
+    }
+    if shell.handoff_pending.get()
+        || shell.saving_explicitly.get()
+        || shell.auto_saving.get().is_some()
+        || shell.folder_replace.in_progress()
+        || shell.panel_composing()
+        || shell
+            .docs
+            .with(|docs| docs.iter().any(|d| d.gate.busy() || d.controls.open()))
+    {
+        return Err("updates.finishEditingAndFileOperationsBeforeInstalling");
+    }
+    if unmatched_drafts(shell) > 0 {
+        return Err("updates.nativeSave");
+    }
+    Ok(())
+}
+
+fn auto_enabled(shell: &Shell) -> bool {
+    shell
+        .preference(crate::settings::UPDATE_CHECK_ON_STARTUP)
+        .as_bool()
+        == Some(true)
+}
+
 fn unmatched_drafts(shell: &Shell) -> usize {
     shell.docs.with(|docs| {
         docs.iter()
@@ -1061,11 +1179,15 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 match distribution {
                     Distribution::Portable => crate::i18n::text("updates.portableManualUpdates"),
                     Distribution::Installed => crate::i18n::text("updates.installed"),
+                    Distribution::Native => crate::i18n::text("updates.native"),
                 }
             ))
             .text_size(px(12.5))
             .line_height(px(19.0))
             .text_color(|| color("ink-2")),
+        )
+        .child(
+            (distribution==Distribution::Native).then(||text(crate::i18n::text(if update_native::public_key().is_some(){"updates.nativePolicy"}else{"updates.nativeManual"})).text_size(px(12.5)).line_height(px(19.0)).text_color(||color("ink-2"))),
         )
         .child(
             text(move || last_checked(&checked))
@@ -1082,6 +1204,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 move || model.check(&check_shell, false),
             );
             match controller.state.get() {
+                State::Idle if distribution==Distribution::Native && update_native::public_key().is_none()=>action(crate::i18n::text("updates.manualDownload"),Some("update-download"),|| open_release(RELEASE_PAGE.into())).into_element(),
                 State::Idle => check.into_element(),
                 State::Checking => {
                     let cancel = controller.clone();
@@ -1133,6 +1256,8 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                     let download_model = controller.clone();
                     let download_shell = shell.clone();
                     let install_offer = offer.clone();
+                    let copy_sha = offer.sha256.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                    let result_shell = Rc::downgrade(&shell);
                     let sha = offer.sha256[..8]
                         .iter()
                         .map(|byte| format!("{byte:02x}"))
@@ -1168,16 +1293,28 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                         Distribution::Portable => {
                                             crate::i18n::text("updates.downloadZip")
                                         }
-                                        Distribution::Installed => {
+                                        Distribution::Installed | Distribution::Native => {
                                             crate::i18n::text("updates.downloadUpdate")
                                         }
                                     },
                                     Some("update-download"),
                                     move || match distribution {
                                         Distribution::Portable => open_release(url.clone()),
-                                        Distribution::Installed => download_model
+                                        Distribution::Installed | Distribution::Native => download_model
                                             .download(&download_shell, install_offer.clone()),
                                     },
+                                ))
+                                .child(action(
+                                    crate::i18n::text("updates.copySha"),None,move ||{
+                                        let digest=copy_sha.clone();
+                                        let feedback=result_shell.clone();
+                                        spawn(async move{
+                                            let copied=matches!(nsh_core::element::set_clipboard(digest).await,nsh_core::element::ClipboardWrite::Written);
+                                            if let Some(window)=feedback.upgrade(){
+                                                window.notice.set(crate::i18n::text(if copied{"updates.shaCopied"}else{"log.copyFailed"}).into());
+                                            }
+                                        });
+                                    }
                                 ))
                                 .child(action(
                                     crate::i18n::text("updates.skipThisVersion"),
@@ -1207,6 +1344,27 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                             move || cancel.cancel(),
                         ))
                         .into_element()
+                }
+                State::Ready(update) if distribution==Distribution::Native=>{
+                    let ready=controller.clone();
+                    let restart=shell.clone();
+                    let later=controller.clone();
+                    let later_shell=shell.clone();
+                    let version=update.offer.version.clone();
+                    view().gap(px(8.0))
+                        .child(text(format!("{} · v{}",crate::i18n::text("updates.updateReady"),version)).text_color(||color("success-fg")))
+                        .child(text(crate::i18n::text("updates.nativeVerified")))
+                        .child((!update.offer.notes.is_empty()).then(||release_notes(update.offer.notes.clone())))
+                        .child(view().flex_row().flex_wrap().gap(px(6.0))
+                            .child(action(crate::i18n::text("updates.nativeNow"),Some("update-restart"),move||ready.apply_native(&restart,update.clone())))
+                            .child(action(crate::i18n::text("updates.remindMeLater"),None,move||{
+                                if matches!(later.state.get_untracked(),State::Ready(ref active) if active.offer.version==version){
+                                    later_shell.notifications.dismiss_source(READY_NOTICE_KEY);
+                                    later.dismiss(&later_shell,&version,false);
+                                }
+                            }))
+                            .child(action(crate::i18n::text("updates.releaseNotes"),None,||open_release(RELEASE_PAGE.into())))
+                        ).into_element()
                 }
                 State::Ready(update) => {
                     let ready = controller.clone();
@@ -1802,6 +1960,74 @@ mod download_notice_tests {
     }
 
     #[test]
+    fn mounted_native_later_never_schedules_install_on_exit() {
+        with_distribution(Distribution::Native, |core, shell, controller| {
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            inspect(core, {
+                let model = controller.clone();
+                move || {
+                    let update = update_msix::Staged::fixture(std::env::temp_dir().join(format!(
+                        "texzi-native-later-{}-{}",
+                        std::process::id(),
+                        now()
+                    )));
+                    model.state.set(State::Ready(Arc::new(update)));
+                }
+            });
+            controls.read(core);
+            assert!(
+                controls
+                    .button(crate::i18n::text("updates.nativeNow"))
+                    .is_some()
+            );
+            assert!(
+                controls
+                    .button(crate::i18n::text("updates.updateOnExit"))
+                    .is_none()
+            );
+            let later = controls
+                .button(crate::i18n::text("updates.remindMeLater"))
+                .unwrap();
+            assert!(core.component_event(later, EventKind::Press, &EventPayload::None));
+            inspect(core, move || {
+                assert!(controller.on_exit.get_untracked().is_none());
+                assert!(!controller.handle_close(&shell));
+                assert!(!matches!(controller.state.get_untracked(), State::Applying));
+            });
+        });
+    }
+
+    #[test]
+    fn mounted_native_background_cancel_ignores_late_results_and_preserves_manual_check() {
+        with_distribution(Distribution::Native, |core, shell, controller| {
+            inspect(core, move || {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let offer = settings_offer();
+                let ticket = controller.begin_request(&shell);
+                controller.automatic.set(true);
+                controller.cancel_download.replace(Some(cancelled.clone()));
+                controller.state.set(State::Downloading {
+                    offer: offer.clone(),
+                    received: Arc::default(),
+                });
+                controller.cancel_background();
+                assert!(cancelled.load(Ordering::Acquire));
+                controller.finish_download(
+                    Some(&shell),
+                    ticket,
+                    Err(update_msix::DownloadError::Other("stale".into())),
+                );
+                assert_eq!(controller.state.get_untracked(), State::Available(offer));
+                controller.state.set(State::Checking);
+                controller.automatic.set(false);
+                controller.cancel_background();
+                assert_eq!(controller.state.get_untracked(), State::Checking);
+            });
+        });
+    }
+
+    #[test]
     fn mounted_portable_offer_has_only_the_manual_download() {
         with_distribution(Distribution::Portable, |core, shell, controller| {
             let mut controls = SettingsControls::default();
@@ -1818,6 +2044,7 @@ mod download_notice_tests {
             });
             controls.read(core);
             assert!(controls.button("前往下载压缩包").is_some());
+            assert!(controls.button("复制 SHA-256").is_some());
             assert!(controls.button("立即下载更新").is_none());
             assert!(controls.button("取消").is_none());
             assert!(controls.has_text("发现新版本 v0.6.9"));
