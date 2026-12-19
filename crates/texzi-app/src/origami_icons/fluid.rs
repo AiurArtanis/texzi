@@ -177,6 +177,17 @@ impl Player {
     }
 }
 
+pub(super) fn folder_frame(progress: f32) -> ImageSrc {
+    static FRAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let frames = FRAMES.get_or_init(|| {
+        include_str!("../../assets/origami-icons/motion/folder-disclosure.frames")
+            .lines()
+            .collect()
+    });
+    let index = tokens().number("origami-palette").unwrap_or(0.) as usize * 2 + usize::from(dark());
+    ImageSrc::svg_markup(&theme(frames[(progress * 32.).round() as usize], index))
+}
+
 fn theme(mut svg: &str, index: usize) -> String {
     let mut out = String::with_capacity(svg.len() + 40);
     while let Some((prefix, rest)) = svg.split_once('@') {

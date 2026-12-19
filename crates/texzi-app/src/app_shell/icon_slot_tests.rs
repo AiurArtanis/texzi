@@ -120,6 +120,10 @@ struct Workbench {
 
 impl Workbench {
     fn new(width: f32) -> Self {
+        Self::mount(width, true)
+    }
+
+    fn mount(width: f32, reduce_motion: bool) -> Self {
         let size = Size::new(px(width), px(720.0));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -130,7 +134,7 @@ impl Workbench {
         core.set_environment(Environment {
             os: nsh_core::platform::Os::Windows,
             window: size,
-            reduce_motion: true,
+            reduce_motion,
             ..Default::default()
         });
         core.set_task_runtime(runtime.handle().clone());
@@ -1266,4 +1270,56 @@ fn mounted_all_scope_quick_actions_use_command_art() {
         app.check_icon(&mut issues, row, slot);
     }
     assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn explorer_reverses_the_mounted_subtree_without_jumping_to_full_height() {
+    use nsh_core::time::{Clock, now};
+    use std::time::{Duration, SystemTime};
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let files = IconFiles::new();
+    let mut app = Workbench::mount(960., false);
+    let root = files.0.clone();
+    app.update(move |shell, _| {
+        shell.sidebar.set(true);
+        shell.root.set(Some(root));
+    });
+    let click = |app: &mut Workbench| app.click(app.named(AccessibilityRole::Button, "source"));
+    let height = |app: &Workbench| {
+        app.props.iter().find_map(|(&id, p)| {
+            (p.test_id.as_deref() == Some("texzi.tree.reveal"))
+                .then(|| app.core.measure(id))
+                .flatten()
+                .map(|m| m.frame.size.height.0)
+        })
+    };
+    let tick = |app: &mut Workbench, ms| {
+        clock.advance_to(now() + Duration::from_millis(ms));
+        app.settle();
+    };
+    click(&mut app);
+    tick(&mut app, 60);
+    let partial = height(&app).expect("children clipped");
+    assert!(
+        partial > 0. && partial < 28. * TREE_FILES.len() as f32,
+        "{partial}"
+    );
+    click(&mut app);
+    assert!((height(&app).unwrap() - partial).abs() < 1.);
+    tick(&mut app, 50);
+    let closing = height(&app).unwrap();
+    assert!(closing > 0. && closing < partial);
+    click(&mut app);
+    assert!((height(&app).unwrap() - closing).abs() < 1.);
+    tick(&mut app, 220);
+    assert_eq!(height(&app), Some(28. * TREE_FILES.len() as f32));
+    click(&mut app);
+    tick(&mut app, 190);
+    assert!(height(&app).is_none());
+    assert!(
+        !app.props
+            .values()
+            .any(|p| p.accessibility.label.as_deref() == Some("AGENTS.md"))
+    );
 }

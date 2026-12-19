@@ -12,6 +12,7 @@ mod draft_close;
 mod external_change;
 mod file_location;
 pub(crate) mod find_panel;
+mod folder_motion;
 mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
@@ -729,6 +730,7 @@ struct Shell {
     split_share: Signal<f32>,
     second_active: Signal<bool>,
     expanded: Signal<Vec<PathBuf>>,
+    folder_transitions: Signal<Vec<folder_motion::Transition>>,
     hits: Signal<Vec<SearchHit>>,
     search_scope: Signal<sidebar_search::SearchScope>,
     search_query: Signal<String>,
@@ -1269,6 +1271,7 @@ impl Shell {
             split_share: signal(splitter::EQUAL_SHARE),
             second_active: signal(false),
             expanded: signal(vec![]),
+            folder_transitions: signal(vec![]),
             hits: signal(vec![]),
             search_scope: signal(sidebar_search::SearchScope::Folder),
             search_query: signal(String::new()),
@@ -5933,7 +5936,6 @@ fn activity_icon(
         )
 }
 
-const FOLDER_ICON: &str = "folder";
 const SPLIT_ICON: &str = "split-view";
 const OUTLINE_ICON: &str = "outline";
 const FILES_ICON: &str = "open-docs";
@@ -7623,7 +7625,8 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
             );
         return empty.into_element();
     };
-    let expanded = s.expanded.get();
+    let mut expanded = s.expanded.get();
+    folder_motion::retain_closing(&s, &mut expanded);
     let mut rows = vec![];
     let mut errors = vec![];
     tree_rows(&root, &expanded, 0, &mut rows, &mut errors);
@@ -7632,189 +7635,171 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         .child(
             view()
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
-                .child(each(
-                    move || rows.clone(),
-                    |entry| entry.path.clone(),
-                    move |row, _| {
-                        let TreeEntry {
-                            path,
-                            depth,
-                            directory,
-                            size,
-                        } = row.get_untracked();
-                        let label = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        let folder_shell = s.clone();
-                        let folder_path = path.clone();
-                        let opened = move || {
-                            folder_shell
-                                .expanded
-                                .with(|paths| paths.contains(&folder_path))
-                        };
-                        let disclosure = opened.clone();
-                        let kind = (!directory).then(|| file_kind(&path)).flatten();
-                        let s = s.clone();
-                        let dirty_shell = s.clone();
-                        let dirty_path = path.clone();
-                        let dirty = computed(move || {
-                            !directory
-                                && save_status::opened_document(&dirty_shell, &dirty_path)
-                                    .is_some_and(|doc| save_status::is_dirty(&doc))
-                        });
-                        let opened_in_desk = computed({
-                            let shell = s.clone();
-                            let path = path.clone();
-                            move || {
-                                bookshelf
-                                    && !directory
-                                    && save_status::opened_document(&shell, &path).is_some()
-                            }
-                        });
-                        let accessible_name = label.clone();
-                        let highlighted = s.clone();
-                        let drop_shell = s.clone();
-                        let drop_path = path.clone();
-                        let row_path = path.clone();
-                        let selected = computed(move || {
-                            highlighted.current().is_some_and(|d| {
-                                d.path.with(|p| {
-                                    p.as_ref().is_some_and(|current| {
-                                        save_status::same_path(current, &row_path)
-                                    })
+                .children(folder_motion::rows(&s, &rows, &|row| {
+                    let TreeEntry {
+                        path,
+                        depth,
+                        directory,
+                        size,
+                    } = row;
+                    let label = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let opened = folder_motion::progress(&s, &path);
+                    let disclosure = opened.clone();
+                    let kind = (!directory).then(|| file_kind(&path)).flatten();
+                    let s = s.clone();
+                    let dirty_shell = s.clone();
+                    let dirty_path = path.clone();
+                    let dirty = computed(move || {
+                        !directory
+                            && save_status::opened_document(&dirty_shell, &dirty_path)
+                                .is_some_and(|doc| save_status::is_dirty(&doc))
+                    });
+                    let opened_in_desk = computed({
+                        let shell = s.clone();
+                        let path = path.clone();
+                        move || {
+                            bookshelf
+                                && !directory
+                                && save_status::opened_document(&shell, &path).is_some()
+                        }
+                    });
+                    let accessible_name = label.clone();
+                    let highlighted = s.clone();
+                    let drop_shell = s.clone();
+                    let drop_path = path.clone();
+                    let row_path = path.clone();
+                    let selected = computed(move || {
+                        highlighted.current().is_some_and(|d| {
+                            d.path.with(|p| {
+                                p.as_ref().is_some_and(|current| {
+                                    save_status::same_path(current, &row_path)
                                 })
                             })
-                        });
-                        let button = nsh_base::button()
-                            .w_full()
-                            .h(px(28.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .justify_start()
-                            .pl(px(16.0 + depth as f32 * 14.0))
-                            .pr(px(8.0))
-                            .rounded(px(7.0))
-                            .app_class(CONTROL_STATES)
-                            .accessibility_label(move || {
-                                Some(SharedString::from(if dirty.get() {
-                                    crate::i18n::format(
-                                        "shell.accessDirty",
-                                        &[("accessible_name", &accessible_name)],
-                                    )
-                                } else if opened_in_desk.get() {
-                                    crate::i18n::format(
-                                        "shell.onDesk",
-                                        &[("accessible_name", &accessible_name)],
-                                    )
-                                } else {
-                                    accessible_name.clone()
-                                }))
-                            })
-                            .selected(selected)
-                            .bg(move || {
-                                if selected.get() {
-                                    selected_surface()
-                                } else {
-                                    rgba(0).into()
-                                }
-                            })
-                            .child(directory.then(|| {
-                                crate::origami_icons::state_glyph("chevron-right", 12.0, disclosure)
-                            }))
-                            .child(directory.then(|| {
-                                dynamic(move || {
-                                    crate::origami_icons::glyph(
-                                        if opened() { "folder-open" } else { FOLDER_ICON },
-                                        16.0,
-                                    )
-                                })
-                            }))
-                            .child(
-                                kind.and_then(|kind| kind.tree_icon)
-                                    .map(|icon| crate::origami_icons::glyph(icon, 15.0)),
-                            )
-                            .child((!bookshelf).then(|| kind.map(file_type_chip)).flatten())
-                            .child(
-                                text(label)
-                                    .text_color(move || {
-                                        color(if selected.get() {
-                                            "selected-text"
-                                        } else {
-                                            "ink-2"
-                                        })
-                                    })
-                                    .app_class(move || {
-                                        selected.get().then(|| SharedString::from("font-semibold"))
-                                    })
-                                    .text_size(px(font_size("label")))
-                                    .min_w(px(0.0))
-                                    .flex_1()
-                                    .number_of_lines(1)
-                                    .text_overflow(EllipsizeMode::Tail),
-                            )
-                            .child(size.filter(|&bytes| bytes >= LARGE_BYTES).map(|bytes| {
-                                let mib = bytes as f64 / (1024.0 * 1024.0);
-                                large_file_chip(if mib >= 1024.0 {
-                                    format!("{:.1} GiB", mib / 1024.0)
-                                } else {
-                                    format!("{mib:.0} MiB")
-                                })
-                            }))
-                            .child(when(
-                                move || {
-                                    if bookshelf {
-                                        opened_in_desk.get()
-                                    } else {
-                                        dirty.get()
-                                    }
-                                },
-                                move || {
-                                    view().size(px(6.0)).flex_shrink_0().rounded_full().bg(
-                                        move || {
-                                            color(if bookshelf { "iris" } else { "warning-fg" })
-                                        },
-                                    )
-                                },
-                            ))
-                            .on_press(move |_: &()| {
-                                if directory {
-                                    workspace_motion::library_transition();
-                                    s.expanded.update(|es| {
-                                        if let Some(at) = es.iter().position(|p| p == &path) {
-                                            es.remove(at);
-                                        } else {
-                                            es.push(path.clone());
-                                        }
-                                    });
-                                } else {
-                                    s.open(&path);
-                                }
-                            });
-                        if directory {
-                            let content = if bookshelf {
-                                bookshelf_new_file::directory_row(
-                                    drop_shell.clone(),
-                                    root.clone(),
-                                    drop_path.clone(),
-                                    button,
+                        })
+                    });
+                    let button = nsh_base::button()
+                        .w_full()
+                        .h(px(28.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .justify_start()
+                        .pl(px(16.0 + depth as f32 * 14.0))
+                        .pr(px(8.0))
+                        .rounded(px(7.0))
+                        .app_class(CONTROL_STATES)
+                        .accessibility_label(move || {
+                            Some(SharedString::from(if dirty.get() {
+                                crate::i18n::format(
+                                    "shell.accessDirty",
+                                    &[("accessible_name", &accessible_name)],
+                                )
+                            } else if opened_in_desk.get() {
+                                crate::i18n::format(
+                                    "shell.onDesk",
+                                    &[("accessible_name", &accessible_name)],
                                 )
                             } else {
-                                view().child(button)
-                            };
-                            workspace_motion::drop_zone(
-                                drop_shell,
-                                workspace_motion::DropTarget::Directory(drop_path),
-                                content,
+                                accessible_name.clone()
+                            }))
+                        })
+                        .selected(selected)
+                        .bg(move || {
+                            if selected.get() {
+                                selected_surface()
+                            } else {
+                                rgba(0).into()
+                            }
+                        })
+                        .child(directory.then(|| {
+                            crate::origami_icons::glyph("chevron-right", 12.0).rotate(move || {
+                                nsh_core::geometry::radians(
+                                    disclosure() * std::f32::consts::FRAC_PI_2,
+                                )
+                            })
+                        }))
+                        .child(directory.then(|| crate::origami_icons::folder_disclosure(opened)))
+                        .child(
+                            kind.and_then(|kind| kind.tree_icon)
+                                .map(|icon| crate::origami_icons::glyph(icon, 15.0)),
+                        )
+                        .child((!bookshelf).then(|| kind.map(file_type_chip)).flatten())
+                        .child(
+                            text(label)
+                                .text_color(move || {
+                                    color(if selected.get() {
+                                        "selected-text"
+                                    } else {
+                                        "ink-2"
+                                    })
+                                })
+                                .app_class(move || {
+                                    selected.get().then(|| SharedString::from("font-semibold"))
+                                })
+                                .text_size(px(font_size("label")))
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Tail),
+                        )
+                        .child(size.filter(|&bytes| bytes >= LARGE_BYTES).map(|bytes| {
+                            let mib = bytes as f64 / (1024.0 * 1024.0);
+                            large_file_chip(if mib >= 1024.0 {
+                                format!("{:.1} GiB", mib / 1024.0)
+                            } else {
+                                format!("{mib:.0} MiB")
+                            })
+                        }))
+                        .child(when(
+                            move || {
+                                if bookshelf {
+                                    opened_in_desk.get()
+                                } else {
+                                    dirty.get()
+                                }
+                            },
+                            move || {
+                                view()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(move || {
+                                        color(if bookshelf { "iris" } else { "warning-fg" })
+                                    })
+                            },
+                        ))
+                        .on_press(move |_: &()| {
+                            if directory {
+                                folder_motion::toggle(&s, &path);
+                            } else {
+                                s.open(&path);
+                            }
+                        });
+                    if directory {
+                        let content = if bookshelf {
+                            bookshelf_new_file::directory_row(
+                                drop_shell.clone(),
+                                root.clone(),
+                                drop_path.clone(),
+                                button,
                             )
-                            .into_element()
                         } else {
-                            button.into_element()
-                        }
-                    },
-                )),
+                            view().child(button)
+                        };
+                        workspace_motion::drop_zone(
+                            drop_shell,
+                            workspace_motion::DropTarget::Directory(drop_path),
+                            content,
+                        )
+                        .into_element()
+                    } else {
+                        button.into_element()
+                    }
+                })),
         )
         .into_element()
 }

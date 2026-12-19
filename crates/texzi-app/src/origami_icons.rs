@@ -112,6 +112,48 @@ pub(crate) fn duotone_glyph(id: &str, size: f32) -> Svg {
     icon(id, size, Ink::Duotone, || false)
 }
 
+pub(crate) fn folder_disclosure(progress: impl Fn() -> f32 + Clone + 'static) -> impl IntoElement {
+    dynamic(move || {
+        if reduce_motion() {
+            return glyph(
+                if progress() >= 0.5 {
+                    "folder-open"
+                } else {
+                    "folder"
+                },
+                16.,
+            )
+            .into_element();
+        }
+        let value = progress.clone();
+        if edition(false) == Edition::Fluid {
+            return presentation(move || fluid::folder_frame(value()), 16.).into_element();
+        }
+        let flip = progress.clone();
+        let fade = progress.clone();
+        let opening = progress.clone();
+        view()
+            .size(px(16.))
+            .flex_shrink_0()
+            .accessible(false)
+            .child(
+                glyph("folder", 16.)
+                    .absolute()
+                    .opacity(move || 1. - value())
+                    .rotate_x(move || nsh_core::geometry::radians(flip() * 14f32.to_radians())),
+            )
+            .child(
+                glyph("folder-open", 16.)
+                    .absolute()
+                    .opacity(move || fade())
+                    .rotate_x(move || {
+                        nsh_core::geometry::radians((opening() - 1.) * 16f32.to_radians())
+                    }),
+            )
+            .into_element()
+    })
+}
+
 pub(crate) fn theme_switch_glyph(size: f32) -> Svg {
     state_glyph("theme-mode-toggle", size, dark)
 }
