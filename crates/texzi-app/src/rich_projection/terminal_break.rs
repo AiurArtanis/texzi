@@ -3,6 +3,7 @@
 use super::{Block, Fragment, Projection, ReplaceStep, Schema, SourceEdit, Transaction, text_map};
 use nsh_base::rich_editor::state::{EditorState, TransactionOrigin};
 use texzi_markdown::mapping::{DecodedLeaf, Unit, bind_text};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingBreak {
@@ -93,10 +94,15 @@ impl Projection {
         if let Some(edge) = self.pending_break {
             return self.continue_line(old, next, step, edge);
         }
-        // Ordinary typing never needs to inspect a block or parse a tail.
+        // A collapsed Backspace/Delete carries the erased range in the
+        // step, not in the selection. Only the last visible grapheme after
+        // an existing break can qualify. Never change the actual selection
+        // used by Store history, or infer an edge from trailing raw bytes.
         let sel = old.selection();
-        if sel.empty() {
-            if step.slice.content.child_count() != 1
+        let insert = step.from == step.to;
+        if insert {
+            if !sel.empty()
+                || step.slice.content.child_count() != 1
                 || step.slice.content.child(0).ty().name() != "hardBreak"
             {
                 return None;
@@ -104,11 +110,32 @@ impl Projection {
         } else if step.slice.size() != 0 {
             return None;
         }
-        if (sel.from(), sel.to()) != (step.from, step.to) || tr.get_meta("composition").is_some() {
+        if tr.get_meta("composition").is_some() {
             return None;
         }
-        let start = sel.resolved_from();
-        let end = sel.resolved_to();
+        let erased;
+        let (start, end) = if sel.empty() && !insert {
+            let caret = sel.cursor()?;
+            let parent = caret.parent();
+            if ![step.from, step.to].contains(&caret.pos)
+                || caret.depth != 1
+                || parent.child_count() != 3
+                || parent.child(1).ty().name() != "hardBreak"
+                || parent.child(2).text()?.graphemes(true).nth(1).is_some()
+            {
+                return None;
+            }
+            erased = (
+                old.doc().resolve(step.from).ok()?,
+                old.doc().resolve(step.to).ok()?,
+            );
+            (&erased.0, &erased.1)
+        } else {
+            if (sel.from(), sel.to()) != (step.from, step.to) {
+                return None;
+            }
+            (sel.resolved_from(), sel.resolved_to())
+        };
         if start.depth != 1
             || !start.same_parent(end)
             || start.parent().ty().name() != "paragraph"
@@ -120,7 +147,7 @@ impl Projection {
         if block.opaque {
             return None;
         }
-        let (edit, edge) = if sel.empty() {
+        let (edit, edge) = if insert {
             if block.node.child_count() != 1 || next.selection().head() != step.from + 1 {
                 return None;
             }
