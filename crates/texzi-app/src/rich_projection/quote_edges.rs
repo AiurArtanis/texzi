@@ -1,7 +1,10 @@
 //! GFM drops blank lines at the edges of a quote. Keep the complete
 //! pair emitted by a paragraph split, not a single decorative quote line.
-use super::{Block, Fragment, Node, Projection, Range, SourceEdit, text_map::Unit};
-use nsh_base::rich_editor::model::ResolvedPos;
+use super::{
+    Block, DocFormat, Fragment, MarkdownFormat, Node, Projection, Range, SourceEdit, root,
+    text_map::Unit,
+};
+use nsh_base::rich_editor::{model::ResolvedPos, transform::ReplaceStep};
 
 const BEFORE: &str = "> \n>\n";
 const AFTER: &str = "\n>\n> ";
@@ -78,6 +81,59 @@ pub(super) fn split(
     (&verified.doc == next).then(|| ((byte..byte, insert.into()), verified))
 }
 
+/// Enter carries stored marks to the new line. Serialize only the new
+/// paragraph at its empty anchor, never its already-authored siblings.
+pub(super) fn insert_marked(
+    p: &Projection,
+    next: &Node,
+    step: &ReplaceStep,
+) -> Result<Option<(SourceEdit, Projection)>, String> {
+    if step.from != step.to
+        || !(0..step.slice.content.child_count())
+            .any(|i| !step.slice.content.child(i).marks().is_empty())
+    {
+        return Ok(None);
+    }
+    let Ok(at) = p.doc.resolve(step.from) else {
+        return Ok(None);
+    };
+    if at.depth != 2
+        || at.node(1).ty().name() != "blockquote"
+        || at.parent().ty().name() != "paragraph"
+        || at.parent().content().size() != 0
+    {
+        return Ok(None);
+    }
+    let Some(block) = p.blocks.get(at.index(0)) else {
+        return Ok(None);
+    };
+    let raw = &p.source[block.source.clone()];
+    if block.opaque
+        || block.node.child_count() < 2
+        || !(at.index(1) == 0 && raw.starts_with(BEFORE)
+            || at.index(1) + 1 == block.node.child_count() && raw.ends_with(AFTER))
+    {
+        return Ok(None);
+    }
+    let preserve = || "该富文本操作不能保真往返；请在纯文本视图编辑此结构".to_owned();
+    let byte = p.source_position(step.from).ok_or_else(preserve)?;
+    let paragraph = at.parent().copy(step.slice.content.clone());
+    let doc = root(&p.doc.ty().schema(), vec![paragraph])?;
+    let mut piece = MarkdownFormat::default()
+        .serialize(&doc)
+        .map_err(super::message)?;
+    if piece.ends_with('\n') {
+        piece.pop();
+    }
+    let mut source = p.source.clone();
+    source.insert_str(byte, &piece);
+    let verified = Projection::parse_live(next, source)?;
+    if &verified.doc != next {
+        return Err(preserve());
+    }
+    Ok(Some(((byte..byte, piece), verified)))
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use crate::rich_projection::{Projection, manager};
@@ -90,7 +146,18 @@ mod tests {
             ("> AB|", "> AB\n>\n> ", "> AB\n>\n> CD", "CD"),
             ("> |AB", "> \n>\n> AB", "> \n>\n> CDAB", "CDAB"),
             ("> A|B", "> A\n>\n> B", "> A\n>\n> CDB", "CDB"),
-            ("> __AB|__", "> __AB__\n>\n> ", "> __AB__\n>\n> CD", "CD"),
+            (
+                "> __AB|__",
+                "> __AB__\n>\n> ",
+                "> __AB__\n>\n> **CD**",
+                "CD",
+            ),
+            (
+                "> __A &amp; B|__",
+                "> __A &amp; B__\n>\n> ",
+                "> __A &amp; B__\n>\n> **CD**",
+                "CD",
+            ),
         ] {
             let case = json!({
                 "id":"Q-QUOTE-BOUNDARY", "source":format!("{source}{guard}"), "bom":true,

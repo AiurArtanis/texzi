@@ -689,6 +689,10 @@ impl Projection {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }
+                    if let Some((edit, verified)) = quote_edges::insert_marked(self, next, step)? {
+                        *projection = Some(verified);
+                        return Ok(vec![edit]);
+                    }
                     if let Some((edits, verified)) = local_patch::underscore_seam(self, next, step)
                     {
                         *projection = Some(verified);
