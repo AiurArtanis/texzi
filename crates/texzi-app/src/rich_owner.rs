@@ -564,6 +564,7 @@ impl RichOwner {
         } else {
             None
         };
+        let selected_body = self.projection.borrow().selected_body(&old, &mut tr);
         let (mut next, mut applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         if self.commit_paragraph_drop(&current, &old, &next, &applied)? {
             return Ok(());
@@ -583,6 +584,11 @@ impl RichOwner {
                 let plan = parallel::prepare(&p, &old, &next, &applied)?;
                 multi_scope = Some(plan.scopes);
                 (plan.edits, Some(plan.projection))
+            } else if let Some(range) = selected_body
+                && let Some((edit, verified)) = p.clear_body(&next, range)
+            {
+                multi_scope = Some(vec![edit.0.clone()]);
+                (vec![edit], Some(verified))
             } else if rule_input.is_none()
                 && let Some((edit, verified, aligned, normalization)) =
                     p.selected_soft_edge(&old, &next, &applied)

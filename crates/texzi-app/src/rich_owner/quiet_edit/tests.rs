@@ -77,6 +77,32 @@ fn unsupported_highlight_keeps_the_last_equal_as_text() {
 }
 
 #[test]
+fn clearing_visible_text_preserves_authored_padding_and_code_fences() {
+    for (source, expected, path) in [
+        ("  ‹AB›  ", "    ", "doc/paragraph"),
+        ("\t‹AB›", "\t", "doc/paragraph"),
+        ("    ‹字𠀀›\n", "    \n", "doc/paragraph"),
+        ("```js\n‹AB›\n```", "```js\n\n```", "doc/codeBlock"),
+        ("~~~\n‹AB›\n~~~", "~~~\n\n~~~", "doc/codeBlock"),
+        ("```\n‹AB›", "```\n", "doc/codeBlock"),
+        ("```\n‹AB›\n", "```\n\n", "doc/codeBlock"),
+    ] {
+        for reverse in [false, true] {
+            replay(json!({
+                "id":"Q-DELETE-BODY", "source":source, "bom":true, "reverseSelection":reverse,
+                "steps":[{"key":"delete","raw":expected,"path":path,"textContent":"","offset":0,"ownUndo":true}],
+                "final":expected
+            }));
+        }
+    }
+    // Unescaped spellings would lose a hardBreak or the visible trailing space.
+    for (source, expected) in [("‹AB›  \nCD", "\\\nCD"), ("####### ‹AB›", "#######&#32;")] {
+        replay(json!({"id":"Q-DELETE-STRUCTURE","source":source,
+            "steps":[{"key":"delete","ownUndo":true}],"final":expected}));
+    }
+}
+
+#[test]
 fn selected_line_deletion_preserves_the_soft_eol_and_one_undo() {
     for (source, expected, text, offset) in [
         ("‹AB›\nCD", "\nCD", "CD", 0),

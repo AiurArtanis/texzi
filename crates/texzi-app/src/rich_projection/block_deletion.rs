@@ -32,6 +32,83 @@ pub(super) fn edit(
 }
 
 impl Projection {
+    /// Deleting the sole text leaf is not a selection of the surrounding
+    /// Markdown. Keep invisible padding, or the fence and its language.
+    /// An indented block with no text, unlike a fence, becomes a paragraph.
+    pub(crate) fn selected_body(
+        &self,
+        old: &EditorState,
+        tr: &mut Transaction,
+    ) -> Option<Range<usize>> {
+        let selection = old.selection();
+        if selection.empty()
+            || selection.as_text().is_none()
+            || self.blocks.len() != 1
+            || tr.get_meta("composition").is_some()
+            || old.doc() != &self.doc
+        {
+            return None;
+        }
+        let [step] = tr.steps.as_slice() else {
+            return None;
+        };
+        let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+        let block = &self.blocks[0];
+        if block.opaque
+            || block.node.child_count() != 1
+            || step.structure
+            || step.slice.size() != 0
+            || step.slice.open_start != 0
+            || step.slice.open_end != 0
+            || (step.from, step.to) != (selection.from(), selection.to())
+            || (step.from, step.to) != (1, block.node.node_size() - 1)
+            || !matches!(block.node.ty().name(), "paragraph" | "codeBlock")
+        {
+            return None;
+        }
+        let leaf = block.node.child(0);
+        let literal = leaf.text()?;
+        if !leaf.marks().is_empty() || literal.contains(['\r', '\n']) {
+            return None;
+        }
+        let a = block.unique_text_source(step.from)?;
+        let b = block.unique_text_source(step.to)?;
+        if self.source.get(a..b)? != literal {
+            return None;
+        }
+        let left = &self.source[..a];
+        let right = self.source[b..]
+            .strip_suffix('\n')
+            .unwrap_or(&self.source[b..]);
+        if horizontal(left) && horizontal(right) && (!left.is_empty() || !right.is_empty()) {
+            return Some(a..b);
+        }
+        let raw = self.source.get(block.source.clone())?;
+        if block.node.ty().name() == "codeBlock"
+            && (raw.starts_with("```") || raw.starts_with("~~~"))
+        {
+            // NSH would otherwise append a clearDocument conversion to an
+            // empty paragraph just because this is the only visible block.
+            tr.set_meta(
+                nsh_base::rich_editor::extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
+                true.into(),
+            );
+            return Some(a..b);
+        }
+        None
+    }
+
+    pub(crate) fn clear_body(
+        &self,
+        next: &EditorState,
+        range: Range<usize>,
+    ) -> Option<(SourceEdit, Projection)> {
+        if !next.selection().empty() || next.selection().head() != 1 {
+            return None;
+        }
+        verify(self, next.doc(), range, String::new())
+    }
+
     /// Removing the entire first or last physical line can expose a soft
     /// newline at the paragraph edge. Markdown keeps that newline as layout,
     /// while NSH keeps it in the text leaf. Remove it only from the model.
