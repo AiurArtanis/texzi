@@ -29,6 +29,7 @@ imara-diff = "=0.2.0"
 unicode-segmentation = "=1.13.3"
 
 [target.'cfg(windows)'.dependencies]
+globset = "=0.4.21"
 nsh-core.workspace = true
 nsh-platform-windows.workspace = true
 nsh-base = { path = "../../vendor/nsh-base", default-features = false, features = ["editor", "highlight", "rich-editor"] }

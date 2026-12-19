@@ -60,6 +60,7 @@ pub(super) fn install(s: &Rc<Shell>) {
         let panel = s.panel.get();
         let folder = folder_scope(&s);
         let query = s.search_query.get();
+        let _rules = s.root.get().map(|path| s.settings.folder_rules(&path));
         let _flags = s.search_flags.get();
         let composing = s.search_composing.get();
         untracked(|| {
@@ -97,6 +98,7 @@ pub(super) fn folder_current(s: &Shell) -> bool {
             s.panel.get() == "folder"
                 && folder_scope(s)
                 && s.root.with(|r| r.as_ref() == Some(root))
+                && s.search_rules.get() == s.settings.folder_rules(root)
                 && s.search_query.with(|v| v == q)
                 && s.search_flags.get() == *opts
                 && !s.search_composing.get()
@@ -121,6 +123,8 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
             .set(crate::i18n::text("findJob.enterSearchText").into());
         return;
     }
+    let rules = s.settings.folder_rules(&root);
+    s.search_rules.set(rules.clone());
     let generation = s.search_generation.get();
     s.search_origin
         .set(Some((root.clone(), query.clone(), flags)));
@@ -139,7 +143,10 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
         let weak = Rc::downgrade(&s);
         s.owner.run(|| {
             spawn(async move {
-                let report = blocking(move || scan_folder(root, query, flags, worker_cancel)).await;
+                let report = blocking(move || {
+                    scan_folder_with_rules(root, query, flags, worker_cancel, rules)
+                })
+                .await;
                 let Some(s) = weak.upgrade() else { return };
                 if s.search_generation.get() != generation || !folder_current(&s) {
                     return;
@@ -148,6 +155,11 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
                 s.searching.set(false);
                 match report {
                     Ok(report) => {
+                        if report.file_limit && !report.cancelled {
+                            if let Some(root) = s.root.get_untracked() {
+                                s.warn_scan_limit(root);
+                            }
+                        }
                         s.search_notice.set(report.status());
                         s.hits.set(report.hits);
                     }
@@ -344,6 +356,8 @@ pub(super) struct SearchReport {
     unsupported: usize,
     large: usize,
     ignored: usize,
+    file_limit: bool,
+    max_files: usize,
     limited: bool,
     pub(super) cancelled: bool,
     errors: Vec<String>,
@@ -379,7 +393,7 @@ impl SearchReport {
         let budget = crate::i18n::format(
             "folderSearch.limits",
             &[
-                ("FOLDER_SEARCH_ENTRIES", &FOLDER_SEARCH_ENTRIES),
+                ("FOLDER_SEARCH_ENTRIES", &self.max_files),
                 ("FOLDER_SEARCH_HITS", &FOLDER_SEARCH_HITS),
                 ("size", &(FOLDER_SEARCH_BYTES / (1024 * 1024))),
             ],
@@ -419,24 +433,31 @@ impl SearchReport {
     }
 }
 
-fn ignored(path: &Path, root: &Path) -> bool {
-    path.strip_prefix(root)
-        .ok()
-        .and_then(|relative| relative.components().next())
-        .is_some_and(|segment| {
-            [".git", "node_modules", "target"]
-                .iter()
-                .any(|name| segment.as_os_str().eq_ignore_ascii_case(name))
-        })
-}
-
+#[cfg(test)]
 pub(super) fn scan_folder(
     root: PathBuf,
     query: String,
     flags: Flags,
     cancel: Arc<AtomicBool>,
 ) -> SearchReport {
-    let mut result = SearchReport::default();
+    scan_folder_with_rules(root, query, flags, cancel, Default::default())
+}
+
+fn scan_folder_with_rules(
+    root: PathBuf,
+    query: String,
+    flags: Flags,
+    cancel: Arc<AtomicBool>,
+    rules: crate::quick_open::FolderRules,
+) -> SearchReport {
+    let mut result = SearchReport {
+        max_files: rules.max_scan_files,
+        ..Default::default()
+    };
+    let Some(policy) = rules.compile() else {
+        result.failure = Some(crate::i18n::text("folders.invalid").into());
+        return result;
+    };
     let cancelled = || cancel.load(Ordering::Acquire);
     if cancelled() {
         result.cancelled = true;
@@ -464,22 +485,21 @@ pub(super) fn scan_folder(
             }
         }
     };
-    let mut pending = vec![root.clone()];
-    let mut seen = 0;
-    while let Some(path) = pending.pop() {
+    let discovered = crate::quick_open::discover(&root, &policy, &cancel, "folder-search");
+    result.skipped = discovered.skipped;
+    result.ignored = discovered.excluded;
+    result.limited = discovered.limited;
+    result.file_limit = discovered.limited;
+    result.errors = discovered.errors;
+    for file in discovered.files {
+        let path = file.path;
         if cancelled() {
             result.cancelled = true;
             break;
         }
-        if seen >= FOLDER_SEARCH_ENTRIES || result.hits.len() >= FOLDER_SEARCH_HITS {
+        if result.hits.len() >= FOLDER_SEARCH_HITS {
             result.limited = true;
             break;
-        }
-        seen += 1;
-        if ignored(&path, &root) {
-            result.skipped += 1;
-            result.ignored += 1;
-            continue;
         }
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(v) => v,
@@ -490,32 +510,6 @@ pub(super) fn scan_folder(
         };
         if meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
             result.skipped += 1;
-            continue;
-        }
-        if meta.is_dir() {
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    let mut children = Vec::new();
-                    let room = FOLDER_SEARCH_ENTRIES.saturating_sub(seen + pending.len());
-                    for entry in entries {
-                        if cancelled() {
-                            result.cancelled = true;
-                            break;
-                        }
-                        if children.len() >= room {
-                            result.limited = true;
-                            break;
-                        }
-                        match entry {
-                            Ok(entry) => children.push(entry.path()),
-                            Err(error) => result.skip(&path, error),
-                        }
-                    }
-                    children.sort();
-                    pending.extend(children.into_iter().rev());
-                }
-                Err(error) => result.skip(&path, error),
-            }
             continue;
         }
         if !meta.is_file() {

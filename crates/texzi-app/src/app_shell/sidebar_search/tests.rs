@@ -40,3 +40,42 @@ fn snippets_keep_absolute_match_offsets_through_multiline_and_zero_width_hits() 
     assert_eq!((hit.line, hit.column), (3, 1));
     assert!(hit.matched.is_empty());
 }
+
+#[test]
+fn folder_rules_share_the_file_budget_but_report_decode_and_size_skips_separately() {
+    let root = std::env::temp_dir().join(format!("texzi-rules-content-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for (name, bytes) in [
+        ("a.json", b"needle".as_slice()),
+        ("b.md", b"needle"),
+        ("c.txt", &[0xff]),
+        ("z.md", b"needle"),
+    ] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    std::fs::write(root.join("d.md"), vec![b'x'; FOLDER_SEARCH_BYTES + 1]).unwrap();
+    let r = crate::quick_open::FolderRules {
+        max_scan_files: 3,
+        exclude_globs: vec!["*.json".into()],
+    };
+    let report = scan_folder_with_rules(
+        root.clone(),
+        "needle".into(),
+        Flags::default(),
+        Arc::new(AtomicBool::new(false)),
+        r,
+    );
+    assert_eq!(
+        (
+            report.scanned,
+            report.large,
+            report.unsupported,
+            report.ignored
+        ),
+        (1, 1, 1, 1)
+    );
+    assert!(report.limited && report.file_limit);
+    assert_eq!(report.hits.len(), 1);
+    assert_eq!(report.hits[0].path, root.join("b.md"));
+    std::fs::remove_dir_all(root).unwrap();
+}
