@@ -1438,7 +1438,13 @@ fn spotlight_shows_the_current_scan_limit_only_with_file_results() {
         // No watcher could be established for this synthetic missing root.
         // Command-only entries above must not rescan it. Explicit Files after
         // the fallback interval must invalidate even a capped snapshot.
-        assert!(shell.discovery_watch.borrow().is_none());
+        assert!(
+            !shell
+                .discovery_watch
+                .borrow()
+                .as_ref()
+                .is_some_and(super::directory_watch::Watch::active)
+        );
         shell.resume_quick(Some(scope.clone()));
         assert!(shell.quick_cancel.borrow().is_some());
         assert!(shell.limited_scan.borrow().is_none());

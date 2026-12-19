@@ -161,9 +161,14 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
             return;
         }
         let worker_cancel = cancel.clone();
+        let registration = s.watch_registration();
         let weak = Rc::downgrade(&s);
         s.owner.run(|| {
             spawn(async move {
+                registration.await;
+                if worker_cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let report =
                     blocking(move || scan_update(root, query, flags, worker_cancel, rules, delta))
                         .await;
