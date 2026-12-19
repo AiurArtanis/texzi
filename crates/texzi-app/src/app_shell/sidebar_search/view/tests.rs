@@ -182,7 +182,11 @@ fn SidebarStickyQueryFixture() -> impl IntoElement {
     effect(move || {
         observation.replace(query.get());
     });
-    view().size_full().child(panel(shell))
+    let active = shell.panel;
+    view().size_full().child(when(
+        move || active.get() == "folder",
+        move || panel(shell.clone()),
+    ))
 }
 
 #[test]
@@ -225,4 +229,19 @@ fn both_search_scopes_keep_query_but_folder_hides_selection() {
     assert!(names.contains_key(FIELD));
     assert!(names.contains_key(SELECTION));
     assert_eq!(observed.borrow().as_str(), "needle");
+    let help_text = crate::i18n::text("search.searchTheWholeDocumentOrPlainText");
+    assert!(!names.contains_key(help_text));
+    for expected in [true, false] {
+        assert!(core.component_event(names[SEARCH_HELP], EventKind::Press, &EventPayload::None));
+        settle(&mut core, &mut names);
+        assert_eq!(names.contains_key(help_text), expected);
+        assert_eq!(observed.borrow().as_str(), "needle");
+    }
+    assert!(core.component_event(
+        names["关闭当前文件搜索"],
+        EventKind::Press,
+        &EventPayload::None
+    ));
+    settle(&mut core, &mut names);
+    assert!(!names.contains_key(FIELD) && !names.contains_key(SEARCH_HELP));
 }

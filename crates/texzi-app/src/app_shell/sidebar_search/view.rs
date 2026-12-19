@@ -246,15 +246,25 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
         ))
 }
 
-fn step_preview(s: &Rc<Shell>, backwards: bool) {
-    if s.search_composing.get_untracked() || !folder_current(s) {
+// A current-file preview is independent from the match already selected in
+// the editor (for example by F3). Merely counting results never arms Enter.
+type LocalPreview = Signal<Option<(PathBuf, Range<usize>)>>;
+
+fn step_preview(s: &Rc<Shell>, backwards: bool, local: LocalPreview) {
+    if s.search_composing.get_untracked() {
         return;
     }
-    let rows = s.hits.get_untracked();
+    let (rows, selected) = if folder_current(s) {
+        (s.hits.get_untracked(), s.sidebar_selected)
+    } else if let Some((rows, _)) = find_panel::sidebar_rows(s) {
+        (rows, local)
+    } else {
+        return;
+    };
     if rows.is_empty() {
         return;
     }
-    let current = s.sidebar_selected.get_untracked();
+    let current = selected.get_untracked();
     let at = rows.iter().position(|hit| {
         current
             .as_ref()
@@ -266,12 +276,29 @@ fn step_preview(s: &Rc<Shell>, backwards: bool) {
         (None, true) => rows.len() - 1,
         (None, false) => 0,
     };
-    s.sidebar_selected
-        .set(Some((rows[i].path.clone(), rows[i].source_match.clone())));
+    selected.set(Some((rows[i].path.clone(), rows[i].source_match.clone())));
 }
 
-fn jump_preview(s: &Rc<Shell>) -> bool {
-    if s.search_composing.get_untracked() || !folder_current(s) {
+fn jump_preview(s: &Rc<Shell>, local: LocalPreview) -> bool {
+    if s.search_composing.get_untracked() {
+        return false;
+    }
+    if !folder_scope(s) {
+        let Some((path, range)) = local.get_untracked() else {
+            return false;
+        };
+        local.set(None);
+        if let Some((rows, choose)) = find_panel::sidebar_rows(s)
+            && let Some(hit) = rows
+                .iter()
+                .find(|h| h.path == path && h.source_match == range)
+        {
+            choose(hit);
+        }
+        // A stale pending row cannot fall through to a different document.
+        return true;
+    }
+    if !folder_current(s) {
         return false;
     }
     let Some((path, range)) = s.sidebar_selected.get_untracked() else {
@@ -429,7 +456,12 @@ fn scope_summary(s: &Rc<Shell>) -> impl IntoElement {
     })
 }
 
-fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> impl IntoElement {
+fn query_field(
+    s: &Rc<Shell>,
+    available: Memo<bool>,
+    invalid: Memo<bool>,
+    local: LocalPreview,
+) -> impl IntoElement {
     let scope_shell = s.clone();
     let folder = computed(move || folder_scope(&scope_shell));
     let query = s.search_query;
@@ -472,10 +504,13 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
             })
         })
         .capture_keys(move || {
-            if folder.get()
-                && query_focused.get()
+            if query_focused.get()
                 && !composing.get()
-                && hits.with(|rows| !rows.is_empty())
+                && (if folder.get() {
+                    hits.with(|rows| !rows.is_empty())
+                } else {
+                    available.get() && query.with(|q| !q.is_empty())
+                })
             {
                 nsh_core::KeyCapture::keys(
                     ["up", "down"]
@@ -487,7 +522,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
         })
         .on_key_down(move |event: &nsh_core::KeyEvent| {
             if event.default_prevented && matches!(event.key.as_ref(), "ArrowUp" | "ArrowDown") {
-                step_preview(&arrows, event.key.as_ref() == "ArrowUp");
+                step_preview(&arrows, event.key.as_ref() == "ArrowUp", local);
             }
         })
         .style_when(move || query_focused.get(), input_focus)
@@ -530,7 +565,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
                 })
                 .auto_focus(auto_focus)
                 .on_submit(move |_: &str| {
-                    if available.get() && !composing.get() && !jump_preview(&submit) {
+                    if available.get() && !composing.get() && !jump_preview(&submit, local) {
                         submit.search_folder();
                     }
                 })
@@ -704,6 +739,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         String::new()
     });
     let invalid = computed(move || message.with(|status| invalid_search_pattern(status)));
+    let local = signal(None::<(PathBuf, Range<usize>)>);
     let selected = s.sidebar_selected;
     let file_matches = move || !folder.get() && selected.with(Option::is_some);
     let shortcuts = s.settings.clone();
@@ -716,7 +752,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         .child(header(&s))
         .child(scope_segments(&s))
         .child(scope_summary(&s))
-        .child(query_field(&s, available, invalid))
+        .child(query_field(&s, available, invalid, local))
         .child(operations(&s, busy, available))
         .child(replace.view(&s))
         .child(
@@ -770,7 +806,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
             scroll()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(grouped_results(&s, replace)),
+                .child(grouped_results(&s, replace, local)),
         )
         .child(
             scroll()
@@ -809,7 +845,11 @@ fn root_name(path: &Path) -> String {
         .unwrap_or_else(|| display_path(path))
 }
 
-fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl IntoElement {
+fn grouped_results(
+    s: &Rc<Shell>,
+    replace: super::replace::Controller,
+    local: LocalPreview,
+) -> impl IntoElement {
     let results = s.clone();
     let selected = s.sidebar_selected;
     dynamic(move || {
@@ -842,7 +882,23 @@ fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl I
             )
         } else {
             let (hits, choose) = find_panel::sidebar_rows(&results)?;
-            (hits, Rc::new(move |_, hit| choose(hit)))
+            // Reset with the owning index on document, mode, scope or query changes.
+            cleanup(move || {
+                let _ = local.try_set(None);
+            });
+            (
+                hits,
+                Rc::new(move |s, hit| {
+                    let target = (hit.path.clone(), hit.source_match.clone());
+                    if local.with_untracked(|selected| selected.as_ref() == Some(&target)) {
+                        local.set(None);
+                        choose(hit);
+                    } else if !s.search_composing.get_untracked() {
+                        local.set(Some(target));
+                        s.folder_search_input.focus();
+                    }
+                }),
+            )
         };
         if hits.is_empty() {
             return None;
@@ -929,21 +985,32 @@ fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl I
                             let open = choose.clone();
                             let picked_path = hit.path.clone();
                             let picked_range = hit.source_match.clone();
-                            let is_picked = move || {
-                                selected.with(|v| {
+                            let folder_hit = root.is_some();
+                            let is_preview = move || {
+                                let chosen = if folder_hit { selected } else { local };
+                                chosen.with(|v| {
                                     v.as_ref().is_some_and(|(p, r)| {
                                         *p == picked_path && *r == picked_range
                                     })
                                 })
                             };
+                            let is_picked = {
+                                let is_preview = is_preview.clone();
+                                let target = (hit.path.clone(), hit.source_match.clone());
+                                move || {
+                                    is_preview()
+                                        || (!folder_hit
+                                            && local.with(Option::is_none)
+                                            && selected.with(|v| v.as_ref() == Some(&target)))
+                                }
+                            };
                             let marker = is_picked.clone();
                             let row_selected = is_picked.clone();
                             let active_hit = is_picked.clone();
-                            let preview = is_picked.clone();
+                            let preview = is_preview;
                             let jump = open.clone();
                             let target = hit.clone();
                             let destination = shell.clone();
-                            let folder_hit = root.is_some();
                             view()
                                 .w_full()
                                 .child(
@@ -1047,41 +1114,37 @@ fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl I
                                                 .on_press(move |_: &()| open(&shell, &hit)),
                                         ),
                                 )
-                                .child(when(
-                                    move || folder_hit && preview(),
-                                    move || {
-                                        let open = jump.clone();
-                                        let shell = destination.clone();
-                                        let hit = target.clone();
-                                        let (before, after) =
-                                            hit.adjacent.clone().unwrap_or_default();
-                                        view()
-                                            .test_id("texzi.search.preview")
-                                            .px(px(8.0))
-                                            .py(px(5.0))
-                                            .gap(px(3.0))
-                                            .bg(|| color("paper-subtle"))
-                                            .text_size(px(font_size("meta")))
-                                            .child(
-                                                text(before)
-                                                    .number_of_lines(1)
-                                                    .text_color(secondary_foreground),
+                                .child(when(preview, move || {
+                                    let open = jump.clone();
+                                    let shell = destination.clone();
+                                    let hit = target.clone();
+                                    let (before, after) = hit.adjacent.clone().unwrap_or_default();
+                                    view()
+                                        .test_id("texzi.search.preview")
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .gap(px(3.0))
+                                        .bg(|| color("paper-subtle"))
+                                        .text_size(px(font_size("meta")))
+                                        .child(
+                                            text(before)
+                                                .number_of_lines(1)
+                                                .text_color(secondary_foreground),
+                                        )
+                                        .child(text(hit.text.clone()).number_of_lines(2))
+                                        .child(
+                                            text(after)
+                                                .number_of_lines(1)
+                                                .text_color(secondary_foreground),
+                                        )
+                                        .child(
+                                            folder_search_button(
+                                                crate::i18n::text("search.jump"),
+                                                false,
                                             )
-                                            .child(text(hit.text.clone()).number_of_lines(2))
-                                            .child(
-                                                text(after)
-                                                    .number_of_lines(1)
-                                                    .text_color(secondary_foreground),
-                                            )
-                                            .child(
-                                                folder_search_button(
-                                                    crate::i18n::text("search.jump"),
-                                                    false,
-                                                )
-                                                .on_press(move |_: &()| open(&shell, &hit)),
-                                            )
-                                    },
-                                ))
+                                            .on_press(move |_: &()| open(&shell, &hit)),
+                                        )
+                                }))
                         }))
                 })),
         )
