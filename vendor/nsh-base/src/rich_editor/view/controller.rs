@@ -109,6 +109,81 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
+    /// A single replacement in a flat paragraph document keeps the same
+    /// block ids and contexts as walk(). Validate the complete shape before
+    /// mutating anything; in particular a moved pointer wins over slot reuse.
+    fn patch_paragraph(&mut self, geo: &mut Geometry, views: &NodeViews, doc: &Node) -> bool {
+        let n = doc.child_count();
+        if n < 2
+            || !self.folds.is_open()
+            || views.get("paragraph").is_some()
+            || self.children.len() != 1
+            || self.positions.len() != n
+            || self.by_pos.len() != n
+            || geo.text_order.len() != n
+            || geo.texts.len() != n
+            || !geo.atoms.is_empty()
+        {
+            return false;
+        }
+        let Some(items) = self.children.get_mut(&DOC) else {
+            return false;
+        };
+        if items.len() != n {
+            return false;
+        }
+        let mut changed = None;
+        for (i, (item, node)) in items.iter().zip(doc.content().iter()).enumerate() {
+            if item.parent != DOC
+                || node.ty().name() != "paragraph"
+                || geo.text_order[i].1 != item.id
+            {
+                return false;
+            }
+            if item.node.ptr_eq(node) {
+                continue;
+            }
+            if changed.is_some()
+                || item.node.ty() != node.ty()
+                || item.context.image_paragraph
+                || super::parts::RichEditorClasses::is_standalone_image_paragraph(node)
+                || !node.is_textblock()
+                || node.is_leaf()
+            {
+                return false;
+            }
+            changed = Some(i);
+        }
+        let Some(i) = changed else {
+            return false;
+        };
+        let new = doc.child(i);
+        if items[i + 1..].iter().any(|b| b.node.ptr_eq(new)) {
+            return false;
+        }
+        let id = items[i].id;
+        let resize = items[i].node.node_size() != new.node_size();
+        items[i].node = new.clone();
+        self.changed_roots.clear();
+        self.changed_roots.push(id);
+        if resize {
+            // Remove the entire old suffix first: even an ordinary paste
+            // can move a start exactly onto another block's former start.
+            for &(start, _) in &geo.text_order[i + 1..] {
+                self.by_pos.remove(&(start - 1));
+            }
+            let mut pos = geo.text_order[i].0 - 1 + new.node_size();
+            for (entry, item) in geo.text_order[i + 1..].iter_mut().zip(&items[i + 1..]) {
+                self.positions.insert(item.id, pos);
+                self.by_pos.insert(pos, item.id);
+                entry.0 = pos + 1;
+                geo.texts.get_mut(&item.id).unwrap().start = pos + 1;
+                pos += item.node.node_size();
+            }
+        }
+        true
+    }
+
     pub(crate) fn pos(&self, id: u64) -> Option<usize> {
         self.positions.get(&id).copied()
     }
@@ -793,6 +868,10 @@ impl Rv {
         let prev_blocks = tree.positions.len();
         let _sample =
             crate::synthetic_cost::enter(crate::synthetic_cost::Phase::SyncTree, prev_blocks);
+        if tree.patch_paragraph(&mut geo, &views, state.doc()) {
+            self.invalidate_changed_roots(&tree, &mut geo);
+            return;
+        }
         let tree_ref = &mut *tree;
         tree_ref.folds.restore(&mut tree_ref.children);
         let prev_texts = geo.texts.len();
@@ -842,6 +921,11 @@ impl Rv {
             geo.texts.insert(id, entry);
         }
         geo.atoms = atoms;
+        self.invalidate_changed_roots(&tree, &mut geo);
+        self.sync_block_heights(&tree);
+    }
+
+    fn invalidate_changed_roots(&self, tree: &Tree, geo: &mut Geometry) {
         for id in &tree.changed_roots {
             let mut heights = self.block_heights.borrow_mut();
             if heights.index(*id).is_some() {
@@ -849,7 +933,6 @@ impl Rv {
                 geo.frames.remove(id);
             }
         }
-        self.sync_block_heights(&tree);
     }
 
     pub(crate) fn block_pos(&self, id: u64) -> Option<usize> {
@@ -4396,6 +4479,63 @@ mod tests {
         ] {
             assert!(!bounds.iter().any(|r| r.contains(&point)));
         }
+    }
+
+    #[test]
+    fn flat_paragraph_patch_matches_full_walk_and_rejects_moves() {
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let views = NodeViews::default();
+        let full = |tree: &mut Tree, d: &Node| {
+            let mut geo = Geometry::default();
+            let mut texts = HashMap::new();
+            tree.positions.clear();
+            tree.by_pos.clear();
+            tree.changed_roots.clear();
+            walk(
+                tree,
+                &views,
+                DOC,
+                DOC,
+                d,
+                0,
+                &mut HashSet::new(),
+                &mut texts,
+                &mut geo.text_order,
+                &mut geo.atoms,
+            );
+            for (id, start) in texts {
+                geo.texts.entry(id).or_default().start = start;
+            }
+            geo
+        };
+        let mut blocks = vec![p("a"), p("b"), p("c"), p("d")];
+        let mut tree = Tree::default();
+        let mut reference = Tree::default();
+        let d = doc(blocks.clone());
+        let mut geo = full(&mut tree, &d);
+        full(&mut reference, &d);
+        for (i, value) in [(0, "abcd"), (2, "中😀"), (3, "e"), (0, ""), (1, "XY")] {
+            blocks[i] = p(value);
+            let next = doc(blocks.clone());
+            assert!(tree.patch_paragraph(&mut geo, &views, &next));
+            let expected = full(&mut reference, &next);
+            assert_eq!(tree.children, reference.children);
+            assert_eq!(tree.positions, reference.positions);
+            assert_eq!(tree.by_pos, reference.by_pos);
+            assert_eq!(tree.changed_roots, reference.changed_roots);
+            assert_eq!(geo.text_order, expected.text_order);
+            for (&id, t) in &geo.texts {
+                assert_eq!(t.start, expected.texts[&id].start);
+            }
+        }
+        let mut duplicate = blocks.clone();
+        duplicate[0] = blocks[2].clone();
+        assert!(!tree.patch_paragraph(&mut geo, &views, &doc(duplicate)));
+        blocks.swap(0, 1);
+        assert!(!tree.patch_paragraph(&mut geo, &views, &doc(blocks.clone())));
+        blocks.pop();
+        assert!(!tree.patch_paragraph(&mut geo, &views, &doc(blocks)));
+        assert_eq!(tree.children, reference.children);
     }
 
     #[test]

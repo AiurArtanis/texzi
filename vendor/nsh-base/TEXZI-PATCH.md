@@ -154,3 +154,10 @@ No text crosses this interface. Normal rendering retains its original ids.
 PERF3 ten-step diagnostic only: opt-in inclusive work counters from Store
 receipt to settlement. No text or paths are recorded. Extra COST1 records
 exclude the run from the ordinary percentile report.
+
+### Flat rich text sync (#129)
+
+For one changed paragraph in an otherwise pointer-identical flat paragraph
+sequence, keep block identity, geometry and height caches, moving suffix
+offsets in place. All structural edits and ambiguous matches retain the full
+walk. Compare both paths in flat_paragraph_patch_matches_full_walk_and_rejects_moves.
