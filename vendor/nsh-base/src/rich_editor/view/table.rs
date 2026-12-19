@@ -225,13 +225,77 @@ pub(crate) fn placement(doc: &Node, cell_pos: usize) -> Option<(i16, i16, i16, i
     let table = at.node(depth);
     let map = TableMap::get(table);
     let rect = map.try_find_cell(cell_pos - at.start(depth))?;
+    Some(grid_lines(rect))
+}
+
+fn grid_lines(rect: crate::rich_editor::tables::Rect) -> (i16, i16, i16, i16) {
     let line = |n: usize| i16::try_from(n + 1).unwrap_or(i16::MAX);
-    Some((
+    (
         line(rect.left),
         line(rect.right),
         line(rect.top),
         line(rect.bottom),
-    ))
+    )
+}
+
+/// A regular top-level table's existing TableMap already is a sorted
+/// offset index. Validate once per walk, rather than resolving each row
+/// and searching every preceding slot separately for every cell.
+pub(super) struct RegularGrid {
+    doc: Node,
+    table: Node,
+    start: usize,
+    map: std::sync::Arc<TableMap>,
+}
+impl RegularGrid {
+    pub(super) fn index(
+        doc: &Node,
+        table: &Node,
+        start: usize,
+        tree: &Tree,
+        id: u64,
+    ) -> Option<Self> {
+        let cells = tree.children.get(&id)?;
+        if cells.len() < 256 {
+            return None;
+        }
+        let map = TableMap::get(table);
+        if map.width == 0
+            || !map.problems.is_empty()
+            || map.map.len() != cells.len()
+            || map.width.checked_mul(map.height) != Some(cells.len())
+            || !map.map.windows(2).all(|pair| pair[0] < pair[1])
+            || !cells
+                .iter()
+                .zip(&map.map)
+                .all(|(c, &offset)| c.parent == id && tree.pos(c.id) == start.checked_add(offset))
+        {
+            return None;
+        }
+        Some(Self {
+            doc: doc.clone(),
+            table: table.clone(),
+            start,
+            map,
+        })
+    }
+
+    fn rect(&self, i: usize) -> crate::rich_editor::tables::Rect {
+        let (x, y) = (i % self.map.width, i / self.map.width);
+        crate::rich_editor::tables::Rect::new(x, y, x + 1, y + 1)
+    }
+
+    pub(super) fn at(&self, doc: &Node, pos: usize) -> Option<(i16, i16, i16, i16)> {
+        if !self.doc.ptr_eq(doc) {
+            return None;
+        }
+        let i = self
+            .map
+            .map
+            .binary_search(&pos.checked_sub(self.start)?)
+            .ok()?;
+        Some(grid_lines(self.rect(i)))
+    }
 }
 
 /// A table's block: a grid, its top and left borders the theme's (every
@@ -317,7 +381,14 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
             return (1, 2, 1, 2);
         };
         let state = place_rv.st.borrow();
-        placement(state.doc(), pos).unwrap_or((1, 2, 1, 2))
+        place_rv
+            .tree
+            .borrow()
+            .regular_tables
+            .get(&it.parent)
+            .and_then(|grid| grid.at(state.doc(), pos))
+            .or_else(|| placement(state.doc(), pos))
+            .unwrap_or((1, 2, 1, 2))
     });
     let header_rv = rv.clone();
     let has_header = computed(move || {
@@ -1283,11 +1354,25 @@ fn layout_of(tree: &Tree, geo: &Geometry, table_id: u64, table_node: &Node) -> O
     let mut rights = vec![None; map.width];
     let mut tops = vec![None; map.height];
     let mut bottoms = vec![None; map.height];
-    for cell in tree.children.get(&table_id).into_iter().flatten() {
+    let grid = tree
+        .regular_tables
+        .get(&table_id)
+        .filter(|g| g.table.ptr_eq(table_node) && g.start == start);
+    for (i, cell) in tree
+        .children
+        .get(&table_id)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         let Some(rect) = tree
             .pos(cell.id)
             .and_then(|p| p.checked_sub(start))
-            .and_then(|p| map.try_find_cell(p))
+            .and_then(|p| {
+                grid.filter(|g| g.map.map.get(i) == Some(&p))
+                    .map(|g| g.rect(i))
+                    .or_else(|| map.try_find_cell(p))
+            })
         else {
             continue;
         };

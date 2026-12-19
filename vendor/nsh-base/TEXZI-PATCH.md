@@ -161,3 +161,11 @@ For one changed paragraph in an otherwise pointer-identical flat paragraph
 sequence, keep block identity, geometry and height caches, moving suffix
 offsets in place. All structural edits and ambiguous matches retain the full
 walk. Compare both paths in flat_paragraph_patch_matches_full_walk_and_rejects_moves.
+
+### Regular table placement (#129)
+
+On a top-level table of 256 or more cells, verify that the immutable TableMap
+matches every rendered cell in strictly increasing order. Reuse the same
+map for binary search in placement and direct slot lookup in layout_of.
+Stale documents, nested, merged or irregular grids retain the previous paths.
+See regular_table_lookup_agrees_with_resolution_and_skips_spans.

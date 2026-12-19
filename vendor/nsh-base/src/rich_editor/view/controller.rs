@@ -97,6 +97,7 @@ pub(crate) struct Tree {
     pub(crate) positions: rustc_hash::FxHashMap<u64, usize>,
     pub(crate) by_pos: rustc_hash::FxHashMap<usize, u64>,
     pub(crate) tables: Vec<(u64, Node)>,
+    pub(super) regular_tables: rustc_hash::FxHashMap<u64, super::table::RegularGrid>,
     /// The tables in each box around a table (the blocks and node views'
     /// slots it is in, and the document's box, [`DOC`]): what a move of
     /// the box moves.
@@ -878,6 +879,7 @@ impl Rv {
         tree.positions.clear();
         tree.by_pos.clear();
         tree.tables.clear();
+        tree.regular_tables.clear();
         tree.table_holders.clear();
         tree.path.clear();
         tree.path.push(DOC);
@@ -3892,6 +3894,14 @@ fn walk(
                 atoms,
             );
             tree.path.truncate(depth);
+            if id == DOC
+                && view.is_none()
+                && is_table(child)
+                && let Some(grid) =
+                    super::table::RegularGrid::index(node, child, pos + 1, tree, child_id)
+            {
+                tree.regular_tables.insert(child_id, grid);
+            }
         }
     }
     tree.children.insert(id, items);
@@ -4536,6 +4546,48 @@ mod tests {
         blocks.pop();
         assert!(!tree.patch_paragraph(&mut geo, &views, &doc(blocks)));
         assert_eq!(tree.children, reference.children);
+    }
+
+    #[test]
+    fn regular_table_lookup_agrees_with_resolution_and_skips_spans() {
+        use crate::rich_editor::tables::test_util::{doc, p, table, td, tds, tr};
+        let row = || tr(vec![td("a"), td("b")]);
+        let make = |first| {
+            table(
+                std::iter::once(first)
+                    .chain((0..255).map(|_| row()))
+                    .collect(),
+            )
+        };
+        let d = doc(vec![
+            p("before"),
+            make(row()),
+            make(tr(vec![tds("merged", 2, 1)])),
+            make(tr(vec![td("ragged")])),
+        ]);
+        let mut tree = Tree::default();
+        walk(
+            &mut tree,
+            &NodeViews::default(),
+            DOC,
+            DOC,
+            &d,
+            0,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            &mut Vec::new(),
+            &mut HashMap::new(),
+        );
+        let id = tree.children[&DOC][1].id;
+        assert_eq!(tree.regular_tables.len(), 1);
+        let grid = &tree.regular_tables[&id];
+        let other = doc(vec![p("after")]);
+        for cell in &tree.children[&id] {
+            let pos = tree.pos(cell.id).unwrap();
+            assert_eq!(grid.at(&d, pos), super::super::table::placement(&d, pos));
+            assert!(grid.at(&other, pos).is_none());
+            assert!(grid.at(&d, pos + 1).is_none());
+        }
     }
 
     #[test]
