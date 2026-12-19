@@ -143,7 +143,11 @@ policy for the captured document, secondary view or settings tab.
 ## Win10 Blitz outline (#189)
 
 Only the opted-in `texzi-blitz` AppWindow on builds 10240–21999 uses a
-window region matching its resting 12-DIP paper radius. The region follows
+transparent frameless composition without the rectangular DWM shadow or
+system backdrop. The client sheet supplies its border. The native style keeps
+resizing, activation and the custom draggable title. See
+`win10_blitz_region_has_no_rectangular_caption_backdrop_or_shadow`.
+The window region matches its resting 12-DIP paper radius and follows
 the client origin, size and monitor DPI. Windows owns it after a successful
 transfer. A failed resize clears the stale clip. An inner 3-DIP rim keeps
 the sides and bottom resizable when the invisible frame is clipped.

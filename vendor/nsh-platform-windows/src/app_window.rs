@@ -480,8 +480,16 @@ pub(crate) fn command(
 fn opening_style(
     kind: WindowKind,
     attributes: &mut nsh_core::desktop::WindowAttributes,
-    _clipped_blitz: bool,
+    clipped_blitz: bool,
 ) -> crate::shell::Attrs {
+    if clipped_blitz {
+        // The region clips the client, not the compositor-owned rectangular
+        // shadow or backdrop. Let the existing rounded sheet supply the edge.
+        // Keep WS_THICKFRAME for sizing and the custom header for dragging.
+        attributes.transparent = Some(true);
+        attributes.shadow = Some(false);
+        attributes.backdrop = Some(Backdrop::None);
+    }
     let mut attrs = crate::shell::Attrs::of_kind(kind);
     attrs.merge(attributes);
     attrs
@@ -773,7 +781,7 @@ pub(crate) fn uses_blitz_region(surface: &Surface, hwnd: HWND) -> bool {
         .is_ok_and(|windows| windows.iter().any(|w| w.hwnd == hwnd && clipped_blitz(w)))
 }
 
-// The hidden title retains a non-client frame on three sides. Window
+// Account for any non-client insets reported during transitions. Window
 // regions use window coordinates, while the paper fills the client rect.
 fn blitz_region(
     origin: (i32, i32),
