@@ -207,9 +207,26 @@ fn moving_a_folder_preserves_dirty_split_views_and_ignores_late_replacements() {
                 .unwrap();
             assert!(recycle_blocked(&shell, &second));
             let changed = second.source.snapshot().unwrap().revision;
-            let moved = folder
-                .transfer(&Entry::capture(&root, true).unwrap(), "moved", true)
-                .unwrap();
+            let base = Entry::capture(&root, true).unwrap();
+            let pins = FolderPins::release(&shell, &folder).unwrap();
+            assert!(folder.transfer(&base, "drafts", true).is_err());
+            assert!(pins.restore(&shell, None));
+            assert!(can_mutate(&shell, &folder));
+            assert_eq!(second.source.snapshot().unwrap().revision, changed);
+            let pins = FolderPins::release(&shell, &folder).unwrap();
+            // A separate observer is not owned by the transaction. Windows
+            // must refuse this attempt; never retry by copying then deleting.
+            let outside = fs::File::open(&path).unwrap();
+            assert!(folder.transfer(&base, "moved", true).is_err());
+            assert!(pins.restore(&shell, None));
+            assert!(can_mutate(&shell, &folder));
+            assert_eq!(second.source.snapshot().unwrap().revision, changed);
+            assert_eq!(fs::read(&path).unwrap(), b"initial");
+            assert!(!root.join("moved").exists());
+            drop(outside);
+            let pins = FolderPins::release(&shell, &folder).unwrap();
+            let moved = folder.transfer(&base, "moved", true).unwrap();
+            assert!(pins.restore(&shell, Some(&moved)));
             fs::create_dir(&old).unwrap();
             fs::write(&path, b"replacement").unwrap();
             let late = shell.add_with_mode(

@@ -504,17 +504,78 @@ fn recycle_blocked(s: &Shell, doc: &Document) -> bool {
         || doc.gate.busy()
         || s.tab_actions.locked(Target::Document(doc.id))
 }
-fn update_paths(
-    s: &Rc<Shell>,
-    old: &Entry,
-    target: &Path,
-    mut before: Vec<(Rc<Document>, PathBuf)>,
-) {
-    for pair in affected(s, old) {
-        if !before.iter().any(|(d, _)| Rc::ptr_eq(d, &pair.0)) {
-            before.push(pair);
+// NTFS rejects a directory rename while *any descendant* is open, even
+// with FILE_SHARE_DELETE. Release only this window's redundant observers,
+// retaining the directory witness and an identity for each child. Editors,
+// their stores and the ordinary save baselines do not participate.
+struct FolderPins(Vec<(u64, PathBuf, PathBuf, file_location::FileIdentity)>);
+impl FolderPins {
+    fn release(s: &Shell, entry: &Entry) -> Result<Self, String> {
+        if !entry.folder {
+            return Ok(Self(vec![]));
         }
+        let mut locations = s.tracked_file_locations.borrow_mut();
+        let mut pins = vec![];
+        for (&id, location) in locations.iter() {
+            let Some(suffix) = within(&location.path, entry) else {
+                continue;
+            };
+            if !location.pinned.still_identifies(&location.path)
+                || Arc::strong_count(&location.pinned) != 1
+            {
+                return Err(changed());
+            }
+            pins.push((
+                id,
+                location.path.clone(),
+                suffix,
+                location.pinned.identity(),
+            ));
+        }
+        let mut checks = s.disk_checks.borrow_mut();
+        for (id, _, _, _) in &pins {
+            checks.remove(id);
+            locations.remove(id);
+        }
+        Ok(Self(pins))
     }
+    fn restore(self, s: &Shell, moved: Option<&Path>) -> bool {
+        let mut complete = true;
+        for (id, old, suffix, identity) in self.0 {
+            let path = moved.map_or_else(|| old.clone(), |base| base.join(suffix));
+            let Ok(pin) = file_location::FileLocation::pin(&path) else {
+                complete = false;
+                continue;
+            };
+            if pin.identity() != identity || s.tracked_file_locations.borrow().contains_key(&id) {
+                complete = false;
+                continue;
+            }
+            s.tracked_file_locations.borrow_mut().insert(
+                id,
+                TrackedFileLocation {
+                    path: path.clone(),
+                    pinned: Arc::new(pin),
+                },
+            );
+            if moved.is_some() {
+                for closed in s.closed.borrow().iter() {
+                    if let ClosedTab::Document(doc) = closed
+                        && doc.id == id
+                        && doc.path.get().as_ref() == Some(&old)
+                    {
+                        doc.path.set(Some(path.clone()));
+                    }
+                }
+            }
+        }
+        complete
+    }
+}
+
+fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
+    // A newly opened tab has its own binding, even if it is a hard link
+    // to the moved document. Only the original view set follows this move.
     s.recent
         .update(|paths| paths.retain(|path| within(path, old).is_none()));
     for (doc, suffix) in before {
@@ -622,9 +683,22 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
             }
             let original = src.clone();
             let before = affected(s, &src);
+            let pins = if moving {
+                FolderPins::release(s, &src)?
+            } else {
+                FolderPins(vec![])
+            };
             s.modal.set(true);
             let result = blocking(move || src.transfer(&parent, &name, moving)).await;
             s.modal.set(false);
+            let restored = pins.restore(
+                s,
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(PathBuf::as_path),
+            );
             let target = result.map_err(|e| e.to_string())?.map_err(|e| {
                 if moving || e.kind() == std::io::ErrorKind::AlreadyExists {
                     return e.to_string();
@@ -642,6 +716,9 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
                 }
             }
             s.expanded.update(|_| {});
+            if !restored {
+                return Err(changed());
+            }
         }
         Trash => {
             let protected = |doc: &Document| recycle_blocked(s, doc);
@@ -690,11 +767,15 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
             }
             let pin = entry.clone();
             let path = PathBuf::from(display_path(&entry.path));
+            let pins = FolderPins::release(s, &entry)?;
             s.modal.set(true);
             let recycled =
                 nsh_platform_windows::recycle_workspace_folder(path, move |p| pin.matches(p)).await;
             s.modal.set(false);
-            recycled?;
+            if let Err(message) = recycled {
+                pins.restore(s, None);
+                return Err(message);
+            }
             s.recent
                 .update(|paths| paths.retain(|p| within(p, &entry).is_none()));
             let docs = affected(s, &entry);

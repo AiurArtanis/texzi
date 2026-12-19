@@ -146,6 +146,14 @@ impl Entry {
         }
         let _parent = parent.hold(FILE_READ_ATTRIBUTES)?;
         let target = parent.path.join(name);
+        // FileRenameInfo accepts a rename onto the same entry as a no-op,
+        // even with ReplaceIfExists=false. Reject it (and existing aliases)
+        // explicitly; the final operation still enforces exclusive creation.
+        match fs::symlink_metadata(&target) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         self.check_tree()?;
         if moving {
             let file = self.hold(DELETE | FILE_READ_ATTRIBUTES)?;
