@@ -1,0 +1,205 @@
+//! A literal pipe inside a paragraph is not a table. Exercise both the
+//! mounted key binding and the large Store transaction without a GUI.
+use super::*;
+use crate::{editor_owner::NativeView, rich_owner::ModeGate};
+use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
+use sha2::{Digest, Sha256};
+
+#[test]
+fn mounted_word_erase_preserves_authored_neighbors_and_history() {
+    const SOURCE: &str = "中文 😀 | alphabet\n\nTail __keep__ &amp;\n";
+    let byte = SOURCE.find("phabet").unwrap();
+    let mut edited = SOURCE.to_owned();
+    edited.insert(byte, 'K');
+    let case = serde_json::json!({
+        "id":"pipe-word-erase", "source":SOURCE, "caretByte":byte, "bom":true,
+        "steps":[
+            {"text":"K","raw":edited,"ownUndo":true,"save":true},
+            {"key":"backspace","raw":SOURCE,"ownUndo":true,"save":true}
+        ],
+        "final":SOURCE
+    });
+    for eol in ["\n", "\r\n"] {
+        crate::quiet_input_tests::run_observed_case(
+            &case,
+            eol,
+            nsh_core::platform::Os::Windows,
+            Some(|_, gate, step, full| {
+                if matches!(step, 1 | 2) {
+                    let byte = SOURCE.find("phabet").unwrap() + usize::from(step == 1);
+                    let snap = gate.selection_view().snapshot().unwrap();
+                    assert_eq!(snap.selections.ranges, [(byte, byte)]);
+                    eprintln!("PIPE_KEY step={step} byte={byte} full={full}");
+                }
+            }),
+        );
+    }
+}
+
+#[test]
+fn pipe_erase_does_not_widen_unverified_seams() {
+    let schema = manager().schema().clone();
+    for (line, removed, inserted) in [
+        ("甲Kb | other", "K", ""),
+        ("aK乙 | other", "K", ""),
+        ("a中b | other", "中", ""),
+        ("aK\u{301}b | other", "K", ""),
+        ("aK | b", "K", ""),
+        ("a | Kb", "K", ""),
+        ("aKz | b", "K", "Y"),
+        ("aKLz | b", "KL", ""),
+        ("aKz | **bold**", "K", ""),
+        ("aKz | [Jump][id]", "K", ""),
+        ("aKz **strong** | b\n--- | ---\na | b", "K", ""),
+    ] {
+        let raw = draft(line);
+        let at = raw.find(line).unwrap() + line.find(removed).unwrap();
+        let p = Projection::parse(&schema, raw).unwrap();
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).doc(p.doc.clone())).unwrap();
+        let from = p.rich_position(at).unwrap();
+        let to = p.rich_position(at + removed.len()).unwrap();
+        let mut tr = state.tr();
+        tr.insert_text(inserted, Some(from), Some(to));
+        let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+        assert!(project(&p, tr.doc(), step).is_none(), "{line}: {removed}");
+    }
+}
+
+// Compare every unit directly. Repeated position lookup at all one million
+// boundaries would also traverse the whole block list on every lookup.
+fn check_large(gate: &ModeGate, cold: &Projection, caret: usize, depth: (usize, usize)) {
+    let view = gate.selection_view();
+    let snapshot = view.snapshot().unwrap();
+    assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+    assert_eq!(snapshot.selections.ranges, [(caret, caret)]);
+    let history = view.inspect(|s, id| s.history_depth(s.view(id).unwrap().doc).unwrap());
+    assert_eq!(history, depth);
+    let body = view.current_body().unwrap();
+    assert!(body.to_utf8() == cold.source.as_bytes());
+    // Even repeated adjacent letters cannot hide replacement of authored
+    // text. All original byte ranges must still form a contiguous partition.
+    let mut retained = 0;
+    let mut owned = Vec::new();
+    for (range, origin) in body.origins() {
+        if let Some(origin) = origin {
+            assert_eq!(origin.raw.start, retained);
+            assert_eq!(origin.raw.len(), range.len());
+            assert!(origin.source[origin.raw.clone()] == cold.source[range]);
+            retained = origin.raw.end;
+        } else {
+            owned.push(range);
+        }
+    }
+    assert_eq!(retained, 1_180_000);
+    if cold.source.len() == retained {
+        assert!(owned.is_empty());
+    } else {
+        assert_eq!(owned, [caret - 1..caret]);
+    }
+    assert!(snapshot.rope == cold.source.as_str());
+    let state = gate.session().state();
+    assert!(state.doc() == &cold.doc);
+    let head = state.selection().head();
+    assert_eq!(state.selection().anchor(), head);
+    assert_eq!(cold.rich_position(caret), Some(head));
+    gate.with_visible_projection(snapshot.revision, |live| {
+        assert!(live.source == cold.source && live.doc == cold.doc);
+        assert_eq!(live.blocks.len(), cold.blocks.len());
+        for (index, (a, b)) in live.blocks.iter().zip(&cold.blocks).enumerate() {
+            assert_eq!((&a.source, a.opaque), (&b.source, b.opaque), "{index}");
+            assert!(a.text_map.units[..] == b.text_map.units[..], "map {index}");
+        }
+        assert_eq!(live.rich_position(caret), Some(head));
+        assert_eq!(live.source_position(head), Some(caret));
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "explicit #129 short-first two-key proof with cold projections"]
+fn short_first_insert_and_backspace_import_only_the_changed_paragraph() {
+    // scripts/windows_performance_fixtures.py, short-first-rich, steps 1–2.
+    let raw = format!("中文 English 😀 | 0123456789 {}\n\n", "x".repeat(24)).repeat(20_000);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(raw.as_bytes())),
+        "49094af107c5bd8078ec1c02f854ea840c3e5173bc8d7c8542c20fcc2fe3596c"
+    );
+    let at = 34;
+    assert_eq!(raw.get(at - 1..at + 1), Some("xx"));
+    let mut inserted = raw.clone();
+    inserted.insert(at, 'X');
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let source = NativeView::fixture(&raw);
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    let view = gate.selection_view();
+    let session = gate.session();
+    let state = session.state();
+    let original = Projection::parse(state.schema(), raw).unwrap();
+    let typed = Projection::parse(state.schema(), inserted).unwrap();
+    assert_eq!(original.blocks.len(), 20_001);
+    let pos = original.rich_position(at).unwrap();
+    let mut select = state.tr();
+    select.set_selection(TextSelection::create(state.doc(), pos, Some(pos)));
+    session.dispatch(select).unwrap();
+    drop(state);
+    check_large(&gate, &original, at, (0, 0));
+    let mut imports = Vec::new();
+    for (range, text, expected, caret, depth) in [
+        (at..at, "X", &typed, at + 1, (1, 0)),
+        (at..at + 1, "", &original, at, (2, 0)),
+    ] {
+        view.fence();
+        let rev = view.snapshot().unwrap().revision;
+        let state = session.state();
+        let mut tr = state.tr();
+        if text.is_empty() {
+            // Same edit as Controller::delete_by_key at this ASCII seam.
+            let head = state.selection().cursor().unwrap().pos;
+            tr.delete(head - 1, head).unwrap();
+        } else {
+            tr.insert_text(text, None, None);
+            tr.set_origin(TransactionOrigin::Input);
+        }
+        tr.scroll_into_view();
+        let plan = gate
+            .with_visible_projection(rev, |p| {
+                let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+                assert_eq!(p.source_position(step.from), Some(range.start));
+                assert_eq!(p.source_position(step.to), Some(range.end));
+                BlockEdit::plan(
+                    BlockKind::Paragraph,
+                    &p.source,
+                    p.blocks[0].source.clone(),
+                    range.clone(),
+                    text,
+                )
+                .map(|x| x.replacement().len())
+            })
+            .unwrap();
+        let start = FULL_PARSE_COUNT.get();
+        session.dispatch(tr).unwrap();
+        let full = FULL_PARSE_COUNT.get() - start;
+        assert_eq!(view.snapshot().unwrap().revision, rev + 1);
+        check_large(&gate, expected, caret, depth);
+        eprintln!(
+            "PIPE_EDIT range={range:?} input={text:?} planned={plan:?} full={full} depth={depth:?}"
+        );
+        imports.push((plan.ok(), full));
+    }
+    view.fence();
+    for (undo, expected, caret, depth) in [
+        (true, &typed, at + 1, (1, 1)),
+        (true, &original, at, (0, 2)),
+        (false, &typed, at + 1, (1, 1)),
+        (false, &original, at, (2, 0)),
+    ] {
+        gate.shell_history(undo).unwrap();
+        check_large(&gate, expected, caret, depth);
+    }
+    eprintln!("PIPE_PROOF complete bytes, maps, model, selection and history");
+    assert_eq!(imports, [(Some(58), 0), (Some(57), 0)]);
+}
