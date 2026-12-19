@@ -1,0 +1,229 @@
+//! Windows file operations. The clipboard contains a pinned identity, never a
+//! pathname parsed from editor text. Moves never fall back to copy + delete.
+use super::*;
+use file_location::FileIdentity;
+use std::{
+    fs::{self, File},
+    io,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileRenameInfo, SetFileInformationByHandle,
+};
+
+fn invalid() -> io::Error {
+    io::Error::other(crate::i18n::text("files.changed"))
+}
+pub(super) fn valid(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && !name.ends_with([' ', '.'])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(*p).is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+}
+fn handle(path: &Path, dir: bool, access: u32, share: u32) -> io::Result<File> {
+    let f = File::options()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_dir() != dir {
+        return Err(invalid());
+    }
+    Ok(f)
+}
+const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Entry {
+    pub path: PathBuf,
+    pub folder: bool,
+    id: FileIdentity,
+}
+impl Entry {
+    pub fn capture(path: &Path, folder: bool) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(invalid());
+        }
+        let f = handle(
+            path,
+            folder,
+            FILE_READ_ATTRIBUTES,
+            SHARE | FILE_SHARE_DELETE,
+        )?;
+        let canonical = path.canonicalize()?;
+        if !save_status::same_path(&canonical, path) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            path: canonical,
+            folder,
+            id: FileIdentity::of(&f)?,
+        })
+    }
+    fn hold(&self, access: u32) -> io::Result<File> {
+        let f = handle(&self.path, self.folder, access, SHARE)?;
+        if FileIdentity::of(&f)? != self.id || self.path.canonicalize()? != self.path {
+            return Err(invalid());
+        }
+        Ok(f)
+    }
+    pub fn matches(&self, path: &Path) -> bool {
+        Self::capture(path, self.folder)
+            .as_ref()
+            .is_ok_and(|e| e == self)
+    }
+    pub fn check_tree(&self) -> io::Result<()> {
+        let _pin = self.hold(FILE_READ_ATTRIBUTES)?;
+        if self.folder {
+            for item in fs::read_dir(&self.path)? {
+                let item = item?;
+                Self::capture(&item.path(), item.file_type()?.is_dir())?.check_tree()?;
+            }
+        }
+        Ok(())
+    }
+    pub fn ensure_destination(&self, parent: &Entry) -> io::Result<()> {
+        if !parent.folder || parent.path.starts_with(&self.path) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    pub fn create_directory(&self, name: &str) -> io::Result<()> {
+        if !self.folder || !valid(name) {
+            return Err(invalid());
+        }
+        let _parent = self.hold(FILE_READ_ATTRIBUTES)?;
+        fs::create_dir(self.path.join(name))
+    }
+    pub fn transfer(&self, parent: &Entry, name: &str, moving: bool) -> io::Result<PathBuf> {
+        self.ensure_destination(parent)?;
+        if !valid(name) {
+            return Err(invalid());
+        }
+        let _parent = parent.hold(FILE_READ_ATTRIBUTES)?;
+        let target = parent.path.join(name);
+        self.check_tree()?;
+        if moving {
+            let file = self.hold(DELETE | FILE_READ_ATTRIBUTES)?;
+            rename_exclusive(&file, &target)?;
+        } else {
+            self.copy_to(&target)?;
+        }
+        Ok(target)
+    }
+    fn copy_to(&self, target: &Path) -> io::Result<()> {
+        if self.folder {
+            let _source = self.hold(FILE_READ_ATTRIBUTES)?;
+            fs::create_dir(target)?;
+            let _dest = handle(target, true, FILE_READ_ATTRIBUTES, SHARE)?;
+            for child in fs::read_dir(&self.path)? {
+                let child = child?;
+                Self::capture(&child.path(), child.file_type()?.is_dir())?
+                    .copy_to(&target.join(child.file_name()))?;
+            }
+        } else {
+            let mut src = self.hold(0x80000000)?;
+            let mut out = File::options()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(target)?;
+            io::copy(&mut src, &mut out)?;
+            out.sync_all()?;
+        }
+        Ok(())
+    }
+}
+fn rename_exclusive(file: &File, target: &Path) -> io::Result<()> {
+    let name: Vec<_> = target.as_os_str().encode_wide().collect();
+    let size = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    let mut info = vec![0u64; size.div_ceil(8)];
+    let ptr = info.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: zeroed, aligned storage includes room for the trailing UTF-16
+    // name. RootDirectory stays null and ReplaceIfExists stays false.
+    let ok = unsafe {
+        (*ptr).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*ptr).FileName).cast::<u16>(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            ptr.cast(),
+            size as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transfer_retains_source_on_conflict_and_rejects_replacement_and_descendants() {
+        let root = std::env::temp_dir().join(format!(
+            "texzi-transfer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let old = root.join("original");
+        let child = old.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(old.join("draft.md"), b"untouched").unwrap();
+        let src = Entry::capture(&old, true).unwrap();
+        let base = Entry::capture(&root, true).unwrap();
+        for moving in [true, false] {
+            assert!(
+                src.transfer(&Entry::capture(&child, true).unwrap(), "sub", moving)
+                    .is_err()
+            );
+            assert!(src.transfer(&base, "original", moving).is_err());
+        }
+        let copy = src.transfer(&base, "copy", false).unwrap();
+        assert!(copy.join("child").is_dir());
+        assert!(src.transfer(&base, "copy", true).is_err());
+        let moved = src.transfer(&base, "moved", true).unwrap();
+        fs::create_dir(&old).unwrap();
+        assert!(src.transfer(&base, "wrong", true).is_err());
+        assert_eq!(fs::read(moved.join("draft.md")).unwrap(), b"untouched");
+        assert_eq!(fs::read(copy.join("draft.md")).unwrap(), b"untouched");
+        for bad in ["", "..", "../escape", "x:y", "AUX.txt", "COM1", "x."] {
+            assert!(base.create_directory(bad).is_err())
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
