@@ -4623,7 +4623,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let path = doc.path;
     let root = s.root;
     let zen_doc = doc.clone();
-    let status_doc = doc.clone();
+    let status = doc.gate.status;
+    let has_status = computed(move || status.with(|s| !s.is_empty()));
     let zen = s.zen;
     let reading_progress = fullscreen_zen::reading_progress(&s);
     let document_chrome = fullscreen_zen::document_chrome_fraction(&s);
@@ -4645,6 +4646,15 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         } else {
             0.0
         })
+    });
+    // With a notice in flow, the rich viewport must stop at the notice.
+    // Otherwise it extends behind the sticky toolbar as before.
+    let underlap = computed(move || {
+        if has_status.get() {
+            px(0.0)
+        } else {
+            toolbar_inset.get()
+        }
     });
     let markdown_doc = doc.clone();
     let markdown = computed(move || markdown_doc.is_markdown());
@@ -4806,6 +4816,18 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     )
             },
         ))
+        .child(when(has_status, move || {
+            view()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(4.0))
+                .pointer_events(PointerEvents::None)
+                .child(
+                    text(move || status.get())
+                        .number_of_lines(2)
+                        .text_overflow(EllipsizeMode::Tail),
+                )
+        }))
         .child(
             when(rich_mode, move || {
                 let initial_scroll = session_recovery::initial_scroll(&rich_restore, true);
@@ -4909,8 +4931,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .editor(rich.session())
                                     // Expand just the rich scroller behind the
                                     // overlay. Its content keeps the initial gap.
-                                    .mt(move || px(-toolbar_inset.get().0))
-                                    .viewport_top_inset(move || toolbar_inset.get())
+                                    .mt(move || px(-underlap.get().0))
+                                    .viewport_top_inset(move || underlap.get())
                                     .centered_caret_scroll_tail(move || {
                                         typewriter_shell.writing_mode_active(writing_modes::Mode::Typewriter)
                                             && typewriter_shell.second_active.get() == second
@@ -4944,7 +4966,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         Some(nsh_core::EdgeInsets {
                                             left: inset,
                                             right: inset,
-                                            top: px(16.0 + 8.0 * progress) + toolbar_inset.get(),
+                                            top: px(16.0 + 8.0 * progress) + underlap.get(),
                                             bottom: px(32.0 * (1.0 - progress)),
                                         })
                                     })
@@ -5116,20 +5138,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .on_layout(move |_: &Bounds<Points>| laid_out.set(true))
                     .child(editor)
             }),
-        )
-        .child(
-            view()
-                .absolute()
-                .top(px(12.0))
-                .left(px(16.0))
-                .right(px(14.0))
-                .z_index(1)
-                .pointer_events(PointerEvents::None)
-                .child(
-                    text(move || status_doc.gate.status.get())
-                        .number_of_lines(1)
-                        .text_overflow(EllipsizeMode::Tail),
-                ),
         )
         .children(writing_modes::editor_layer(
             s.clone(),
