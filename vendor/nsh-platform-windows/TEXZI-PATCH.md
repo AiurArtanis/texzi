@@ -169,3 +169,5 @@ the Windows modal move loop, snapping or a physical double click.
 The checked Shell action also accepts a pinned file. PreDeleteItem refuses a
 transfer lacking TSF_DELETE_RECYCLE_IF_POSSIBLE. The original identity and
 post-operation Recycle Bin item requirements still apply.
+
+UI Automation exposes dismissible single-default-button Core alerts without input as a same-window notice and acknowledgement button. Cached background providers are unavailable until dismissal. The Core still owns the reply, including window closure. Test: ordinary_acknowledgement_shields_the_window_until_the_core_answer.

@@ -120,6 +120,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 Some(i) => dialog.labels().get(i).map(String::as_str),
                 None => dialog.title(),
             }),
+            UIA_AutomationIdPropertyId if dialog.is_notice() => Var::str(if button.is_some() {
+                "texzi.notice.ok"
+            } else {
+                "texzi.notice"
+            }),
             UIA_AutomationIdPropertyId if dialog.is_save_conflict() => Var::opt_str(match button {
                 None => Some("texzi.file.save-failure"),
                 Some(0) => Some("texzi.file.save-failure.compare"),
