@@ -447,22 +447,35 @@ pub(super) fn cancel_close(shell: &Shell) -> bool {
 }
 
 fn item(
+    command: &'static str,
     label: &'static str,
     disabled: impl Fn() -> bool + 'static,
     run: impl Fn() + 'static,
 ) -> impl IntoElement {
     nsh_base::menu_item()
-        .h(px(27.0))
+        .h(px(28.0))
         .px(px(8.0))
         .rounded(px(6.0))
         .app_class(CONTROL_STATES)
         .accessibility_label(label)
         .disabled(disabled)
-        .child(text(label).text_size(px(12.0)))
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(text(label).text_size(px(12.0)))
+                .child(hints::binding(command)().map(|keys| {
+                    text(keys)
+                        .text_size(px(11.0))
+                        .text_color(secondary_foreground)
+                })),
+        )
         .on_select(move |_: &()| run())
 }
 
-fn menu(shell: Rc<Shell>, target: Target) -> View {
+fn menu(shell: Rc<Shell>, target: Target, opened: Signal<bool>) -> View {
     let lock_state = shell.clone();
     let lock = shell.clone();
     let doc = shell.clone();
@@ -477,6 +490,7 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
         .child(dynamic(move || {
             let shell = lock.clone();
             item(
+                "",
                 if lock_state.tab_actions.locked(target) {
                     crate::i18n::text("tabactions.unlockTab")
                 } else {
@@ -491,6 +505,7 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
             )
         }))
         .child(item(
+            "texzi.group.splitRight",
             crate::i18n::text("tabactions.splitRight"),
             move || !split_available(&doc, target),
             move || {
@@ -498,6 +513,7 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
             },
         ))
         .child(item(
+            "texzi.group.splitDown",
             crate::i18n::text("tabactions.splitDown"),
             move || !split_available(&lower, target),
             move || {
@@ -510,7 +526,13 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
                 .my(px(4.0))
                 .bg(divider),
         )
+        .child(
+            shell
+                .is_bookshelf()
+                .then(|| file_actions::tab(shell.clone(), target, opened)),
+        )
         .child(item(
+            "texzi.tab.close",
             crate::i18n::text("tabactions.closeTab"),
             move || closable.tab_actions.locked(target),
             move || request_close(&close, target),
@@ -518,26 +540,28 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
         .child(
             nsh_base::submenu()
                 .offset(px(4.0))
-                .popup_class("w-[162px] rounded-xl")
+                .popup_class("w-[186px] rounded-xl")
                 .trigger(
                     view()
-                        .h(px(27.0))
+                        .h(px(28.0))
                         .px(px(8.0))
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .rounded(px(6.0))
-                        .label(crate::i18n::text("common.close"))
+                        .label(crate::i18n::text("files.more"))
                         .app_class(CONTROL_STATES)
-                        .child(text(crate::i18n::text("common.close")).text_size(px(12.0)))
+                        .child(text(crate::i18n::text("files.more")).text_size(px(12.0)))
                         .child(shell_glyph(CHEVRON_RIGHT, 10.0)),
                 )
                 .child(item(
+                    "",
                     crate::i18n::text("tabactions.closeOtherTabs"),
                     || false,
                     move || bulk_close(&others, Some(target)),
                 ))
                 .child(item(
+                    "",
                     crate::i18n::text("tabactions.closeAllTabs"),
                     || false,
                     move || bulk_close(&shell, None),
@@ -578,13 +602,20 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> impl 
                 request_close(&middle,target);
             }
         });
+    let opened = signal(false);
     nsh_base::context_menu()
+        .open(move || Some(opened.get()))
+        .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
+            if let nsh_base::ContextMenuEvents::OpenChange(next, _) = event {
+                opened.set(*next)
+            }
+        })
         .margin(px(5.0))
-        .popup_class("w-[156px] rounded-xl")
+        .popup_class("w-[242px] rounded-xl")
         .popup_decoration(|_| local_glass_surface(px(12.0)))
         .disabled(move || interactions_blocked(&disabled))
         .trigger(trigger)
-        .child(dynamic(move || menu(shell.clone(), target)))
+        .child(dynamic(move || menu(shell.clone(), target, opened)))
 }
 
 pub(super) fn lock_badge() -> View {

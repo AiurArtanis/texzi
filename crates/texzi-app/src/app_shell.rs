@@ -11,6 +11,7 @@ mod caption_art;
 mod directory_watch;
 mod draft_close;
 mod external_change;
+mod file_actions;
 mod file_location;
 pub(crate) mod find_panel;
 mod frame_context;
@@ -710,6 +711,7 @@ struct Shell {
     split: Signal<Option<Rc<Document>>>,
     shelf_pair: Signal<Option<split_tabs::ShelfPair>>,
     tab_actions: tab_actions::State,
+    files: file_actions::State,
     tab_drag: tab_drag::State,
     handoff_pending: Signal<bool>,
     handoff_resume: RefCell<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -1254,6 +1256,7 @@ impl Shell {
             split: signal(None),
             shelf_pair: signal(None),
             tab_actions: tab_actions::State::new(),
+            files: file_actions::State::new(),
             tab_drag: tab_drag::State::new(),
             handoff_pending: signal(false),
             handoff_resume: RefCell::new(None),
@@ -3531,7 +3534,8 @@ impl Shell {
         if self.escape_blocked() {
             return;
         }
-        if tab_drag::cancel(self)
+        if file_actions::cancel(self)
+            || tab_drag::cancel(self)
             || tab_actions::cancel_close(self)
             || workspace_motion::cancel_drop(self)
         {
@@ -7025,6 +7029,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .child(tab_drag::preview(s.clone()))
         .child(workspace_motion::drop_feedback(s.clone()))
         .child(goto_line::overlay(s.clone()))
+        .child(file_actions::rename_overlay(s.clone()))
         .child(when(
             move || zen.get(),
             move || zen_count::footer(zen_footer.clone()),
@@ -7706,6 +7711,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         .flex_1()
         .child(
             view()
+                .child(file_actions::root_row(s.clone(), root.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
                 .child(each(
                     move || rows.clone(),
@@ -7869,16 +7875,17 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                                 }
                             });
                         if directory {
-                            let content = if bookshelf {
+                            let content = file_actions::directory(
+                                drop_shell.clone(),
+                                root.clone(),
+                                drop_path.clone(),
                                 bookshelf_new_file::directory_row(
                                     drop_shell.clone(),
                                     root.clone(),
                                     drop_path.clone(),
                                     button,
-                                )
-                            } else {
-                                view().child(button)
-                            };
+                                ),
+                            );
                             workspace_motion::drop_zone(
                                 drop_shell,
                                 workspace_motion::DropTarget::Directory(drop_path),
