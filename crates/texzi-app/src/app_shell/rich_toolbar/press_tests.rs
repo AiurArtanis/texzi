@@ -118,7 +118,8 @@ impl Mounted {
                 for item in batch.items {
                     match item {
                         MountItem::ViewProps { id, props }
-                            if props.accessibility.label.as_deref() == Some(TOOLS[index].label) =>
+                            if props.accessibility.label.as_deref()
+                                == Some(["粗体", "斜体", "删除线", "行内代码"][index]) =>
                         {
                             button = Some(id);
                         }
@@ -314,5 +315,111 @@ fn contrast_format_ink_tracks_highlight_and_window_backgrounds() {
             assert_eq!(ui.style.background_color, Color(0xffff00ff));
         }
         ui.assert_ink(0, rest);
+    }
+}
+
+#[component]
+fn ToolbarWidthsFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture("Text"),
+        Some("sample.md".into()),
+        Some(true),
+    );
+    view().size_full().child(toolbar(shell, doc, false))
+}
+
+#[test]
+fn toolbar_uses_pane_width_for_pinned_actions_and_reserves_both_mode_slots() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    for (width, expected) in [
+        (160., 0),
+        (235., 0),
+        (236., 4),
+        (335., 4),
+        (359., 4),
+        (360., 7),
+        (419., 7),
+        (420., 9),
+        (479., 9),
+        (480., 11),
+        (960., 11),
+    ] {
+        let size = Size::new(px(width), px(100.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: size,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        core.set_task_runtime(rt.handle().clone());
+        core.mount_root(
+            &Root::new::<ToolbarWidthsFixture>(|| ()).tokens(crate::origami::initial_tokens()),
+        );
+        let mut buttons = HashMap::new();
+        crate::app_shell::reading_column_tests::settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.role == AccessibilityRole::Button =>
+            {
+                if let Some(name) = props.accessibility.label {
+                    buttons.insert(id, name.to_string());
+                }
+            }
+            MountItem::AccessibilityLabel {
+                id,
+                label: Some(name),
+            } => {
+                if let Some(s) = buttons.get_mut(&id) {
+                    *s = name.to_string();
+                }
+            }
+            MountItem::Delete { id } => {
+                buttons.remove(&id);
+            }
+            MountItem::Text { text, .. } => assert!(text.visible_text().is_empty()),
+            _ => {}
+        });
+        let mut buttons: Vec<_> = buttons
+            .iter()
+            .filter_map(|(&id, name)| {
+                let bounds = core.measure(id)?;
+                Some((bounds.page.x.0, bounds.frame.size.width.0, name.as_str()))
+            })
+            .collect();
+        buttons.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let actions = [
+            "粗体",
+            "斜体",
+            "删除线",
+            "行内代码",
+            "段落样式",
+            "当前块操作",
+            "插入或编辑链接",
+            "图片属性",
+            "表格操作",
+            "缩进",
+            "反缩进",
+        ];
+        let mut wanted = actions[..expected].to_vec();
+        wanted.push("格式命令");
+        assert_eq!(
+            buttons.iter().map(|b| b.2).collect::<Vec<_>>(),
+            wanted,
+            "width={width}"
+        );
+        let mut right = 0.0;
+        for (left, w, name) in buttons {
+            assert!(
+                left >= right && w >= 29.0,
+                "{width}: {name} at {left}+{w} after {right}"
+            );
+            right = left + w;
+        }
+        assert!(right <= width - 8.0 - mode_switch::WIDTH);
     }
 }

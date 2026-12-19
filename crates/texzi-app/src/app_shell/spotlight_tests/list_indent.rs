@@ -223,6 +223,36 @@ fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
             .component_event(button, EventKind::Press, &EventPayload::None)
     );
     harness.settle();
+    let actual: Vec<_> = harness
+        .popup_items
+        .iter()
+        .filter_map(|item| match item {
+            MenuItem::Action(action) => Some(action.label.split(" · ").next().unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            "粗体",
+            "斜体",
+            "删除线",
+            "行内代码",
+            "段落样式",
+            "当前块操作",
+            "插入或编辑链接",
+            "图片属性",
+            "表格操作",
+            "代码语言",
+            "退出代码块",
+            "缩进",
+            "反缩进",
+            "整理本文中英文空格",
+            "上移 Markdown 块",
+            "下移 Markdown 块",
+            "复制为 Markdown（未选文字时复制整篇）",
+        ]
+    );
     let action = harness
         .popup_items
         .iter()

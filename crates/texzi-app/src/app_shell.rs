@@ -499,6 +499,17 @@ enum FormatAction {
 }
 
 impl FormatAction {
+    fn resolve_indent(self, code_block: bool) -> Self {
+        match self {
+            Self::Indent(outdent) if !code_block => Self::Command(if outdent {
+                crate::rich_commands::OUTDENT_LIST
+            } else {
+                crate::rich_commands::INDENT_LIST
+            }),
+            other => other,
+        }
+    }
+
     fn command_id(self) -> Option<&'static str> {
         match self {
             Self::Command(id) => Some(id),
@@ -4157,16 +4168,7 @@ impl Shell {
                 let code_block = doc.controls.code.can_indent_here();
                 let actions = FORMAT_ACTIONS.iter().copied().map(|(key, action)| {
                     let label = crate::i18n::text(key);
-                    let action = match action {
-                        FormatAction::Indent(outdent) if !code_block => {
-                            FormatAction::Command(if outdent {
-                                crate::rich_commands::OUTDENT_LIST
-                            } else {
-                                crate::rich_commands::INDENT_LIST
-                            })
-                        }
-                        _ => action,
-                    };
+                    let action = action.resolve_indent(code_block);
                     (label, action)
                 });
                 let ids: Vec<_> = actions
@@ -4174,7 +4176,7 @@ impl Shell {
                     .filter_map(|(_, action)| action.command_id())
                     .collect();
                 let availability = rich_toolbar::format_availability(&shell, &doc, &ids);
-                let items = actions
+                let mut items: Vec<_> = actions
                     .map(|(label, action)| {
                         let shell = shell.clone();
                         let doc = doc.clone();
@@ -4203,6 +4205,11 @@ impl Shell {
                             })
                     })
                     .collect();
+                // Keep every action accessible in one native menu even in Zen
+                // or a split too small to fit the four pinned inline buttons.
+                for boundary in [16, 14, 13, 11, 9, 6, 4] {
+                    items.insert(boundary, MenuItem::separator());
+                }
                 popup_menu_at(
                     items,
                     point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
@@ -4608,9 +4615,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         height: px(0.0),
     });
     let path_mode = computed(move || !shelf.get() && !rich_mode.get());
-    let mode_space = computed(move || {
-        paper_size.get().width.0 - 16.0 - if path_mode.get() { 30.0 } else { 0.0 }
-    });
     let table_display_width = computed(move || {
         let width = paper_size.get().width.0 - horizontal_inset.get() * 2.0 - gutter_width();
         (width > 0.0 && !zen.get()).then(|| px(width))
@@ -5137,7 +5141,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             move || {
                 // Move the measured hit target with the icons, including UIA bounds.
                 let in_path = mode_switch::progress(path_mode, 180);
-                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, mode_space)
+                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second)
                     .absolute()
                     .right(move || {
                         px(if shelf.get() {
@@ -5285,7 +5289,7 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
     view()
         .element_ref(&anchor)
         .role(AccessibilityRole::Button)
-        .label(crate::i18n::text("shell.formattingCommands"))
+        .label(|| crate::i18n::text("shell.formattingCommands"))
         .accessibility_state(nsh_core::AccessibilityState {
             has_popup: true,
             ..Default::default()
@@ -5293,12 +5297,16 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
         .items_center()
         .justify_center()
         .app_class(CONTROL_STATES)
-        .rounded_full()
-        .w(px(metric("modeWidth")))
-        .h(px(metric("modeHeight")))
-        .border(border_width)
-        .border_color(divider)
-        .bg(frame)
+        .rounded(px(6.0))
+        .w(px(29.0))
+        .h(px(29.0))
+        .child(hints::with_label(
+            hints::Group::Format,
+            "context-menu",
+            || crate::i18n::text("richtoolbar.moreFormatting"),
+            "",
+            || true,
+        ))
         .disabled(move || {
             state.pending_mode.get().is_some() || state.gate.busy() || state.controls.open()
         })
@@ -5312,7 +5320,7 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
             }
             shell.show_format_menu(doc.clone(), second, anchor, button_focused.clone());
         })
-        .child(shell_glyph(FORMAT_ICON, 18.0))
+        .child(shell_glyph("context-menu", 16.0))
 }
 
 fn document_paper(
@@ -5968,7 +5976,6 @@ const COMMAND_ICON: &str = "command";
 const TOOLBOX_ICON: &str = "toolbox";
 const SETTINGS_ICON: &str = "settings";
 const CLOSE_ICON: &str = "close";
-const FORMAT_ICON: &str = "rich-mode";
 const SOURCE_ICON: &str = "source-mode";
 const ADD_ICON: &str = "plus";
 const CHEVRON_DOWN_ICON: &str = "chevron-down";

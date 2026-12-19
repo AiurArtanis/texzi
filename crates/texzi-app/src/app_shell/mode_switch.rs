@@ -2,7 +2,6 @@ use super::*;
 use nsh_core::element::{Easing, reduce_motion};
 
 pub(super) const WIDTH: f32 = 56.0;
-const OPEN: f32 = 158.0;
 const HEIGHT: f32 = 24.0;
 
 // Layout widths are not compositor properties. Keep each transition local
@@ -44,24 +43,14 @@ pub(super) fn progress(open: Memo<bool>, millis: u64) -> Signal<f32> {
     amount
 }
 
-pub(super) fn toggle(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    second: bool,
-    available: Memo<f32>,
-) -> View {
-    let hovered = signal(false);
-    let focused = signal(false);
+pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
     let pending = doc.pending_mode;
     let control = doc
         .auto_save
         .control_focus(move || pending.get_untracked().is_some());
-    let group = element_ref();
-    group.on_focus_in(move || focused.set(true));
-    group.on_focus_out(move || focused.set(false));
-    let expanded = computed(move || hovered.get() || focused.get());
-    let t = progress(expanded, 160);
-    let width = computed(move || WIDTH + (available.get().clamp(WIDTH, OPEN) - WIDTH) * t.get());
+    let model = doc.clone();
+    let source = computed(move || !model.displayed_rich());
+    let slide = progress(source, 150);
     let material = shell.clone();
     let options = [true, false].into_iter().map(|rich| {
         let owner = doc.clone();
@@ -75,19 +64,6 @@ pub(super) fn toggle(
             } else {
                 "shell.plainText"
             })
-        };
-        let label = move || {
-            text(caption)
-                .number_of_lines(1)
-                .text_size(px(11.0))
-                .min_w(px(0.0))
-                .text_color(move || {
-                    if active.get() {
-                        color("ink-1")
-                    } else {
-                        color("ink-2")
-                    }
-                })
         };
         nsh_base::radio()
             .accessibility_label(move || {
@@ -104,7 +80,7 @@ pub(super) fn toggle(
                 if rich { "rich-mode" } else { "source-mode" },
                 caption,
                 "texzi.markdown.toggleSource",
-                move || width.get() < 112.0,
+                || true,
             ))
             .disabled(move || {
                 pending.get().is_some()
@@ -128,23 +104,6 @@ pub(super) fn toggle(
             .overflow_hidden()
             .rounded(px(7.0))
             .app_class("hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring")
-            .border(border_width)
-            .border_color(move || {
-                if active.get() {
-                    color("iris-border")
-                } else {
-                    rgba(0).into()
-                }
-            })
-            .bg(move || {
-                if active.get() {
-                    selected_surface()
-                } else {
-                    rgba(0).into()
-                }
-            })
-            .gap(move || px(4.0 * t.get()))
-            .child(when(move || rich && width.get() >= 112.0, label))
             .child(
                 crate::origami_icons::state_glyph(
                     if rich { "rich-mode" } else { "source-mode" },
@@ -160,29 +119,39 @@ pub(super) fn toggle(
                     }
                 }),
             )
-            .child(when(move || !rich && width.get() >= 112.0, label))
     });
     view()
         .element_ref(&control)
         .test_id("texzi.editor.mode-toggle")
-        .w(move || px(width.get()))
+        .w(px(WIDTH))
         .h(px(HEIGHT))
         .flex_shrink_0()
         .relative()
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .child(local_glass_surface_when(px(8.0), move || {
             material.mode_glass_allowed()
         }))
         .child(
-            view().element_ref(&group).size_full().child(
-                nsh_base::radio_group()
-                    .size_full()
-                    .flex_row()
-                    .accessibility_label(move || {
-                        Some(SharedString::from(crate::i18n::text("shell.editorMode")))
-                    })
-                    .children(options),
-            ),
+            view()
+                .test_id("texzi.editor.mode-thumb")
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .accessible(false)
+                .top(px(0.0))
+                .left(move || px(WIDTH * 0.5 * slide.get()))
+                .w(px(WIDTH * 0.5))
+                .h(px(HEIGHT))
+                .rounded(px(7.0))
+                .border(border_width)
+                .border_color(|| color("iris-border"))
+                .bg(selected_surface),
+        )
+        .child(
+            nsh_base::radio_group()
+                .size_full()
+                .flex_row()
+                .accessibility_label(move || {
+                    Some(SharedString::from(crate::i18n::text("shell.editorMode")))
+                })
+                .children(options),
         )
 }

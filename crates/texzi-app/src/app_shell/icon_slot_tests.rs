@@ -28,7 +28,7 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("zen-card", "zen-focus", 18.0, false),
     ("history-result", "history", 15.0, false),
     ("file-result", FILES_ICON, 15.0, false),
-    ("goto-title", "goto-line", 16.0, false),
+    ("goto-submit", "goto-line", 16.0, false),
     ("language-button", "language-code", 14.0, false),
     ("left-align", "align-left", 14.0, false),
     ("center-align", "align-center", 14.0, false),
@@ -1146,8 +1146,8 @@ fn mounted_document_controls_keep_their_labels_and_use_origami() {
     app.update(|shell, _| shell.run(goto_line::COMMAND));
     app.check_icon(
         &mut issues,
-        app.named(AccessibilityRole::Dialog, "转到行与列"),
-        "goto-title",
+        app.named(AccessibilityRole::Button, "转到指定行列"),
+        "goto-submit",
     );
     let line = app.field("例如 13 或 13:8");
     assert!(app.autofocus.contains(&line));

@@ -1,5 +1,5 @@
 use super::{
-    CONTROL_STATES, Document, Shell, center_action, color, font_size, input_focus,
+    CONTROL_STATES, Document, Shell, center_action, color, font_size, hints, input_focus,
     local_glass_surface, shell_glyph,
 };
 use crate::editor_owner::CursorFeedback;
@@ -309,6 +309,10 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
     let accept = shell.clone();
     let accept_target = target;
 
+    // NSH intentionally gives editable inputs :focus-visible even on a click.
+    // The hint anchor exposes the keyboard-only focus transition. Keep the
+    // observer closed: the field gets a ring, never a second popup.
+    let keyboard = signal(false);
     let input = input()
         .element_ref(&form.input)
         .label(crate::i18n::text("goto.targetLineOrLineColumn"))
@@ -318,7 +322,8 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_1()
         .rounded(px(5.0))
-        .focus(input_focus)
+        .bg(|| color("surface-recessed"))
+        .style_when(move || keyboard.get(), input_focus)
         .auto_focus(true)
         .submit_behavior(SubmitBehavior::Submit)
         .value(move || value.get())
@@ -340,6 +345,14 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
                 close(&input_escape, &input_target);
             }
         });
+    let modality = nsh_core::element::overlay()
+        .anchor(&form.input)
+        .hint(std::time::Duration::ZERO)
+        .hint_open(Some(false))
+        .pointer_events(PointerEvents::None)
+        .on_hint_show(move |reason: &HintReason| keyboard.set(*reason == HintReason::Focus))
+        .on_hint_hide(move |_: &HintReason| keyboard.set(false));
+
     view()
         .relative()
         .w_full()
@@ -358,10 +371,9 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
                         .gap(px(8.0))
                         .px(px(12.0))
                         .py(px(10.0))
-                        .border_t(px(2.0))
-                        .border_t_color(|| color("iris"))
-                        .child(shell_glyph("goto-line", 16.0))
+                        .child(shell_glyph("chevron-right", 16.0))
                         .child(input)
+                        .child(modality)
                         .child(
                             view()
                                 .flex_shrink_0()
@@ -380,7 +392,7 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
                                 .child(
                                     center_action(nsh_base::button())
                                         .h(px(28.0))
-                                        .px(px(10.0))
+                                        .w(px(28.0))
                                         .rounded(px(5.0))
                                         .bg(|| color("iris"))
                                         .text_color(|| color("on-primary"))
@@ -389,7 +401,19 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
                                             "goto.goToLineAndColumn",
                                         ))
                                         .disabled(move || !active.get() || composing.get())
-                                        .child(text(crate::i18n::text("goto.go")))
+                                        .child(hints::content(
+                                            hints::Group::Controls,
+                                            "goto-line",
+                                            || true,
+                                            || {
+                                                SharedString::from(crate::i18n::text(
+                                                    "goto.jumpToLine",
+                                                ))
+                                            },
+                                            || Some(SharedString::from("Enter")),
+                                            || None,
+                                        ))
+                                        .child(shell_glyph("goto-line", 16.0))
                                         .on_press(move |_: &()| {
                                             confirm(&accept, &accept_target, &value.get())
                                         }),

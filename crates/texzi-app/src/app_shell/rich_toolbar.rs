@@ -11,37 +11,50 @@ pub(super) const HEIGHT: f32 = 39.0;
 
 type FormatAvailability = BTreeMap<&'static str, Result<(), String>>;
 
+// The toolbar and the native overflow menu share labels, command ids and
+// executors. Overflow keeps the complete list for Zen and accessibility.
 #[derive(Clone, Copy)]
 struct Tool {
-    id: &'static str,
     label: &'static str,
+    action: FormatAction,
     glyph: &'static str,
 }
 
+const fn slot(index: usize, glyph: &'static str) -> Tool {
+    let (label, action) = FORMAT_ACTIONS[index];
+    Tool {
+        label,
+        action,
+        glyph,
+    }
+}
+
 const TOOLS: [Tool; 4] = [
-    Tool {
-        id: "texzi.markdown.bold",
-        label: "粗体",
-        glyph: "bold",
-    },
-    Tool {
-        id: "texzi.markdown.italic",
-        label: "斜体",
-        glyph: "italic",
-    },
-    Tool {
-        id: "texzi.markdown.strikethrough",
-        label: "删除线",
-        glyph: "strikethrough",
-    },
-    Tool {
-        id: "texzi.markdown.inlineCode",
-        label: "行内代码",
-        glyph: "inline-code",
-    },
+    slot(0, "bold"),
+    slot(1, "italic"),
+    slot(2, "strikethrough"),
+    slot(3, "inline-code"),
 ];
 const LINK_GLYPH: &str = "link";
-const LINK_COMMAND: &str = "texzi.markdown.insertLink";
+const SECONDARY: [(f32, Tool); 7] = [
+    (360.0, slot(4, "heading")),
+    (360.0, slot(5, "list-unordered")),
+    (360.0, slot(6, LINK_GLYPH)),
+    (420.0, slot(7, "image")),
+    (420.0, slot(8, "table-grid")),
+    (480.0, slot(11, "indent-increase")),
+    (480.0, slot(12, "indent-decrease")),
+];
+
+impl Tool {
+    fn command(self) -> Option<&'static str> {
+        match self.action {
+            FormatAction::Indent(false) => Some(crate::rich_commands::INDENT_LIST),
+            FormatAction::Indent(true) => Some(crate::rich_commands::OUTDENT_LIST),
+            other => other.command_id(),
+        }
+    }
+}
 
 pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let visible = doc.clone();
@@ -50,7 +63,7 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
         move || {
             let rich = doc.gate.rich_mode;
             let show_tools = signal(false);
-            let show_link = signal(false);
+            let width = signal(0.0_f32);
             let tools_shell = shell.clone();
             let tools_doc = doc.clone();
             let format_shell = shell.clone();
@@ -84,12 +97,15 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                 .px(px(8.0))
                 .on_layout(move |bounds: &Bounds<Points>| {
                     let show = bounds.size.width.0 >= 236.0;
-                    let link = bounds.size.width.0 >= 280.0;
+                    let available = [480.0, 420.0, 360.0]
+                        .into_iter()
+                        .find(|&limit| bounds.size.width.0 >= limit)
+                        .unwrap_or(0.0);
                     if show_tools.get_untracked() != show {
                         show_tools.set(show);
                     }
-                    if show_link.get_untracked() != link {
-                        show_link.set(link);
+                    if width.get_untracked() != available {
+                        width.set(available);
                     }
                 })
                 .child(when(
@@ -110,19 +126,30 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                 .child(when(
                     move || rich.get() && show_tools.get(),
                     move || {
-                        let link_shell = tools_shell.clone();
-                        let link_doc = tools_doc.clone();
                         let active_shell = tools_shell.clone();
                         let active_doc = tools_doc.clone();
                         let availability = computed(move || {
-                            let ids = [
-                                TOOLS[0].id,
-                                TOOLS[1].id,
-                                TOOLS[2].id,
-                                TOOLS[3].id,
-                                LINK_COMMAND,
-                            ];
-                            format_availability(&active_shell, &active_doc, &ids)
+                            let mut ids: Vec<_> =
+                                TOOLS.into_iter().filter_map(Tool::command).collect();
+                            if width.get() >= 360.0 {
+                                ids.push("texzi.markdown.insertLink");
+                            }
+                            const EXIT_CODE: &str = "texzi.markdown.exitCodeBlock";
+                            if width.get() >= 480.0 {
+                                ids.extend([
+                                    crate::rich_commands::INDENT_LIST,
+                                    crate::rich_commands::OUTDENT_LIST,
+                                    EXIT_CODE,
+                                ]);
+                            }
+                            let mut actions = format_availability(&active_shell, &active_doc, &ids);
+                            // Use the current mounted code target. Re-parsing the whole
+                            // Markdown file on each caret move would stall the toolbar.
+                            if actions.get(EXIT_CODE).is_some_and(Result::is_ok) {
+                                actions.insert(crate::rich_commands::INDENT_LIST, Ok(()));
+                                actions.insert(crate::rich_commands::OUTDENT_LIST, Ok(()));
+                            }
+                            actions
                         });
                         let held = tools_doc.clone();
                         let focus = tools_doc
@@ -135,7 +162,7 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                             .gap(px(1.0))
                             .min_w(px(0.0))
                             .children(TOOLS.into_iter().map(|tool| {
-                                format_tool(
+                                toolbar_action(
                                     tools_shell.clone(),
                                     tools_doc.clone(),
                                     second,
@@ -143,17 +170,39 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                                     availability,
                                 )
                             }))
-                            .child(when(
-                                move || show_link.get(),
-                                move || {
-                                    link_tool(
-                                        link_shell.clone(),
-                                        link_doc.clone(),
-                                        second,
-                                        availability,
-                                    )
-                                },
-                            ))
+                            .children(SECONDARY.into_iter().map(|(minimum, tool)| {
+                                let owner = tools_shell.clone();
+                                let document = tools_doc.clone();
+                                when(
+                                    move || width.get() >= minimum,
+                                    move || {
+                                        let group = matches!(
+                                            tool.action,
+                                            FormatAction::Paragraph
+                                                | FormatAction::Link
+                                                | FormatAction::Indent(false)
+                                        );
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .child(group.then(|| {
+                                                view()
+                                                    .mx(px(2.0))
+                                                    .w(px(1.0))
+                                                    .h(px(16.0))
+                                                    .bg(divider)
+                                                    .accessible(false)
+                                            }))
+                                            .child(toolbar_action(
+                                                owner.clone(),
+                                                document.clone(),
+                                                second,
+                                                tool,
+                                                availability,
+                                            ))
+                                    },
+                                )
+                            }))
                     },
                 ))
                 .child(view().flex_1().min_w(px(0.0)))
@@ -176,59 +225,6 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                 ))
                 .child(view().w(px(mode_switch::WIDTH)).flex_shrink_0())
         },
-    )
-}
-
-fn link_tool(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    second: bool,
-    availability: Memo<FormatAvailability>,
-) -> impl IntoElement {
-    toolbar_action(
-        shell,
-        doc,
-        second,
-        Tool {
-            id: LINK_COMMAND,
-            label: "插入或编辑链接",
-            glyph: LINK_GLYPH,
-        },
-        FormatAction::Link,
-        availability,
-    )
-}
-
-fn tool_hint(
-    availability: Memo<FormatAvailability>,
-    id: &'static str,
-) -> Memo<Option<SharedString>> {
-    computed(move || {
-        availability.with(|items| {
-            items
-                .get(id)?
-                .as_ref()
-                .err()
-                .cloned()
-                .map(SharedString::from)
-        })
-    })
-}
-
-fn format_tool(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    second: bool,
-    tool: Tool,
-    availability: Memo<FormatAvailability>,
-) -> impl IntoElement {
-    toolbar_action(
-        shell,
-        doc,
-        second,
-        tool,
-        FormatAction::Command(tool.id),
-        availability,
     )
 }
 
@@ -304,15 +300,13 @@ fn toolbar_icon_button(
 ) -> nsh_base::ButtonElement {
     let selected = active.clone();
     let unavailable = disabled.clone();
-    let label = move || match tool.id {
-        "texzi.markdown.bold" => crate::i18n::text("richtoolbar.bold"),
-        "texzi.markdown.italic" => crate::i18n::text("richtoolbar.italic"),
-        "texzi.markdown.strikethrough" => crate::i18n::text("richtoolbar.strikethrough"),
-        "texzi.markdown.inlineCode" => crate::i18n::text("richtoolbar.inlineCode"),
-        "texzi.markdown.insertLink" => crate::i18n::text("richtoolbar.insertOrEditLink"),
-        _ => tool.label,
-    };
+    let label = move || crate::i18n::text(tool.label);
+    let dropdown = matches!(
+        tool.action,
+        FormatAction::Paragraph | FormatAction::BlockActions
+    );
     icon_button_base(29.0)
+        .w(px(if dropdown { 35.0 } else { 29.0 }))
         .disabled(disabled)
         .app_class("group")
         .accessibility_label(move || Some(SharedString::from(label())))
@@ -320,7 +314,7 @@ fn toolbar_icon_button(
             hints::Group::Format,
             tool.glyph,
             label,
-            tool.id,
+            tool.command().unwrap_or(""),
             || true,
         ))
         .selected(active.clone())
@@ -372,7 +366,9 @@ fn toolbar_icon_button(
                         .text_color(color(if selected() { "iris" } else { "ink-1" }))
                         .group_active(|s| s.text_color(color("ink-1")))
                 })
-                .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active)),
+                .flex_row()
+                .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active))
+                .child(dropdown.then(|| shell_glyph(CHEVRON_DOWN_ICON, 10.0))),
         )
 }
 
@@ -408,10 +404,19 @@ fn toolbar_action(
     doc: Rc<Document>,
     second: bool,
     tool: Tool,
-    action: FormatAction,
     availability: Memo<FormatAvailability>,
 ) -> impl IntoElement {
-    let unavailable = tool_hint(availability, tool.id);
+    let unavailable = computed(move || {
+        let id = tool.command()?;
+        availability.with(|items| {
+            items
+                .get(id)?
+                .as_ref()
+                .err()
+                .cloned()
+                .map(SharedString::from)
+        })
+    });
     let target = Rc::new(RefCell::new(None::<Rc<ToolbarPress>>));
     let pressed = target.clone();
     let down_shell = shell.clone();
@@ -421,8 +426,18 @@ fn toolbar_action(
     let active = computed(move || {
         state.is_markdown() && selected_format(&state.gate, &state.source, tool.glyph)
     });
-    let disabled = move || unavailable.get().is_some();
-    toolbar_icon_button(tool, move || active.get(), disabled)
+    let enabled_doc = doc.clone();
+    let enabled_shell = shell.clone();
+    let disabled = move || {
+        unavailable.get().is_some()
+            || enabled_shell.modal.get()
+            || enabled_shell.handoff_pending.get()
+            || enabled_shell.panel_composing()
+            || enabled_doc.controls.open()
+            || enabled_doc.pending_mode.get().is_some()
+            || enabled_doc.gate.busy()
+    };
+    toolbar_icon_button(tool, move || active.get(), disabled.clone())
         .accessibility_hint(move || unavailable.get())
         .on_press_down(move |_: &()| {
             pressed.replace(Some(Rc::new(ToolbarPress::capture(&down_shell, &down))));
@@ -455,7 +470,17 @@ fn toolbar_action(
             if !press.same_origin(&shell)
                 || pane.is_none_or(|mounted| !Rc::ptr_eq(&mounted, &doc))
                 || !press.selection.still_matches(&doc)
-                || format_unavailable(&shell, &doc, tool.id).is_some()
+                || disabled()
+            {
+                return;
+            }
+            let action = tool.action.resolve_indent(
+                matches!(tool.action, FormatAction::Indent(_))
+                    && doc.controls.code.can_indent_here(),
+            );
+            if action
+                .command_id()
+                .is_some_and(|id| format_unavailable(&shell, &doc, id).is_some())
             {
                 return;
             }

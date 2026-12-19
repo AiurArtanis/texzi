@@ -285,7 +285,21 @@ try {
     }
     $phase = 'formatted Markdown'
     Select-EditorMode '切换到富文本' '富文本模式'
-    Wait-For 'formatted Markdown body' { (Find-Named '格式命令') -and (Has-Text 'TEXZI-STARTUP-BODY') } | Out-Null
+    Wait-For 'formatted Markdown body and icon toolbar' {
+        if (!(Has-Text 'TEXZI-STARTUP-BODY')) { return }
+        # Inspect only this restored workbench. The complete formatting menu
+        # remains invokable even when the selection disables an inline action.
+        $right = [double]::NegativeInfinity
+        foreach ($label in '粗体', '斜体', '删除线', '行内代码', '格式命令') {
+            $button = Find-Named $label
+            if (!$button -or $button.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or $button.Current.IsOffscreen) { return }
+            $rect = $button.Current.BoundingRectangle
+            if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0 -or $rect.Left -lt $right) { return }
+            $right = $rect.Right
+        }
+        $pattern = $null
+        $button.Current.IsEnabled -and $button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern) -and $null -ne $pattern
+    } | Out-Null
     $phase = '20 MiB import and autosave'
     Invoke-Control 'the large.txt file tree item' {
         $matches = @($workbench.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
