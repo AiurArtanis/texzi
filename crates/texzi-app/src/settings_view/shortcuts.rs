@@ -134,13 +134,14 @@ pub(super) fn keycap(bound: bool) -> nsh_base::ButtonElement {
         .max_w(relative(1.0))
         .px(px(8.0))
         .rounded(px(6.0))
-        .app_class(
-            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-        )
-        .when(bound, |chip| chip.bg(|| color("surface-recessed")))
+        .app_class(if bound {
+            "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        } else {
+            "border-dashed italic focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        })
+        .bg(move || if bound {recessed_surface()} else {AdaptiveColor::TRANSPARENT})
         .when(!bound, |chip| {
-            chip.app_class("border-dashed italic")
-                .border(|| px(1.0))
+            chip.border(px(1.0))
                 .border_color(quiet_divider_color)
                 .text_color(secondary_foreground)
         })

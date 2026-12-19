@@ -31,7 +31,7 @@ pub(super) fn shortcut_control(
             .child(view().h(px(26.0)).px(px(8.0)).justify_center().rounded(px(6.0))
                 .focusable(true)
                 .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
-                .bg(|| color("surface-recessed"))
+                .bg(super::recessed_surface)
                 .hover(|style| style.bg(|| color("selected-bg")).text_color(||color("selected-text")))
                 .child(text(key.to_owned()).text_size(px(super::font_size("label")))))
             .child(action(
