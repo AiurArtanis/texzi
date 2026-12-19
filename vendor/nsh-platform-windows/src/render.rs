@@ -334,7 +334,7 @@ impl<'a> DrawCx<'a> {
 
     /// What the window and the clips pushed so far leave visible (DIPs of
     /// the window), in the window's pass.
-    fn visible(&self) -> Option<D2D_RECT_F> {
+    pub(crate) fn visible(&self) -> Option<D2D_RECT_F> {
         let window = self.window?;
         let clip = self.clip_bounds();
         Some(D2D_RECT_F {

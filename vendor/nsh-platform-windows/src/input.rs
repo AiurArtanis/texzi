@@ -1681,6 +1681,20 @@ fn dispatch_key(surface: &Rc<Surface>, event: KeyEvent, from_menu: bool) -> bool
     // Right Alt may be typing a character on the current layout. Neither
     // the application keymap nor its menu fallback owns that Ctrl+Alt pair.
     let text_level = !MODIFIER_KEYS.contains(&event.vk) && crate::keyboard::alt_graph(&event);
+    // A raw editor can consume Backspace before RichEdit's default handler.
+    if let Some(trace) = &surface.performance
+        && trace.observes_edits()
+        && event.vk == 0x08
+        && !event.repeat
+        && !from_menu
+        && !event.modifiers.ctrl
+        && !event.modifiers.shift
+        && !event.modifiers.alt
+        && !event.modifiers.meta
+        && let Some(view) = crate::text_input::focused(surface)
+    {
+        trace.backspace(&view);
+    }
     let handled = shortcut
         || crate::system::key(surface, &event)
         // The app's bindings come first (a focused view's raw path runs

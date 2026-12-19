@@ -139,6 +139,14 @@ updated document row. See `scripts/windows-performance.md` for validation,
 including the terminal count and checksum. Run the platform `performance::`
 tests for directory, control, scope and frame rejection cases.
 
+The separate PERF3 sequential-edit fixture requires the same isolated
+environment and opt-in file sink. It observes a single editor, application
+revision receipts and updated text mounts, and checks the changed glyph
+against the current frame clip and damage before counting a main-window
+Present. It never dispatches input or stores text. See the protocol and
+exclusions in `scripts/windows-performance.md` and the offline controls in
+`scripts/test_windows_edit_trace.py`.
+
 ## Workbench tab middle click (#180)
 
 Only views opting in with `texzi.tab.middle-close` and a native listener receive

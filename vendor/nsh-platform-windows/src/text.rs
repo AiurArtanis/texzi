@@ -3027,6 +3027,35 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
         .or_else(|| state.live.as_ref()?.text_color());
     let source = source_ink::Foreground::for_row(&painter, state, drawn, layout);
     painter.paint(&drawn.text, layout, ox, oy, color, source.as_ref());
+    if let Some(frame) = &cx.performance
+        && let Some(index) = frame.edit_column(
+            view,
+            &drawn.text.text,
+            source_ink::document_row(state.props.native_id.as_deref()),
+        )
+        && let Some(bounds) = range_bounds(state, index, index + 1)
+        && let Some(clip) = cx.visible()
+        && cx.alpha > 0.0
+        && !cx.offscreen
+    {
+        let local = rect_f(
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+        );
+        let world = crate::compose::map_bounds(&cx.transform.to_3x2(), &local);
+        if let Some(visible) = crate::render::intersection(&clip, &world)
+            && cx.damage.as_ref().is_none_or(|areas| {
+                areas
+                    .iter()
+                    .any(|a| crate::render::intersection(a, &visible).is_some())
+            })
+            && let Some(frame) = &mut cx.performance
+        {
+            frame.edit_painted();
+        }
+    }
     if let Some(frame) = &mut cx.performance {
         frame.painted(
             &drawn.text.text,

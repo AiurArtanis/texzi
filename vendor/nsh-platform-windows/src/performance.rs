@@ -5,6 +5,7 @@ use std::{
     io::Write,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+pub mod edits;
 mod file_sink;
 mod recorder;
 use crate::view::{NshView, WeakView};
@@ -150,6 +151,7 @@ fn rich_document(row: &NshView) -> bool {
 pub(crate) struct Frame {
     cjk: bool,
     target: Option<Target>,
+    edit: Option<edits::Paint>,
     inner: recorder::Frame,
     manual: bool,
     binding: Option<Binding>,
@@ -159,6 +161,14 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn edit_column(&self, view: &NshView, text: &str, document: bool) -> Option<u32> {
+        self.edit.as_ref()?.index(view, text, document)
+    }
+    pub(crate) fn edit_painted(&mut self) {
+        if let Some(p) = &mut self.edit {
+            p.painted();
+        }
+    }
     pub(crate) fn painted(&mut self, text: &str, row: &NshView, document: bool) {
         if self.cjk {
             if text.len() > 64 {
@@ -199,6 +209,7 @@ impl Frame {
 #[derive(Default)]
 pub(crate) struct Trace {
     workbench: std::cell::OnceCell<crate::view::WeakView>,
+    edits: Option<(&'static edits::Case, edits::Observer)>,
     state: RefCell<Recorder>,
     cjk: bool,
     target: RefCell<Option<Target>>,
@@ -262,6 +273,16 @@ impl Trace {
         {
             if let Ok(file) = file_sink::create(path) {
                 let _ = self.file.set(file);
+                if let Some((case, _)) = &self.edits {
+                    self.batch_line(&format!(
+                        "TEXZI_PERF3 0 run {} {} {} {} {}\n",
+                        self.frequency,
+                        case.code,
+                        case.count,
+                        case.anchor,
+                        u8::from(case.rich)
+                    ));
+                }
             } else {
                 self.failed.set(true);
             }
@@ -293,6 +314,7 @@ impl Trace {
             let flag = |k: &str| std::env::var_os(k).as_deref() == Some(std::ffi::OsStr::new("1"));
             if flag("TEXZI_SYNTHETIC_TRACE_FILE") {
                 trace.file_root = Some(root);
+                trace.edits = edits::configuration().map(|case| (case, edits::Observer::default()));
                 if !trace.manual && flag("TEXZI_SYNTHETIC_CJK") {
                     trace.cjk = true;
                     trace.state = RefCell::new(Recorder::cjk());
@@ -339,6 +361,14 @@ impl Trace {
     }
 
     pub(crate) fn input(&self, view: &NshView, text: &str, ime: bool) {
+        if let Some((case, observer)) = &self.edits {
+            if ime {
+                case.invalidate()
+            } else {
+                observer.begin(case, view, Some(text))
+            }
+            return;
+        }
         if self.cjk {
             self.target
                 .replace(body_scope(view).map(|(owner, _)| Target {
@@ -416,6 +446,7 @@ impl Trace {
         Frame {
             cjk: self.cjk,
             target: self.cjk.then(|| self.target.borrow().clone()).flatten(),
+            edit: self.edits.as_ref().and_then(|(_, o)| o.frame()),
             inner: self.state.borrow().frame(),
             manual: self.manual,
             binding: self.binding.borrow().clone(),
@@ -427,6 +458,10 @@ impl Trace {
 
     pub(crate) fn presented(&self, frame: Frame) {
         let end = tick();
+        if self.edits.is_some() {
+            self.finish_edit(frame.edit, end);
+            return;
+        }
         let mut large = false;
         self.state
             .borrow_mut()
@@ -467,8 +502,22 @@ impl Drop for Trace {
         if self.emitted.get() == 0 || (!self.manual && self.file.get().is_none()) {
             return;
         }
+        if let Some((case, _)) = &self.edits
+            && !case.complete()
+        {
+            if let Some(line) = case.partial() {
+                self.batch_line(&line);
+            }
+            self.failed.set(true);
+        }
         let status = if self.failed.get() { "failed" } else { "end" };
-        let version = if self.manual { 2 } else { 1 };
+        let version = if self.edits.is_some() {
+            3
+        } else if self.manual {
+            2
+        } else {
+            1
+        };
         let line = format!(
             "TEXZI_PERF{version} {status} {} {}\n",
             self.emitted.get(),

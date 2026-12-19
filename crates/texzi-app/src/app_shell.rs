@@ -4546,6 +4546,50 @@ fn source_editor_unmounted(laid_out: Signal<bool>, focus: Signal<Option<bool>>) 
 }
 
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    #[cfg(windows)]
+    if let Some(case) = nsh_platform_windows::synthetic_edits::configuration()
+        && !second
+        && doc
+            .path
+            .get_untracked()
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| Some(p) == case.file.canonicalize().ok())
+    {
+        let pane = doc.clone();
+        let shell = s.clone();
+        let bound = Cell::new(false);
+        effect(move || {
+            let active = pane.gate.rich_mode.get() == case.rich
+                && shell.split.get().is_none()
+                && !shell.settings_active()
+                && shell.current().is_some_and(|d| Rc::ptr_eq(&d, &pane));
+            if !active {
+                if bound.get() {
+                    case.invalidate()
+                }
+                return;
+            }
+            if !bound.replace(true) {
+                use sha2::{Digest, Sha256};
+                let view = pane.gate.selection_view();
+                let Some(snapshot) = view.body_snapshot() else {
+                    return;
+                };
+                if snapshot.body.len_bytes() != 1_180_000 {
+                    return;
+                }
+                let mut hash = Sha256::new();
+                for chunk in snapshot.body.source().chunks() {
+                    hash.update(chunk.as_bytes());
+                }
+                if format!("{:x}", hash.finalize()) == case.sha {
+                    case.bind(std::ptr::from_ref(view).addr(), snapshot.revision.0);
+                }
+            }
+        });
+        cleanup(move || case.invalidate());
+    }
     let shortcut_settings = s.settings.clone();
     let shortcut_table = computed(move || shortcut_settings.app_shortcuts());
     let handoff = s.handoff_pending;
