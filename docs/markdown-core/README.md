@@ -54,6 +54,8 @@ A change touching container structure, syntax, global references or uncertain bo
 
 A local edit still checks the other blocks, builds a new edited block and can assemble the whole logical source. A document containing one very large paragraph incurs a full paragraph import. See the [replayable work probe](../../experiments/markdown-core/README.md) for the measured boundaries.
 
+After parsing, a paragraph with one unmarked text run can [bind directly](../../crates/texzi-markdown/src/mapping.rs) when the parser span, decoded text and rendered run agree byte for byte. The mapper builds the final UTF-8 to UTF-16 ranges without a second range buffer. Possible escapes, entities, line breaks and split runs still use the general decoder. This does not change the import scope. The opt-in `single_paragraph_preserves_the_full_map_on_insert_and_erase` test compares every unit with the general decoder and checks Store history at three edit sites.
+
 ## Checks and rollback
 
 Run the component tests in a Windows development environment with the locked toolchain and dependencies. The pure Rust library and its integration tests can also run independently.

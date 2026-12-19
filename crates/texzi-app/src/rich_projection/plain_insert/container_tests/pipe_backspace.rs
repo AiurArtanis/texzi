@@ -1,6 +1,7 @@
 //! A literal pipe inside a paragraph is not a table. Exercise both the
 //! mounted key binding and the large Store transaction without a GUI.
 use super::*;
+use crate::rich_projection::text_map::VERBATIM_UNITS;
 use crate::{editor_owner::NativeView, rich_owner::ModeGate};
 use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
 use sha2::{Digest, Sha256};
@@ -224,7 +225,7 @@ fn single_paragraph_preserves_the_full_map_on_insert_and_erase() {
     }
 }
 
-fn check_single_map(cold: &Projection) {
+fn check_single_map(cold: &Projection, direct: usize) {
     use texzi_markdown::mapping::{DecodedLeaf, bind_text};
 
     // Use the general decoder independently of TextMap::build. Two authored
@@ -240,6 +241,21 @@ fn check_single_map(cold: &Projection) {
     assert_eq!(map.inline_start, visible.chars().count());
     assert!(map.units[..] == reference[..]);
     assert_eq!(map.units.last().unwrap().source.end, visible.len());
+    assert_eq!(direct, reference.len());
+    drop(reference);
+    // Inspect the old intermediate's actual payload outside dispatch. Count
+    // initialized range pairs only, not allocator capacity or peak memory.
+    let pairs = DecodedLeaf::prose(visible, visible, 0)
+        .unwrap()
+        .into_byte_units();
+    assert_eq!(pairs.len(), direct);
+    eprintln!(
+        "SINGLE_COLD bytes={} legacy_pairs={} legacy_payload={} direct={direct} final={}",
+        cold.source.len(),
+        pairs.len(),
+        std::mem::size_of_val(&pairs[..]),
+        map.units.len()
+    );
 }
 
 fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>, usize)> {
@@ -255,13 +271,15 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
     let view = gate.selection_view();
     let session = gate.session();
     let state = session.state();
+    let before = VERBATIM_UNITS.get();
     let original = Projection::parse(state.schema(), raw).unwrap();
+    let middle = VERBATIM_UNITS.get();
     let typed = Projection::parse(state.schema(), inserted).unwrap();
     assert_eq!(original.blocks.len(), blocks);
     assert_eq!(typed.blocks.len(), blocks);
     if blocks == 1 {
-        check_single_map(&original);
-        check_single_map(&typed);
+        check_single_map(&original, middle - before);
+        check_single_map(&typed, VERBATIM_UNITS.get() - middle);
     }
     let pos = original.rich_position(at).unwrap();
     let mut select = state.tr();
@@ -303,13 +321,20 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
             })
             .unwrap();
         let start = FULL_PARSE_COUNT.get();
+        let bound = VERBATIM_UNITS.get();
         session.dispatch(tr).unwrap();
         let full = FULL_PARSE_COUNT.get() - start;
+        let direct = VERBATIM_UNITS.get() - bound;
         assert_eq!(view.snapshot().unwrap().revision, rev + 1);
         check_large(&gate, expected, caret, depth);
         eprintln!(
             "PIPE_EDIT range={range:?} input={text:?} planned={plan:?} full={full} depth={depth:?}"
         );
+        if blocks == 1 {
+            let units = expected.blocks[0].text_map.units.len();
+            eprintln!("SINGLE_MAP direct={direct} final={units}");
+            assert_eq!(direct, units);
+        }
         imports.push((plan.ok(), full));
     }
     view.fence();

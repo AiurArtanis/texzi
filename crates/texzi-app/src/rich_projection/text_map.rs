@@ -5,7 +5,12 @@ use nsh_base::rich_editor::model::Node;
 use std::ops::Range;
 
 pub(super) use texzi_markdown::mapping::Unit;
-use texzi_markdown::mapping::{DecodedLeaf, SharedUnits, bind_text};
+use texzi_markdown::mapping::{DecodedLeaf, SharedUnits, bind_text, bind_verbatim_prose};
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static VERBATIM_UNITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Default)]
 pub(super) struct TextMap {
@@ -96,6 +101,38 @@ fn atoms(
     Some(())
 }
 
+fn verbatim_paragraph(
+    node: &Node,
+    ast: &mdast::Node,
+    source: &str,
+    span: &Range<usize>,
+) -> Option<Vec<Unit>> {
+    let mdast::Node::Paragraph(paragraph) = ast else {
+        return None;
+    };
+    let [mdast::Node::Text(text)] = paragraph.children.as_slice() else {
+        return None;
+    };
+    if node.ty().name() != "paragraph" || node.child_count() != 1 {
+        return None;
+    }
+    let run = node.child(0);
+    if !run.is_text() || !run.marks().is_empty() {
+        return None;
+    }
+    let pos = text.position.as_ref()?;
+    if pos.start.offset < span.start || pos.end.offset > span.end {
+        return None;
+    }
+    // Exactly one direct child: the paragraph opens at 0, text starts at 1.
+    bind_verbatim_prose(
+        source,
+        pos.start.offset..pos.end.offset,
+        &text.value,
+        (1, run.text()?),
+    )
+}
+
 impl TextMap {
     pub(super) fn shift_source(&mut self, bytes: usize) {
         self.shift_source_between(0, bytes)
@@ -128,23 +165,33 @@ impl TextMap {
         has_underline: bool,
     ) -> Self {
         let mut parsed = Vec::new();
-        if opaque {
-            let raw = &source[span.clone()];
-            if let Some(atom) = DecodedLeaf::literal(raw, span.start) {
-                parsed.push(atom);
+        let mut units = if !opaque
+            && !has_underline
+            && let Some(units) = verbatim_paragraph(node, ast, source, &span)
+        {
+            #[cfg(test)]
+            VERBATIM_UNITS.set(VERBATIM_UNITS.get() + units.len());
+            units
+        } else {
+            if opaque {
+                let raw = &source[span.clone()];
+                if let Some(atom) = DecodedLeaf::literal(raw, span.start) {
+                    parsed.push(atom);
+                }
+            } else if atoms(ast, source, &mut parsed, false).is_none() {
+                return Self::default();
             }
-        } else if atoms(ast, source, &mut parsed, false).is_none() {
-            return Self::default();
-        }
-        let mut leaves = Vec::new();
-        node.descendants(&mut |n, at, _, _| {
-            if let Some(text) = n.text() {
-                leaves.push((at + 1, text.to_owned()));
-            }
-            true
-        });
-        let Some(mut units) = bind_text(&leaves, parsed) else {
-            return Self::default();
+            let mut leaves = Vec::new();
+            node.descendants(&mut |n, at, _, _| {
+                if let Some(text) = n.text() {
+                    leaves.push((at + 1, text.to_owned()));
+                }
+                true
+            });
+            let Some(units) = bind_text(&leaves, parsed) else {
+                return Self::default();
+            };
+            units
         };
         fn inline_atoms(
             node: &mdast::Node,
@@ -284,6 +331,54 @@ mod tests {
     };
     use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
     use nsh_core::prelude::*;
+
+    #[test]
+    fn verbatim_binding_requires_a_single_literal_run_and_keeps_absolute_bytes() {
+        let schema = manager().schema().clone();
+        let line = "甲𠀀 e\u{301} | emoji 👩‍💻";
+        let prefix = "# 头\r\n\r\n";
+        let raw = format!("{prefix}{line}  \r\n\r\nTail __keep__ &amp;");
+        let before = super::VERBATIM_UNITS.get();
+        let p = Projection::parse(&schema, raw).unwrap();
+        assert_eq!(super::VERBATIM_UNITS.get() - before, line.chars().count());
+        let leaf = super::DecodedLeaf::prose(line, line, prefix.len()).unwrap();
+        let decoded = super::bind_text(&[(1, line)], vec![leaf]).unwrap();
+        assert_eq!(&p.blocks[1].text_map.units[..], &decoded[..]);
+
+        for other in [
+            "\\*escaped",
+            "a &amp; b",
+            "**bold**",
+            "a __b__ c",
+            "a\nb",
+            "a\\\nb",
+            "> quoted",
+            "[go](./target)",
+            "a `b` c",
+            "<u>under</u>",
+        ] {
+            let before = super::VERBATIM_UNITS.get();
+            Projection::parse(&schema, other.to_owned()).unwrap();
+            assert_eq!(super::VERBATIM_UNITS.get(), before, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn verbatim_mounted_supplementary_letter_round_trips_with_its_neighbors() {
+        let raw = "中甲 e\u{301} 😀 | 文字  \n\nTail __keep__ &amp;\n";
+        let case = serde_json::json!({
+            "id":"verbatim-supplementary", "source":raw, "caretByte":"中".len(), "bom":true,
+            "exactKeySequence":true,
+            "steps":[
+                {"text":"𠀀","raw":raw.replacen("中甲","中𠀀甲",1),"ownUndo":true,"save":true},
+                {"key":"backspace","raw":raw,"ownUndo":true,"save":true}
+            ],
+            "final":raw
+        });
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(&case, eol);
+        }
+    }
 
     #[test]
     fn invalid_reference_prefix_stays_editable_next_to_a_real_entity() {
