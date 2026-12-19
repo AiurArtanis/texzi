@@ -477,6 +477,16 @@ pub(crate) fn command(
     }
 }
 
+fn opening_style(
+    kind: WindowKind,
+    attributes: &mut nsh_core::desktop::WindowAttributes,
+    _clipped_blitz: bool,
+) -> crate::shell::Attrs {
+    let mut attrs = crate::shell::Attrs::of_kind(kind);
+    attrs.merge(attributes);
+    attrs
+}
+
 /// Shows dialog root `view` in a new window.
 fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let id = view.id();
@@ -491,11 +501,12 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if attributes.title.is_none() {
         attributes.title = Some(main_title(surface));
     }
-    let resolved = {
-        let mut attrs = crate::shell::Attrs::of_kind(options.kind);
-        attrs.merge(&attributes);
-        attrs
-    };
+    let work_area = WorkAreaTracker::for_window(surface.work_area_window.get(), &options.id);
+    let resolved = opening_style(
+        options.kind,
+        &mut attributes,
+        work_area.as_ref().is_some_and(|w| w.win10_blitz),
+    );
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
     let composed =
         resolved.transparent || resolved.backdrop != Backdrop::None || resolved.click_through;
@@ -546,7 +557,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
-        work_area: WorkAreaTracker::for_window(surface.work_area_window.get(), &options.id),
+        work_area,
     });
     let weak = Rc::downgrade(&window);
     view.set_invalidate(Rc::new(move |_, _| {
@@ -1698,6 +1709,59 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn win10_blitz_region_has_no_rectangular_caption_backdrop_or_shadow() {
+        for (id, build, clipped) in [
+            ("texzi-blitz", 19045, true),
+            ("texzi-blitz", 22000, false),
+            ("main", 19045, false),
+            ("texzi-blitz", 0, false),
+        ] {
+            let mut attrs = WindowAttributes::default();
+            let mut title = TitleBarOptions::default();
+            title.style = TitleBarStyle::Hidden;
+            title.height = Some(Points(36.));
+            attrs.title_bar = Some(title);
+            attrs.backdrop = Some(Backdrop::Sidebar);
+            attrs.maximizable = Some(false);
+            attrs.minimizable = Some(false);
+            attrs.min_size = Some(Some(size(Points(360.), Points(214.))));
+            let mut original = crate::shell::Attrs::of_kind(WindowKind::Normal);
+            original.merge(&attrs);
+            let resolved = opening_style(
+                WindowKind::Normal,
+                &mut attrs,
+                needs_blitz_region(id, build),
+            );
+            let mut native = crate::shell::Attrs::of_kind(WindowKind::Normal);
+            native.merge(&attrs);
+            assert_eq!(native, resolved);
+            if !clipped {
+                assert_eq!(native, original);
+                continue;
+            }
+            let (style, ex) = crate::shell::styles(WindowKind::Normal, &native, false);
+            assert_eq!(
+                style & WS_CAPTION.0,
+                0,
+                "the system frame would surround the rounded sheet"
+            );
+            assert_ne!(style & WS_THICKFRAME.0, 0);
+            assert_eq!(ex & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0), 0);
+            assert!(native.frameless() && native.transparent && !native.shadow);
+            assert_eq!(native.backdrop, Backdrop::None);
+            assert_eq!(
+                native,
+                crate::shell::Attrs {
+                    transparent: true,
+                    shadow: false,
+                    backdrop: Backdrop::None,
+                    ..original
+                }
+            );
+        }
+    }
 
     #[test]
     fn win10_blitz_region_tracks_client_corners_and_dpi() {
