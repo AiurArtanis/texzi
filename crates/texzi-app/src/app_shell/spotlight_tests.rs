@@ -1435,7 +1435,13 @@ fn spotlight_shows_the_current_scan_limit_only_with_file_results() {
     harness.reopen();
     let scope = root.clone();
     harness.with_shell(move |shell| {
-        shell.start_quick(Some(scope.clone()));
+        // No watcher could be established for this synthetic missing root.
+        // Command-only entries above must not rescan it. Explicit Files after
+        // the fallback interval must invalidate even a capped snapshot.
+        assert!(shell.discovery_watch.borrow().is_none());
+        shell.resume_quick(Some(scope.clone()));
+        assert!(shell.quick_cancel.borrow().is_some());
+        assert!(shell.limited_scan.borrow().is_none());
         shell.finish_quick_scan(
             scope,
             &first,
