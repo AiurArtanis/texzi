@@ -1826,10 +1826,32 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
     let code_scroller = rv.props.code_block_horizontal_scroll.get_untracked()
         && !crate::terminal::is_terminal()
         && block.node.ty().name() == "codeBlock";
+    let probe = crate::synthetic_rows::OBSERVER.get().map(|observe| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
+        (NEXT.fetch_add(1, Ordering::Relaxed), *observe)
+    });
     let inline_rv = rv.clone();
     let content = computed(move || {
         inline_rv.deco_rev.get();
         let it = item.get();
+        if let Some((token, observe)) = probe {
+            let state = inline_rv.st.borrow();
+            let sel = state.selection();
+            let location = inline_rv.block_pos(id).and_then(|before| {
+                let caret = sel.head().checked_sub(before + 1)?;
+                if !sel.empty() || caret > it.node.content().size() {
+                    return None;
+                }
+                let pos = sel.resolved_head();
+                Some(crate::synthetic_rows::Location::Rich {
+                    block: pos.index(0),
+                    cell: (pos.depth >= 3).then(|| (pos.index(1), pos.index(2))),
+                    caret,
+                })
+            });
+            observe(token, location);
+        }
         let composition = inline_rv.composition.get();
         let has_decos = !inline_rv.decorations.borrow().is_empty();
         let start = if has_decos || composition.is_some() {
@@ -1868,7 +1890,11 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
     let make_text = move || {
         let (lines_rv, spans_rv) = (leaf_rv.clone(), leaf_rv.clone());
         // The text's box: its selection boxes, then the text over them.
-        text("")
+        let mut leaf = text("");
+        if let Some((token, _)) = probe {
+            leaf = leaf.native_id(&format!("{}{token}", crate::synthetic_rows::RICH_PREFIX));
+        }
+        leaf
             // The engine's layout: its lines without the placeholders of
             // spans' padding, so their offsets are the text's, and its own hit
             // testing, caret edges and range boxes.

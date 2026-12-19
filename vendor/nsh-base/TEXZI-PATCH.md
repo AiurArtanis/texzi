@@ -146,3 +146,7 @@ The opt-in rich code viewport keeps authored lines unwrapped inside the existing
 When list Delete joins adjacent items of the same type in a top-level list, at the end of the left item's only nonempty paragraph, it keeps soft line breaks already in the right paragraph as inline text. Existing hard-break nodes and other join commands retain their original behavior. The Markdown owner still verifies the full projected document before saving.
 
 The editor keeps lexical tokens across layout-only changes to font, indentation and folding. A full buffer replacement still resets the highlighter in State::changed, and switching syntax still installs a new highlighter. The mounted java_token_ink_survives_settings_font_change_and_reset regression checks keyword, comment, string and number colors before and after changing and resetting the source font.
+
+PERF3 only: a process-local observer reports display-map byte intervals or
+selected rich block/cell and model offsets to the Windows synthetic recorder.
+No text crosses this interface. Normal rendering retains its original ids.

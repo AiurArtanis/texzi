@@ -1,6 +1,7 @@
 //! One synthetic editor, isolated process, one predeclared anchor. No text is logged.
 use super::{Target, body_scope, rich_document, tick};
 use crate::view::{NshView, WeakView};
+use nsh_base::synthetic_rows::{self, Location};
 use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
@@ -109,6 +110,7 @@ pub fn configuration() -> Option<&'static Case> {
                 return None;
             }
         }
+        let _ = synthetic_rows::OBSERVER.set(observe_row);
         Some(case)
     })
     .as_ref()
@@ -120,6 +122,7 @@ struct Run {
     revision: u64,
     done: usize,
     source_sink_len: usize,
+    rows: std::collections::BTreeMap<u64, Location>,
     input: i64,
     commit: i64,
     failed: bool,
@@ -202,6 +205,7 @@ impl Case {
         {
             r.source_sink_len = current.len();
         }
+        r.rows.clear();
         r.input = start;
         true
     }
@@ -263,8 +267,8 @@ fn words(done: usize) -> (&'static str, &'static str) {
 }
 
 impl Case {
-    // Only exact synthetic rows qualify. A clipped fragment of a long line
-    // cannot identify one repeat among 20,000, so it stays unmeasured.
+    // Rich text uses a whole block in model units. Source wraps are
+    // validated independently against their absolute display-map range.
     fn column(&self, text: &str, word: &str) -> Option<u32> {
         if text.len() > SIZE + 16 || (!matches!(self.row, Row::Single(..)) && text.len() > 96) {
             return None;
@@ -307,17 +311,127 @@ impl Case {
     }
 }
 
+// The same text can appear in thousands of slots. Coordinates come from
+// the display map or the selected model block after the Store receipt.
+// Neither the native id nor these coordinates leave the process.
+fn observe_row(id: u64, location: Option<Location>) {
+    let Some(case) = active() else { return };
+    let Ok(mut run) = case.run.lock() else { return };
+    if run.failed || run.commit == 0 {
+        return;
+    }
+    run.rows.remove(&id);
+    if let Some(loc) = location.filter(|loc| case.address(*loc, run.done)) {
+        run.rows.insert(id, loc);
+    }
+}
+
+impl Case {
+    fn address(&self, loc: Location, seq: usize) -> bool {
+        let (from, to) = words(seq);
+        match loc {
+            Location::Source { start, end } => {
+                let glyph = self.anchor + to.len() - usize::from(to.len() > from.len());
+                !self.rich && start <= glyph && glyph < end && end <= SIZE + to.len()
+            }
+            Location::Rich { block, cell, caret } => {
+                if !self.rich {
+                    return false;
+                }
+                let (root, expected_cell, units) = match self.row {
+                    Row::Paragraph(at) => (self.anchor / 59, None, at - 6),
+                    Row::Single(_, unit) => (0, None, unit),
+                    // Header precedes the data rows. The second cell strips
+                    // the Markdown prefix and two pairs of emphasis marks.
+                    Row::Table(i, at) => (0, Some((i + 1, 1)), at - 14 - 4),
+                };
+                (block, cell, caret) == (root, expected_cell, units + to.len())
+            }
+        }
+    }
+
+    fn glyph(&self, loc: Location, seq: usize, text: &str) -> Option<u32> {
+        if !self.address(loc, seq) {
+            return None;
+        }
+        let (from, to) = words(seq);
+        let shift = to.len() - usize::from(to.len() > from.len());
+        let Location::Source { start, end } = loc else {
+            return self.column(text, to)?.checked_add(shift as u32);
+        };
+        // Compare exactly the expected byte slice, including fragments
+        // starting inside the inserted word. Never search for a substring.
+        if text.len() != end - start {
+            return None;
+        }
+        let base = "中文 English 😀 | 0123456789 xxxxxxxxxxxxxxxxxxxxxxxx";
+        let table;
+        let (line, offset, repeat) = match self.row {
+            Row::Table(i, at) => {
+                table = format!(
+                    "| {i:05} | 中文 **bold** {:02} {}|",
+                    i % 100,
+                    "x".repeat(if i == 19999 { 27 } else { 28 })
+                );
+                (table.as_bytes(), self.anchor - at, false)
+            }
+            Row::Paragraph(at) => (base.as_bytes(), self.anchor - at, false),
+            Row::Single(..) => (
+                "中文 English 😀 | 0123456789 xxxxxxxxxxxxxxxxxxxxxxxx  ".as_bytes(),
+                0,
+                true,
+            ),
+        };
+        for (i, byte) in (start..end).zip(text.bytes()) {
+            let expected = if (self.anchor..self.anchor + to.len()).contains(&i) {
+                *to.as_bytes().get(i - self.anchor)?
+            } else {
+                let at = i.checked_sub(offset + if i >= self.anchor { to.len() } else { 0 })?;
+                *line.get(if repeat { at % line.len() } else { at })?
+            };
+            if byte != expected {
+                return None;
+            }
+        }
+        u32::try_from(
+            text.get(..self.anchor + shift - start)?
+                .encode_utf16()
+                .count(),
+        )
+        .ok()
+    }
+}
+
+fn token(view: &NshView, rich: bool) -> Option<u64> {
+    let state = view.try_state()?;
+    let id = state.props.native_id.as_deref()?;
+    let prefix = if rich {
+        synthetic_rows::RICH_PREFIX
+    } else {
+        #[cfg(feature = "editor")]
+        {
+            nsh_base::editor::DOCUMENT_ROW_NATIVE_PREFIX
+        }
+        #[cfg(not(feature = "editor"))]
+        {
+            return None;
+        }
+    };
+    id.strip_prefix(prefix)?.parse().ok()
+}
+
 #[derive(Default)]
 pub(super) struct Observer {
     input: std::cell::RefCell<Option<Target>>,
-    ready: std::cell::RefCell<Option<Paint>>,
+    mounted: std::cell::RefCell<Vec<WeakView>>,
 }
 
 #[derive(Clone)]
 pub(super) struct Paint {
     row: WeakView,
     seq: usize,
-    column: u32,
+    token: u64,
+    location: Location,
     painted: bool,
 }
 
@@ -343,64 +457,47 @@ impl Observer {
                 owner: owner.downgrade(),
                 input: view.downgrade(),
             });
-            self.ready.take();
+            self.mounted.borrow_mut().clear();
         }
     }
 
-    pub(super) fn update(&self, case: &Case, row: &NshView, old: &str, new: &str) {
-        if self.ready.borrow().as_ref().is_some_and(|p| {
-            p.row.upgrade().as_ref() == Some(row) && case.column(new, words(p.seq).1).is_none()
-        }) {
-            case.invalidate();
-            return;
-        }
-        let Some((owner, rich)) = body_scope(row) else {
-            return;
-        };
-        if case.rich != rich
-            || !self
-                .input
-                .borrow()
-                .as_ref()
-                .is_some_and(|t| t.owner.upgrade().as_ref() == Some(&owner) && t.matches(row))
-        {
-            return;
-        }
-        if rich && !rich_document(row) {
-            return;
-        }
-        let Ok(r) = case.run.lock() else { return };
-        if r.failed || r.commit == 0 {
-            return;
-        }
-        let (from, to) = words(r.done);
-        let Some(pos) = case.column(new, to) else {
-            return;
-        };
-        if case.column(old, from).is_none() {
-            return;
-        }
-        // The last inserted glyph or the surviving x after deletion.
-        let column = pos + to.len() as u32 - u32::from(to.len() > from.len());
-        if self
-            .ready
-            .borrow()
-            .as_ref()
-            .is_some_and(|p| p.row.upgrade().as_ref() != Some(row))
-        {
-            drop(r);
-            case.invalidate();
-            return;
-        }
-        self.ready.replace(Some(Paint {
-            row: row.downgrade(),
-            seq: r.done,
-            column,
-            painted: false,
-        }));
-    }
+    // Text can precede both Insert and ViewProps in the same mount batch.
+    // Resolve ancestry and native identity only at the real frame boundary.
     pub(super) fn frame(&self) -> Option<Paint> {
-        self.ready.borrow().clone()
+        let case = active()?;
+        let input = self.input.borrow();
+        let target = input.as_ref()?;
+        let r = case.run.lock().ok()?;
+        if r.failed || r.commit == 0 || r.rows.is_empty() {
+            return None;
+        }
+        let mut found: Option<Paint> = None;
+        for weak in self.mounted.borrow().iter() {
+            let Some(view) = weak.upgrade() else { continue };
+            let Some(token) = token(&view, case.rich) else {
+                continue;
+            };
+            let Some(&location) = r.rows.get(&token) else {
+                continue;
+            };
+            if !target.matches(&view) || rich_document(&view) != case.rich {
+                continue;
+            }
+            if found
+                .as_ref()
+                .is_some_and(|p| p.row.upgrade().as_ref() != Some(&view))
+            {
+                return None;
+            }
+            found = Some(Paint {
+                row: view.downgrade(),
+                seq: r.done,
+                token,
+                location,
+                painted: false,
+            });
+        }
+        found
     }
 }
 
@@ -409,12 +506,14 @@ impl Paint {
         if self.row.upgrade().as_ref() != Some(view) {
             return None;
         }
-        let case = configuration()?;
-        if case.rich != rich_document(view) || (!case.rich && !document) {
+        let case = active()?;
+        if case.rich != rich_document(view)
+            || (!case.rich && !document)
+            || token(view, case.rich) != Some(self.token)
+        {
             return None;
         }
-        case.column(text, words(self.seq).1)?;
-        Some(self.column)
+        case.glyph(self.location, self.seq, text)
     }
     pub(super) fn painted(&mut self) {
         self.painted = true
@@ -432,12 +531,12 @@ impl super::Trace {
             observer.begin(case, view, None);
         }
     }
-    pub(crate) fn text_mounted(&self, view: &NshView, old: &str, new: &str) {
+    pub(crate) fn text_mounted(&self, view: &NshView) {
         if let Some((case, observer)) = &self.edits
             && observer.input.borrow().is_some()
-            && self.owns_input(view)
+            && case.run.lock().is_ok_and(|r| !r.failed && r.commit > 0)
         {
-            observer.update(case, view, old, new);
+            observer.mounted.borrow_mut().push(view.downgrade());
         }
     }
     pub(super) fn finish_edit(&self, paint: Option<Paint>, end: i64) {
@@ -457,7 +556,13 @@ impl super::Trace {
             return;
         }
         let Ok(mut r) = case.run.lock() else { return };
-        if r.failed || r.done != p.seq || r.commit == 0 || r.commit > end {
+        if r.rows.get(&p.token) != Some(&p.location)
+            || !self.owns_input(&row)
+            || r.failed
+            || r.done != p.seq
+            || r.commit == 0
+            || r.commit > end
+        {
             return;
         }
         let (old, new) = words(r.done);
@@ -479,7 +584,7 @@ impl super::Trace {
         r.done += 1;
         r.input = 0;
         r.commit = 0;
-        observer.ready.take();
+        observer.mounted.borrow_mut().clear();
     }
     pub(super) fn batch_line(&self, line: &str) {
         self.emitted.set(self.emitted.get() + 1);
@@ -500,6 +605,120 @@ impl super::Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wrapped_source_requires_current_absolute_slice_and_actual_glyph() {
+        let base = "中文 English 😀 | 0123456789 xxxxxxxxxxxxxxxxxxxxxxxx  ";
+        for position in ["first", "mid", "last"] {
+            let case = parse(&format!("single-{position}-source-10"), PathBuf::new()).unwrap();
+            let mut line = base.repeat(20000);
+            let at = case.anchor;
+            line.insert(at, 'X');
+            let start = at - 1;
+            let end = at + 2;
+            let loc = Location::Source { start, end };
+            assert_eq!(case.glyph(loc, 0, &line[start..end]), Some(1));
+            assert_eq!(case.glyph(loc, 0, "Xxx"), None);
+            assert_eq!(case.glyph(loc, 1, "xXx"), None);
+            assert_eq!(
+                case.glyph(
+                    Location::Source {
+                        start: at,
+                        end: at + 1
+                    },
+                    0,
+                    "X"
+                ),
+                Some(0)
+            );
+            assert_eq!(
+                case.glyph(
+                    Location::Source {
+                        start: at + 59,
+                        end: at + 60
+                    },
+                    0,
+                    "X"
+                ),
+                None
+            );
+            assert_eq!(
+                case.glyph(
+                    Location::Source {
+                        start: at - 1,
+                        end: at
+                    },
+                    1,
+                    "x"
+                ),
+                None
+            );
+            line.remove(at);
+            assert_eq!(
+                case.glyph(
+                    Location::Source {
+                        start: at,
+                        end: at + 1
+                    },
+                    1,
+                    &line[at..at + 1]
+                ),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_virtual_rows_must_name_the_selected_block_or_exact_source_byte() {
+        let last = parse("short-last-rich-10", PathBuf::new()).unwrap();
+        let rich = |block, caret| Location::Rich {
+            block,
+            cell: None,
+            caret,
+        };
+        let mut row = "中文 English 😀 | 0123456789 xxxxxxxxxxxxxxxxxxxxxxxx".to_string();
+        row.insert(56, 'X');
+        assert_eq!(last.glyph(rich(19999, 51), 0, &row), Some(50));
+        assert_eq!(last.glyph(rich(19998, 51), 0, &row), None);
+        assert_eq!(last.glyph(rich(19999, 50), 0, &row), None);
+        row.remove(56);
+        assert_eq!(last.glyph(rich(19999, 50), 1, &row), Some(50));
+        assert_eq!(last.glyph(rich(0, 50), 1, &row), None);
+        let short = parse("short-mid-source-10", PathBuf::new()).unwrap();
+        row.insert(56, 'X');
+        assert_eq!(
+            short.glyph(
+                Location::Source {
+                    start: 589941,
+                    end: 589999
+                },
+                0,
+                &row
+            ),
+            Some(50)
+        );
+        let table = parse("table-mid-source-10", PathBuf::new()).unwrap();
+        assert_eq!(
+            table.glyph(
+                Location::Source {
+                    start: 590003,
+                    end: 590006
+                },
+                0,
+                "xXx"
+            ),
+            Some(1)
+        );
+        let table = parse("table-mid-rich-10", PathBuf::new()).unwrap();
+        let cell = |r| Location::Rich {
+            block: 0,
+            cell: Some((r, 1)),
+            caret: 13,
+        };
+        let text = format!("中文 bold 99 xX{}", "x".repeat(27));
+        assert_eq!(table.glyph(cell(10000), 0, &text), Some(12));
+        assert_eq!(table.glyph(cell(9900), 0, &text), None);
+    }
+
     #[test]
     fn anchors_are_shape_specific_and_partial_rows_do_not_qualify() {
         assert!(parse("short-first-rich-11", PathBuf::new()).is_none());

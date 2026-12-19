@@ -16,6 +16,27 @@
 //! declarations) is generated from the components' props and events and the
 //! modules' functions. Every host serves it.
 
+/// In-process layout coordinates for the opt-in synthetic Windows recorder.
+/// A row id names a single text node, not an editor slot or its contents.
+#[doc(hidden)]
+pub mod synthetic_rows {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Location {
+        Source {
+            start: usize,
+            end: usize,
+        },
+        Rich {
+            block: usize,
+            cell: Option<(usize, usize)>,
+            caret: usize,
+        },
+    }
+    pub type Observe = fn(u64, Option<Location>);
+    pub static OBSERVER: std::sync::OnceLock<Observe> = std::sync::OnceLock::new();
+    pub const RICH_PREFIX: &str = "texzi.perf3.rich.";
+}
+
 mod accordion;
 mod alert_dialog;
 #[cfg(any(feature = "editor", feature = "rich-editor"))]

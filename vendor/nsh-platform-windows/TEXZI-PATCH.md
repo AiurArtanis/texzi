@@ -212,3 +212,8 @@ background page worker waits for a successful placeholder Present. A separate
 wheel run delays one matched moving frame before Present. Both keep actual
 QPC samples and never emit normal benchmark records. See
 scripts/windows-performance.md and performance::calibration::tests.
+
+PERF3 joins post-Store Text mounts, including newly virtualized rows, to
+their source display range or rich selection coordinates after attachment.
+The same live input owner, synthetic glyph in the damaged clip and successful
+main-window Present remain mandatory. See performance::edits::tests.
