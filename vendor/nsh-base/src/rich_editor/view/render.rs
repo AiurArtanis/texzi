@@ -1022,7 +1022,8 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     // A list's item carries its marker, placed in the indent before it;
     // a terminal's goes in flow before the content instead, as TextView
     // sets its markers, since its Cells round the indent down.
-    let wrapper = match first.marked {
+    let marked = first.marked;
+    let wrapper = match marked {
         true if terminal => wrapper.flex_row().child(marker(rv.clone(), item, true)),
         true => wrapper.relative().child(marker(rv.clone(), item, false)),
         false => wrapper,
