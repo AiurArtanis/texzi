@@ -163,3 +163,9 @@ use the same signed screen-to-client conversion. Verify with
 `only_passive_texzi_caption_passes_its_left_press_to_windows` and mounted
 `frame_menu_watches_a_caption_click_only_while_open`. These do not simulate
 the Windows modal move loop, snapping or a physical double click.
+
+## File and directory recycling (#178, #179)
+
+The checked Shell action also accepts a pinned file. PreDeleteItem refuses a
+transfer lacking TSF_DELETE_RECYCLE_IF_POSSIBLE. The original identity and
+post-operation Recycle Bin item requirements still apply.

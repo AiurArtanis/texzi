@@ -448,7 +448,18 @@ fn run(s: &Rc<Shell>, r: Request, name: String) {
 fn within(path: &Path, entry: &Entry) -> Option<PathBuf> {
     let old = PathBuf::from(display_path(&entry.path));
     let path = PathBuf::from(display_path(path));
-    path.strip_prefix(old).ok().map(Path::to_owned)
+    if let Ok(suffix) = path.strip_prefix(&old) {
+        return Some(suffix.to_owned());
+    }
+    // Do not assume that distinct casings identify one file. The user can
+    // enable case-sensitive Windows directories. Compare the live ancestor.
+    let ancestor = path
+        .ancestors()
+        .find(|p| p.components().count() == old.components().count())?;
+    if !ancestor.as_os_str().eq_ignore_ascii_case(old.as_os_str()) || !entry.matches(ancestor) {
+        return None;
+    }
+    path.strip_prefix(ancestor).ok().map(Path::to_owned)
 }
 fn affected(s: &Shell, entry: &Entry) -> Vec<(Rc<Document>, PathBuf)> {
     let mut docs = s.docs.get();
@@ -462,13 +473,53 @@ fn affected(s: &Shell, entry: &Entry) -> Vec<(Rc<Document>, PathBuf)> {
         })
         .collect()
 }
-fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path) {
-    for (doc, suffix) in affected(s, old) {
+// Recheck on the UI thread just before dispatch. A name reused by a
+// replacement must not inherit the original document's permission to move.
+fn can_mutate(s: &Shell, entry: &Entry) -> bool {
+    if s.folder_replace.reserves_inside(&entry.path) {
+        return false;
+    }
+    let tracked = s.tracked_file_locations.borrow();
+    affected(s, entry).iter().all(|(doc, _)| {
+        !doc.gate.busy()
+            && doc.path.get().is_some_and(|p| {
+                tracked.get(&doc.id).is_some_and(|location| {
+                    save_status::same_path(&location.path, &p)
+                        && location.pinned.still_identifies(&p)
+                })
+            })
+    })
+}
+fn update_paths(
+    s: &Rc<Shell>,
+    old: &Entry,
+    target: &Path,
+    mut before: Vec<(Rc<Document>, PathBuf)>,
+) {
+    for pair in affected(s, old) {
+        if !before.iter().any(|(d, _)| Rc::ptr_eq(d, &pair.0)) {
+            before.push(pair);
+        }
+    }
+    s.recent
+        .update(|paths| paths.retain(|path| within(path, old).is_none()));
+    for (doc, suffix) in before {
         let path = if suffix.as_os_str().is_empty() {
             target.to_owned()
         } else {
             target.join(suffix)
         };
+        // A file opened under a reused source name while the worker was
+        // running must never be rebound to someone else's moved bytes.
+        if !s.contains_view(&doc)
+            || !s
+                .tracked_file_locations
+                .borrow()
+                .get(&doc.id)
+                .is_some_and(|location| location.pinned.still_identifies(&path))
+        {
+            continue;
+        }
         if let Some(large) = &doc.large {
             large.moved_to(path.clone());
         }
@@ -543,7 +594,8 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
                 (src, entry, name, moving)
             };
             let dest = parent.path.join(&name);
-            if s.folder_replace.reserves(&dest, None)
+            if s.folder_replace.reserves_inside(&dest)
+                || (moving && !can_mutate(s, &src))
                 || save_status::opened_document(s, &dest).is_some()
                 || moving
                     && (s
@@ -555,12 +607,22 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
                 return Err(changed());
             }
             let original = src.clone();
-            let target = blocking(move || src.transfer(&parent, &name, moving))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(error)?;
+            let before = affected(s, &src);
+            s.modal.set(true);
+            let result = blocking(move || src.transfer(&parent, &name, moving)).await;
+            s.modal.set(false);
+            let target = result.map_err(|e| e.to_string())?.map_err(|e| {
+                if moving || e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return e.to_string();
+                }
+                s.expanded.update(|_| {});
+                crate::i18n::format(
+                    "files.partial",
+                    &[("path", &display_path(&dest)), ("error", &e)],
+                )
+            })?;
             if moving {
-                update_paths(s, &original, &target);
+                update_paths(s, &original, &target, before);
                 if action == Paste {
                     s.files.clipboard.set(None);
                 }
@@ -576,6 +638,10 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
             if affected(s, &entry).iter().any(|(d, _)| protected(d)) {
                 return Err(tr("files.busy").into());
             }
+            if !can_mutate(s, &entry) {
+                return Err(changed());
+            }
+            let approved = affected(s, &entry);
             let answer = s
                 .save_dialog(|| {
                     nsh_base::alert_dialog()
@@ -602,15 +668,40 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(error)?;
-            if !hit.current(s) || affected(s, &entry).iter().any(|(d, _)| protected(d)) {
+            if !hit.current(s)
+                || !can_mutate(s, &entry)
+                || affected(s, &entry).iter().any(|(d, _)| protected(d))
+            {
+                return Err(changed());
+            }
+            let live = affected(s, &entry);
+            if live.len() != approved.len()
+                || live
+                    .iter()
+                    .any(|(d, _)| !approved.iter().any(|(before, _)| Rc::ptr_eq(d, before)))
+            {
                 return Err(changed());
             }
             let pin = entry.clone();
-            nsh_platform_windows::recycle_workspace_folder(entry.path.clone(), move |p| {
-                pin.matches(p)
-            })
-            .await?;
+            let path = PathBuf::from(display_path(&entry.path));
+            s.modal.set(true);
+            let recycled =
+                nsh_platform_windows::recycle_workspace_folder(path, move |p| pin.matches(p)).await;
+            s.modal.set(false);
+            recycled?;
+            s.recent
+                .update(|paths| paths.retain(|p| within(p, &entry).is_none()));
             let docs = affected(s, &entry);
+            if docs.iter().any(|(d, _)| protected(d))
+                || docs.len() != approved.len()
+                || docs
+                    .iter()
+                    .any(|(d, _)| !approved.iter().any(|(before, _)| Rc::ptr_eq(d, before)))
+            {
+                // Shell already completed. Preserve every buffer if membership changed.
+                s.expanded.update(|_| {});
+                return Err(tr("files.membershipChanged").into());
+            }
             for (doc, _) in &docs {
                 if !docs
                     .iter()

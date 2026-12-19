@@ -1295,6 +1295,8 @@
   "files.newFile": "新建文件",
   "files.newFolder": "新建文件夹",
   "files.changed": "位置已变更、含链接或目标无效。请重新选择。",
+  "files.membershipChanged": "已移入回收站。打开的文档已变化，保留所有标签，请核对后另存。",
+  "files.partial": "复制未完成，原件保留。请检查目标是否已有部分副本：{path}。{error}",
   "files.error": "文件操作失败",
   "files.busy": "请先关闭相关文档，再移入回收站。",
   "files.copied": "已复制，可在目标文件夹菜单中粘贴",

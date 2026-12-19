@@ -58,12 +58,21 @@ fn handle(path: &Path, dir: bool, access: u32, share: u32) -> io::Result<File> {
     Ok(f)
 }
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct Entry {
     pub path: PathBuf,
     pub folder: bool,
     id: FileIdentity,
+    // Shared-delete witness prevents an id being recycled while an inline
+    // prompt, pending menu or clipboard entry still names this object.
+    _witness: Arc<File>,
 }
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.folder == other.folder && self.path == other.path
+    }
+}
+impl Eq for Entry {}
 impl Entry {
     pub fn capture(path: &Path, folder: bool) -> io::Result<Self> {
         if !path.is_absolute() {
@@ -76,13 +85,16 @@ impl Entry {
             SHARE | FILE_SHARE_DELETE,
         )?;
         let canonical = path.canonicalize()?;
-        if !save_status::same_path(&canonical, path) {
+        if !save_status::same_path(&canonical, path)
+            && !display_path(&canonical).eq_ignore_ascii_case(&display_path(path))
+        {
             return Err(invalid());
         }
         Ok(Self {
             path: canonical,
             folder,
             id: FileIdentity::of(&f)?,
+            _witness: Arc::new(f),
         })
     }
     fn hold(&self, access: u32) -> io::Result<File> {
@@ -98,17 +110,24 @@ impl Entry {
             .is_ok_and(|e| e == self)
     }
     pub fn check_tree(&self) -> io::Result<()> {
+        self.check_descendants(0)
+    }
+    fn check_descendants(&self, depth: usize) -> io::Result<()> {
+        if depth > 128 {
+            return Err(invalid());
+        }
         let _pin = self.hold(FILE_READ_ATTRIBUTES)?;
         if self.folder {
             for item in fs::read_dir(&self.path)? {
                 let item = item?;
-                Self::capture(&item.path(), item.file_type()?.is_dir())?.check_tree()?;
+                Self::capture(&item.path(), item.file_type()?.is_dir())?
+                    .check_descendants(depth + 1)?;
             }
         }
         Ok(())
     }
     pub fn ensure_destination(&self, parent: &Entry) -> io::Result<()> {
-        if !parent.folder || parent.path.starts_with(&self.path) {
+        if !parent.folder || within(&parent.path, self).is_some() {
             return Err(invalid());
         }
         Ok(())
@@ -132,11 +151,14 @@ impl Entry {
             let file = self.hold(DELETE | FILE_READ_ATTRIBUTES)?;
             rename_exclusive(&file, &target)?;
         } else {
-            self.copy_to(&target)?;
+            self.copy_to(&target, 0)?;
         }
         Ok(target)
     }
-    fn copy_to(&self, target: &Path) -> io::Result<()> {
+    fn copy_to(&self, target: &Path, depth: usize) -> io::Result<()> {
+        if depth > 128 {
+            return Err(invalid());
+        }
         if self.folder {
             let _source = self.hold(FILE_READ_ATTRIBUTES)?;
             fs::create_dir(target)?;
@@ -144,7 +166,7 @@ impl Entry {
             for child in fs::read_dir(&self.path)? {
                 let child = child?;
                 Self::capture(&child.path(), child.file_type()?.is_dir())?
-                    .copy_to(&target.join(child.file_name()))?;
+                    .copy_to(&target.join(child.file_name()), depth + 1)?;
             }
         } else {
             let mut src = self.hold(0x80000000)?;
@@ -224,6 +246,37 @@ mod tests {
         for bad in ["", "..", "../escape", "x:y", "AUX.txt", "COM1", "x."] {
             assert!(base.create_directory(bad).is_err())
         }
+        let selected = Entry::capture(&moved.join("draft.md"), false).unwrap();
+        let occupied = Entry::capture(&copy, true).unwrap();
+        for moving in [true, false] {
+            assert!(selected.transfer(&occupied, "draft.md", moving).is_err());
+            assert_eq!(fs::read(copy.join("draft.md")).unwrap(), b"untouched");
+        }
+        let leaf = selected.transfer(&occupied, "new.md", false).unwrap();
+        assert_eq!(fs::read(leaf).unwrap(), b"untouched");
+        let alias = PathBuf::from(display_path(&moved).to_ascii_uppercase());
+        let current = Entry::capture(&moved, true).unwrap();
+        if alias.try_exists().unwrap_or(false) {
+            assert_eq!(
+                within(&alias.join("draft.md"), &current),
+                Some(PathBuf::from("draft.md"))
+            );
+        }
+        assert!(
+            within(
+                &moved.with_file_name("moved-more").join("draft.md"),
+                &current
+            )
+            .is_none()
+        );
+        let pinned = file_location::FileLocation::pin(&selected.path).unwrap();
+        fs::rename(&selected.path, moved.join("original.md")).unwrap();
+        fs::write(&selected.path, b"replacement").unwrap();
+        assert!(!pinned.still_identifies(&selected.path));
+        assert!(!selected.matches(&selected.path));
+        assert!(selected.transfer(&base, "forbidden", true).is_err());
+        assert_eq!(fs::read(&selected.path).unwrap(), b"replacement");
+        drop((src, base, selected, occupied, current, pinned));
         fs::remove_dir_all(root).unwrap();
     }
 }
