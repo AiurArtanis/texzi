@@ -252,7 +252,8 @@ fn native_offer(
     let package = unique_asset(release, |a| a.name == name)?;
     let source = package.expected_url(&release.tag_name)?;
     let sha256 = package.sha256()?;
-    if signed.id != config.id
+    if signed.platforms.len() != 1
+        || signed.id != config.id
         || signed.version != version.to_string()
         || signed.package.is_some()
         || !asset.deltas.is_empty()
