@@ -55,6 +55,8 @@ mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
+mod terminal_break;
+pub(crate) use terminal_break::PendingBreak;
 mod text_breaks;
 mod text_map;
 mod underline;
@@ -159,6 +161,7 @@ pub struct Projection {
     // Only while verifying a transaction which still contains note atoms
     // after their definition disappeared. Never part of published state.
     pub(crate) unbound_atoms: Vec<usize>,
+    pub(crate) pending_break: Option<PendingBreak>,
 }
 pub(crate) use resources::new_image_source;
 pub(crate) fn headerless_table_marker() -> &'static str {
@@ -901,22 +904,38 @@ impl Projection {
         Ok(edits)
     }
     pub fn parse(schema: &Schema, source: String) -> Result<Self, String> {
+        Self::parse_for_view(schema, source, None)
+    }
+    pub(crate) fn parse_for_view(
+        schema: &Schema,
+        source: String,
+        pending: Option<PendingBreak>,
+    ) -> Result<Self, String> {
         #[cfg(test)]
         FULL_PARSE_COUNT.set(FULL_PARSE_COUNT.get() + 1);
-        Self::parse_with_literal_notes(schema, source, Vec::new())
+        Self::parse_session(schema, source, Vec::new(), pending)
     }
     pub(crate) fn parse_with_literal_notes(
         schema: &Schema,
         source: String,
         literal_footnotes: Vec<usize>,
     ) -> Result<Self, String> {
-        Self::parse_notes(schema, source, literal_footnotes, false)
+        Self::parse_session(schema, source, literal_footnotes, None)
+    }
+    pub(crate) fn parse_session(
+        schema: &Schema,
+        source: String,
+        literal_footnotes: Vec<usize>,
+        pending: Option<PendingBreak>,
+    ) -> Result<Self, String> {
+        Self::parse_notes(schema, source, literal_footnotes, false, pending)
     }
     fn parse_notes(
         schema: &Schema,
         source: String,
         mut literal_footnotes: Vec<usize>,
         verify_transaction: bool,
+        pending_break: Option<PendingBreak>,
     ) -> Result<Self, String> {
         let trace =
             std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -1097,6 +1116,12 @@ impl Projection {
                 frontmatter: None,
             });
         }
+        // A session-owned terminal break consumes its physical newline before
+        // any remaining separator pairs are counted as empty paragraphs.
+        if let Some(edge) = pending_break {
+            edge.bind(schema, &source, &mut blocks)
+                .ok_or("该富文本操作不能保真往返；请在纯文本视图编辑此结构")?;
+        }
         // Markdown discards blank paragraphs. Project pairs of otherwise unused
         // LF separators as empty top-level paragraphs without changing source.
         // A normal single terminal LF remains trivia, not an extra paragraph.
@@ -1195,6 +1220,7 @@ impl Projection {
             authored_resources: Default::default(),
             literal_footnotes,
             unbound_atoms,
+            pending_break,
             generated_spaces: Default::default(),
         })
     }

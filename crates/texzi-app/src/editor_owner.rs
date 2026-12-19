@@ -15,6 +15,7 @@ mod heading_spaces;
 mod markdown_analysis_tests;
 mod reorder;
 mod search;
+mod terminal_break;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
     MAX_EDIT_BYTES, MAX_RECOVERY_TEXT_BYTES, PrepareError, PreparedFile, RecoveryText,
@@ -37,6 +38,7 @@ pub struct Owner {
     analysis: RefCell<Option<(doc::DocId, Arc<AnalysisSnapshot>)>>,
     search_scopes: search::ScopeRegistry,
     heading_spaces: heading_spaces::History,
+    pending_breaks: terminal_break::History,
     store: RefCell<doc::Store>,
     changed: Signal<(u64, Option<RichInsert>)>,
     clock: Instant,
@@ -321,6 +323,7 @@ impl NativeView {
                 analysis: RefCell::default(),
                 search_scopes: RefCell::default(),
                 heading_spaces: RefCell::default(),
+                pending_breaks: RefCell::default(),
                 store: RefCell::new(store),
                 changed: signal((0, None)),
                 clock: Instant::now(),
