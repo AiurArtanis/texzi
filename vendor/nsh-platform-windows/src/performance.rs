@@ -360,12 +360,12 @@ impl Trace {
         }
     }
 
-    pub(crate) fn input(&self, view: &NshView, text: &str, ime: bool) {
+    pub(crate) fn input(&self, view: &NshView, previous: &str, text: &str, ime: bool) {
         if let Some((case, observer)) = &self.edits {
             if ime {
                 case.invalidate()
             } else {
-                observer.begin(case, view, Some(text))
+                observer.begin(case, view, Some((previous, text)))
             }
             return;
         }
@@ -665,7 +665,7 @@ mod trace_file_tests {
             let mut initial = trace.frame(1.);
             initial.painted("TEXZI-CJK-BODY", &row, !rich);
             trace.presented(initial);
-            trace.input(&input, "中", false);
+            trace.input(&input, "", "中", false);
             assert_eq!(trace.emitted.get(), 2);
             let label = NshView::new(8, ViewKind::Text);
             label.insert_before(&a, None);

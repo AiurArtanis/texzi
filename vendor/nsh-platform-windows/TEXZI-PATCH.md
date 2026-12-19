@@ -143,7 +143,9 @@ The separate PERF3 sequential-edit fixture requires the same isolated
 environment and opt-in file sink. It observes a single editor, application
 revision receipts and updated text mounts, and checks the changed glyph
 against the current frame clip and damage before counting a main-window
-Present. It never dispatches input or stores text. See the protocol and
+Present. For both editor modes it verifies a single expected append between
+successive sink values, allowing a reset between keys. Only the key path
+can begin a deletion. It never dispatches input or stores text. See the protocol and
 exclusions in `scripts/windows-performance.md` and the offline controls in
 `scripts/test_windows_edit_trace.py`.
 

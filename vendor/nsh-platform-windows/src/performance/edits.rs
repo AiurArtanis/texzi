@@ -160,18 +160,27 @@ impl Case {
             .lock()
             .is_ok_and(|r| r.owner == Some(owner) && r.input > 0 && !r.failed)
     }
-    fn begin(&self, typed: Option<&str>, start: i64) -> bool {
+    fn begin(&self, change: Option<(&str, &str)>, start: i64) -> bool {
         let Ok(mut r) = self.run.lock() else {
             return false;
         };
         let (before, after) = words(r.done);
-        let expected = after.strip_prefix(before);
+        // ChangeText reports the whole input sink, which may have been reset
+        // since the last key. Only a suffix of the synthetic word may remain.
+        // A malformed change must never stand in for a Backspace key.
+        let matches = match (change, after.strip_prefix(before)) {
+            (None, None) => true,
+            (Some((previous, current)), Some(expected)) => {
+                before.ends_with(previous) && current.strip_prefix(previous) == Some(expected)
+            }
+            _ => false,
+        };
         if r.failed
             || r.owner.is_none()
             || r.done >= self.count
             || r.input != 0
             || start <= 0
-            || typed != expected
+            || !matches
         {
             r.failed = true;
             return false;
@@ -280,7 +289,7 @@ pub(super) struct Paint {
 }
 
 impl Observer {
-    pub(super) fn begin(&self, case: &Case, view: &NshView, typed: Option<&str>) {
+    pub(super) fn begin(&self, case: &Case, view: &NshView, change: Option<(&str, &str)>) {
         let start = tick();
         let Some((owner, rich)) = body_scope(view) else {
             case.invalidate();
@@ -296,7 +305,7 @@ impl Observer {
             case.invalidate();
             return;
         }
-        if case.begin(typed, start) {
+        if case.begin(change, start) {
             *current = Some(Target {
                 owner: owner.downgrade(),
                 input: view.downgrade(),
@@ -482,11 +491,43 @@ mod tests {
         assert_eq!(single.column(&large, "X"), Some(1059997));
     }
     #[test]
+    fn fourth_edit_requires_one_b_after_a_in_both_editor_sinks() {
+        for mode in ["rich", "source"] {
+            let at = |done| {
+                let case = parse(&format!("short-first-{mode}-200"), PathBuf::new()).unwrap();
+                case.bind(5, 7);
+                case.run.lock().unwrap().done = done;
+                case
+            };
+            for previous in ["A", ""] {
+                let case = at(3);
+                assert!(case.begin(Some((previous, &format!("{previous}B"))), 1));
+                case.committed(5, 7, 8, 35, 35..35, "B", 36, SIZE + 2);
+                let run = case.run.lock().unwrap();
+                assert!(!run.failed && run.commit != 0);
+            }
+            assert!(at(4).begin(Some(("B", "BC")), 1));
+            assert!(at(195).begin(Some(("ABC", "ABCD")), 1));
+            for change in [
+                ("", "AB"),
+                ("A", "AC"),
+                ("A", "B"),
+                ("Q", "QB"),
+                ("A", "A"),
+                ("A", ""),
+            ] {
+                assert!(!at(3).begin(Some(change), 1));
+            }
+            assert!(!at(3).begin(None, 1));
+        }
+    }
+
+    #[test]
     fn changes_require_one_owner_folded_anchor_one_step_and_a_real_delete() {
         for bad in 0..6 {
             let case = parse("short-first-rich-10", PathBuf::new()).unwrap();
             case.bind(5, 7);
-            assert!(case.begin(Some("X"), 1));
+            assert!(case.begin(Some(("", "X")), 1));
             case.committed(
                 if bad == 0 { 6 } else { 5 },
                 7,
@@ -504,13 +545,13 @@ mod tests {
         let case = parse("short-first-source-10", PathBuf::new()).unwrap();
         case.bind(5, 7);
         case.run.lock().unwrap().done = 1;
-        assert!(!case.begin(Some(""), 1));
+        assert!(!case.begin(Some(("X", "")), 1));
         let case = parse("short-first-source-10", PathBuf::new()).unwrap();
         case.bind(5, 7);
         case.run.lock().unwrap().done = 1;
         assert!(case.begin(None, 1));
         case.committed(5, 7, 8, 35, 34..35, "", 34, SIZE);
         assert!(!case.complete());
-        assert!(!case.begin(Some("A"), 2));
+        assert!(!case.begin(Some(("", "A")), 2));
     }
 }

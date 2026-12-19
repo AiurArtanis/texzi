@@ -1924,12 +1924,13 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState, ime: bool)
     }
     let count = input.count.get() + 1;
     input.count.set(count);
-    input.reported_text.replace(text.clone());
+    let previous = input.reported_text.replace(text.clone());
     if let Some(trace) = &surface.performance
         && trace.owns_input(view)
     {
-        trace.input(view, &text, ime);
+        trace.input(view, &previous, &text, ime);
     }
+    drop(previous);
     // Always reported: the engine keeps the text for layout and for
     // dropping stale values, whether JS listens or not.
     surface.event(
