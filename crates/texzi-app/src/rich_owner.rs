@@ -590,15 +590,15 @@ impl RichOwner {
                 multi_scope = Some(vec![edit.0.clone()]);
                 (vec![edit], Some(verified))
             } else if rule_input.is_none()
-                && let Some((edit, verified, aligned, normalization)) =
+                && let Some((edits, verified, aligned, normalization)) =
                     p.selected_soft_edge(&old, &next, &applied)
             {
-                // The second transaction is projection-only. Keep the original
-                // text selection as the sole write grant for the Store.
-                multi_scope = Some(vec![edit.0.clone()]);
+                // The second transaction is projection-only. Authorize the
+                // exact deletion and, for lazy quotes, the prefix insertion.
+                multi_scope = Some(edits.iter().map(|edit| edit.0.clone()).collect());
                 next = aligned;
                 applied.push(normalization);
-                (vec![edit], Some(verified))
+                (edits, Some(verified))
             } else {
                 match soft_join
                     .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())

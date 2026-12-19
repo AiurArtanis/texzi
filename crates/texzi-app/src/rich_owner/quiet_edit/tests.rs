@@ -109,6 +109,15 @@ fn selected_line_deletion_preserves_the_soft_eol_and_one_undo() {
         ("CD\n‹AB›", "CD\n", "CD", 2),
         ("‹字𠀀›\nCD\nEF", "\nCD\nEF", "CD\nEF", 0),
         ("‹AB›\n__CD__", "\n__CD__", "CD", 0),
+        ("  ‹AB›\nCD", "  \nCD", "CD", 0),
+        ("> ‹AB›\nCD", "> \n> CD", "CD", 0),
+        ("> ‹AB›\n> CD", "> \n> CD", "CD", 0),
+        (
+            "> ‹AB›\n__CD__\n\n尾 &amp;\n",
+            "> \n> __CD__\n\n尾 &amp;\n",
+            "CD",
+            0,
+        ),
     ] {
         for reverse in [false, true] {
             replay(json!({
