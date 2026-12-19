@@ -113,6 +113,23 @@ fn typing_a_reference_shaped_line_cannot_bind_an_earlier_label() {
 }
 
 #[test]
+fn code_trigger_cannot_reinterpret_or_discard_a_literal_space_entity() {
+    for text in ["`C `", "`` AB`C ``"] {
+        let mut steps: Vec<_> = text
+            .chars()
+            .map(|ch| json!({"text":ch.to_string()}))
+            .collect();
+        steps.last_mut().unwrap()["textContent"] = json!(text);
+        replay(
+            json!({"id":"Q-LITERAL-CODE-SPACE","source":"|","steps":steps,
+            "requiresEdit":true,"exactKeySequence":true}),
+        );
+    }
+    replay(json!({"id":"Q-CODE-INNER-CONTROL","source":"``test`C|",
+        "steps":[{"text":"`","textContent":"``testC","ruleText":"``test`C`"}],"final":"``test`C`"}));
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()

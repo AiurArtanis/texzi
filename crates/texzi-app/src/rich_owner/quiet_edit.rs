@@ -32,33 +32,55 @@ pub(super) fn plugin(owner: u64) -> Plugin {
     Arc::new(QuietInput(owner))
 }
 
-/// NSH's starter kit recognizes ==text== as a highlight. Neither Quiet's
-/// input vocabulary nor our Markdown importer has that mark. Do not drop
-/// its last '=' or publish an unrepresentable format. Manual mark commands,
-/// composition and non-collapsed replacements do not enter this path.
-pub(super) fn literal_highlight(state: &EditorState, tr: &Transaction) -> Option<Transaction> {
+/// Preserve the input key when a host-only rule cannot be represented.
+/// Manual mark commands, composition and non-collapsed replacements do
+/// not enter this path. The literal still goes through normal verification.
+pub(super) fn unrepresentable_trigger(
+    owner: &super::RichOwner,
+    state: &EditorState,
+    tr: &Transaction,
+) -> Option<Transaction> {
     use nsh_base::rich_editor::transform::AddMarkStep;
     let meta = tr.get_meta("inputRule$")?;
     let caret = state.selection().head();
-    if meta["text"] != "="
-        || meta["alreadyInserted"] != false
+    if meta["alreadyInserted"] != false
         || !state.selection().empty()
+        || state.selection().as_text().is_none()
         || meta["from"] != caret
         || meta["to"] != caret
-        || !tr.steps.iter().any(|step| {
+    {
+        return None;
+    }
+    let key = meta["text"].as_str()?;
+    match key {
+        // Neither the Markdown importer nor Quiet's vocabulary has the
+        // starter kit's ==highlight== mark.
+        "=" if tr.steps.iter().any(|step| {
             step.as_any()
                 .downcast_ref::<AddMarkStep>()
                 .is_some_and(|s| s.mark.ty.name() == "highlight")
-        })
-    {
-        return None;
+        }) =>
+        {
+            ()
+        }
+        // A trailing space entity would display as five literal characters
+        // in a code span. Neither consume the entity nor change the body.
+        "`" if meta["quietDelimiter"][3] == "`" => {
+            let p = owner.projection.borrow();
+            let byte = p.source_position(caret)?;
+            if !p.source[..byte].ends_with("&#32;") || p.rule_edits(tr.doc(), meta, false).is_some()
+            {
+                return None;
+            }
+        }
+        _ => return None,
     }
     let at = state.doc().resolve(caret).ok()?;
     if at.depth != 1 || at.parent().ty().name() != "paragraph" {
         return None;
     }
     let mut literal = state.tr();
-    literal.insert_text("=", Some(caret), Some(caret));
+    literal.insert_text(key, Some(caret), Some(caret));
     literal.set_origin(TransactionOrigin::Input);
     Some(literal)
 }

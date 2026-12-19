@@ -260,9 +260,25 @@ pub(super) fn text_step(
         text: format!("\\{text}"),
         generated_spaces: Vec::new(),
     });
+    // Backslashes inside a code span have no escaping power. If neither
+    // ordinary spelling round-trips, encode only the pending backtick.
+    let literal_tick = (text == "`"
+        && step.from == step.to
+        && p.doc
+            .resolve(step.from)
+            .is_ok_and(|at| at.depth == 1 && at.parent().ty().name() == "paragraph")
+        && p.source_position(step.from).is_some_and(|byte| {
+            let prior = &p.source[..byte];
+            prior.ends_with("&#32;") || prior.ends_with("&#96;")
+        }))
+    .then(|| Spelling {
+        text: "&#96;".into(),
+        generated_spaces: Vec::new(),
+    });
     for spelling in protected
         .into_iter()
         .chain(text_spellings(&text, heading).filter(|s| !protect || s.text == text))
+        .chain(literal_tick)
     {
         let inserted = spelling.text;
         let generated = spelling.generated_spaces;
