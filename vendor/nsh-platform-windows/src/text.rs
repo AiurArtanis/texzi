@@ -1739,6 +1739,8 @@ impl DWriteTextEngine {
 
     /// Draws `layout` into a recorder.
     fn record(layout: &IDWriteTextLayout, placeholders: &[IDWriteInlineObject]) -> Recording {
+        #[cfg(test)]
+        RECORDINGS.with(|count| count.set(count.get() + 1));
         let _sample = nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Record, 1);
         let recorder = windows_core::ComObject::new(Recorder {
             placeholders: placeholders.iter().map(|p| p.as_raw() as usize).collect(),
@@ -2064,14 +2066,16 @@ impl TextEngine for DWriteTextEngine {
             nsh_base::synthetic_cost::Phase::Baseline,
             p.text.len(),
         );
-        // Typeset at the size it measures `width` wide, as the text is laid
-        // out: the baseline of its first line (a run's is the same `top +
-        // ascent`; the line, as a line of only a break or an attachment has
-        // no runs).
-        let layout = self.layout(p, self.measure(p, Some(width)));
-        let layout = layout.downcast::<WinLayout>()?;
-        let first = &layout.lines.first()?.info;
-        Some(first.y + first.ascender)
+        // Match layout's second width and first stack entry exactly. The
+        // first top is zero; clipping, trimming and glyph painting do not
+        // feed back into the span/attachment extents. Do not record every
+        // glyph in the paragraph just to discard all its runs here.
+        let size = self.measure(p, Some(width));
+        if self.configure(p, Some(size.width.0)) == 0 {
+            return None;
+        }
+        let end = p.lines.borrow().first()?.length;
+        Some(Points(Self::line_box(p, 0, end).0))
     }
 
     fn layout(&self, p: &Prepared, size: Size<Points>) -> TextLayout {
@@ -3962,6 +3966,11 @@ impl WinLayout {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static RECORDINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4271,6 +4280,25 @@ mod tests {
     /// A text's first baseline (what `align-items: baseline` lines it up
     /// by) is where its first line is drawn, wrapped or not, and grows
     /// with the font.
+    #[test]
+    fn first_baseline_matches_full_layout_without_recording_wrapped_runs() {
+        let engine = engine();
+        let tail = "中文 English 😀 | 0123456789 xxxxxxxxxxxxxxxxxxxxxxxx  ".repeat(256);
+        let t = text(&[("中", plain(23.)), (&tail, plain(16.))]);
+        let p = engine.prepare(&t);
+        for width in [px(317.25), px(710.)] {
+            let before = RECORDINGS.with(|c| c.get());
+            let actual = engine.first_baseline(&p, width);
+            assert_eq!(RECORDINGS.with(|c| c.get()), before);
+            let size = engine.measure(&p, Some(width));
+            let layout = engine.layout(&p, size);
+            let lines = engine.lines(&layout);
+            assert!(lines.len() > 100);
+            assert_eq!(actual, Some(lines[0].y + lines[0].ascender));
+            assert!(RECORDINGS.with(|c| c.get()) > before);
+        }
+    }
+
     #[test]
     fn the_first_baseline_is_the_first_lines() {
         let engine = engine();

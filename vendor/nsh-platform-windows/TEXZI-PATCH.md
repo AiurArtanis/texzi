@@ -221,3 +221,7 @@ main-window Present remain mandatory. See performance::edits::tests.
 PERF3 ten-step diagnostic only: opt-in inclusive work counters from Store
 receipt to settlement. No text or paths are recorded. Extra COST1 records
 exclude the run from the ordinary percentile report.
+
+DirectWrite first_baseline computes the original first line ascent from
+the same measured width and configured metrics without recording glyphs.
+The layout and drawing paths still record runs. See the first_baseline tests.
