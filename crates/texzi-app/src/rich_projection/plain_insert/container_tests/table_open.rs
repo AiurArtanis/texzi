@@ -15,7 +15,9 @@ fn check_reader(p: &Projection) {
     let schema = p.doc.schema();
     let source = &p.source;
     let start = Instant::now();
-    let tree = import_format().parse_mdast(source, &parse_options()).unwrap();
+    let tree = import_format()
+        .parse_mdast(source, &parse_options())
+        .unwrap();
     let ast_us = start.elapsed().as_micros();
     let [table @ mdast::Node::Table(_)] = tree.children().unwrap().as_slice() else {
         panic!("expected a single GFM table");
@@ -32,6 +34,14 @@ fn check_reader(p: &Projection) {
     let start = Instant::now();
     let map = TextMap::build(legacy.child(0), table, source, false, span.clone(), false);
     let map_us = start.elapsed().as_micros();
+    let start = Instant::now();
+    let direct = crate::rich_projection::table_import::from_ast(schema, table, source)
+        .expect("eligible table");
+    let direct_us = start.elapsed().as_micros();
+    assert!(direct == legacy);
+    let mapped = TextMap::build(direct.child(0), table, source, false, span.clone(), false);
+    assert_eq!(mapped.inline_start, map.inline_start);
+    assert!(mapped.units[..] == map.units[..]);
     // Outside the measured calls, also compare every source position.
     // mdast equality alone can ignore locations.
     let mut original_spans = Vec::new();
@@ -61,7 +71,7 @@ fn check_reader(p: &Projection) {
     assert_eq!(map.inline_start, block.text_map.inline_start);
     assert!(map.units[..] == block.text_map.units[..]);
     eprintln!(
-        "TABLE_READER bytes={} ast_us={ast_us} overlay_us={overlay_us} import_bytes={} reader_us={reader_us} map_us={map_us} units={}",
+        "TABLE_READER bytes={} ast_us={ast_us} overlay_us={overlay_us} import_bytes={} reader_us={reader_us} direct_us={direct_us} map_us={map_us} units={}",
         source.len(),
         input.len(),
         map.units.len()
@@ -80,6 +90,47 @@ fn original_table_reader_and_source_map_agree() {
             let source = format!("| H | I |\n| --- | --- |\n{line}{tail}");
             check_reader(&Projection::parse(&schema, source).unwrap());
         }
+    }
+}
+
+#[test]
+fn extensions_and_context_stay_with_the_reader() {
+    let schema = manager().schema().clone();
+    let table = "| H | I |\n| --- | --- |\n| A | B |";
+    let mut controls = vec![
+        table.replace("| --- | --- |", "| :--- | ---: |"),
+        table.replace("| A | B |", "| A |"),
+        table.replace("| A | B |", "| A | B | C |"),
+        format!("Before\n\n{table}"),
+        format!("{table}\n\nAfter"),
+        table.replace('\n', "\r\n"),
+    ];
+    for spelling in [
+        "a\\|b",
+        "A &amp; B",
+        "`a`",
+        "<u>A</u>",
+        "[link](#x)",
+        "[[Wiki]]",
+        "[^ref]",
+        "$x$",
+        "~~deleted~~",
+        "**a _b_**",
+    ] {
+        controls.push(table.replace(" A ", &format!(" {spelling} ")));
+    }
+    for raw in controls {
+        let tree = import_format().parse_mdast(&raw, &parse_options()).unwrap();
+        let table = tree
+            .children()
+            .unwrap()
+            .iter()
+            .find(|child| matches!(child, mdast::Node::Table(_)))
+            .unwrap_or_else(|| panic!("not a table: {raw:?}"));
+        assert!(
+            crate::rich_projection::table_import::from_ast(&schema, table, &raw).is_none(),
+            "{raw:?}"
+        );
     }
 }
 

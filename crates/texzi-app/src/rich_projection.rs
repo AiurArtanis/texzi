@@ -51,6 +51,8 @@ mod sidebar_positions;
 pub(crate) mod table_alignment;
 pub(crate) mod table_clear;
 mod table_header;
+#[cfg(test)]
+mod table_import;
 mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
