@@ -3,7 +3,7 @@
 use super::{Block, Projection, SourceEdit};
 use nsh_base::rich_editor::{
     model::Node,
-    state::Transaction,
+    state::{EditorState, TextSelection, Transaction, TransactionOrigin},
     transform::{ReplaceAroundStep, ReplaceStep, Step, Transform},
 };
 use std::ops::Range;
@@ -32,6 +32,99 @@ pub(super) fn edit(
 }
 
 impl Projection {
+    /// Removing the entire first or last physical line can expose a soft
+    /// newline at the paragraph edge. Markdown keeps that newline as layout,
+    /// while NSH keeps it in the text leaf. Remove it only from the model.
+    /// The source edit owns exactly the selected bytes, never the newline.
+    pub(crate) fn selected_soft_edge(
+        &self,
+        old: &EditorState,
+        next: &EditorState,
+        applied: &[Transaction],
+    ) -> Option<(SourceEdit, Projection, EditorState, Transaction)> {
+        let selection = old.selection();
+        if selection.empty() || selection.as_text().is_none() || !next.selection().empty() {
+            return None;
+        }
+        let [input] = applied else { return None };
+        let [step] = input.steps.as_slice() else {
+            return None;
+        };
+        let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+        if step.structure
+            || step.slice.size() != 0
+            || step.slice.open_start != 0
+            || step.slice.open_end != 0
+            || input.get_meta("composition").is_some()
+            || (step.from, step.to) != (selection.from(), selection.to())
+            || next.selection().head() != step.from
+        {
+            return None;
+        }
+        let start = selection.resolved_from();
+        let end = selection.resolved_to();
+        if start.depth != 1 || !start.same_parent(end) || start.parent().ty().name() != "paragraph"
+        {
+            return None;
+        }
+        let block = self.blocks.get(start.index(0))?;
+        if block.opaque {
+            return None;
+        }
+        let first = start.parent_offset == 0;
+        let last = end.parent_offset == end.parent().content().size();
+        if first == last {
+            return None;
+        }
+        let caret = next.selection().resolved_from();
+        let (edge, lf) = if first {
+            (caret.node_after()?, step.from)
+        } else {
+            (caret.node_before()?, step.from.checked_sub(1)?)
+        };
+        if !edge.marks().is_empty()
+            || !(if first {
+                edge.text()?.starts_with('\n')
+            } else {
+                edge.text()?.ends_with('\n')
+            })
+        {
+            return None;
+        }
+        let a = block.unique_text_source(start.parent_offset + 1)?;
+        let b = block.unique_text_source(end.parent_offset + 1)?;
+        let literal = self.source.get(a..b)?;
+        if literal.is_empty()
+            || literal.contains(['\r', '\n'])
+            || literal
+                != start.parent().content().text_between(
+                    start.parent_offset,
+                    end.parent_offset,
+                    None,
+                    None,
+                )
+            || (first && (a != block.source.start || !self.source[b..].starts_with('\n')))
+            || (last && (b != block.source.end || !self.source[..a].ends_with('\n')))
+        {
+            return None;
+        }
+        let mut normalize = next.tr();
+        normalize.delete(lf, lf + 1).ok()?;
+        normalize.set_selection(TextSelection::create(normalize.doc(), lf, None));
+        normalize.set_origin(TransactionOrigin::Input);
+        let (state, mut extra) = next.apply_transaction(normalize).ok()?;
+        if extra.len() != 1 || state.selection().head() != lf || !state.selection().empty() {
+            return None;
+        }
+        let mut raw = self.source.clone();
+        raw.replace_range(a..b, "");
+        let verified = Projection::parse_live(state.doc(), raw).ok()?;
+        if &verified.doc != state.doc() || verified.source_position(lf).is_none() {
+            return None;
+        }
+        Some(((a..b, String::new()), verified, state, extra.pop()?))
+    }
+
     /// A structural join can append an automatic LF-to-hardBreak conversion.
     /// Keep just the join when its original soft line round-trips as Setext.
     pub(crate) fn preserve_setext_soft_line(

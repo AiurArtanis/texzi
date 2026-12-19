@@ -583,6 +583,16 @@ impl RichOwner {
                 let plan = parallel::prepare(&p, &old, &next, &applied)?;
                 multi_scope = Some(plan.scopes);
                 (plan.edits, Some(plan.projection))
+            } else if rule_input.is_none()
+                && let Some((edit, verified, aligned, normalization)) =
+                    p.selected_soft_edge(&old, &next, &applied)
+            {
+                // The second transaction is projection-only. Keep the original
+                // text selection as the sole write grant for the Store.
+                multi_scope = Some(vec![edit.0.clone()]);
+                next = aligned;
+                applied.push(normalization);
+                (vec![edit], Some(verified))
             } else {
                 match soft_join
                     .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())

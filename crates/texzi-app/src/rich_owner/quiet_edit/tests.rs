@@ -77,6 +77,32 @@ fn unsupported_highlight_keeps_the_last_equal_as_text() {
 }
 
 #[test]
+fn selected_line_deletion_preserves_the_soft_eol_and_one_undo() {
+    for (source, expected, text, offset) in [
+        ("‹AB›\nCD", "\nCD", "CD", 0),
+        ("CD\n‹AB›", "CD\n", "CD", 2),
+        ("‹字𠀀›\nCD\nEF", "\nCD\nEF", "CD\nEF", 0),
+        ("‹AB›\n__CD__", "\n__CD__", "CD", 0),
+    ] {
+        for reverse in [false, true] {
+            replay(json!({
+                "id":"Q-DELETE-SOFT-EDGE","source":source,"bom":true,"reverseSelection":reverse,
+                "steps":[{"key":"delete","raw":expected,"textContent":text,"offset":offset,"ownUndo":true}],
+                "final":expected
+            }));
+        }
+    }
+    replay(
+        json!({"id":"Q-DELETE-SOFT-GUARD","source":"原 __拼写__\n\n‹AB›\nCD\n\n尾 &amp;\n",
+        "steps":[{"key":"backspace","textContent":"CD","offset":0,"ownUndo":true}],
+        "final":"原 __拼写__\n\n\nCD\n\n尾 &amp;\n"}),
+    );
+    replay(json!({"id":"Q-REPLACE-SOFT-EDGE","source":"‹AB›\nCD",
+        "steps":[{"text":"Ω","textContent":"Ω\nCD","ownUndo":true}],
+        "final":"Ω\nCD"}));
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()
