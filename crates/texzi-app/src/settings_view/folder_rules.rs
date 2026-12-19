@@ -1,6 +1,14 @@
 use super::*;
 use crate::quick_open::FolderRules;
 
+#[derive(Clone)]
+struct PendingRules {
+    before: FolderRules,
+    limit: String,
+    patterns: String,
+}
+type Drafts = Rc<std::cell::RefCell<BTreeMap<PathBuf, PendingRules>>>;
+
 const EXAMPLES: [&str; 4] = [
     "notes/readme.md",
     "data/nested/dump.json",
@@ -16,6 +24,7 @@ pub(super) fn panel(
     let current = shell.root;
     let prefs = shell.settings.clone();
     let selected = signal(None::<PathBuf>);
+    let drafts = Drafts::default();
     dynamic(move || {
         let mut folders = history.get();
         if let Some(root) = current.get() {
@@ -71,7 +80,7 @@ pub(super) fn panel(
                     .max_h(px(120.0))
                     .child(view().gap(px(2.0)).children(buttons)),
             )
-            .child(editor(prefs.clone(), active, state.clone()))
+            .child(editor(prefs.clone(), active, state.clone(), drafts.clone()))
             .into_element()
     })
 }
@@ -80,10 +89,37 @@ fn editor(
     prefs: Rc<settings::Settings>,
     path: PathBuf,
     state: Rc<SettingsView>,
+    drafts: Drafts,
 ) -> impl IntoElement {
-    let before = prefs.folder_rules(&path);
-    let limit = signal(before.max_scan_files.to_string());
-    let patterns = signal(before.exclude_globs.join("\n"));
+    // Switching roots must not apply, discard or retarget another root's edits.
+    let persisted = prefs.folder_rules(&path);
+    let initial = drafts
+        .borrow()
+        .get(&path)
+        .cloned()
+        .unwrap_or_else(|| PendingRules {
+            limit: persisted.max_scan_files.to_string(),
+            patterns: persisted.exclude_globs.join("\n"),
+            before: persisted,
+        });
+    let before = initial.before;
+    let limit = signal(initial.limit);
+    let patterns = signal(initial.patterns);
+    let remember = {
+        let before = before.clone();
+        let drafts = drafts.clone();
+        let path = path.clone();
+        move || {
+            drafts.borrow_mut().insert(
+                path.clone(),
+                PendingRules {
+                    before: before.clone(),
+                    limit: limit.get_untracked(),
+                    patterns: patterns.get_untracked(),
+                },
+            );
+        }
+    };
     let draft = computed(move || FolderRules {
         max_scan_files: limit.with(|s| s.trim().parse().unwrap_or(0)),
         exclude_globs: patterns.with(|s| {
@@ -96,7 +132,9 @@ fn editor(
     });
     let composing = state.composing_input;
     let disabled = state.transfer_pending;
+    let remember_reset = remember.clone();
     let field = move |label: &'static str, value: Signal<String>, multi: bool| {
+        let remember = remember.clone();
         input()
             .label(i18n::text(label))
             .test_id(label)
@@ -122,7 +160,8 @@ fn editor(
             .on_blur(move |_: &()| update_composition(composing, label, false))
             .on_change(move |v: &str| {
                 if !disabled.get_untracked() {
-                    value.set(v.into())
+                    value.set(v.into());
+                    remember();
                 }
             })
     };
@@ -172,7 +211,12 @@ fn editor(
                     i18n::text("folders.save"),
                     move || {
                         if !save.composing() && !disabled.get_untracked() {
-                            prefs.save_folder_rules(&path, &before, &draft.get_untracked());
+                            let pending = drafts.borrow_mut().remove(&path);
+                            if !prefs.save_folder_rules(&path, &before, &draft.get_untracked())
+                                && let Some(pending) = pending
+                            {
+                                drafts.borrow_mut().insert(path.clone(), pending);
+                            }
                         }
                     },
                 ))
@@ -182,6 +226,7 @@ fn editor(
                         if !state.composing() && !disabled.get_untracked() {
                             limit.set(FolderRules::default().max_scan_files.to_string());
                             patterns.set(String::new());
+                            remember_reset();
                         }
                     },
                 )),

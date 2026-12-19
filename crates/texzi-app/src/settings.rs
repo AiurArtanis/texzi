@@ -923,11 +923,28 @@ mod tests {
         };
         assert!(left.save_folder_rules(&a, &Default::default(), &value));
         assert!(!stale.save_folder_rules(&a, &Default::default(), &Default::default()));
-        let reopened = Settings::with_path(Some(path));
+        let reopened = Settings::with_path(Some(path.clone()));
         assert_eq!(reopened.folder_rules(&directory.join("ONE")), value);
         assert_eq!(reopened.folder_rules(&b), Default::default());
+        write(&path, |data| {
+            data["folderDiscovery"][discovery_key(&a)]["future"] = json!(42);
+            Ok(())
+        })
+        .unwrap();
         assert!(reopened.save_folder_rules(&a, &value, &Default::default()));
         assert_eq!(reopened.folder_rules(&a), Default::default());
+        assert_eq!(
+            read(&path).unwrap()["folderDiscovery"][discovery_key(&a)]["future"],
+            json!(42)
+        );
+        write(&path, |data| {
+            data["folderDiscovery"][discovery_key(&a)]["excludeGlobs"] = json!("*.json");
+            Ok(())
+        })
+        .unwrap();
+        let malformed = Settings::with_path(Some(path));
+        assert!(malformed.folder_rules(&a).compile().is_none());
+        assert_eq!(malformed.folder_rules(&b), Default::default());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1333,8 +1350,16 @@ impl Settings {
     }
 
     pub(crate) fn folder_rules(&self, root: &Path) -> crate::quick_open::FolderRules {
-        self.data
-            .with(|data| read_folder_rules(data, root).unwrap_or_default())
+        self.data.with(|data| {
+            read_folder_rules(data, root).unwrap_or_else(|| {
+                // Malformed persisted rules must never broaden a search or a
+                // replacement to files that might have been explicitly excluded.
+                crate::quick_open::FolderRules {
+                    max_scan_files: 0,
+                    exclude_globs: Vec::new(),
+                }
+            })
+        })
     }
 
     pub(crate) fn save_folder_rules(
@@ -1360,7 +1385,15 @@ impl Settings {
                 .as_object_mut()
                 .ok_or_else(|| io::Error::other(crate::i18n::text("folders.invalid")))?;
             let key = discovery_key(root);
-            if next == &crate::quick_open::FolderRules::default() {
+            if next == &crate::quick_open::FolderRules::default()
+                && map.get(&key).is_none_or(|saved| {
+                    saved.as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "maxScanFiles" | "excludeGlobs"))
+                    })
+                })
+            {
                 map.remove(&key);
             } else {
                 let value = map.entry(key).or_insert_with(|| json!({}));
@@ -1448,10 +1481,10 @@ fn discovery_key(root: &Path) -> String {
     folder_key(&normalized).to_ascii_lowercase()
 }
 fn read_folder_rules(data: &Value, root: &Path) -> Option<crate::quick_open::FolderRules> {
-    match data
-        .get("folderDiscovery")
-        .and_then(|rules| rules.get(discovery_key(root)))
-    {
+    let Some(rules) = data.get("folderDiscovery") else {
+        return Some(Default::default());
+    };
+    match rules.as_object()?.get(&discovery_key(root)) {
         Some(value) => serde_json::from_value(value.clone()).ok(),
         None => Some(Default::default()),
     }
