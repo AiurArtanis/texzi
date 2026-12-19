@@ -491,6 +491,65 @@ mod tests {
         assert_eq!(single.column(&large, "X"), Some(1059997));
     }
     #[test]
+    fn sequential_sink_changes_match_two_hundred_edits_before_paint() {
+        use nsh_core::ViewKind;
+        for (mode, scope) in [
+            ("rich", "texzi.rich.focus-scope"),
+            ("source", "texzi.editor.reading-column"),
+        ] {
+            let owner = NshView::new(2, ViewKind::View);
+            owner.state_mut().props.test_id = Some(scope.into());
+            let input = NshView::new(4, ViewKind::Input);
+            input.insert_before(&owner, None);
+            for reset in [1, 3, 200] {
+                let case = parse(&format!("short-first-{mode}-200"), PathBuf::new()).unwrap();
+                case.bind(5, 0);
+                let observer = Observer::default();
+                let mut sink = String::new();
+                let mut caret: usize = 34;
+                for (i, key) in ["X", "", "A", "B", "C", "D", "", "", "", ""]
+                    .into_iter()
+                    .cycle()
+                    .take(200)
+                    .enumerate()
+                {
+                    if i % reset == 0 {
+                        sink.clear();
+                    }
+                    let next = if key.is_empty() {
+                        observer.begin(&case, &input, None);
+                        sink.clear();
+                        caret - 1
+                    } else {
+                        let previous = sink.clone();
+                        sink.push_str(key);
+                        observer.begin(&case, &input, Some((&previous, &sink)));
+                        caret + 1
+                    };
+                    assert!(case.awaiting(5), "{mode} reset={reset} step={i}");
+                    case.committed(
+                        5,
+                        i as u64,
+                        i as u64 + 1,
+                        caret,
+                        next.min(caret)..caret,
+                        key,
+                        next,
+                        SIZE + next - 34,
+                    );
+                    caret = next;
+                    let mut run = case.run.lock().unwrap();
+                    assert!(!run.failed && run.commit != 0);
+                    // Advance only the test fixture. No Present or latency is inferred.
+                    run.done += 1;
+                    run.input = 0;
+                    run.commit = 0;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fourth_edit_requires_one_b_after_a_in_both_editor_sinks() {
         for mode in ["rich", "source"] {
             let at = |done| {
