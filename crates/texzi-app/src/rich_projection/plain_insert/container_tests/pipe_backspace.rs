@@ -206,8 +206,43 @@ fn check_large(gate: &ModeGate, cold: &Projection, caret: usize, depth: (usize, 
 #[ignore = "explicit #129 short-first two-key proof with cold projections"]
 fn short_first_insert_and_backspace_import_only_the_changed_paragraph() {
     // scripts/windows_performance_fixtures.py, short-first-rich, steps 1–2.
-    let raw = short_document();
-    let at = 34;
+    let imports = insert_and_erase(short_document(), 34, 20_001);
+    assert_eq!(imports, [(Some(58), 0), (Some(57), 0)]);
+}
+
+#[test]
+#[ignore = "explicit #129 single paragraph, full source/UTF-16 map and history at three sites"]
+fn single_paragraph_preserves_the_full_map_on_insert_and_erase() {
+    let raw = short_document().replace('\n', " ");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(raw.as_bytes())),
+        "dbbaccd9600076c81b18e396c2c131b264ee9eac73cd112fffe13e7760f3e76a"
+    );
+    for at in [34, 589_997, 1_179_997] {
+        let imports = insert_and_erase(raw.clone(), at, 1);
+        assert_eq!(imports, [(None, 1), (None, 1)]);
+    }
+}
+
+fn check_single_map(cold: &Projection) {
+    use texzi_markdown::mapping::{DecodedLeaf, bind_text};
+
+    // Use the general decoder independently of TextMap::build. Two authored
+    // trailing spaces are in the Store, outside the rendered text span.
+    let visible = cold.source.strip_suffix("  ").unwrap();
+    let node = cold.doc.child(0);
+    assert_eq!(node.ty().name(), "paragraph");
+    assert_eq!(node.child_count(), 1);
+    assert!(node.child(0).text() == Some(visible));
+    let leaf = DecodedLeaf::prose(visible, visible, 0).unwrap();
+    let reference = bind_text(&[(1, visible)], vec![leaf]).unwrap();
+    let map = &cold.blocks[0].text_map;
+    assert_eq!(map.inline_start, visible.chars().count());
+    assert!(map.units[..] == reference[..]);
+    assert_eq!(map.units.last().unwrap().source.end, visible.len());
+}
+
+fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>, usize)> {
     assert_eq!(raw.get(at - 1..at + 1), Some("xx"));
     let mut inserted = raw.clone();
     inserted.insert(at, 'X');
@@ -222,7 +257,12 @@ fn short_first_insert_and_backspace_import_only_the_changed_paragraph() {
     let state = session.state();
     let original = Projection::parse(state.schema(), raw).unwrap();
     let typed = Projection::parse(state.schema(), inserted).unwrap();
-    assert_eq!(original.blocks.len(), 20_001);
+    assert_eq!(original.blocks.len(), blocks);
+    assert_eq!(typed.blocks.len(), blocks);
+    if blocks == 1 {
+        check_single_map(&original);
+        check_single_map(&typed);
+    }
     let pos = original.rich_position(at).unwrap();
     let mut select = state.tr();
     select.set_selection(TextSelection::create(state.doc(), pos, Some(pos)));
@@ -283,5 +323,5 @@ fn short_first_insert_and_backspace_import_only_the_changed_paragraph() {
         check_large(&gate, expected, caret, depth);
     }
     eprintln!("PIPE_PROOF complete bytes, maps, model, selection and history");
-    assert_eq!(imports, [(Some(58), 0), (Some(57), 0)]);
+    imports
 }
