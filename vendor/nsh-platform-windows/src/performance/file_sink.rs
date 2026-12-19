@@ -68,6 +68,10 @@ pub(super) fn diagnostics(root: &Path) -> io::Result<File> {
     create_new(root, "diagnostics.txt")
 }
 
+pub(super) fn calibration(root: &Path) -> io::Result<File> {
+    create_new(root, "calibration.txt")
+}
+
 fn create_new(root: &Path, name: &str) -> io::Result<File> {
     let _pins = pin(root)?;
     OpenOptions::new()

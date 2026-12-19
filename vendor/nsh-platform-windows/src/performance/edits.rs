@@ -92,9 +92,13 @@ pub fn configuration() -> Option<&'static Case> {
     CASE.get_or_init(|| {
         let s = std::env::var("TEXZI_SYNTHETIC_EDITS").ok()?;
         if std::env::var("TEXZI_SYNTHETIC_TRACE_FILE").as_deref() != Ok("1")
-            || ["TEXZI_SYNTHETIC_CJK", "TEXZI_SYNTHETIC_WHEEL"]
-                .iter()
-                .any(|k| std::env::var_os(k).is_some())
+            || [
+                "TEXZI_SYNTHETIC_CJK",
+                "TEXZI_SYNTHETIC_WHEEL",
+                "TEXZI_SYNTHETIC_CALIBRATION",
+            ]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some())
         {
             return None;
         }

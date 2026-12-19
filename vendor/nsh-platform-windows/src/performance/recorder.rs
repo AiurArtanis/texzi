@@ -108,7 +108,7 @@ impl Recorder {
 
 /// Pending host offsets in one direction. The editor can paint an older
 /// offset after the hit layer has moved again, or coalesce several requests.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Motion {
     last: Option<i64>,
     pending: VecDeque<f32>,
@@ -118,6 +118,10 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
+    pub(super) fn settled(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn bind_scale(&mut self, scale: f32) -> bool {
         self.scale = scale;
         scale.is_finite() && scale > 0.

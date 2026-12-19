@@ -191,6 +191,8 @@ impl InspectorMessage {
 }
 
 pub(super) struct LargeFile {
+    #[cfg(windows)]
+    calibration: Option<&'static nsh_platform_windows::SyntheticFirstPage>,
     editing: Signal<Option<Rc<page_editor::Session>>>,
     indexing: Signal<bool>,
     writing: Signal<bool>,
@@ -260,6 +262,16 @@ impl LargeFile {
         let len = source.len;
         let automatic = prefs.auto_import(len, restored_draft.is_some());
         Rc::new(Self {
+            #[cfg(windows)]
+            calibration: if automatic
+                && len == LARGE_BYTES
+                && restored_view.is_none()
+                && restored_draft.is_none()
+            {
+                nsh_platform_windows::SyntheticFirstPage::claim(&path)
+            } else {
+                None
+            },
             editing: signal_with(None, SignalEquals::Never),
             indexing: signal(false),
             writing: signal(false),
@@ -573,6 +585,10 @@ impl LargeFile {
         let rows = self.rows;
         let ordinary_source = self.restored_draft.get_untracked().is_none();
         let first_page = self.page.with(Option::is_none) && pos == LinePosition::First;
+        #[cfg(windows)]
+        let calibration = self
+            .calibration
+            .filter(|_| first_page && ordinary_source && current.is_none() && encoding.is_none());
         self.reading.set(true);
         self.message.set(InspectorMessage::info(crate::i18n::text(
             "large.readingRequestedPage",
@@ -581,6 +597,10 @@ impl LargeFile {
         owner.run(|| {
             spawn(async move {
                 let result = blocking(move || {
+                    #[cfg(windows)]
+                    if let Some(probe) = calibration {
+                        probe.before_read(&cancel, |path| source.verify_path(path).is_ok());
+                    }
                     let reader = match (current, encoding) {
                         (Some(file), None) => file,
                         _ if ordinary_source => {
@@ -657,6 +677,10 @@ impl LargeFile {
                         *view.reader.borrow_mut() = Some(reader);
                         view.byte_preview.set(None);
                         view.page.set(Some(Rc::new(page)));
+                        #[cfg(windows)]
+                        if let Some(probe) = calibration {
+                            probe.installed();
+                        }
                         if from_byte_preview {
                             view.import_state.set(ImportState::Idle);
                         }
@@ -1003,6 +1027,10 @@ impl Shell {
                                     docs.iter_mut().find(|d| Rc::ptr_eq(d, &job.doc))
                                 {
                                     *slot = doc.clone();
+                                    #[cfg(windows)]
+                                    if named && let Some(probe) = job.large.calibration {
+                                        probe.imported();
+                                    }
                                 }
                             });
                             session_recovery::restore_waiting_split(&shell, &doc);
@@ -2144,7 +2172,14 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
         }
     });
 
-    view()
+    let preview = view();
+    #[cfg(windows)]
+    let preview = if file.calibration.is_some() {
+        preview.test_id("texzi.calibration.preview")
+    } else {
+        preview
+    };
+    preview
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))

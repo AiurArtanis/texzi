@@ -199,3 +199,13 @@ transfer lacking TSF_DELETE_RECYCLE_IF_POSSIBLE. The original identity and
 post-operation Recycle Bin item requirements still apply.
 
 UI Automation exposes dismissible single-default-button Core alerts without input as a same-window notice and acknowledgement button. Cached background providers are unavailable until dismissal. The Core still owns the reply, including window closure. Test: ordinary_acknowledgement_shields_the_window_until_the_core_answer.
+
+## Isolated calibration (#226)
+
+Only the declared synthetic 20 MiB launch with explicit load-v1 or wheel-v1
+can emit TEXZI_CAL1 to a new calibration.txt. The app reports the first
+preview read, page installation and full document replacement. Only the
+background page worker waits for a successful placeholder Present. A separate
+wheel run delays one matched moving frame before Present. Both keep actual
+QPC samples and never emit normal benchmark records. See
+scripts/windows-performance.md and performance::calibration::tests.

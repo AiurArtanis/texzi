@@ -5,6 +5,9 @@ use std::{
     io::Write,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+mod calibration;
+#[doc(hidden)]
+pub use calibration::FirstPage;
 mod diagnostics;
 pub mod edits;
 mod file_sink;
@@ -154,6 +157,8 @@ pub(crate) struct Frame {
     cjk_owner: Option<WeakView>,
     target: Option<Target>,
     edit: Option<edits::Paint>,
+    preview: Option<calibration::Preview>,
+    hold: Option<(i64, i64)>,
     inner: recorder::Frame,
     manual: bool,
     binding: Option<Binding>,
@@ -163,15 +168,30 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn edit_column(&self, view: &NshView, text: &str, document: bool) -> Option<u32> {
+    pub(crate) fn observed_column(
+        &self,
+        view: &NshView,
+        text: &str,
+        document: bool,
+    ) -> Option<u32> {
+        if self.preview.is_some() {
+            // Require visible, damaged glyphs for both placeholder and page.
+            return (!text.is_empty()).then_some(0);
+        }
         self.edit.as_ref()?.index(view, text, document)
     }
-    pub(crate) fn edit_painted(&mut self) {
+    pub(crate) fn glyph_painted(&mut self, row: &NshView, text: &str) {
+        if let Some(preview) = &mut self.preview {
+            preview.paint(text, row);
+        }
         if let Some(p) = &mut self.edit {
             p.painted();
         }
     }
     pub(crate) fn painted(&mut self, text: &str, row: &NshView, document: bool) {
+        if self.preview.is_some() {
+            return;
+        }
         if self.cjk {
             if text.len() > 64 {
                 return;
@@ -200,7 +220,13 @@ impl Frame {
         }
         if self.binding.is_none() {
             if text.trim_matches('\u{200b}') == "~TEXZI-LARGE-BODY...." {
-                self.binding = Binding::capture(row);
+                if self
+                    .target
+                    .as_ref()
+                    .is_none_or(|target| target.matches(row))
+                {
+                    self.binding = Binding::capture(row);
+                }
             }
         } else if self.painted_y.is_none()
             && let Some(bound) = &self.binding
@@ -214,6 +240,7 @@ impl Frame {
 #[derive(Default)]
 pub(crate) struct Trace {
     workbench: std::cell::OnceCell<crate::view::WeakView>,
+    calibration: Option<calibration::Trial>,
     diagnostics: Option<diagnostics::Diagnostics>,
     edits: Option<(&'static edits::Case, edits::Observer)>,
     state: RefCell<Recorder>,
@@ -277,8 +304,24 @@ impl Trace {
             && self.workbench.set(root.downgrade()).is_ok()
             && let Some(path) = &self.file_root
         {
-            if let Ok(file) = file_sink::create(path) {
+            let sink = if self.calibration.is_some() {
+                file_sink::calibration(path)
+            } else {
+                file_sink::create(path)
+            };
+            if let Ok(file) = sink {
                 let _ = self.file.set(file);
+                if self.calibration.is_some() {
+                    self.event(
+                        if self.manual {
+                            "wheel_case"
+                        } else {
+                            "load_case"
+                        },
+                        self.frequency,
+                        tick(),
+                    );
+                }
                 if let Some((case, _)) = &self.edits {
                     self.batch_line(&format!(
                         "TEXZI_PERF3 0 run {} {} {} {} {}\n",
@@ -310,7 +353,7 @@ impl Trace {
     }
 
     pub(crate) fn new() -> Option<Box<Self>> {
-        enabled().map(|root| {
+        enabled().and_then(|root| {
             let mut trace = Self::default();
             // SAFETY: the output points to a live i64; zero fails closed.
             let _ = unsafe { QueryPerformanceFrequency(&mut trace.frequency) };
@@ -336,7 +379,13 @@ impl Trace {
                         .and_then(|root| diagnostics::Diagnostics::prepare(root, trace.manual));
                 }
             }
-            Box::new(trace)
+            if let Some(mode) = std::env::var_os("TEXZI_SYNTHETIC_CALIBRATION") {
+                if !trace.can_calibrate(&mode) {
+                    return None;
+                }
+                trace.calibration = Some(calibration::Trial::default());
+            }
+            Some(Box::new(trace))
         })
     }
 
@@ -351,6 +400,10 @@ impl Trace {
     }
 
     fn event(&self, kind: &str, start: i64, end: i64) {
+        if let Some(trial) = &self.calibration {
+            trial.record(self, kind, start, end);
+            return;
+        }
         let count = self.emitted.get();
         if count >= 16384 {
             return;
@@ -394,6 +447,20 @@ impl Trace {
                 observer.begin(case, view, Some((previous, text)))
             }
             return;
+        }
+        if !self.manual && self.calibration.is_some() {
+            self.failed.set(true);
+            return;
+        }
+        if self.manual && self.calibration.is_some() {
+            if ime || text != "~" || !matches!(body_scope(view), Some((_, false))) {
+                self.failed.set(true);
+            }
+            self.target
+                .replace(body_scope(view).map(|(owner, _)| Target {
+                    owner: owner.downgrade(),
+                    input: view.downgrade(),
+                }));
         }
         if self.cjk {
             self.target
@@ -487,8 +554,13 @@ impl Trace {
         Frame {
             cjk: self.cjk,
             cjk_owner: None,
-            target: self.cjk.then(|| self.target.borrow().clone()).flatten(),
+            target: (self.cjk || self.calibration.is_some())
+                .then(|| self.target.borrow().clone())
+                .flatten(),
             edit: self.edits.as_ref().and_then(|(_, o)| o.frame()),
+            preview: (self.calibration.is_some() && !self.manual)
+                .then(calibration::Preview::default),
+            hold: None,
             inner: self.state.borrow().frame(),
             manual: self.manual,
             binding: self.binding.borrow().clone(),
@@ -503,6 +575,13 @@ impl Trace {
         if self.edits.is_some() {
             self.finish_edit(frame.edit, end);
             return;
+        }
+        if let Some(preview) = frame.preview {
+            preview.presented(self, end);
+            return;
+        }
+        if let Some((start, stop)) = frame.hold {
+            self.event("hold", start, stop);
         }
         if let Some(owner) = frame.cjk_owner {
             self.arm_diagnostics(Some(owner));
@@ -555,6 +634,10 @@ impl Drop for Trace {
                 self.batch_line(&line);
             }
             self.failed.set(true);
+        }
+        if let Some(trial) = &self.calibration {
+            trial.finish(self);
+            return;
         }
         let status = if self.failed.get() { "failed" } else { "end" };
         let version = if self.edits.is_some() {

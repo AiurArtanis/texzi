@@ -86,3 +86,13 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 - 文件首行 `TEXZI_PERF3 0 run 频率 编号 笔数 锚点 富文标记` 仅证探针创建。每笔成功后写 `TEXZI_PERF3 序号 edit 输入QPC 提交QPC 呈交QPC 前修订 后修订 替换起点 替换终点 新光标 新字节数`。输入起点取正文 ChangeText 或退格事件，提交点取应用收到单笔 Store 回执，呈交点取主窗提交成功。记录文件同步写入发生在本笔终点之后。
 - 需原控件同一行发生预期变更、目标字形与可绘区和本帧损伤区相交。大单段只核整段长度及锚点邻字，不扫描整篇。视图换代、无法识别的折行片段、缺步、连发覆盖均不计。终行按 PERF1 文件规则核计数和校验和，计数含首行。`incomplete` 仅诊断是否绑定、输入与提交时点及失败位，整轮拒收。成功 Present 不代表显示器扫描输出。
 - 在正常退出后执行 `python scripts/windows_edit_trace.py short-first-rich-10 <events.txt路径>`。按实际场次替换标识。工具检查记录链并分组计算最近秩分位，仅证事件完整性。提交统计前仍须外部核验包身份、进程、稿件及保存结果。无实采则缺样，禁止以离线控制数据计分。
+
+## #226 同包校准（只用于隔离合成稿）
+
+这是两场独立的负控。使用同一已核验 ZIP 和同一 GUI SHA，各起全新进程、全新目录。保留实际包和环境身份、原始回执、UIA 和图像。校准场不进入启动、输入或滚动分位数。不要把旧包、改包和新包合算。
+
+1. 沿用上文独立环境。进程的 TEMP、TMP 指向同一私有本地目录，直接子目录 `texzi-startup-<唯一值>` 的绝对路径记为根。设置 `TEXZI_SYNTHETIC_TRACE` 为根、`TEXZI_SYNTHETIC_TRACE_FILE=1`，LOCALAPPDATA、APPDATA、cwd 分别为根下 local、roaming、fixtures。仅用合成配置，关闭闪写全局键、启动更新和会话恢复，保留 20 MiB 自动完整导入。移除 TEXZI_SYNTHETIC_EDITS、TEXZI_SYNTHETIC_CJK 和 TEXZI_SYNTHETIC_DIAGNOSTICS。
+2. 只放原启动脚本的 `fixtures\large.txt`。每行 ASCII 的 TEXZI-LARGE-BODY 补点到 127 字节，再加 LF，重复 163840 次，并将全稿从零起第 20 字节替换为 LF。仅限已授权 QA 从上述环境的 Cua Driver 使用 launch_app，additional_arguments 严格为 `--texzi-new-window` 和该文件的完整绝对路径（原生反斜杠）。单窗、单签，不复用其他实例。
+3. 加载场设置 `TEXZI_SYNTHETIC_CALIBRATION=load-v1`，移除 TEXZI_SYNTHETIC_WHEEL。不要输入。检查同一窗口先有预览检查器、无正文，再有正文和完整加载状态。后台先核文件身份和全部合成字节，主窗成功呈交预览占位后才额外等待一次 1600 ms，等待总预算 6 秒。首读指应用进入原预览读取路径，预核本身会读盘，因此不证明冷盘耗时。记录顺序为 load_case、main、placeholder、read、page、body、imported。main 为首次主窗呈交，可与 placeholder 同帧。其后分别为首读开始、首页已装入、预览的完整首行已呈交、具名完整稿替换就位。保留读取前和导入后图像与 UIA，核原稿字节不变。若原调度先装完全文才画出正文，拒收，不推迟导入。
+4. 滚动场另设 `TEXZI_SYNTHETIC_CALIBRATION=wheel-v1` 和 `TEXZI_SYNTHETIC_WHEEL=1`。等自动完整导入后按原场在首位输入一次 ASCII `~`，等 change、change_large、bound，保存并核全稿。仅一次实际向下滚动，同段首个真实位移呈交后，第二个可匹配位移帧在提交前等待一次 60 ms。hold 紧接成功的 scroll 或 scroll_more，取同段前一位移到该帧的实际 QPC 间隔。有效期仍为 250 ms，不补帧。等待滚动结束至少 250 ms，复核活动稿和写盘结果。未送达、只有一帧、续成新段、错位、超时、未完动作一律拒收。
+5. 正常退出后核根下独占新建的 `calibration.txt`。只认 `TEXZI_CAL1 序号 事件 a b` 加 LF，序号从 1 连续递增。首条 load_case 或 wheel_case 的 a 为 QPC 频率，b 为主窗绑定时点。hold 的 a、b 为等待两端，其他事件 b 为对应真实时点。按 `1000 × QPC差 / 频率` 换算，检查等待下界和先后顺序。正常尾为 `TEXZI_CAL1 end 条数 校验和`，FNV-1a 32 位从 2166136261 起，逐条含 LF、排除尾行。任何缺行、错序、短等待、重复、failed、校验错误或缺失外部证据只保留原件。成功 Present 不代表扫描输出。普通复跑移除校准变量，按原协议独立执行。

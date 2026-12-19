@@ -3028,7 +3028,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
     let source = source_ink::Foreground::for_row(&painter, state, drawn, layout);
     painter.paint(&drawn.text, layout, ox, oy, color, source.as_ref());
     if let Some(frame) = &cx.performance
-        && let Some(index) = frame.edit_column(
+        && let Some(index) = frame.observed_column(
             view,
             &drawn.text.text,
             source_ink::document_row(state.props.native_id.as_deref()),
@@ -3053,7 +3053,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
             })
             && let Some(frame) = &mut cx.performance
         {
-            frame.edit_painted();
+            frame.glyph_painted(view, &drawn.text.text);
         }
     }
     if let Some(frame) = &mut cx.performance {
