@@ -100,20 +100,19 @@ fn settings_first_lines_share_a_directwrite_baseline() {
                 .unwrap_or_else(|| panic!("{section} {width} missing {value}"))
         };
         let title = line(setting_name(field), 0.0);
-        let badge = line("来源 · 默认", title.0 - 10.0);
+        assert!(
+            text_nodes
+                .values()
+                .all(|(name, _, _)| !name.starts_with("来源 ·"))
+        );
         let reset = line(i18n::text("settings.resetThis"), title.0 - 10.0);
         let help = line(setting_description(field), title.0);
-        eprintln!(
-            "{section} {width}: title={title:?} badge={badge:?} reset={reset:?} help={help:?}"
-        );
-        assert!(help.0 >= title.2.max(badge.2).max(reset.2));
+        eprintln!("{section} {width}: title={title:?} reset={reset:?} help={help:?}");
+        assert!(help.0 >= title.2.max(reset.2));
         if width == 228.0 {
-            assert!(reset.0 >= title.2 && help.3 > 1);
+            assert!(help.3 > 1);
         } else if (title.1 - reset.1).abs() > 1.0 {
             failures.push((section, width, "reset"));
-        }
-        if (title.1 - badge.1).abs() > 1.0 {
-            failures.push((section, width, "badge"));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");

@@ -2514,12 +2514,14 @@ name = "texzi-app"
 version = "0.7.0-dev.1"
 dependencies = [
  "fdl_core",
+ "globset",
  "imara-diff",
  "log",
  "markdown",
  "nsh-base",
  "nsh-core",
  "nsh-platform-windows",
+ "nsh-updater",
  "proc-macro2",
  "roxmltree 0.21.2",
  "semver",
@@ -2531,6 +2533,7 @@ dependencies = [
  "texzi-markdown",
  "texzi-search",
  "tokio",
+ "toml_edit",
  "unicode-properties",
  "unicode-script",
  "unicode-segmentation",

@@ -28,7 +28,7 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("zen-card", "zen-focus", 18.0, false),
     ("history-result", "history", 15.0, false),
     ("file-result", FILES_ICON, 15.0, false),
-    ("goto-title", "goto-line", 16.0, false),
+    ("goto-submit", "goto-line", 16.0, false),
     ("language-button", "language-code", 14.0, false),
     ("left-align", "align-left", 14.0, false),
     ("center-align", "align-center", 14.0, false),
@@ -46,11 +46,11 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("settings-general", "settings-general", 16.0, false),
     ("settings-editor", "settings-editor", 16.0, false),
     ("settings-files", "settings-files", 16.0, false),
-    ("settings-keyboard", "keyboard", 15.0, false),
-    ("settings-appearance", "theme-palette", 15.0, false),
-    ("settings-markdown", "markdown-doc", 15.0, false),
-    ("settings-window", "layout-switch", 15.0, false),
-    ("settings-updates", "update-download", 15.0, false),
+    ("settings-keyboard", "keyboard", 16.0, false),
+    ("settings-appearance", "theme-palette", 16.0, false),
+    ("settings-markdown", "markdown-doc", 16.0, false),
+    ("settings-window", "layout-switch", 16.0, false),
+    ("settings-updates", "update-download", 16.0, false),
     ("appearance-reset", "restore-draft", 14.0, false),
     ("save-as-result", "save-as", 15.0, false),
     ("quick-new", "file-plus", 15.0, false),
@@ -733,7 +733,16 @@ fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
     for (width, height) in [(960.0, 27.0), (335.0, 28.0)] {
         let mut app = Workbench::new(width);
         app.update(|shell, _| shell.run("texzi.settings.open"));
+        let left_inset = |app: &Workbench, button| {
+            let drawings = app.drawings_in(button);
+            let [(_, art, _)] = drawings.as_slice() else {
+                panic!("one icon per category");
+            };
+            art.page.x - app.core.measure(button).unwrap().page.x
+        };
         let keyboard = app.category_button("快捷键");
+        let initial_left = left_inset(&app, keyboard);
+        assert_eq!(initial_left, px(10.0));
         assert_eq!(
             app.core.measure(keyboard).unwrap().frame.size.height,
             px(height)
@@ -743,10 +752,13 @@ fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
         app.click(keyboard);
         let keyboard = app.category_button("快捷键");
         assert!(app.props[&keyboard].accessibility.state.selected);
+        assert_eq!(left_inset(&app, keyboard), initial_left);
         app.check_icon(&mut issues, keyboard, "settings-keyboard");
         for (category, reference) in [
             ("常用", "settings-general"),
             ("编辑器", "settings-editor"),
+            ("文件夹", "tree-collapsed"),
+            ("应用日志", "settings-logs"),
             ("文件与恢复", "settings-files"),
             ("外观", "settings-appearance"),
             ("Markdown", "settings-markdown"),
@@ -754,6 +766,7 @@ fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
             ("关于与更新", "settings-updates"),
         ] {
             let button = app.category_button(category);
+            assert_eq!(left_inset(&app, button), initial_left, "{category}");
             app.check_icon(&mut issues, button, reference);
             assert_eq!(
                 app.core.measure(button).unwrap().frame.size.height,
@@ -1163,8 +1176,8 @@ fn mounted_document_controls_keep_their_labels_and_use_origami() {
     app.update(|shell, _| shell.run(goto_line::COMMAND));
     app.check_icon(
         &mut issues,
-        app.named(AccessibilityRole::Dialog, "转到行与列"),
-        "goto-title",
+        app.named(AccessibilityRole::Button, "转到指定行列"),
+        "goto-submit",
     );
     let line = app.field("例如 13 或 13:8");
     assert!(app.autofocus.contains(&line));

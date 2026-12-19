@@ -75,6 +75,7 @@ pub fn defaults() -> &'static Map {
             native_menu::TYPEWRITER_COMMAND,
             native_menu::WRITING_SPOTLIGHT_COMMAND,
             "texzi.text.transform",
+            "texzi.tools.formatDocument",
             "texzi.help.guide",
             "texzi.help.about",
             "texzi.appearance.light",

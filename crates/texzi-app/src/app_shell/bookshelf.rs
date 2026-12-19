@@ -238,37 +238,33 @@ pub(super) fn sidebar(shell: Rc<Shell>, compact: bool) -> impl IntoElement {
             })
         }
     });
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .p(px(8.0))
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    let height = bounds.size.height.0;
-                    if measure.height.get_untracked() != height {
-                        measure.height.set(height);
-                        measure.cancel();
-                    }
-                })
-                .child(
-                    view()
-                        .min_h(px(0.0))
-                        .basis(px(0.0))
-                        .flex_grow(move || share.get())
-                        .child(desk(shell.clone(), compact).flex_1()),
-                )
-                .child(divider(state))
-                .child(
-                    view()
-                        .min_h(px(0.0))
-                        .basis(px(0.0))
-                        .flex_grow(move || 1.0 - share.get())
-                        .child(library(shell).flex_1()),
-                ),
-        )
+    view().flex_1().min_h(px(0.0)).p(px(8.0)).child(
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .on_layout(move |bounds: &Bounds<Points>| {
+                let height = bounds.size.height.0;
+                if measure.height.get_untracked() != height {
+                    measure.height.set(height);
+                    measure.cancel();
+                }
+            })
+            .child(
+                view()
+                    .min_h(px(0.0))
+                    .basis(px(0.0))
+                    .flex_grow(move || share.get())
+                    .child(desk(shell.clone(), compact).flex_1()),
+            )
+            .child(divider(state))
+            .child(
+                view()
+                    .min_h(px(0.0))
+                    .basis(px(0.0))
+                    .flex_grow(move || 1.0 - share.get())
+                    .child(library(shell).flex_1()),
+            ),
+    )
 }
 
 fn desk(shell: Rc<Shell>, compact: bool) -> View {

@@ -182,10 +182,19 @@ fn picker(
         .offset(px(4.0))
         .margin(px(8.0))
         .popup_class("rounded-[10px] border border-(--chrome-edge) bg-(--glass-solid) text-(--glass-label)")
-        .list_class("max-h-64 p-1")
-        .item_class("min-h-7 rounded-md px-2 py-1 text-xs selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground")
+        .search_test_id(format!("texzi.settings.fontSearch.{id}"))
+        .search_class("h-[30px] shrink-0 pl-[14px] pr-2 text-xs border-b border-(--chrome-edge)")
+        .search_placeholder(i18n::text("settings.fontFilter"))
+        .empty(view().px(px(14.0)).py(px(8.0)).child(text(i18n::text("settings.fontEmpty"))))
+        .list_class("max-h-64 pl-1 pr-[14px] py-1")
+        .render_item(|entry: &nsh_base::SelectEntry| {
+            view().w_full().min_w(px(0.0)).overflow_hidden()
+                .tooltip(nsh_base::tooltip().child(text(entry.title.clone()).max_w(px(320.0))))
+                .child(text(entry.title.clone()).number_of_lines(1).text_overflow(nsh_core::EllipsizeMode::Tail).line_height(px(20.0)).text_size(px(12.0)))
+        })
+        .item_class("h-[30px] items-center rounded-md px-2 text-xs selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground")
         .trigger(view()
-            .min_h(px(31.0))
+            .h(px(32.0))
             .min_w(px(128.0))
             .max_w(relative(1.0))
             .px(px(10.0))
@@ -204,7 +213,7 @@ fn picker(
                 } else {
                     SharedString::from(i18n::format("settings.fontUnavailable", &[("font", &value.to_string())]))
                 }
-            }).flex_shrink(1.0).min_w(px(0.0)).text_size(px(12.0)))
+            }).number_of_lines(1).text_overflow(nsh_core::EllipsizeMode::Tail).flex_shrink(1.0).min_w(px(0.0)).text_size(px(12.0)))
             .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)))
         .on_change(move |value: &Option<SharedString>| {
             let Some(value) = value else { return };

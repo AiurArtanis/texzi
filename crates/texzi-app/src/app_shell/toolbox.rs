@@ -13,7 +13,7 @@ mod tests;
 
 pub(super) use header::sidebar_header;
 
-const TOOLBOX_CONTROL_STATES: &str = "hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
+const TOOLBOX_CONTROL_STATES: &str = "border border-(--seam) hover:border-(--seam-strong) active:border-(--iris-border) disabled:border-(--seam) hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
 
 const FULL_WIDTH: f32 = 220.0;
 const LABEL_WIDTH: f32 = 164.0;
@@ -62,6 +62,7 @@ fn command_icon(id: &str) -> &'static str {
         "texzi.edit.copy" => "copy",
         "texzi.edit.paste" => "paste",
         "texzi.edit.selectAll" => "select-all",
+        "texzi.tools.formatDocument" => "file-code",
         "texzi.find.open" => "search",
         _ => unreachable!("toolbox command {id} has no icon"),
     }

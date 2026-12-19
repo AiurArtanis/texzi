@@ -292,6 +292,7 @@ pub(crate) struct Input {
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no ordinary pointer.
     mouse_buttons: Cell<u8>,
+    middle_tab: RefCell<Option<(NshView, f32, f32)>>,
     /// The workbench editor that captured a middle-button rectangle.
     editor_rectangle: RefCell<Option<EditorRectangle>>,
     /// Two fingers pinching / rotating on the touchscreen.
@@ -1080,6 +1081,10 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
 
 // --- Events from the window ---------------------------------------------------------
 
+pub(crate) fn cancel_middle_tab(surface: &Surface) {
+    surface.input.middle_tab.take();
+}
+
 /// A pointer event from the window.
 pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     // Before the press acts: the focus it moves does not show
@@ -1089,6 +1094,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         surface.control(|c| c.set_input_modality(InputModality::Pointer));
     }
     let key = if event.touch || event.pen {
+        cancel_middle_tab(surface);
         Key::Touch(event.pointer)
     } else {
         Key::Mouse
@@ -1097,6 +1103,30 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     let button = pressed_button(event.buttons);
     if key == Key::Mouse {
         surface.input.mouse_buttons.set(event.buttons);
+        if let Some((tab, x, y)) = surface.input.middle_tab.take() {
+            let same = tab.attached()
+                && shown(&tab)
+                && (event.x - x).abs() < 4.0
+                && (event.y - y).abs() < 4.0
+                && middle_tab_at(surface, &event).is_some_and(|hit| hit == tab);
+            match event.kind {
+                PointerKind::Move if same && event.buttons == 1 << MIDDLE_BUTTON => {
+                    surface.input.middle_tab.replace(Some((tab, x, y)));
+                }
+                PointerKind::Up if same && event.button == MIDDLE_BUTTON && event.buttons == 0 => {
+                    surface.event(
+                        tab.id(),
+                        EventKind::NativeEvent,
+                        EventPayload::Native {
+                            name: "texziMiddleClose".into(),
+                            data: serde_json::Value::Null,
+                        },
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
         if continue_editor_rectangle(surface, &event) {
             return;
         }
@@ -1115,6 +1145,15 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         PointerKind::Down => {
             if mouse && event.button == 1 {
                 context_menu(surface, x, y, event.modifiers);
+                return;
+            }
+            if mouse
+                && event.button == MIDDLE_BUTTON
+                && event.buttons == 1 << MIDDLE_BUTTON
+                && surface.input.pointers.borrow().is_empty()
+                && let Some(tab) = middle_tab_at(surface, &event)
+            {
+                surface.input.middle_tab.replace(Some((tab, x, y)));
                 return;
             }
             // Any press elsewhere clears a text selection.
@@ -1173,6 +1212,15 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             set_hover_item(surface, None, (x, y), event.modifiers);
         }
     }
+}
+
+fn middle_tab_at(surface: &Surface, event: &PointerEvent) -> Option<NshView> {
+    let hit = pick(&surface.input_root(), event.x, event.y, true)?;
+    chain(&hit.view).into_iter().find(|view| {
+        let state = view.state();
+        state.props.test_id.as_deref() == Some("texzi.tab.middle-close")
+            && state.events.contains(EventKind::NativeEvent)
+    })
 }
 
 fn begin_editor_rectangle(surface: &Surface, event: &PointerEvent) {
@@ -1462,6 +1510,7 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
 
 /// A wheel event from the window.
 pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
+    surface.input.middle_tab.take();
     let (x, y) = (event.x, event.y);
     if event.dx != 0.0 || event.dy != 0.0 {
         crate::scroll::rich_thumb::supersede_input(surface);
@@ -1593,6 +1642,9 @@ fn dispatch_key(surface: &Rc<Surface>, event: KeyEvent, from_menu: bool) -> bool
         return true;
     }
     let input = &surface.input;
+    if event.down && event.vk == VK_ESCAPE {
+        input.middle_tab.take();
+    }
     if event.down
         && event.vk == VK_ESCAPE
         && let Some(drag) = input.editor_rectangle.take()
@@ -3416,8 +3468,64 @@ mod tests {
         assert_eq!(pressed(60.0), None);
     }
 
-    /// A click on blank space (no stop of the keyboard focus) blurs the
-    /// field that has the focus; a click on the field keeps it.
+    #[test]
+    fn middle_click_requires_the_same_tab_without_an_intervening_drag() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let rows = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(20.0, 40.0, 120.0, 80.0),
+        );
+        rows.state_mut().props.test_id = Some("texzi.tab.middle-close".into());
+        rows.state_mut().events.set(EventKind::NativeEvent, true);
+        let other = view(
+            &surface.root,
+            3,
+            ViewKind::View,
+            rect(240.0, 240.0, 100.0, 100.0),
+        );
+        other.state_mut().events.set(EventKind::Press, true);
+        let mouse = |kind, (x, y), buttons| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: MIDDLE_BUTTON,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.0,
+                    clicks: 1,
+                    modifiers: Modifiers::default(),
+                },
+            );
+        };
+        let held = 1 << MIDDLE_BUTTON;
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Up, (61.0, 60.0), 0);
+        assert!(
+            matches!(surface.take_events().as_slice(),[(2,EventKind::NativeEvent,EventPayload::Native{name,..})] if name.as_ref()=="texziMiddleClose")
+        );
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Move, (80.0, 60.0), held);
+        mouse(PointerKind::Up, (60.0, 60.0), 0);
+        mouse(PointerKind::Down, (139.0, 60.0), held);
+        mouse(PointerKind::Up, (141.0, 60.0), 0);
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Cancel, (-1.0, -1.0), 0);
+        mouse(PointerKind::Up, (60.0, 60.0), 0);
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        cancel_middle_tab(&surface);
+        mouse(PointerKind::Up, (60.0, 60.0), 0);
+        assert!(surface.take_events().is_empty());
+    }
+
     #[test]
     fn middle_rectangle_owns_moves_and_release_outside_its_rows() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
@@ -3510,6 +3618,8 @@ mod tests {
         );
     }
 
+    /// A click on blank space (no stop of the keyboard focus) blurs the
+    /// field that has the focus; a click on the field keeps it.
     #[test]
     fn a_click_on_blank_space_blurs_the_field() {
         let surface = Surface::new(nsh_core::platform::Environment::default());

@@ -52,7 +52,10 @@ pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
             "texzi.edit.selectAll",
         ],
     ),
-    ("文内查找替换", &["texzi.find.open"]),
+    (
+        "文内查找替换",
+        &["texzi.find.open", "texzi.tools.formatDocument"],
+    ),
 ];
 pub(super) const ZEN_STROKE: &str = "f11";
 pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
@@ -198,6 +201,13 @@ fn bundled_commands() -> Vec<Command> {
         });
     }
     commands.extend([
+        Command {
+            id: "texzi.tools.formatDocument".into(),
+            name: "格式化文档".into(),
+            group: "文本处理".into(),
+            keywords: vec!["JSON JSONL TOML XML".into()],
+            keys: vec![],
+        },
         Command {
             id: "texzi.text.transform".into(),
             name: "文本处理：预览批量更改".into(),
@@ -592,6 +602,7 @@ mod tests {
                 "texzi.edit.paste",
                 "texzi.edit.selectAll",
                 "texzi.find.open",
+                "texzi.tools.formatDocument",
             ]
         );
         assert_eq!(keys("texzi.find.open"), ["Ctrl+F"]);

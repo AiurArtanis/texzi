@@ -300,9 +300,26 @@ $installed = if ($includeMsix) {
     Confirm-SealedReleaseAssets $candidate $commit (Join-Path $download 'sealed-release')
 }
 if ($installed) { Write-Host ($installed.IdentityLines -join [Environment]::NewLine) }
+$nativePaths = @()
+$nativeApproval = $env:APPROVED_INSTALLER_INPUTS
+if ($nativeApproval) {
+    if ($includeMsix -or $nativeApproval -notmatch '^[0-9a-f]{64}$') {
+        throw 'Expected a unique approved native installer input digest.'
+    }
+    $inputsDir = Join-Path $download 'installer-inputs'
+    $deliveryDir = Join-Path $download 'installer-assets'
+    gh run download $RunId --repo $repository --name "texzi-installer-x64-$commit-attempt-$RunAttempt" --dir $inputsDir
+    python -B "$PSScriptRoot/windows_installer.py" release --archive $candidate.ZipPath --sha $candidate.ZipSha256 --tag $Tag --out $inputsDir --work $deliveryDir --approval $nativeApproval
+    $nativePaths = @(Get-ChildItem -LiteralPath $deliveryDir -File | Sort-Object Name | Select-Object -ExpandProperty FullName)
+    $nativeHashes = @($candidate.ZipSha256) + @($nativePaths | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
+    Write-Host "Verified installer inputs $nativeApproval. Assets: $($nativePaths.Count + 1)"
+} elseif ($env:TEXZI_NSH_SIGNATURE) {
+    throw 'A detached signature needs approved installer inputs.'
+}
 if ($VerifyOnly) { return }
 
 $paths = if ($installed) { @($candidate.ZipPath, $installed.MsixPath, $installed.ChecksumPath) }
+    elseif ($nativeApproval) { @($candidate.ZipPath) + $nativePaths }
     else { @($candidate.ZipPath, $candidate.ChecksumPath) }
 $prerelease = $Tag.Contains('-')
 $identityLines = @(
@@ -313,6 +330,12 @@ $identityLines = @(
     "- Build: $($run.html_url)/attempts/$RunAttempt"
 )
 if ($installed) { $identityLines += $installed.IdentityLines }
+if ($nativeApproval) {
+    $identityLines += "- Installer inputs SHA-256: $($nativeApproval.ToUpperInvariant())"
+    foreach ($asset in $nativePaths) {
+        $identityLines += "- $([IO.Path]::GetFileName($asset)) SHA-256: $((Get-FileHash -LiteralPath $asset).Hash)"
+    }
+}
 $expectedDraft = @{
     Repository = $repository
     Prerelease = $prerelease
@@ -322,8 +345,9 @@ $expectedDraft = @{
 }
 $uploadHandles = [Collections.Generic.List[IO.FileStream]]::new()
 try {
-    if ($installed) {
-        $approvedHashes = @($candidate.ZipSha256, $ApprovedMsixSha256, $installed.ChecksumSha256)
+    if ($installed -or $nativeApproval) {
+        $approvedHashes = if ($installed) { @($candidate.ZipSha256, $ApprovedMsixSha256, $installed.ChecksumSha256) }
+            else { $nativeHashes }
         for ($i = 0; $i -lt $paths.Count; $i++) {
             $handle = [IO.File]::OpenRead($paths[$i])
             $uploadHandles.Add($handle)
@@ -341,6 +365,14 @@ try {
     } else {
         $notes = @('Windows x64 便携版。解压后双击 texzi-app.exe，或在 PowerShell 中运行 texzi.exe。')
         if ($installed) { $notes += '另附已验封的 Windows x64 MSIX 安装包。' }
+        if ($nativeApproval) {
+            $notes += 'Windows x64 安装版仅为当前用户安装，未做 Windows 代码签名，系统可能提示。请保持系统防护开启。'
+            if ($env:TEXZI_NSH_SIGNATURE) {
+                $notes += '安装版使用独立签名的 NSH 清单和更新包，校验后由你选择是否重启。便携版仅手动更新。'
+            } else {
+                $notes += '本次安装版未配置清单公钥，请从官方发布页手动下载升级。SHA-256 仅用于校验完整性。'
+            }
+        }
         $notes += @('') + $identityLines
         $release = @('release', 'create', $Tag) + $paths + @(
             '--repo', $repository, '--verify-tag', '--draft', '--latest=false',

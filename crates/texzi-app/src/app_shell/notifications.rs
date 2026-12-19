@@ -256,6 +256,7 @@ pub(crate) struct Center {
     history: log::History,
     owner: Owner,
     queue: RefCell<Queue>,
+    muted: RefCell<Vec<(&'static str, PathBuf)>>,
     display: Signal<Presentation>,
     timer: RefCell<Option<Spawned<()>>>,
     scheduled: Cell<Option<Instant>>,
@@ -268,6 +269,7 @@ impl Center {
             owner: Owner::current(),
             history: log::History::new(),
             queue: RefCell::new(Queue::default()),
+            muted: RefCell::new(Vec::new()),
             display: signal(Presentation::default()),
             timer: RefCell::new(None),
             scheduled: Cell::new(None),
@@ -304,6 +306,18 @@ impl Center {
         body: impl Into<crate::i18n::Message>,
     ) {
         self.log_notice(key, Severity::Warning);
+        if self.muted.borrow().iter().any(|(kind, path)| {
+            *kind == key && path.as_os_str().eq_ignore_ascii_case(scope.as_os_str())
+        }) {
+            return;
+        }
+        let owner = Rc::downgrade(self);
+        let path = scope.clone();
+        let action = Action::new(crate::i18n::Message::Resource("folders.mute"), move || {
+            if let Some(center) = owner.upgrade() {
+                center.muted.borrow_mut().push((key, path.clone()));
+            }
+        });
         self.change(|queue| {
             queue.insert(Notice {
                 key,
@@ -311,7 +325,7 @@ impl Center {
                 scope: Some(scope),
                 title: title.into(),
                 body: body.into(),
-                action: None,
+                action: Some(action),
             })
         });
     }
@@ -1328,7 +1342,8 @@ mod tests {
             }
         });
         settle(&mut core, &mut mounted);
-        let final_state = inspect(&mut core, move || shell.notifications.display.get());
+        let same = shell.clone();
+        let final_state = inspect(&mut core, move || same.notifications.display.get());
         assert_eq!(final_state.all, 2);
         assert_eq!(final_state.detail.len(), 2);
         assert_eq!(final_state.detail[0], (original_id, 2, false));
@@ -1343,6 +1358,19 @@ mod tests {
                 .values()
                 .any(|text| text == "已达到目录扫描上限，部分结果未列出。")
         );
+        inspect(&mut core, move || {
+            let other = Center::new();
+            shell.notifications.activate(original_id);
+            shell.warn_scan_limit(PathBuf::from("FIRST-SCAN-root"));
+            assert_eq!(shell.notifications.display.get().all, 1);
+            let post = |center: &Rc<Center>, key| {
+                center.post_scoped_warning(key, PathBuf::from("first-scan-root"), "test", "details")
+            };
+            post(&shell.notifications, "other");
+            assert_eq!(shell.notifications.display.get().all, 2);
+            post(&other, "quick-scan-limit");
+            assert_eq!(other.display.get().all, 1);
+        });
     }
 
     #[test]

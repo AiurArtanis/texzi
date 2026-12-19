@@ -61,6 +61,7 @@ pub(crate) struct RegexOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
+    Format(formatter::Format),
     Sort(SortOptions),
     Deduplicate(DedupOptions),
     Whitespace(WhitespaceOperation),
@@ -96,6 +97,8 @@ pub(crate) struct Preview {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Error {
+    Format(&'static str, usize, usize),
+    FormatLimit,
     EmptySelection,
     InvalidSelection,
     EmptyPattern,
@@ -106,6 +109,11 @@ pub(crate) enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Format(name, line, column) => f.write_str(&crate::i18n::format(
+                "transform.formatError",
+                &[("format", name), ("line", line), ("column", column)],
+            )),
+            Self::FormatLimit => f.write_str(crate::i18n::text("transform.formatLimit")),
             Self::EmptySelection => f.write_str(crate::i18n::text("transform.empty")),
             Self::InvalidSelection => f.write_str(crate::i18n::text("transform.invalidSelection")),
             Self::EmptyPattern => f.write_str(crate::i18n::text("transform.emptyPattern")),
@@ -178,7 +186,12 @@ pub(crate) fn preview(
     check(&cancel)?;
     let ranges = resolved_ranges(&snapshot, &scope, &operation)?;
     let mut plan = Plan::new(snapshot, preview_limit, cancel);
-    if let Operation::Regex(options) = operation {
+    if let Operation::Format(format) = operation {
+        if !matches!(scope, Scope::Document) {
+            return Err(Error::InvalidSelection);
+        }
+        plan.format_document(format)?;
+    } else if let Operation::Regex(options) = operation {
         plan.regex(&scope, &ranges, &options)?;
     } else {
         for range in ranges.iter().filter(|range| !range.is_empty()) {
@@ -186,7 +199,7 @@ pub(crate) fn preview(
                 Operation::Sort(options) => plan.sort(range, options)?,
                 Operation::Deduplicate(options) => plan.deduplicate(range, options)?,
                 Operation::Whitespace(options) => plan.whitespace(range, options)?,
-                Operation::Regex(_) => unreachable!(),
+                Operation::Regex(_) | Operation::Format(_) => unreachable!(),
             }
         }
     }
@@ -763,3 +776,5 @@ fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod formatter;
