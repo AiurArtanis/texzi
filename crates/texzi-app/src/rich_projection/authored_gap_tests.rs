@@ -345,3 +345,81 @@ fn editing_one_empty_paragraph_preserves_other_line_ending_origins() {
         );
     }
 }
+
+#[test]
+fn select_all_clears_one_soft_paragraph_and_can_resume_after_save() {
+    for eol in ["\n", "\r\n"] {
+        run_case(
+            &json!({
+                "id":"sole-soft-delete", "source":"L|M\nNR", "requiresEdit":true,
+                "steps":[
+                    {"key":"ctrl+a","selection":[1,6],"unpublished":true},
+                    {"key":"delete","raw":"","selection":[1,1],"ownUndo":true,"save":true},
+                    {"text":"Ω","raw":"Ω","selection":[2,2],"ownUndo":true,"save":true}
+                ],"final":"Ω"
+            }),
+            eol,
+        );
+        for reverse in [false, true] {
+            run_case(
+                &json!({
+                    "id":"selected-soft-delete", "source":"‹中𠀀\ne\u{301}乙›\n",
+                    "reverseSelection":reverse,"exactKeySequence":true,"bom":true,
+                    "steps":[{"key":"delete","raw":"\n","textContent":"","ownUndo":true,"save":true}],
+                    "final":"\n"
+                }),
+                eol,
+            );
+        }
+        run_case(
+            &json!({
+                "id":"selected-soft-neighbors","source":"__prev__\n\nL|M\nNR\n\nTail &amp;\n",
+                "bom":true,"steps":[
+                    {"key":"ctrl+a","selection":[7,12],"unpublished":true},
+                    {"key":"delete","raw":"__prev__\n\n\n\nTail &amp;\n","ownUndo":true,"save":true},
+                    {"text":"Ω","ownUndo":true}
+                ],"final":"__prev__\n\nΩ\n\nTail &amp;\n"
+            }),
+            eol,
+        );
+    }
+}
+
+#[test]
+fn a_soft_paragraph_clear_requires_exact_literal_text_selection() {
+    use nsh_base::rich_editor::state::{EditorState, EditorStateConfig, TextSelection};
+
+    let schema = manager().schema().clone();
+    for (raw, authorized) in [
+        ("LM\nNR", true),
+        ("LM  \nNR", false),
+        ("LM\\\nNR", false),
+        ("LM &amp;\nNR", false),
+        ("**LM\nNR**", false),
+        ("LM\nNR\n====", false),
+        ("```\nLM\nNR\n```", false),
+    ] {
+        let p = Projection::parse(&schema, raw.to_owned()).unwrap();
+        let end = p.doc.child(0).node_size() - 1;
+        let selection = TextSelection::create(&p.doc, 1, Some(end));
+        let old = EditorState::create(
+            EditorStateConfig::new(schema.clone())
+                .doc(p.doc.clone())
+                .selection(selection),
+        )
+        .unwrap();
+        let mut deletion = old.tr();
+        deletion.delete_selection();
+        let owned = p.selected_body(&old, &mut deletion);
+        if authorized {
+            assert_eq!(owned, Some(0..raw.len()));
+            let mut partial = old.tr();
+            partial.delete(1, end - 1).unwrap();
+            assert!(p.selected_body(&old, &mut partial).is_none());
+            deletion.set_meta("composition", true.into());
+            assert!(p.selected_body(&old, &mut deletion).is_none());
+        } else {
+            assert!(owned.is_none(), "{raw:?}");
+        }
+    }
+}
