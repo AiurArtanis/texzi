@@ -317,6 +317,15 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
     let width = TOOLBOX_WIDTH.take().unwrap();
     let cut = labels.one("剪切");
     let copy = labels.one("复制");
+    let format = labels.one("格式化文档");
+    assert!(labels.button_state(format).disabled);
+    for id in [cut, copy, format] {
+        let widths = &labels.styles[&id].borders.widths;
+        assert_eq!(
+            [widths.top, widths.right, widths.bottom, widths.left],
+            [px(1.0); 4]
+        );
+    }
     let cut_key = crate::native_menu::commands()
         .iter()
         .find(|command| command.id == "texzi.edit.cut")

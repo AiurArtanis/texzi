@@ -2531,6 +2531,7 @@ dependencies = [
  "texzi-markdown",
  "texzi-search",
  "tokio",
+ "toml_edit",
  "unicode-properties",
  "unicode-script",
  "unicode-segmentation",

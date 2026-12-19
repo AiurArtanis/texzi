@@ -1956,6 +1956,9 @@ impl Shell {
     }
 
     fn blocked(&self, id: &str) -> Option<String> {
+        if id == text_transform_panel::FORMAT {
+            return text_transform_panel::format_block_reason(self);
+        }
         if id == text_transform_panel::COMMAND {
             return text_transform_panel::command_block_reason(self);
         }
@@ -3902,6 +3905,7 @@ impl Shell {
             }
             "texzi.view.openPagedPreview" => large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
+            text_transform_panel::FORMAT => text_transform_panel::open_format(self),
             text_transform_panel::COMMAND => text_transform_panel::open(self),
             crate::rich_links::OPEN_COMMAND => {
                 if let Some(doc) = self.current()
@@ -4311,6 +4315,7 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.settings.open"
                 | "texzi.view.openPagedPreview"
                 | "texzi.navigation.gotoLine"
+                | text_transform_panel::FORMAT
                 | text_transform_panel::COMMAND
                 | crate::rich_links::OPEN_COMMAND
                 | "texzi.group.splitRight"
@@ -4349,6 +4354,7 @@ fn document_action(id: &str) -> bool {
                 | "texzi.find.selectAllMatches"
                 | "texzi.editor.toggleWrap"
                 | "texzi.navigation.gotoLine"
+                | text_transform_panel::FORMAT
                 | text_transform_panel::COMMAND
                 | crate::rich_links::OPEN_COMMAND
                 | "texzi.markdown.toggleSource"
