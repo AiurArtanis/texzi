@@ -221,7 +221,9 @@ fn single_paragraph_preserves_the_full_map_on_insert_and_erase() {
     );
     for at in [34, 589_997, 1_179_997] {
         let imports = insert_and_erase(raw.clone(), at, 1);
-        assert_eq!(imports, [(None, 1), (None, 1)]);
+        // The whole-line block planner still refuses both edits. A distinct
+        // verbatim proof can avoid importing that block or the full document.
+        assert_eq!(imports, [(None, 0), (None, 0)]);
     }
 }
 
@@ -333,7 +335,7 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
         if blocks == 1 {
             let units = expected.blocks[0].text_map.units.len();
             eprintln!("SINGLE_MAP direct={direct} final={units}");
-            assert_eq!(direct, units);
+            assert_eq!(direct, 0, "reconstructed the complete text map");
         }
         imports.push((plan.ok(), full));
     }

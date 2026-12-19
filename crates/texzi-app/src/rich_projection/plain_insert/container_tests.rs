@@ -6,6 +6,7 @@ mod literal_pipe;
 mod pipe_backspace;
 mod seeded;
 mod table_word;
+mod verbatim_line;
 
 const CASES: &[(&str, &str, &str)] = &[
     (
