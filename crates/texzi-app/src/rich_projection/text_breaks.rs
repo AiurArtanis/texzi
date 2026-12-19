@@ -70,6 +70,14 @@ pub(super) fn edit(
             return Some(done);
         }
         let local = byte - block.source.start;
+        if action == Break::Block
+            && marks.iter().any(|mark| mark.ty.name() == "underline")
+            && block.unique_text_source(caret.parent_offset + 1) == Some(byte)
+            && let Some(separator) = super::copy_markdown::underline_split(raw, local, marks.len())
+            && let Some(done) = verify(separator)
+        {
+            return Some(done);
+        }
         if marks
             .iter()
             .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
