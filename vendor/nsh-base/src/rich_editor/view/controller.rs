@@ -76,6 +76,8 @@ pub(crate) struct BlockItem {
     pub(crate) id: u64,
     pub(crate) node: Node,
     pub(crate) context: super::parts::BlockContext,
+    /// From the document parent, which need not be the rendering box.
+    pub(super) marked: bool,
     /// The id of the box its frame is measured in.
     pub(crate) parent: u64,
 }
@@ -85,6 +87,7 @@ impl PartialEq for BlockItem {
         self.id == other.id
             && self.parent == other.parent
             && self.context == other.context
+            && self.marked == other.marked
             && self.node.ptr_eq(&other.node)
     }
 }
@@ -3745,26 +3748,29 @@ fn walk(
     let mut by_ptr: Option<rustc_hash::FxHashMap<usize, VecDeque<usize>>> = None;
     // A table's children are its cells, row after row: rows have no view,
     // the table is the grid its cells are placed in.
-    let children: Vec<(Node, usize)> = if is_table(node) {
+    let children: Vec<(Node, usize, bool)> = if is_table(node) {
         let mut cells = Vec::new();
         let mut row_pos = start;
         for row in node.content().iter() {
+            // Rows have no box but their spec still governs cell markers.
+            let marked = super::render::marks_children(row);
             let mut cell_pos = row_pos + 1;
             for cell in row.content().iter() {
-                cells.push((cell.clone(), cell_pos));
+                cells.push((cell.clone(), cell_pos, marked));
                 cell_pos += cell.node_size();
             }
             row_pos += row.node_size();
         }
         cells
     } else {
+        let marked = super::render::marks_children(node);
         let mut pos = start;
         node.content()
             .iter()
             .map(|child| {
                 let at = pos;
                 pos += child.node_size();
-                (child.clone(), at)
+                (child.clone(), at, marked)
             })
             .collect()
     };
@@ -3772,7 +3778,7 @@ fn walk(
     let in_list_item = matches!(node.ty().name(), "listItem" | "taskItem");
     let mut previous_was_h1 = false;
     let mut previous_was_paragraph = false;
-    for (index, (child, pos)) in children.iter().enumerate() {
+    for (index, (child, pos, marked)) in children.iter().enumerate() {
         let (child, pos) = (child, *pos);
         let kind = child.ty().name();
         let paragraph = kind == "paragraph";
@@ -3846,6 +3852,7 @@ fn walk(
         items.push(BlockItem {
             id: child_id,
             node: child.clone(),
+            marked: *marked,
             context,
             parent,
         });
@@ -4587,6 +4594,98 @@ mod tests {
             assert_eq!(grid.at(&d, pos), super::super::table::placement(&d, pos));
             assert!(grid.at(&other, pos).is_none());
             assert!(grid.at(&d, pos + 1).is_none());
+        }
+    }
+
+    #[test]
+    fn marker_presence_matches_document_parents_including_flattened_rows() {
+        use crate::rich_editor::{
+            model::Schema,
+            tables::test_util::{doc, grid, p, schema, table, td, tds, tr},
+        };
+        let build = |d: &Node| {
+            let mut tree = Tree::default();
+            walk(
+                &mut tree,
+                &NodeViews::default(),
+                DOC,
+                DOC,
+                d,
+                0,
+                &mut HashSet::new(),
+                &mut HashMap::new(),
+                &mut Vec::new(),
+                &mut HashMap::new(),
+            );
+            tree
+        };
+        let compare = |d: &Node| {
+            let tree = build(d);
+            let mut marked = 0;
+            for block in tree.children.values().flatten() {
+                // Reference path before the walk carried the marker bit.
+                let at = d.resolve(tree.pos(block.id).unwrap()).unwrap();
+                assert_eq!(
+                    block.marked,
+                    super::super::render::marks_children(at.parent())
+                );
+                marked += usize::from(block.marked);
+            }
+            marked
+        };
+        let wrap = |name, children: Vec<Node>| {
+            schema()
+                .node(name, None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let nested = wrap("orderedList", vec![wrap("listItem", vec![p("nested")])]);
+        let list = wrap(
+            "bulletList",
+            vec![wrap("listItem", vec![p("item"), nested])],
+        );
+        let cell = wrap("tableCell", vec![list, grid(&[&["inner"]])]);
+        let sample = doc(vec![
+            p("before"),
+            table(vec![
+                tr(vec![cell, td("right")]),
+                tr(vec![tds("merged", 2, 1)]),
+            ]),
+        ]);
+        assert_eq!(compare(&sample), 2);
+        // A custom row marks its cells. The table itself does not.
+        let mut spec = schema().spec();
+        let row = spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "tableRow")
+            .unwrap();
+        row.1
+            .extra
+            .insert("listMarker".into(), Value::from("bullet"));
+        let custom = Schema::new(spec)
+            .unwrap()
+            .node_from_json(&sample.to_json())
+            .unwrap();
+        assert_eq!(compare(&custom), 6);
+
+        let large = doc(vec![table(
+            (0..20_001).map(|_| tr(vec![td("a"), td("b")])).collect(),
+        )]);
+        let tree = build(&large);
+        let cells = &tree.children[&tree.children[&DOC][0].id];
+        assert_eq!(cells.len(), 40_002);
+        assert!(
+            cells
+                .iter()
+                .all(|cell| !cell.marked && !tree.children[&cell.id][0].marked)
+        );
+        // Exercise the old resolution at both ends and in the middle only.
+        for index in [0, 1, 20_000, 20_001, 40_000, 40_001] {
+            let cell = &cells[index];
+            for item in [cell, &tree.children[&cell.id][0]] {
+                let parent = large.resolve(tree.pos(item.id).unwrap()).unwrap();
+                assert!(!super::super::render::marks_children(parent.parent()));
+            }
         }
     }
 

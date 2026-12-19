@@ -1022,8 +1022,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     // A list's item carries its marker, placed in the indent before it;
     // a terminal's goes in flow before the content instead, as TextView
     // sets its markers, since its Cells round the indent down.
-    let marked = list_marker(&rv, &first).is_some();
-    let wrapper = match marked {
+    let wrapper = match first.marked {
         true if terminal => wrapper.flex_row().child(marker(rv.clone(), item, true)),
         true => wrapper.relative().child(marker(rv.clone(), item, false)),
         false => wrapper,
@@ -1355,12 +1354,10 @@ enum ListMarker {
     Ordered,
 }
 
-/// The marker kind of `it`'s parent, if it marks its children.
-fn list_marker(rv: &Rv, it: &BlockItem) -> Option<ListMarker> {
-    let pos = rv.block_pos(it.id)?;
-    let state = rv.st.borrow();
-    let at = state.doc().resolve(pos).ok()?;
-    marker_kind(at.parent())
+/// The walk already has the true parent. Resolving every unmarked
+/// child from the root would rescan all preceding table rows.
+pub(super) fn marks_children(parent: &Node) -> bool {
+    marker_kind(parent).is_some()
 }
 
 fn marker_kind(node: &Node) -> Option<ListMarker> {

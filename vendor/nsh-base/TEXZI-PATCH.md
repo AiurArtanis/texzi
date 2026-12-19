@@ -169,3 +169,12 @@ matches every rendered cell in strictly increasing order. Reuse the same
 map for binary search in placement and direct slot lookup in layout_of.
 Stale documents, nested, merged or irregular grids retain the previous paths.
 See regular_table_lookup_agrees_with_resolution_and_skips_spans.
+
+### Block marker lookup (#129)
+
+The block walk records whether the document parent marks its children.
+For table cells this is the actual row, even though the rendered parent is
+the grid. Building an unmarked block no longer resolves its position from
+the document root. Actual markers still compute their label, numbering,
+depth and terminal width through the existing live selection-independent
+path. See marker_presence_matches_document_parents_including_flattened_rows.
