@@ -40,13 +40,23 @@ fn scene(
     font: u32,
     rt: &tokio::runtime::Runtime,
 ) -> (Core<ApproxTextEngine>, Mounts) {
+    scene_with_motion(shelf, width, font, rt, true)
+}
+
+fn scene_with_motion(
+    shelf: bool,
+    width: f32,
+    font: u32,
+    rt: &tokio::runtime::Runtime,
+    reduce_motion: bool,
+) -> (Core<ApproxTextEngine>, Mounts) {
     LAYOUT.set((shelf, font));
     let size = Size::new(px(width), px(639.0));
     let mut core = Core::new(ApproxTextEngine, size);
     let mut env = Environment {
         os: Os::Windows,
         window: size,
-        reduce_motion: true,
+        reduce_motion,
         ..Default::default()
     };
     env.title_bar.right = px(138.0);
@@ -312,7 +322,7 @@ fn activated_tabs_reveal_settings_reopen_new_and_retained_documents() {
 
 // The overlay may grow to the left, but it must not relayout either neighbour.
 #[test]
-fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
+fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -348,24 +358,19 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
             }
             let document = inspect(&mut core, |s| s.current().unwrap());
             let revision = document.source.snapshot().unwrap().revision;
-            assert!(core.component_event(
-                control,
-                EventKind::MouseEnter,
-                &EventPayload::Mouse(nsh_core::MouseEvent::default())
-            ));
-            m.pump(&mut core);
-            let open = bounds(&core, control);
-            eprintln!("shelf={shelf} w={width} start={start:?} open={open:?} split={before:?}");
-            assert_eq!(open.2, 158.);
-            assert!((open.0 + open.2 - start.0 - start.2).abs() <= 1.);
-            assert_eq!(before, split.map(|id| bounds(&core, id)));
-            assert!(core.component_event(
-                control,
-                EventKind::MouseLeave,
-                &EventPayload::Mouse(nsh_core::MouseEvent::default())
-            ));
-            m.pump(&mut core);
-            assert_eq!(start, bounds(&core, control));
+            let thumb = id_for(&m, "texzi.editor.mode-thumb");
+            let thumb_start = bounds(&core, thumb);
+            assert_eq!((thumb_start.0 - start.0, thumb_start.2), (28., 28.));
+            for event in [EventKind::MouseEnter, EventKind::MouseLeave] {
+                core.component_event(
+                    control,
+                    event,
+                    &EventPayload::Mouse(nsh_core::MouseEvent::default()),
+                );
+                m.pump(&mut core);
+                assert_eq!(start, bounds(&core, control));
+                assert_eq!(before, split.map(|id| bounds(&core, id)));
+            }
             for (label, want) in [("切换到富文本", true), ("切换到纯文本", false)] {
                 if width == 960. {
                     let (active, key) = if want {
@@ -383,7 +388,7 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
                     core.set_states(node, nsh_core::tailwind::state::FOCUSED);
                     core.component_event(node, EventKind::Focus, &EventPayload::None);
                     m.pump(&mut core);
-                    assert_eq!(bounds(&core, control).2, 158., "focus within");
+                    assert_eq!(bounds(&core, control).2, 56., "focus within");
                     let stroke = nsh_core::keymap::Keystroke::parse_with(key, false).unwrap();
                     let command = m
                         .keys
@@ -437,6 +442,12 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
                 );
                 assert_eq!(control, id_for(&m, "texzi.editor.mode-toggle"));
                 let end = bounds(&core, control);
+                assert_eq!(id_for(&m, "texzi.editor.mode-thumb"), thumb);
+                // Reduced motion follows the checked radio in this same layout.
+                assert_eq!(
+                    bounds(&core, thumb).0 - end.0,
+                    if want { 0.0 } else { 28.0 }
+                );
                 if !shelf && want {
                     assert_eq!(end.0 - start.0, 30.);
                     assert!((end.1 - start.1 - workbench_chrome::OMNIBAR_HEIGHT - 5.).abs() <= 1.);
@@ -450,4 +461,65 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
             TEST_SHELL.take();
         }
     }
+}
+
+#[test]
+fn mode_picker_reverses_from_the_visible_thumb_without_delaying_the_checked_mode() {
+    use nsh_core::time::{Clock, now};
+    use std::time::{Duration, SystemTime};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let (mut core, mut m) = scene_with_motion(true, 960., 16, &rt, false);
+    let node = |name: &str| *m.ids.iter().find(|(_, v)| v.as_str() == name).unwrap().0;
+    let group = node("texzi.editor.mode-toggle");
+    let thumb = node("texzi.editor.mode-thumb");
+    let start = core.measure(group).unwrap();
+    let pos = |core: &Core<ApproxTextEngine>| {
+        assert_eq!(core.measure(group).unwrap().page, start.page);
+        core.measure(thumb).unwrap().page.x.0 - start.page.x.0
+    };
+    assert_eq!(pos(&core), 28.);
+    let switch = |core: &mut Core<ApproxTextEngine>, m: &mut Mounts, label: &str, rich: bool| {
+        m.press(core, label);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            core.run_frame(now());
+            m.pump(core);
+            if inspect(core, move |s| {
+                let doc = s.current().unwrap();
+                doc.pending_mode.get().is_none() && doc.displayed_rich() == rich
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{label} waited for animation"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let tick = |core: &mut Core<ApproxTextEngine>, m: &mut Mounts, ms| {
+        clock.advance_to(now() + Duration::from_millis(ms));
+        core.run_frame(now());
+        m.pump(core);
+        pos(core)
+    };
+    switch(&mut core, &mut m, "切换到富文本", true);
+    assert_eq!(pos(&core), 28.);
+    let middle = tick(&mut core, &mut m, 32);
+    assert!(middle > 0. && middle < 28., "mid-slide {middle}");
+    switch(&mut core, &mut m, "切换到纯文本", false);
+    assert_eq!(pos(&core), middle);
+    let returning = tick(&mut core, &mut m, 32);
+    assert!(
+        returning > middle && returning < 28.,
+        "reversed {returning}"
+    );
+    assert_eq!(tick(&mut core, &mut m, 118), 28.);
+    TEST_SHELL.take();
 }

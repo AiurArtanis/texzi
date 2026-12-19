@@ -139,6 +139,7 @@ struct Mounted {
     autofocus: Vec<NodeId>,
     source: Option<Sources>,
     inputs: BTreeSet<NodeId>,
+    outlines: BTreeMap<NodeId, f32>,
     reading_columns: BTreeSet<NodeId>,
     native_view_events: bool,
     scroll_content: BTreeMap<NodeId, Size<nsh_core::geometry::Points>>,
@@ -186,6 +187,7 @@ impl Mounted {
             autofocus: Vec::new(),
             source: None,
             inputs: BTreeSet::new(),
+            outlines: BTreeMap::new(),
             reading_columns: BTreeSet::new(),
             native_view_events,
             scroll_content: BTreeMap::new(),
@@ -213,6 +215,9 @@ impl Mounted {
                             kind: ViewKind::Input,
                         } => {
                             self.inputs.insert(id);
+                        }
+                        MountItem::ViewStyle { id, style } if self.inputs.contains(&id) => {
+                            self.outlines.insert(id, style.outline.width.0);
                         }
                         MountItem::ViewProps { id, props } => {
                             if props.accessibility.role == AccessibilityRole::Dialog {
@@ -349,7 +354,9 @@ impl Mounted {
                             kind @ (EventKind::Layout
                             | EventKind::TextLayout
                             | EventKind::FocusIn
-                            | EventKind::FocusOut),
+                            | EventKind::FocusOut
+                            | EventKind::Show
+                            | EventKind::Dismiss),
                             payload,
                         ) => {
                             self.core.component_event(id, kind, &payload);
@@ -717,6 +724,36 @@ fn go_to_line_old_callbacks_do_not_refocus_a_returned_group_or_close_a_new_form(
     );
     assert!(mounted.node(INPUT).is_none());
     assert_eq!(mounted.carets(), before);
+}
+
+#[test]
+fn go_to_line_input_only_shows_a_keyboard_focus_ring_and_submit_has_no_text() {
+    use nsh_core::{platform::InputModality, tailwind::state::FOCUSED};
+    for width in [335.0, 960.0] {
+        let mut ui = Mounted::with_width(width);
+        // Replay the host's keyboard/pointer hint requests as well as layout.
+        ui.native_view_events = true;
+        ui.key("ctrl+g");
+        let input = ui.node(INPUT).unwrap();
+        let submit = ui.node(ACCEPT).unwrap();
+        assert_eq!(
+            ui.core.measure(submit).unwrap().frame.size,
+            Size::new(px(28.0), px(28.0))
+        );
+        assert!(!ui.drawn_text.values().any(|s| s == "跳转"));
+        for (mode, width) in [
+            (InputModality::Pointer, 0.0),
+            (InputModality::Keyboard, 2.0),
+            (InputModality::Pointer, 0.0),
+        ] {
+            ui.core.set_states(input, 0);
+            ui.pump();
+            ui.core.set_input_modality(mode);
+            ui.core.set_states(input, FOCUSED);
+            ui.pump();
+            assert_eq!(ui.outlines[&input], width);
+        }
+    }
 }
 
 #[test]
