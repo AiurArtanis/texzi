@@ -141,8 +141,9 @@ impl Projection {
         }
         let start = selection.resolved_from();
         let end = selection.resolved_to();
-        let quote =
-            start.depth == 2 && start.node(1).ty().name() == "blockquote" && start.index(1) == 0;
+        let quote = start.depth > 1
+            && (1..start.depth)
+                .all(|d| start.node(d).ty().name() == "blockquote" && start.index(d) == 0);
         if (start.depth != 1 && !quote)
             || !start.same_parent(end)
             || start.parent().ty().name() != "paragraph"
@@ -177,13 +178,13 @@ impl Projection {
         let a = block.unique_text_source(step.from.checked_sub(base)?)?;
         let b = block.unique_text_source(step.to.checked_sub(base)?)?;
         let literal = self.source.get(a..b)?;
+        let mut prefix = "";
         if first {
-            let prefix = self.source.get(block.source.start..a)?;
-            let padding = if quote {
-                prefix.strip_prefix('>')?
-            } else {
-                prefix
-            };
+            prefix = self.source.get(line_start(&self.source, a)..a)?;
+            let mut padding = prefix;
+            for _ in 1..start.depth {
+                padding = padding.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+            }
             if !horizontal(padding) || !self.source[b..].starts_with('\n') {
                 return None;
             }
@@ -220,7 +221,11 @@ impl Projection {
             if tail.trim_start_matches([' ', '\t']).starts_with('>') || tail.is_empty() {
                 return None;
             }
-            let marker = if tail.starts_with("    ") { ">" } else { "> " };
+            let marker = if tail.starts_with("    ") {
+                prefix.trim_end_matches([' ', '\t'])
+            } else {
+                prefix
+            };
             let mut raw = self.source.clone();
             raw.insert_str(at, marker);
             raw.replace_range(a..b, "");

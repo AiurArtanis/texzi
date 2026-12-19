@@ -111,6 +111,8 @@ fn selected_line_deletion_preserves_the_soft_eol_and_one_undo() {
         ("‹AB›\n__CD__", "\n__CD__", "CD", 0),
         ("  ‹AB›\nCD", "  \nCD", "CD", 0),
         ("> ‹AB›\nCD", "> \n> CD", "CD", 0),
+        ("  > ‹AB›\nCD\n", "  > \n  > CD\n", "CD", 0),
+        ("> > ‹AB›\nCD", "> > \n> > CD", "CD", 0),
         ("> ‹AB›\n> CD", "> \n> CD", "CD", 0),
         (
             "> ‹AB›\n__CD__\n\n尾 &amp;\n",
