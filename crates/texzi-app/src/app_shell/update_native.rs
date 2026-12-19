@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
 pub(super) const ID: &str = "dev.texzi.windows";
 const INVENTORY: &str = "texzi-install.sha256";
 const GUI: &str = "texzi-app.exe";
@@ -23,6 +25,27 @@ pub(super) fn public_key() -> Option<&'static str> {
 }
 
 fn registered_root() -> Option<PathBuf> {
+    let running = std::env::current_exe().ok()?;
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    registered_candidate(&local, &running, read_registration)
+}
+
+// Never open the install registry key just to classify an unrelated binary.
+// Matching here only permits a registration lookup. The canonical file,
+// non-reparse directories and inventory are still required by installation().
+fn registered_candidate(
+    local: &Path,
+    running: &Path,
+    read: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let expected = local.join(r"Programs\Texzi\App");
+    if !local.is_absolute() || running != expected.join(GUI) {
+        return None;
+    }
+    read().filter(|root| root == &expected)
+}
+
+fn read_registration() -> Option<PathBuf> {
     use nsh_platform_windows::windows::{
         Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
         core::w,
@@ -46,9 +69,7 @@ fn registered_root() -> Option<PathBuf> {
     if raw.contains(&0) {
         return None;
     }
-    let root = PathBuf::from(String::from_utf16(raw).ok()?);
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    (root.is_absolute() && root == local.join(r"Programs\Texzi\App")).then_some(root)
+    Some(PathBuf::from(String::from_utf16(raw).ok()?))
 }
 
 fn plain(path: &Path) -> io::Result<fs::Metadata> {
@@ -320,7 +341,19 @@ impl TreeLease {
 }
 
 fn read_lease(path: &Path) -> io::Result<File> {
-    File::options().read(true).share_mode(1).open(path)
+    File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+}
+
+// Unlike a validation lease, the sole handle retained during the Windows
+// swap must allow both the forward rename and the inverse rollback rename.
+fn track_gui(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
 }
 
 fn verify_tree(root: &Path, version: &str, approved: Option<&[u8]>) -> io::Result<TreeLease> {
@@ -416,10 +449,7 @@ impl Sealed {
         }
         // This handle permits NSH's rename but excludes writers. Keep it open
         // across the swap so the old file ID cannot be recycled underneath us.
-        let old = File::options()
-            .read(true)
-            .share_mode(5)
-            .open(root.join(GUI))?;
+        let old = track_gui(&root.join(GUI))?;
         let identity = FileIdentity::of(&old)?;
         self.incoming.unchanged()?;
         self.previous.unchanged()?;
@@ -465,7 +495,7 @@ pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Prepared> {
     let previous = verify_tree(&root, env!("CARGO_PKG_VERSION"), None)?.index;
     // Deny writes/renames through extraction. The UI never owns a staged
     // directory while waiting for the user to choose when to install.
-    let mut handle = File::options().read(true).share_mode(1).open(path)?;
+    let mut handle = read_lease(path)?;
     let index = verify_archive(&mut handle, offer)?;
     // NSH removes a pre-existing staging directory. Never let it repurpose
     // content from a prior process or a reparse point sharing that name.
@@ -540,6 +570,35 @@ pub(super) fn alone() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_expected_running_image_may_consult_installer_registration() {
+        let local = Path::new(r"D:\Profile\AppData\Local");
+        let expected = local.join(r"Programs\Texzi\App");
+        let gui = expected.join(GUI);
+        for path in [
+            PathBuf::from(r"D:\Downloads\Programs\Texzi\App\texzi-app.exe"),
+            PathBuf::from(r"D:\target\release\deps\texzi_app-0123456789.exe"),
+            expected.join("texzi.exe"),
+            expected.join(GUI).join(GUI),
+            expected.join(INVENTORY),
+            expected.join(r"shadow\..\texzi-app.exe"),
+            local.join(r"Programs\Texzi\App-copy\texzi-app.exe"),
+        ] {
+            assert!(
+                registered_candidate(local, &path, || panic!(
+                    "must not touch HKCU: {}",
+                    path.display()
+                ))
+                .is_none()
+            );
+        }
+        assert!(registered_candidate(local, &gui, || None).is_none());
+        assert!(registered_candidate(local, &gui, || Some(local.join("other"))).is_none());
+        assert_eq!(
+            registered_candidate(local, &gui, || Some(expected.clone())),
+            Some(expected)
+        );
+    }
     #[test]
     fn installer_inventory_binds_version_target_and_every_payload_byte() {
         let files: BTreeMap<String, String> = [
@@ -662,6 +721,18 @@ mod tests {
         assert!(preserve_locked_gui(&root, original).is_err());
         assert_eq!(fs::read(&old).unwrap(), b"unrelated data");
         fs::rename(&old, &backup).unwrap();
+        // Replay NSH's rename and inverse with its actual remaining share
+        // mode. These are plain test files, never loaded or executed.
+        let exclusive = read_lease(&gui).unwrap();
+        let held = track_gui(&gui).unwrap();
+        assert!(fs::rename(&gui, &old).is_err());
+        drop(exclusive);
+        fs::rename(&gui, &old).unwrap();
+        fs::rename(&old, &gui).unwrap();
+        assert_eq!(
+            FileIdentity::of(&held).unwrap(),
+            FileIdentity::read(&gui).unwrap()
+        );
         fs::rename(&gui, &old).unwrap();
         assert!(preserve_locked_gui(&root, original).is_err());
         assert_eq!(fs::read(&backup).unwrap(), b"unrelated data");
@@ -669,6 +740,7 @@ mod tests {
         preserve_locked_gui(&root, original).unwrap();
         assert_eq!(FileIdentity::read(&backup).unwrap(), original);
         assert_eq!(fs::read(&backup).unwrap(), b"verified previous GUI");
+        drop(held);
         fs::remove_dir_all(parent).unwrap();
     }
 
