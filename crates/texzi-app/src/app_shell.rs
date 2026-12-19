@@ -735,6 +735,7 @@ struct Shell {
     text_transform: text_transform_panel::State,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
+    quick_all_miss: Signal<bool>,
     quick_generation: Cell<u64>,
     quick_focus_origin: RefCell<Option<QuickFocusOrigin>>,
     quick_command: ComponentRef<nsh_base::Command>,
@@ -1283,6 +1284,7 @@ impl Shell {
             text_transform: text_transform_panel::State::new(),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
+            quick_all_miss: signal(false),
             quick_generation: Cell::new(0),
             quick_focus_origin: RefCell::new(None),
             quick_command: component_ref(),
@@ -1445,7 +1447,14 @@ impl Shell {
             quick.discovery_epoch.get();
             let panel = quick.panel.get();
             let files = panel == "files"
-                || (panel == SPOTLIGHT_PANEL && quick.quick_scope.get() == QuickScope::Files);
+                || (panel == SPOTLIGHT_PANEL
+                    && match quick.quick_scope.get() {
+                        QuickScope::Files => true,
+                        QuickScope::All => {
+                            quick.quick_all_miss.get() && !quick.quick_composing.get()
+                        }
+                        QuickScope::History | QuickScope::Commands => false,
+                    });
             untracked(|| {
                 let root = scope.as_ref().map(|(p, _)| p.clone());
                 let rules = scope.map(|(_, rules)| rules).unwrap_or_default();
@@ -2195,7 +2204,7 @@ impl Shell {
         if let Some((path, when)) = cached
             && root.as_ref() == Some(&path)
         {
-            // Retry only on explicit entry into Files. A missing/broken watcher
+            // Retry only on fresh file demand. A missing/broken watcher
             // must neither pin a stale snapshot nor cause a timed background scan.
             if monitored || when.elapsed() < std::time::Duration::from_secs(30) {
                 return;
@@ -2205,7 +2214,14 @@ impl Shell {
             self.start_quick_for(root, "watch-revalidate");
             return;
         }
-        self.start_quick_for(root, "file-scope");
+        let reason = if self.panel.with_untracked(|panel| panel == SPOTLIGHT_PANEL)
+            && self.quick_scope.get_untracked() == QuickScope::All
+        {
+            "all-local-miss"
+        } else {
+            "file-scope"
+        };
+        self.start_quick_for(root, reason);
     }
     fn start_quick_for(self: &Rc<Self>, root: Option<PathBuf>, reason: &'static str) {
         self.limited_scan.take();
@@ -3861,6 +3877,7 @@ impl Shell {
             }));
         self.quick_generation
             .set(self.quick_generation.get().wrapping_add(1));
+        self.quick_all_miss.set(false);
         self.palette_query.set(String::new());
         self.quick_scope.set(scope);
         self.quick_composing.set(false);

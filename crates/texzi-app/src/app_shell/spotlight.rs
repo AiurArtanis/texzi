@@ -234,6 +234,7 @@ fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
 pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let query = s.palette_query;
     let scope = s.quick_scope;
+    let all_miss = s.quick_all_miss;
     let panel = s.panel;
     let command = s.quick_command;
     let composing = s.quick_composing;
@@ -429,6 +430,17 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                 })
                 .on_result_count_change(move |count: &u32| {
+                    // Command reports the filtered count on every query and scope change.
+                    // Check the merged rows (including any existing index) before asking for
+                    // disk discovery. Consecutive misses share a single scan, even on error.
+                    let miss = *count == 0 && scope.get_untracked() == QuickScope::All
+                        && query.with_untracked(|text| {
+                            let text = text.trim();
+                            !text.is_empty() && !text.starts_with('>')
+                        });
+                    if all_miss.get_untracked() != miss {
+                        all_miss.set(miss);
+                    }
                     if result_count.get_untracked() != Some(*count) {
                         result_count.set(Some(*count));
                     }
