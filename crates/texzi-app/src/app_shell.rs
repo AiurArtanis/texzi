@@ -356,6 +356,38 @@ struct Document {
     page_zoom: workspace_motion::PageZoom,
     auxiliary: outline_panel::PaneState,
 }
+// Use the tested, opaque contrast pair only on syntax-highlighted source.
+// Plain buffers, other inputs and Windows contrast schemes retain their own selection.
+fn code_overlays(syntax: &str) -> bool {
+    syntax != "plaintext"
+        && nsh_core::element::tokens().number("workbench-high-contrast") != Some(1.0)
+}
+
+fn source_selection_style(syntax: &str) -> nsh_base::editor::EditorStyles {
+    let mut styles = nsh_base::editor::EditorStyles::default();
+    if code_overlays(syntax) {
+        styles.selection = Some(
+            nsh_core::element::Style::default()
+                .with(
+                    nsh_core::StyleKey::BackgroundColor,
+                    nsh_core::PropertyValue::Color(Some(
+                        crate::origami::current_color("selected-bg").into(),
+                    )),
+                )
+                .into(),
+        );
+    }
+    styles
+}
+
+fn code_hit_class(current: bool) -> &'static str {
+    if current {
+        "bg-(--active-hit-bg) underline decoration-(--apricot) decoration-2"
+    } else {
+        "bg-(--active-hit-bg) underline decoration-(--apricot) decoration-1"
+    }
+}
+
 impl Document {
     fn editable_body_ready(&self) -> bool {
         self.large.is_none()
@@ -4966,6 +4998,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
+                    .styles(move || source_selection_style(syntax.get()))
                     .application_shortcuts(move || shortcut_table.with(shortcut_routes::retired_editor_keys))
                     .initial_scroll_offset(initial_scroll)
                     .initial_scroll_anchor(source_restore.source_anchor.get())
@@ -5015,7 +5048,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     let mut mark = nsh_base::editor::EditorDecoration::default();
                                     mark.range = found.range;
                                     mark.class = Some(
-                                        "bg-(--apricot-soft) text-(--warning-fg) underline".into(),
+                                        if code_overlays(syntax.get()) { code_hit_class(true) }
+                                        else { "bg-(--apricot-soft) text-(--warning-fg) underline" }.into(),
                                     );
                                     marks.push(mark);
                                 }
