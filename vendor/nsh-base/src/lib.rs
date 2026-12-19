@@ -37,6 +37,9 @@ pub mod synthetic_rows {
     pub const RICH_PREFIX: &str = "texzi.perf3.rich.";
 }
 
+#[doc(hidden)]
+pub mod synthetic_cost;
+
 mod accordion;
 mod alert_dialog;
 #[cfg(any(feature = "editor", feature = "rich-editor"))]

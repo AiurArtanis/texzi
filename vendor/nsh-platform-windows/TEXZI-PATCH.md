@@ -217,3 +217,7 @@ PERF3 joins post-Store Text mounts, including newly virtualized rows, to
 their source display range or rich selection coordinates after attachment.
 The same live input owner, synthetic glyph in the damaged clip and successful
 main-window Present remain mandatory. See performance::edits::tests.
+
+PERF3 ten-step diagnostic only: opt-in inclusive work counters from Store
+receipt to settlement. No text or paths are recorded. Extra COST1 records
+exclude the run from the ordinary percentile report.

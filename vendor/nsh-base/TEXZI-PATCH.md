@@ -150,3 +150,7 @@ The editor keeps lexical tokens across layout-only changes to font, indentation 
 PERF3 only: a process-local observer reports display-map byte intervals or
 selected rich block/cell and model offsets to the Windows synthetic recorder.
 No text crosses this interface. Normal rendering retains its original ids.
+
+PERF3 ten-step diagnostic only: opt-in inclusive work counters from Store
+receipt to settlement. No text or paths are recorded. Extra COST1 records
+exclude the run from the ordinary percentile report.

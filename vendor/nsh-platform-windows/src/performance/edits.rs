@@ -1,6 +1,7 @@
 //! One synthetic editor, isolated process, one predeclared anchor. No text is logged.
 use super::{Target, body_scope, rich_document, tick};
 use crate::view::{NshView, WeakView};
+use nsh_base::synthetic_cost::{self as cost, Phase};
 use nsh_base::synthetic_rows::{self, Location};
 use std::{
     path::PathBuf,
@@ -110,6 +111,9 @@ pub fn configuration() -> Option<&'static Case> {
                 return None;
             }
         }
+        if case.count == 10 && std::env::var("TEXZI_SYNTHETIC_EDIT_STAGES").as_deref() == Ok("1") {
+            let _ = cost::RECORD.set(note);
+        }
         let _ = synthetic_rows::OBSERVER.set(observe_row);
         Some(case)
     })
@@ -122,6 +126,7 @@ struct Run {
     revision: u64,
     done: usize,
     source_sink_len: usize,
+    costs: [(u64, u64, u64); 7],
     rows: std::collections::BTreeMap<u64, Location>,
     input: i64,
     commit: i64,
@@ -133,6 +138,11 @@ impl Case {
         self.run
             .lock()
             .is_ok_and(|r| !r.failed && r.done == self.count && r.input == 0)
+    }
+    pub(super) fn incomplete_costs(&self, trace: &super::Trace) {
+        if let Ok(r) = self.run.lock() {
+            r.close_costs(trace);
+        }
     }
     pub(super) fn partial(&self) -> Option<String> {
         let r = self.run.lock().ok()?;
@@ -242,7 +252,44 @@ impl Case {
             return;
         }
         r.commit = now;
+        if cost::RECORD.get().is_some() {
+            r.costs = Default::default();
+            cost::GENERATION.store(r.done + 1, std::sync::atomic::Ordering::Release);
+        }
         r.revision = revision;
+    }
+}
+
+fn note(seq: usize, phase: Phase, units: usize, elapsed: std::time::Duration) {
+    if let Some(case) = active()
+        && let Ok(mut r) = case.run.lock()
+    {
+        r.record(seq, phase, units, elapsed);
+    }
+}
+
+impl Run {
+    fn record(&mut self, seq: usize, phase: Phase, units: usize, elapsed: std::time::Duration) {
+        if self.failed || self.done + 1 != seq || self.commit == 0 {
+            return;
+        }
+        let (calls, amount, ns) = &mut self.costs[phase as usize];
+        *calls += 1;
+        *amount += units as u64;
+        *ns = ns.saturating_add(elapsed.as_nanos() as u64);
+    }
+    fn close_costs(&self, trace: &super::Trace) {
+        if cost::RECORD.get().is_none() || self.commit == 0 {
+            return;
+        }
+        cost::GENERATION.store(0, std::sync::atomic::Ordering::Release);
+        let mut line = format!("TEXZI_COST1 {} {}", self.done + 1, self.revision);
+        for (calls, units, ns) in self.costs {
+            use std::fmt::Write;
+            let _ = write!(line, " {calls} {units} {ns}");
+        }
+        line.push('\n');
+        trace.batch_line(&line);
     }
 }
 
@@ -580,6 +627,7 @@ impl super::Trace {
             next,
             SIZE + new.len()
         );
+        r.close_costs(self);
         self.batch_line(&line);
         r.done += 1;
         r.input = 0;
@@ -605,6 +653,20 @@ impl super::Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stage_totals_exclude_precommit_and_late_work() {
+        let mut r = Run::default();
+        let elapsed = std::time::Duration::from_nanos(27);
+        r.record(1, Phase::Layout, 100, elapsed);
+        r.commit = 1;
+        r.record(1, Phase::Layout, 5, elapsed);
+        r.record(1, Phase::Layout, 7, elapsed);
+        r.done = 1;
+        r.record(1, Phase::Layout, 100, elapsed);
+        assert_eq!(r.costs[Phase::Layout as usize], (2, 12, 54));
+        assert_eq!(r.costs[Phase::Record as usize], (0, 0, 0));
+    }
+
     #[test]
     fn wrapped_source_requires_current_absolute_slice_and_actual_glyph() {
         let base = "中文 English 😀 | 0123456789 xxxxxxxxxxxxxxxxxxxxxxxx  ";

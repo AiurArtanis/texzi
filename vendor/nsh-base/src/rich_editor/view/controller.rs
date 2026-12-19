@@ -791,6 +791,8 @@ impl Rv {
         let mut geo = self.geo.borrow_mut();
         let views = self.node_views.borrow();
         let prev_blocks = tree.positions.len();
+        let _sample =
+            crate::synthetic_cost::enter(crate::synthetic_cost::Phase::SyncTree, prev_blocks);
         let tree_ref = &mut *tree;
         tree_ref.folds.restore(&mut tree_ref.children);
         let prev_texts = geo.texts.len();

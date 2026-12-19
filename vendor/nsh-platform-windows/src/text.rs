@@ -1739,6 +1739,7 @@ impl DWriteTextEngine {
 
     /// Draws `layout` into a recorder.
     fn record(layout: &IDWriteTextLayout, placeholders: &[IDWriteInlineObject]) -> Recording {
+        let _sample = nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Record, 1);
         let recorder = windows_core::ComObject::new(Recorder {
             placeholders: placeholders.iter().map(|p| p.as_raw() as usize).collect(),
             out: RefCell::default(),
@@ -1911,6 +1912,8 @@ impl TextEngine for DWriteTextEngine {
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Prepare, t.text.len());
         let text: Vec<u16> = t.text.encode_utf16().collect();
         let rtl = t
             .writing_direction
@@ -2017,6 +2020,8 @@ impl TextEngine for DWriteTextEngine {
     }
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Measure, p.text.len());
         let max_width = max_width.map(|m| m.0);
         let shown = self.configure(p, max_width);
         let Some(layout) = &p.layout else {
@@ -2055,6 +2060,10 @@ impl TextEngine for DWriteTextEngine {
     }
 
     fn first_baseline(&self, p: &Prepared, width: Points) -> Option<Points> {
+        let _sample = nsh_base::synthetic_cost::enter(
+            nsh_base::synthetic_cost::Phase::Baseline,
+            p.text.len(),
+        );
         // Typeset at the size it measures `width` wide, as the text is laid
         // out: the baseline of its first line (a run's is the same `top +
         // ascent`; the line, as a line of only a break or an attachment has
@@ -2066,6 +2075,8 @@ impl TextEngine for DWriteTextEngine {
     }
 
     fn layout(&self, p: &Prepared, size: Size<Points>) -> TextLayout {
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Layout, p.text.len());
         let shown = self.configure(p, Some(size.width.0));
         let Some(layout) = &p.layout else {
             return TextLayout(Arc::new(WinLayout::default()));
@@ -2725,6 +2736,10 @@ impl Painter<'_> {
         over: Option<Color>,
         source: Option<&source_ink::Foreground<'_>>,
     ) {
+        let _sample = nsh_base::synthetic_cost::enter(
+            nsh_base::synthetic_cost::Phase::Paint,
+            layout.runs.len(),
+        );
         let default = ResolvedTextStyle::default();
         let style = |index: u32| {
             text.spans

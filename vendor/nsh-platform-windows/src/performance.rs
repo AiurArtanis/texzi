@@ -630,6 +630,7 @@ impl Drop for Trace {
         if let Some((case, _)) = &self.edits
             && !case.complete()
         {
+            case.incomplete_costs(self);
             if let Some(line) = case.partial() {
                 self.batch_line(&line);
             }
