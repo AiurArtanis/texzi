@@ -2186,7 +2186,11 @@ impl Shell {
         }
     }
     fn resume_quick(self: &Rc<Self>, root: Option<PathBuf>) {
-        let monitored = self.discovery_watch.borrow().is_some();
+        let monitored = self
+            .discovery_watch
+            .borrow()
+            .as_ref()
+            .is_some_and(directory_watch::Watch::active);
         let cached = self.limited_scan.borrow().clone();
         if let Some((path, when)) = cached
             && root.as_ref() == Some(&path)
@@ -2201,14 +2205,7 @@ impl Shell {
             self.start_quick_for(root, "watch-revalidate");
             return;
         }
-        self.start_quick_for(
-            root,
-            if monitored {
-                "file-scope"
-            } else {
-                "watch-unavailable"
-            },
-        );
+        self.start_quick_for(root, "file-scope");
     }
     fn start_quick_for(self: &Rc<Self>, root: Option<PathBuf>, reason: &'static str) {
         self.limited_scan.take();
@@ -2235,12 +2232,23 @@ impl Shell {
             return;
         };
         let limits = policy.limits;
-        let work = blocking(move || {
-            crate::quick_open::discover(&worker_root, &policy, &worker_cancel, reason)
-        });
+        let registration = self.watch_registration();
         let shell = self.clone();
         spawn(async move {
-            let result = work.await.map_err(|e| e.to_string());
+            let monitored = registration.await;
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let reason = if monitored {
+                reason
+            } else {
+                "watch-unavailable"
+            };
+            let result = blocking(move || {
+                crate::quick_open::discover(&worker_root, &policy, &worker_cancel, reason)
+            })
+            .await
+            .map_err(|e| e.to_string());
             if shell.settings.folder_rules(&root) == rules {
                 shell.finish_quick_scan(root, &cancel, limits, result);
             }

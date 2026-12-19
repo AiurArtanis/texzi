@@ -62,6 +62,7 @@ impl Batch {
 }
 
 pub(super) struct Watch {
+    registered: tokio::sync::watch::Receiver<bool>,
     stop: Arc<AtomicBool>,
     batch: Arc<Mutex<Batch>>,
 }
@@ -73,42 +74,78 @@ impl Drop for Watch {
 
 impl Watch {
     pub(super) fn new(root: &Path) -> Option<Self> {
-        let file = OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY)
-            .custom_flags(
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
-            )
-            .open(root)
-            .ok()?;
-        if file.metadata().ok()?.file_attributes() & 0x400 != 0 {
-            return None;
-        }
+        let root = root.to_owned();
+        let (ready, registered) = tokio::sync::watch::channel(false);
         let stop = Arc::new(AtomicBool::new(false));
         let batch = Arc::new(Mutex::new(Batch::default()));
         let watch = Self {
+            registered,
             stop: stop.clone(),
             batch: batch.clone(),
         };
         std::thread::Builder::new()
             .name("texzi-workspace-watch".into())
             .spawn(move || {
-                if !monitor(file, &stop, &batch)
-                    && let Ok(mut changes) = batch.lock()
-                {
+                let ok = OpenOptions::new()
+                    .access_mode(FILE_LIST_DIRECTORY)
+                    .custom_flags(
+                        FILE_FLAG_BACKUP_SEMANTICS
+                            | FILE_FLAG_OPEN_REPARSE_POINT
+                            | FILE_FLAG_OVERLAPPED,
+                    )
+                    .open(&root)
+                    .is_ok_and(|file| {
+                        file.metadata()
+                            .is_ok_and(|meta| meta.is_dir() && !crate::quick_open::linked(&meta))
+                            && monitor(file, &stop, &batch, &ready)
+                    });
+                if !ok && let Ok(mut changes) = batch.lock() {
                     changes.failed = true;
-                    changes.rebuild = Some("watch-failed");
+                    // Before registration there was no covered snapshot to lose:
+                    // waiting scans will resume once, in unwatched mode.
+                    if *ready.borrow() {
+                        changes.rebuild = Some("watch-failed");
+                    }
                 }
             })
             .ok()?;
         Some(watch)
     }
+
+    pub(super) fn active(&self) -> bool {
+        *self.registered.borrow() && self.registered.has_changed().is_ok()
+    }
 }
 
-fn monitor(file: File, stop: &AtomicBool, batch: &Mutex<Batch>) -> bool {
+impl Shell {
+    // A scan starts after the first successful kernel request, never merely
+    // after thread creation. A failed startup drops the sender instead.
+    pub(super) fn watch_registration(&self) -> impl std::future::Future<Output = bool> + use<> {
+        let receiver = self
+            .discovery_watch
+            .borrow()
+            .as_ref()
+            .map(|w| w.registered.clone());
+        async move {
+            let Some(mut receiver) = receiver else {
+                return false;
+            };
+            receiver.wait_for(|registered| *registered).await.is_ok()
+        }
+    }
+}
+
+fn monitor(
+    file: File,
+    stop: &AtomicBool,
+    batch: &Mutex<Batch>,
+    ready: &tokio::sync::watch::Sender<bool>,
+) -> bool {
     let handle = file.as_raw_handle();
     // Exactly one outstanding operation per handle. The buffer and OVERLAPPED
     // stay on this worker until completion (including cancellation on shutdown).
     let mut storage = [0u32; 16384];
+    let mut first = true;
     while !stop.load(Ordering::Acquire) {
         let mut operation = OVERLAPPED::default();
         let mut count = 0;
@@ -130,6 +167,10 @@ fn monitor(file: File, stop: &AtomicBool, batch: &Mutex<Batch>) -> bool {
             ) == 0
             {
                 return false;
+            }
+            if first {
+                first = false;
+                ready.send_replace(true);
             }
             loop {
                 if GetOverlappedResultEx(handle, &operation, &mut count, 100, 0) != 0 {
@@ -156,6 +197,8 @@ fn monitor(file: File, stop: &AtomicBool, batch: &Mutex<Batch>) -> bool {
             changes.names.clear();
             changes.rebuild = Some("watch-overflow");
         }
+        #[cfg(test)]
+        ready.send_modify(|_| {}); // let tests wait for actual completions
     }
     true
 }
@@ -266,6 +309,94 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_directory_watch_covers_changes_immediately_after_registration() {
+        use std::{
+            fs,
+            sync::mpsc,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+        // Real kernel completions drive each assertion. A timeout only fails
+        // the test; it is never used as evidence that startup completed.
+        let root = std::env::temp_dir().join(format!(
+            "texzi-watch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Fixture(root.clone());
+        let watch = Watch::new(&root).expect("watch worker");
+        let mut receiver = watch.registered.clone();
+        let (tx, rx) = mpsc::channel();
+        let collector = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                while receiver.changed().await.is_ok() {
+                    if tx.send(*receiver.borrow_and_update()).is_err() {
+                        break;
+                    }
+                }
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let event = || rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        assert_eq!(event(), Ok(true));
+        assert!(watch.active());
+        let observed = |expected: &[&str]| {
+            loop {
+                {
+                    let mut batch = watch.batch.lock().unwrap();
+                    assert!(!batch.failed && batch.rebuild.is_none());
+                    if expected
+                        .iter()
+                        .all(|name| batch.names.contains(Path::new(name)))
+                    {
+                        batch.names.clear();
+                        return;
+                    }
+                }
+                assert_eq!(event(), Ok(true), "missing {expected:?}");
+            }
+        };
+        let first = root.join("初稿.md");
+        let other = root.join("second.md");
+        fs::write(&first, b"one").unwrap();
+        observed(&["初稿.md"]);
+        fs::rename(&first, &other).unwrap();
+        observed(&["初稿.md", "second.md"]);
+        fs::remove_file(&other).unwrap();
+        observed(&["second.md"]);
+        drop(watch);
+        while event().is_ok() {}
+        assert!(
+            collector.is_finished() || matches!(event(), Err(mpsc::RecvTimeoutError::Disconnected))
+        );
+        collector.join().unwrap();
+        let missing = Watch::new(&root.join("missing")).unwrap();
+        let mut gate = missing.registered.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(
+            runtime
+                .block_on(gate.wait_for(|registered| *registered))
+                .is_err()
+        );
+        assert!(!missing.active());
+        assert!(missing.batch.lock().unwrap().rebuild.is_none());
+    }
+
     #[test]
     fn directory_notifications_pair_renames_and_reject_unsafe_or_missing_data() {
         let row = |name: &str, next: bool| {
