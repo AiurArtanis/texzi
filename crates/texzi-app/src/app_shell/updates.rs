@@ -130,6 +130,8 @@ impl Controller {
         }
         self.automatic.set(automatic);
         let ticket = self.begin_request(shell);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancel_download.replace(Some(cancelled.clone()));
         shell.notifications.dismiss_source("updates.check-failed");
         shell.notifications.dismiss_source("updates.available");
         shell
@@ -154,7 +156,7 @@ impl Controller {
             let reply = self.replies.borrow_mut().pop_front();
             spawn(async move {
                 let fetch = async move {
-                    blocking(move || update_release::check(distribution))
+                    blocking(move || update_release::check(distribution, &cancelled))
                         .await
                         .unwrap_or(Err(CheckError::Network))
                 };
@@ -186,6 +188,9 @@ impl Controller {
         if automatic && !auto_enabled(shell) {
             self.cancel();
             return;
+        }
+        if let Some(cancelled) = self.cancel_download.borrow_mut().take() {
+            cancelled.store(true, Ordering::Release);
         }
         let (level, event) = match &result {
             Ok(Some(_)) => (Severity::Success, Event::Available),
@@ -565,7 +570,11 @@ impl Controller {
                         notifications::Severity::Success,
                         crate::i18n::Message::Resource("updates.updateReady"),
                         crate::i18n::Message::Resource(
-                            "updates.packageVerifiedKeepDraftsBeforeRestarting",
+                            if self.distribution == Distribution::Native {
+                                "updates.nativeVerified"
+                            } else {
+                                "updates.packageVerifiedKeepDraftsBeforeRestarting"
+                            },
                         ),
                         Some(notifications::Action::new(
                             crate::i18n::Message::Resource("updates.viewUpdate"),
@@ -838,7 +847,7 @@ impl Controller {
                     owner.notice.set(crate::i18n::text(key).into());
                 } else {
                     owner.modal.set(false);
-                    nsh_core::element::restart();
+                    nsh_core::element::desktop::restart();
                 }
             })
         });

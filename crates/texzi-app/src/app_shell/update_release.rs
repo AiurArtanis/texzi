@@ -281,11 +281,19 @@ fn native_offer(
     }))
 }
 
-pub(super) fn check(distribution: Distribution) -> Result<Option<Offer>, CheckError> {
+pub(super) fn check(
+    distribution: Distribution,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Option<Offer>, CheckError> {
     let current =
         semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo supplies a valid version");
     let agent = client(Duration::from_secs(15));
     read_offer(&current, distribution, |url, limit| {
+        // Do not start the next metadata request when the previous one was
+        // cancelled (including a policy change while its HTTP read was pending).
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CheckError::Network);
+        }
         agent
             .get(url)
             .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
