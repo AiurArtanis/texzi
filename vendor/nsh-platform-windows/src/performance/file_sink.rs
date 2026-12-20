@@ -72,6 +72,10 @@ pub(super) fn display(root: &Path) -> io::Result<File> {
     create_new(root, "display.txt")
 }
 
+pub(super) fn verdicts(root: &Path) -> io::Result<File> {
+    create_new(root, "wheel-verdicts.txt")
+}
+
 pub(super) fn pointer(root: &Path) -> io::Result<File> {
     create_new(root, "pointer.txt")
 }

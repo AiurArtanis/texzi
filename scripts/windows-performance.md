@@ -112,3 +112,21 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 在全新合成根和原采集条件下，同时设 `TEXZI_SYNTHETIC_TRACE_FILE=1`、`TEXZI_SYNTHETIC_DISPLAY=1`。正常退出后另读根下独占新建的 `display.txt`，只接受本轮唯一完整 LF 行 `TEXZI_DISPLAY1 状态 物理宽 物理高 DPI scale Hz`。原事件序列和校验仍须独立通过。缺件、退出中断、原目录已有同名文件或未知字段不能用于刷新率分组。原 wheelHz 是 QPC 计数频率。
 
 首次主窗显示后与关闭前读取对应屏幕。仅 stable 且全部数值有效时按显示模式分组，unknown 保留已知值。跨屏、DPI 或拓扑变化标 changed，返回原屏也不恢复。未收到的瞬时变化无法排除。Hz 为系统报告的显示模式整数频率，不能据此断言实际扫描时刻或可变刷新率。开启此项的启动样本单列。
+
+### 主动滚轮拒收原因（可选）
+
+仅在已开启 `TEXZI_SYNTHETIC_TRACE_FILE=1`、`TEXZI_SYNTHETIC_WHEEL=1` 和
+`TEXZI_SYNTHETIC_DIAGNOSTICS=1` 的普通主动场，另设
+`TEXZI_SYNTHETIC_WHEEL_VERDICTS=1`。沿用合成根、20 MiB 原件校验和实际正文
+绑定。校准场及中文、编辑计时场不启用。固定新建 `wheel-verdicts.txt`，
+绑定后的判定存在内存中，退出时一次写出，不含位置、正文、窗口或设备标识。
+
+每条为 `TEXZI_WHEEL1 原序号 原事件 原因`，按序号关联 `events.txt`。
+`wheel/notch` 表示接收，`motion` 打开待核队列，`scroll/scroll_more`
+区分 `exact` 精确请求与 `pixel` 唯一像素匹配。重绘不增记帧。
+`unmatched` 的 `scale/binding/frame/request` 分别表示比例变化、绑定失效、
+绘制位置变化、帧内请求变化；`expired/invalid/reverse/no_candidate/ambiguous`
+分别表示超过手势区间、非有限值、逆向、无候选、多个候选。
+`foreign` 和 `interrupted` 同样保留拒收。尾行为
+`TEXZI_WHEEL1 end或failed 原账总数 原账校验和 侧录条数`。任一序号、事件、
+尾行或计数不符即弃用侧录。正式取数仍只按原账判定，任何拒收均不得由侧录抵消。

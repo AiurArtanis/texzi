@@ -159,13 +159,28 @@ impl Motion {
         if continuing { "notch" } else { "wheel" }
     }
 
-    pub(crate) fn moved(&mut self, y: f32, tick: i64, frequency: i64) -> Option<&'static str> {
-        if !self.active(tick, frequency)
-            || !y.is_finite()
-            || y <= self.requested
-            || self.pending.len() >= 256
-        {
-            return Some("foreign");
+    #[cfg(test)]
+    fn moved(&mut self, y: f32, tick: i64, frequency: i64) -> Option<&'static str> {
+        self.request(y, tick, frequency).map(|(kind, _)| kind)
+    }
+
+    pub(crate) fn request(
+        &mut self,
+        y: f32,
+        tick: i64,
+        frequency: i64,
+    ) -> Option<(&'static str, &'static str)> {
+        if !self.active(tick, frequency) {
+            return Some(("foreign", "expired"));
+        }
+        if !y.is_finite() {
+            return Some(("foreign", "invalid"));
+        }
+        if y <= self.requested {
+            return Some(("foreign", "non_forward"));
+        }
+        if self.pending.len() >= 256 {
+            return Some(("foreign", "queue_full"));
         }
         self.requested = y;
         // Forward requests between a submitted fractional offset and its
@@ -176,7 +191,7 @@ impl Motion {
             return None;
         }
         self.pending.push_back(y);
-        (self.pending.len() == 1).then_some("motion")
+        (self.pending.len() == 1).then_some(("motion", "pending"))
     }
 
     pub(crate) fn submit(
@@ -185,33 +200,54 @@ impl Motion {
         tick: i64,
         frequency: i64,
     ) -> Option<&'static str> {
+        self.decide(painted, tick, frequency).map(|(kind, _)| kind)
+    }
+
+    pub(crate) fn decide(
+        &mut self,
+        painted: f32,
+        tick: i64,
+        frequency: i64,
+    ) -> Option<(&'static str, &'static str)> {
         if painted == self.shown {
             return None; // A repaint cannot consume a pending move.
         }
-        if !self.active(tick, frequency) || !painted.is_finite() || painted < self.shown {
-            return Some("unmatched");
+        if !self.active(tick, frequency) {
+            return Some(("unmatched", "expired"));
         }
-        // A layout is rounded to device pixels. Prefer an exact match;
-        // refuse ambiguous neighbours instead of guessing which was drawn.
-        let index = self.pending.iter().position(|&v| v == painted).or_else(|| {
+        if !painted.is_finite() {
+            return Some(("unmatched", "invalid"));
+        }
+        if painted < self.shown {
+            return Some(("unmatched", "reverse"));
+        }
+        // Preserve exact-match priority and never choose between neighbours.
+        let (index, reason) = if let Some(i) = self.pending.iter().position(|&v| v == painted) {
+            (i, "exact")
+        } else {
             let mut near = self
                 .pending
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| self.matches_pixel(**v, painted));
-            let (i, _) = near.next()?;
-            near.next().is_none().then_some(i)
-        });
-        let Some(index) = index else {
-            return Some("unmatched");
+            let Some((i, _)) = near.next() else {
+                return Some(("unmatched", "no_candidate"));
+            };
+            if near.next().is_some() {
+                return Some(("unmatched", "ambiguous"));
+            }
+            (i, "pixel")
         };
         self.pending.drain(..=index);
         self.shown = painted;
-        Some(if self.pending.is_empty() {
-            "scroll"
-        } else {
-            "scroll_more"
-        })
+        Some((
+            if self.pending.is_empty() {
+                "scroll"
+            } else {
+                "scroll_more"
+            },
+            reason,
+        ))
     }
 }
 
@@ -317,6 +353,56 @@ mod tests {
             assert_eq!(m.submit(32., 109, 1000), None);
             assert_eq!(m.submit(16., 110, 1000), Some("unmatched"));
         }
+    }
+
+    #[test]
+    fn verdicts_preserve_all_rejected_offsets_until_a_proven_present() {
+        let mut m = Motion::default();
+        assert!(m.bind_scale(1.));
+        assert_eq!(m.notch(0, 1000), "wheel");
+        assert_eq!(m.moved(4.1, 1, 1000), Some("motion"));
+        assert_eq!(m.moved(4.8, 2, 1000), None);
+        for (y, why) in [
+            (f32::NAN, "invalid"),
+            (-1., "reverse"),
+            (7., "no_candidate"),
+            (5., "ambiguous"),
+        ] {
+            assert_eq!(m.decide(y, 3, 1000), Some(("unmatched", why)));
+            assert!(!m.settled());
+        }
+        assert_eq!(
+            m.clone().decide(5., 250, 1000),
+            Some(("unmatched", "expired"))
+        );
+        assert_eq!(m.moved(5., 4, 1000), None);
+        assert_eq!(m.decide(5., 5, 1000), Some(("scroll", "exact")));
+        assert_eq!(m.decide(5., 6, 1000), None);
+        assert!(m.settled());
+        assert_eq!(m.moved(8.1, 7, 1000), Some("motion"));
+        assert_eq!(m.moved(12., 8, 1000), None);
+        assert_eq!(m.decide(8., 9, 1000), Some(("scroll_more", "pixel")));
+        assert_eq!(m.decide(12., 10, 1000), Some(("scroll", "exact")));
+    }
+
+    #[test]
+    fn request_failures_do_not_enqueue_foreign_offsets() {
+        let mut m = Motion::default();
+        assert_eq!(m.request(1., 0, 1000), Some(("foreign", "expired")));
+        m.notch(1, 1000);
+        assert_eq!(
+            m.request(f32::INFINITY, 2, 1000),
+            Some(("foreign", "invalid"))
+        );
+        assert_eq!(m.request(0., 2, 1000), Some(("foreign", "non_forward")));
+        for i in 1..=256 {
+            assert_eq!(
+                m.request(i as f32, 3, 1000),
+                (i == 1).then_some(("motion", "pending"))
+            );
+        }
+        assert_eq!(m.request(257., 3, 1000), Some(("foreign", "queue_full")));
+        assert_eq!(m.requested(), 256.);
     }
 
     #[test]

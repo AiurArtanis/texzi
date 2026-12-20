@@ -13,6 +13,7 @@ mod display;
 pub mod edits;
 mod file_sink;
 mod recorder;
+mod verdicts;
 use crate::view::{NshView, WeakView};
 use recorder::{Motion, Recorder};
 
@@ -244,6 +245,7 @@ pub(crate) struct Trace {
     calibration: Option<calibration::Trial>,
     diagnostics: Option<diagnostics::Diagnostics>,
     display: Option<display::Watch>,
+    verdicts: std::cell::OnceCell<verdicts::Log>,
     edits: Option<(&'static edits::Case, edits::Observer)>,
     state: RefCell<Recorder>,
     cjk: bool,
@@ -475,7 +477,7 @@ impl Trace {
                 }));
         }
         if self.manual && self.binding.borrow().is_some() {
-            self.event("foreign", 0, tick());
+            self.decision("foreign", "input", tick());
         }
         self.state
             .borrow_mut()
@@ -507,12 +509,19 @@ impl Trace {
         } else {
             self.motion.borrow_mut().notch(now, self.frequency)
         };
-        self.event(kind, 0, now);
+        let reason = match kind {
+            "interrupted" => "pending",
+            "foreign" if !vertical_notch => "direction",
+            "foreign" if self.frequency <= 0 => "clock",
+            "foreign" => "target",
+            _ => "accepted",
+        };
+        self.decision(kind, reason, now);
     }
 
     pub(crate) fn interrupt(&self, view: &NshView) {
         if self.manual && self.bound(view) {
-            self.event("foreign", 0, tick());
+            self.decision("foreign", "interrupt", tick());
         }
     }
 
@@ -529,7 +538,7 @@ impl Trace {
         if !self.manual {
             self.event("wheel", 0, tick());
         } else if !self.bound(view) || self.forwarding.take() != Some((dx, dy)) {
-            self.event("foreign", 0, tick());
+            self.decision("foreign", "forward", tick());
         }
     }
 
@@ -545,12 +554,12 @@ impl Trace {
                 d.moved.set(true);
             }
             let event = if wheel_or_frame {
-                self.motion.borrow_mut().moved(y, now, self.frequency)
+                self.motion.borrow_mut().request(y, now, self.frequency)
             } else {
-                Some("foreign")
+                Some(("foreign", "non_wheel"))
             };
-            if let Some(kind) = event {
-                self.event(kind, 0, now);
+            if let Some((kind, reason)) = event {
+                self.decision(kind, reason, now);
             }
         }
     }
@@ -607,19 +616,25 @@ impl Trace {
             {
                 self.binding.replace(frame.binding);
                 self.arm_diagnostics(None);
+                self.arm_verdicts();
                 self.event("bound", 0, end);
             } else {
                 self.event("unbound", 0, end);
             }
         } else if self.binding.borrow().is_some() && !self.motion.borrow().same_scale(frame.scale) {
-            self.event("unmatched", 0, end);
+            self.decision("unmatched", "scale", end);
         } else if let Some(y) = frame.painted_y {
-            if self.binding.borrow().as_ref().and_then(Binding::position) != Some(y)
-                || frame.requested != self.motion.borrow().requested()
+            let position = self.binding.borrow().as_ref().and_then(Binding::position);
+            if position.is_none() || y.is_nan() {
+                self.decision("unmatched", "binding", end);
+            } else if position != Some(y) {
+                self.decision("unmatched", "frame", end);
+            } else if frame.requested != self.motion.borrow().requested() {
+                self.decision("unmatched", "request", end);
+            } else if let Some((kind, reason)) =
+                self.motion.borrow_mut().decide(y, end, self.frequency)
             {
-                self.event("unmatched", 0, end);
-            } else if let Some(kind) = self.motion.borrow_mut().submit(y, end, self.frequency) {
-                self.event(kind, 0, end);
+                self.decision(kind, reason, end);
             }
         }
     }
@@ -664,6 +679,9 @@ impl Drop for Trace {
         }
         if let Some(file) = self.file.get() {
             let _ = file_sink::write(file, &line);
+        }
+        if let Some(log) = self.verdicts.get() {
+            log.finish(status, self.emitted.get(), self.checksum.get());
         }
     }
 }

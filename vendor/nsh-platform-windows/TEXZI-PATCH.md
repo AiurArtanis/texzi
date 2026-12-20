@@ -254,3 +254,12 @@ sample the original main window after show and on close. Compare monitor
 identity in memory only. A topology, DPI or monitor transition invalidates
 the sample. Report display mode separately in display.txt without changing
 the trace protocol. See performance::display::tests and file_sink::tests.
+
+### Manual wheel decision diagnostics (#226)
+
+The optional wheel-verdicts sidecar requires the validated manual fixture,
+diagnostics, the file mirror, a bound source body and an explicit opt-in.
+It buffers fixed verdicts by PERF2 sequence and writes once on teardown.
+The recorder retains exact-first, unique-pixel and rejection rules. Tests
+cover ambiguous candidates, rejected requests, disabled modes and ledger
+alignment. The standalone recorder test remains independent of Win32.

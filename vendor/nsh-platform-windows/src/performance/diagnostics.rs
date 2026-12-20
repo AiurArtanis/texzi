@@ -124,6 +124,10 @@ impl Diagnostics {
             .then(Self::default)
     }
 
+    pub(super) fn wheel_armed(&self) -> bool {
+        self.output.get().is_some() && self.owner.borrow().is_none()
+    }
+
     pub(super) fn arm(&self, root: &Path, owner: Option<WeakView>) {
         if self.context.get().is_some() {
             return;
