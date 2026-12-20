@@ -99,6 +99,35 @@ impl fmt::Debug for Node {
 /// `child_before`).
 pub type ChildInfo = (Option<Node>, usize, usize);
 
+/// A prefix or suffix of this immutable text has just one cut point. Seek
+/// from the nearer end, using the UTF-16 length stored with the same text.
+/// A split surrogate needs the original rounding and recounting path.
+fn edge_slice(text: &str, len: usize, from: usize, to: usize) -> Option<&str> {
+    if from >= to || (from != 0 && to != len) {
+        return None;
+    }
+    let at = if from == 0 { to } else { from };
+    let mut chars = text.chars();
+    let byte = if at <= len / 2 {
+        let mut left = at;
+        while left > 0 {
+            left = left.checked_sub(chars.next()?.len_utf16())?;
+        }
+        text.len() - chars.as_str().len()
+    } else {
+        let mut right = len - at;
+        while right > 0 {
+            right = right.checked_sub(chars.next_back()?.len_utf16())?;
+        }
+        chars.as_str().len()
+    };
+    Some(if from == 0 {
+        &text[..byte]
+    } else {
+        &text[byte..]
+    })
+}
+
 impl Node {
     pub(crate) fn new(ty: NodeType, attrs: Attrs, content: Fragment, marks: Vec<Mark>) -> Node {
         Node(Arc::new(NodeInner {
@@ -112,6 +141,10 @@ impl Node {
 
     pub(crate) fn new_text(ty: NodeType, text: Arc<str>, marks: Vec<Mark>) -> Node {
         let len = utf16_len(&text);
+        Self::new_sized_text(ty, text, marks, len)
+    }
+
+    fn new_sized_text(ty: NodeType, text: Arc<str>, marks: Vec<Mark>, len: usize) -> Node {
         Node(Arc::new(NodeInner {
             ty,
             attrs: Attrs::new(),
@@ -328,6 +361,14 @@ impl Node {
             let to = to.min(*len);
             if from == 0 && to == *len {
                 return self.clone();
+            }
+            if let Some(part) = edge_slice(text, *len, from, to) {
+                return Self::new_sized_text(
+                    self.0.ty.clone(),
+                    Arc::from(part),
+                    self.0.marks.clone(),
+                    to - from,
+                );
             }
             return self.with_text(utf16_slice(text, from, to));
         }

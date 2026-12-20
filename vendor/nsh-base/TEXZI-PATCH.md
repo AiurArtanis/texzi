@@ -52,6 +52,12 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Rich editor
 
+- Text prefixes and suffixes in `rich_editor/model/node.rs` seek the cut
+  point from the nearer end of the immutable run. An exact scalar boundary
+  lets the slice inherit its UTF-16 length by subtraction. Cuts inside a
+  surrogate pair retain the original rounding rule. See the application
+  test `rich_text_cuts_match_utf16_slices_and_keep_marked_run_identity`.
+
 - Character steps in `rich_editor/view/controller.rs` borrow a textblock's
   single text run and use its cached UTF-16 length to seek from the nearer
   end. The Unicode grapheme cursor can inspect the entire string. Mixed
