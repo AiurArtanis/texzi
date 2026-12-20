@@ -40,6 +40,37 @@ fn mounted_word_erase_preserves_authored_neighbors_and_history() {
     }
 }
 
+#[test]
+fn mounted_long_paragraph_deletes_one_grapheme_from_either_edge() {
+    // Beyond Quiet's caret limit, the mounted key goes to the native rich
+    // controller. Keep the target in one leaf, with both UTF-16 and byte
+    // offsets differing from character counts along the way.
+    let pad = "文𠀀abc".repeat(1_400);
+    let tail = "\n\nTail __keep__ &amp;\n";
+    for (left, cluster, right) in [
+        ("中", "e\u{301}", pad.as_str()),
+        (pad.as_str(), "👩🏽‍💻", "終"),
+        ("ab", "🇨🇳", pad.as_str()),
+        (pad.as_str(), "ש\u{5b8}", "לום"),
+    ] {
+        let source = format!("{left}{cluster}{right}{tail}");
+        let expected = format!("{left}{right}{tail}");
+        let pos = left.encode_utf16().count() + 1;
+        for (key, byte) in [
+            ("backspace", left.len() + cluster.len()),
+            ("delete", left.len()),
+        ] {
+            let case = serde_json::json!({
+                "id":"long-grapheme", "source":source, "caretByte":byte,
+                "bom":true, "exactKeySequence":true,
+                "steps":[{"key":key, "raw":expected, "selection":[pos,pos], "ownUndo":true}],
+                "final":expected
+            });
+            crate::quiet_input_tests::run_case(&case, "\r\n");
+        }
+    }
+}
+
 fn short_document() -> String {
     let raw = format!("中文 English 😀 | 0123456789 {}\n\n", "x".repeat(24)).repeat(20_000);
     assert_eq!(
