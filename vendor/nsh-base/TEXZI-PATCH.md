@@ -52,6 +52,14 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Rich editor
 
+- Character steps in `rich_editor/view/controller.rs` borrow a textblock's
+  single text run and use its cached UTF-16 length to seek from the nearer
+  end. The Unicode grapheme cursor can inspect the entire string. Mixed
+  inline content and offsets inside a scalar or cluster retain the original
+  boundary search. Word movement and input rules are unchanged. See
+  `character_steps_match_full_segmentation_at_every_utf16_offset` and the
+  mounted `mounted_long_paragraph_deletes_one_grapheme_from_either_edge`.
+
 - The hidden input in `rich_editor/view/controller.rs` routes a single
   ordinary text change by extended grapheme. Replacing a selection cannot
   leave part of a combined character in the first undo entry. Separate

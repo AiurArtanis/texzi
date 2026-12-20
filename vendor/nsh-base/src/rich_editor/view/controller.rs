@@ -20,7 +20,7 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::Value;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
@@ -2018,14 +2018,7 @@ impl Rv {
         let p = doc.resolve(head).ok()?;
         if p.parent().inline_content() {
             let start = p.start(p.depth);
-            let text = inline_text(p.parent());
-            let off = head - start;
-            let next = if dir > 0 {
-                next_boundary(&text, off)
-            } else {
-                prev_boundary(&text, off)
-            };
-            if let Some(next) = next {
+            if let Some(next) = char_boundary(p.parent(), head - start, dir > 0) {
                 let at = doc.resolve(start + next).ok()?;
                 return Some(TextSelection::new(at.clone(), at).into());
             }
@@ -4135,6 +4128,58 @@ pub(crate) fn inline_text(block: &Node) -> String {
     out
 }
 
+fn char_boundary(block: &Node, off: usize, forward: bool) -> Option<usize> {
+    if let [leaf] = block.content().children()
+        && let Some(text) = leaf.text()
+    {
+        let len = leaf.utf16_len();
+        if (forward && off == len) || (!forward && off == 0) {
+            return None;
+        }
+        if let Some(target) = adjacent_grapheme(text, len, off, forward) {
+            return Some(target);
+        }
+    }
+    // A cluster can span marks. Keep the original flattened text and atomic
+    // placeholders for mixed runs and the strict < / > rules for interior offsets.
+    let text = inline_text(block);
+    if forward {
+        next_boundary(&text, off)
+    } else {
+        prev_boundary(&text, off)
+    }
+}
+
+/// Borrow the only run. Seek from the nearer end using its cached UTF-16
+/// length, then let the cursor inspect the full string for Unicode context.
+fn adjacent_grapheme(text: &str, len: usize, off: usize, forward: bool) -> Option<usize> {
+    let byte = if off <= len / 2 {
+        utf16_to_byte(text, off)?
+    } else {
+        let mut at = len;
+        let mut byte = text.len();
+        for ch in text.chars().rev() {
+            if at <= off {
+                break;
+            }
+            at = at.checked_sub(ch.len_utf16())?;
+            byte -= ch.len_utf8();
+        }
+        (at == off).then_some(byte)?
+    };
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    if !cursor.is_boundary(text, 0).ok()? {
+        return None;
+    }
+    if forward {
+        let end = cursor.next_boundary(text, 0).ok()??;
+        Some(off + utf16_len(&text[byte..end]))
+    } else {
+        let start = cursor.prev_boundary(text, 0).ok()??;
+        Some(off - utf16_len(&text[start..byte]))
+    }
+}
+
 /// The grapheme boundaries of `text` as UTF-16 offsets.
 fn boundaries(text: &str) -> Vec<usize> {
     let mut out = vec![0];
@@ -4257,6 +4302,59 @@ mod tests {
 
     fn para(t: &str) -> serde_json::Value {
         serde_json::json!({"type": "paragraph", "content": [{"type": "text", "text": t}]})
+    }
+
+    #[test]
+    fn character_steps_match_full_segmentation_at_every_utf16_offset() {
+        let long_cluster = format!("A中e{}👩🏽‍💻Z", "\u{301}".repeat(257));
+        for text in [
+            "a\r\nb𠀀e\u{301}👍🏽c",
+            "👨‍👩‍👧‍👦🏳️‍🌈🇨🇳🇺🇸🇦",
+            "aש\u{5b8}לוםعَرَبِيّ\u{200f}b",
+            "क्षि한\u{600}2क्‍ष",
+            &long_cluster,
+        ] {
+            let state = state_of(serde_json::json!({"type":"doc","content":[para(text)]}));
+            let block = state.doc().child(0);
+            let len = utf16_len(text);
+            let edges = boundaries(text);
+            for off in 0..=len {
+                let left = edges.iter().rev().copied().find(|&x| x < off);
+                let right = edges.iter().copied().find(|&x| x > off);
+                for (forward, expected) in [(false, left), (true, right)] {
+                    assert_eq!(char_boundary(block, off, forward), expected, "{off}");
+                    // At a valid caret the borrowed run itself must suffice.
+                    if edges.contains(&off) {
+                        assert_eq!(
+                            adjacent_grapheme(text, len, off, forward),
+                            expected,
+                            "{off}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn character_steps_preserve_clusters_across_marks_and_inline_placeholders() {
+        let state = state_of(serde_json::json!({"type":"doc","content":[
+            {"type":"paragraph","content":[
+                {"type":"text","text":"e"},
+                {"type":"text","text":"\u{301}","marks":[{"type":"bold"}]},
+                {"type":"hardBreak"},
+                {"type":"text","text":"𠀀"}
+            ]},
+            {"type":"paragraph"}
+        ]}));
+        let block = state.doc().child(0);
+        for (left, right) in [(0, 2), (2, 3), (3, 5)] {
+            assert_eq!(char_boundary(block, left, true), Some(right));
+            assert_eq!(char_boundary(block, right, false), Some(left));
+        }
+        for forward in [false, true] {
+            assert_eq!(char_boundary(state.doc().child(1), 0, forward), None);
+        }
     }
 
     #[test]
