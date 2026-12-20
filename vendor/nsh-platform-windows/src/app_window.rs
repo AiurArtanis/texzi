@@ -679,6 +679,9 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
     surface.drain();
     paint(surface, window);
     crate::window::show(window.hwnd);
+    if let Some(trace) = &surface.performance {
+        trace.display_begin(&window.view, window.hwnd);
+    }
     report_now(surface, window);
 }
 
@@ -978,6 +981,9 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     };
     if window.closed.replace(true) {
         return;
+    }
+    if let Some(trace) = &surface.performance {
+        trace.display_end(&window.view, window.hwnd);
     }
     if let Some(tracking) = &window.work_area {
         tracking.layout.borrow_mut().cancel_dpi_drag();
@@ -1520,6 +1526,12 @@ pub(crate) fn handle(
     lparam: LPARAM,
 ) -> Option<Option<LRESULT>> {
     let window = get(surface, id);
+    if matches!(msg, WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED)
+        && let Some(trace) = &surface.performance
+        && let Some(window) = &window
+    {
+        trace.display_change(&window.view, hwnd, msg != WM_WINDOWPOSCHANGED);
+    }
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1687,6 +1699,9 @@ pub(crate) fn close_all(surface: &Surface) {
 }
 
 fn destroy(surface: &Surface, window: &AppWindow) {
+    if let Some(trace) = &surface.performance {
+        trace.display_end(&window.view, window.hwnd);
+    }
     crate::file_drop::window_closing(surface, window.id);
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);

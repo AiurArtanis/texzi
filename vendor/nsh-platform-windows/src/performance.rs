@@ -9,6 +9,7 @@ mod calibration;
 #[doc(hidden)]
 pub use calibration::FirstPage;
 mod diagnostics;
+mod display;
 pub mod edits;
 mod file_sink;
 mod recorder;
@@ -242,6 +243,7 @@ pub(crate) struct Trace {
     workbench: std::cell::OnceCell<crate::view::WeakView>,
     calibration: Option<calibration::Trial>,
     diagnostics: Option<diagnostics::Diagnostics>,
+    display: Option<display::Watch>,
     edits: Option<(&'static edits::Case, edits::Observer)>,
     state: RefCell<Recorder>,
     cjk: bool,
@@ -363,6 +365,9 @@ impl Trace {
             let flag = |k: &str| std::env::var_os(k).as_deref() == Some(std::ffi::OsStr::new("1"));
             if flag("TEXZI_SYNTHETIC_TRACE_FILE") {
                 trace.file_root = Some(root);
+                trace.display = display::Watch::configured(
+                    std::env::var_os("TEXZI_SYNTHETIC_DISPLAY").as_deref(),
+                );
                 trace.edits = edits::configuration().map(|case| (case, edits::Observer::default()));
                 if !trace.manual && flag("TEXZI_SYNTHETIC_CJK") {
                     trace.cjk = true;
@@ -636,6 +641,7 @@ impl Drop for Trace {
             }
             self.failed.set(true);
         }
+        self.write_display();
         if let Some(trial) = &self.calibration {
             trial.finish(self);
             return;

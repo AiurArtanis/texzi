@@ -68,6 +68,10 @@ pub(super) fn diagnostics(root: &Path) -> io::Result<File> {
     create_new(root, "diagnostics.txt")
 }
 
+pub(super) fn display(root: &Path) -> io::Result<File> {
+    create_new(root, "display.txt")
+}
+
 pub(super) fn pointer(root: &Path) -> io::Result<File> {
     create_new(root, "pointer.txt")
 }
@@ -105,6 +109,10 @@ mod tests {
         assert_eq!(std::fs::read(&retained).unwrap(), b"retain");
         std::fs::remove_file(&leaf).unwrap();
         assert!(create(&dir.join("..")).is_err());
+        let metadata = dir.join("display.txt");
+        std::fs::hard_link(&retained, &metadata).unwrap();
+        assert!(display(&dir).is_err());
+        std::fs::remove_file(&metadata).unwrap();
         let f = create(&dir).unwrap();
         write(&f, "TEXZI_PERF1 body 0 7\n").unwrap();
         drop(f);

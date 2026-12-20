@@ -246,3 +246,11 @@ fixture, explicit pointer opt-in and bound main window. Uses the real client
 hit test and downward scroll target on activation, paint and mouse events.
 No timers, injection, coordinates or window identifiers. Stops on first wheel.
 See pointer_receipts_stop_at_wheel_and_never_replace_a_leaf.
+
+### Synthetic display metadata (#226)
+
+With the synthetic file trace and TEXZI_SYNTHETIC_DISPLAY both enabled,
+sample the original main window after show and on close. Compare monitor
+identity in memory only. A topology, DPI or monitor transition invalidates
+the sample. Report display mode separately in display.txt without changing
+the trace protocol. See performance::display::tests and file_sink::tests.
