@@ -621,6 +621,13 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
     registry().specs()
 }
 
+/// Platform font fallback must use the same extended-grapheme boundaries
+/// as the editor. Kept hidden from the widget API.
+#[doc(hidden)]
+pub fn text_graphemes(text: &str) -> impl Iterator<Item = &str> {
+    unicode_segmentation::UnicodeSegmentation::graphemes(text, true)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

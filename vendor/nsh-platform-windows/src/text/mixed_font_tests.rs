@@ -183,8 +183,14 @@ fn ui_font_diacritic_uses_one_face_and_preserves_utf16_edges() {
             let body = style("system-ui", size);
             let mut text = AttributedText::default();
             if split {
-                text.push("甲e", body);
-                text.push("\u{301}乙", body);
+                // push() coalesces identical attributes. Exercise a real boundary.
+                text.push("甲e\u{301}乙", body);
+                text.spans[0].end = 2;
+                text.spans.push(TextSpan {
+                    start: 2,
+                    end: 4,
+                    style: body,
+                });
             } else {
                 text.push("甲e\u{301}乙", body);
             }
@@ -249,5 +255,49 @@ fn ui_font_diacritic_uses_one_face_and_preserves_utf16_edges() {
                 assert!((boxes[0].0 - left).abs() < 0.01 && (boxes[0].1 - right).abs() < 0.01);
             }
         }
+    }
+}
+
+#[test]
+fn cluster_fallback_preserves_neighbors_styles_and_covered_fonts() {
+    let engine = DWriteTextEngine::new("Microsoft YaHei UI".into());
+    let ui = style("system-ui", 16.);
+    let latin = style("Segoe UI", 16.);
+    let base = ink_at(&engine, &[("甲e乙", ui)], 1);
+    // A different style inside the grapheme must retain its own range.
+    let changed = ResolvedTextStyle {
+        font_size: px(21.),
+        ..ui
+    };
+    assert_eq!(
+        ink_at(&engine, &[("甲e", ui), ("\u{301}乙", changed)], 1),
+        base
+    );
+    for (index, orig) in [(0, 0), (3, 2)] {
+        assert_eq!(
+            ink_at(&engine, &[("甲e\u{301}乙", ui)], index),
+            ink_at(&engine, &[("甲é乙", ui)], orig)
+        );
+    }
+    let latin_engine = DWriteTextEngine::new("Segoe UI".into());
+    assert_eq!(
+        ink_at(&latin_engine, &[("e\u{301}", ui)], 0),
+        ink_at(&engine, &[("e\u{301}", latin)], 0)
+    );
+    for (s, rtl) in [("אב e\u{301} גד", true), ("👩‍💻e\u{301}🧭", false)] {
+        let mut text = AttributedText::default();
+        text.push(s, ui);
+        text.writing_direction = Some(rtl);
+        let p = engine.prepare(&text);
+        assert_eq!(p.text, s.encode_utf16().collect::<Vec<_>>());
+        let l = engine.layout(&p, Size::new(px(500.), px(100.)));
+        let l = l.downcast::<WinLayout>().unwrap();
+        assert_eq!(l.lines.len(), 1);
+        assert!(
+            l.runs
+                .iter()
+                .flat_map(|r| &r.indices)
+                .all(|&i| i < p.text.len() as u32)
+        );
     }
 }

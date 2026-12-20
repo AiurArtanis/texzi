@@ -204,3 +204,9 @@ publish decoration revisions after the event batch under the original
 owner. Frame, line and hit-test geometry still updates immediately.
 See marker_lookup_preserves_table_and_document_boundaries and
 large_grid_tracks_keep_explicit_widths_and_spans.
+
+### System UI combining marks
+
+Expose the existing extended-grapheme iterator as a hidden text helper
+for the Windows adapter. It uses the editor's locked unicode-segmentation
+dependency. No editor model, history, or offset conversion changes.

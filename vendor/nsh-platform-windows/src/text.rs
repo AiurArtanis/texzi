@@ -24,6 +24,7 @@
 //! text that only differs in its colors
 //! (`TextEngine::draws_colors_from_text`).
 
+mod cluster_fallback;
 #[cfg(test)]
 mod mixed_font_tests;
 mod source_ink;
@@ -1487,6 +1488,9 @@ impl DWriteTextEngine {
             }
             if let Some((at, style)) = ellipsis {
                 apply(range(at, at + 1), &style);
+            }
+            if ellipsis.is_none() && t.attachments.is_empty() {
+                cluster_fallback::apply(self, &layout, format, text, t, pieces);
             }
             for (a, object) in t.attachments.iter().zip(placeholders) {
                 if let Some(at) = to_cut(pieces, a.index) {

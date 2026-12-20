@@ -263,3 +263,13 @@ It buffers fixed verdicts by PERF2 sequence and writes once on teardown.
 The recorder retains exact-first, unique-pixel and rejection rules. Tests
 cover ambiguous candidates, rejected requests, disabled modes and ledger
 alignment. The standalone recorder test remains independent of Win32.
+
+### System UI combining marks
+
+The DirectWrite layout uses one covering fallback family for an ASCII
+Latin base plus combining diacritics (U+0300..036F) when the system UI
+face lacks a mark. Limit the override to a complete, uniformly styled
+grapheme on an LTR, attachment-free, uncut layout. Retain native handling
+for covered, custom, differently styled or unresolved ranges. No text
+normalization or manual glyph positioning. See mixed_font_tests for
+UTF-16 caret and selection edges, adjacent CJK, marks, and style boundaries.
