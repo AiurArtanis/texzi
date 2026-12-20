@@ -162,3 +162,92 @@ fn mixed_families_keep_rtl_and_emoji_cluster_hit_geometry() {
     };
     assert_eq!(inspect(body), inspect(code));
 }
+
+// In text/mixed_font_tests.rs. Explicit system UI family keeps this
+// deterministic on English Windows. No installed CJK family: skip fixture.
+#[test]
+fn ui_font_diacritic_uses_one_face_and_preserves_utf16_edges() {
+    let engine = DWriteTextEngine::new("Microsoft YaHei UI".into());
+    let Some(system) = engine.system.as_ref() else {
+        return;
+    };
+    let Some(primary) = find_matching_font(system, "Microsoft YaHei UI", 400, false) else {
+        return;
+    };
+    // SAFETY: this face is owned for the call. Only exercise split coverage.
+    if unsafe { primary.HasCharacter(0x301).unwrap().as_bool() } {
+        return;
+    }
+    for size in [15., 16., 18.75, 22.5] {
+        for split in [false, true] {
+            let body = style("system-ui", size);
+            let mut text = AttributedText::default();
+            if split {
+                text.push("甲e", body);
+                text.push("\u{301}乙", body);
+            } else {
+                text.push("甲e\u{301}乙", body);
+            }
+            let p = engine.prepare(&text);
+            assert_eq!(p.text, [0x7532, 0x65, 0x301, 0x4e59]);
+            for width in [500., 240., 500.] {
+                let layout = engine.layout(&p, Size::new(px(width), px(100.)));
+                let l = layout.downcast::<WinLayout>().unwrap();
+                assert_eq!(l.lines.len(), 1);
+                let (mut first, mut after) = (None, None);
+                let mut face = None;
+                for r in &l.runs {
+                    let mut x = r.x;
+                    for (i, &index) in r.indices.iter().enumerate() {
+                        if index == 1 {
+                            first.get_or_insert(x);
+                        }
+                        if index == 3 {
+                            after.get_or_insert(x);
+                        }
+                        if (1..3).contains(&index) {
+                            let id = r.font.face.0.as_raw();
+                            assert_eq!(
+                                *face.get_or_insert(id),
+                                id,
+                                "base/mark use different faces"
+                            );
+                            if index == 2 {
+                                let mut m = DWRITE_GLYPH_METRICS::default();
+                                let mut fm = DWRITE_FONT_METRICS::default();
+                                // SAFETY: glyph from the live face and two valid out buffers.
+                                unsafe {
+                                    r.font
+                                        .face
+                                        .0
+                                        .GetDesignGlyphMetrics(&r.glyphs[i], 1, &mut m, false)
+                                        .unwrap();
+                                    r.font.face.0.GetMetrics(&mut fm);
+                                }
+                                let center = x
+                                    + r.offsets[i].advanceOffset
+                                    + (m.leftSideBearing as f32 + m.advanceWidth as f32
+                                        - m.rightSideBearing as f32)
+                                        * r.font.size
+                                        / (2. * f32::from(fm.designUnitsPerEm));
+                                assert!(
+                                    center >= first.unwrap() && center < x + r.advances[i],
+                                    "accent outside base"
+                                );
+                            }
+                        }
+                        x += r.advances[i];
+                    }
+                }
+                let (left, right) = (first.unwrap(), after.unwrap());
+                assert!(right > left);
+                assert_eq!(l.hit_test(left + 0.1, 2.).offset, 1);
+                assert_eq!(l.hit_test(right - 0.1, 2.).offset, 3);
+                let mut boxes = Vec::new();
+                l.range_rects((1, 3), |x, _, w, _| boxes.push((x, x + w)));
+                assert_eq!(boxes.len(), 1);
+                assert!((boxes[0].0 - left).abs() < 0.01 && (boxes[0].1 - right).abs() < 0.01);
+            }
+        }
+    }
+}
