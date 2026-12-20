@@ -123,6 +123,7 @@ struct Marker {
 }
 
 pub(super) fn layer(rv: Rv) -> impl IntoElement {
+    let revision_signal = super::table::overlay_revision(&rv, rv.layout_rev.read_only(), None);
     let geometry = rv.clone();
     let nodes = RefCell::new(MarkerNodes::default());
     let markers = computed(move || {
@@ -130,7 +131,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
             return Vec::new();
         }
         let revision = geometry.doc_rev.get();
-        geometry.layout_rev.get();
+        revision_signal.get();
         let number_blocks = geometry.props.number_projected_blocks.get();
         geometry.props.outline_folding.get();
         let (inset, viewport) = geometry.visible_viewport();
@@ -166,8 +167,22 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                             source: numbers[index].line,
                             block: number_blocks.then(|| (index + 1) as u32),
                         });
-                    let MarkerNode { node, text_start } =
-                        nodes.get(id, position, || state.doc().node_at(position))?;
+                    let MarkerNode { node, text_start } = nodes.get(id, position, || {
+                        let tree = geometry.tree.borrow();
+                        if !tree.regular_tables.is_empty() {
+                            let geo = geometry.geo.borrow();
+                            let parent = |key| geo.frames.get(&key).and_then(|entry| entry.0);
+                            if let Some(grid) = parent(id).and_then(|p| {
+                                tree.regular_tables
+                                    .get(&p)
+                                    .or_else(|| tree.regular_tables.get(&parent(p)?))
+                            }) && let Some(node) = grid.marker_node(state.doc(), position)
+                            {
+                                return Some(node);
+                            }
+                        }
+                        state.doc().node_at(position)
+                    })?;
                     let fold = matches!(node.ty().name(), "heading" | "listItem" | "taskItem")
                         .then(|| geometry.fold_button(id))
                         .flatten()

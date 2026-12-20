@@ -186,3 +186,15 @@ the grid. Building an unmarked block no longer resolves its position from
 the document root. Actual markers still compute their label, numbering,
 depth and terminal width through the existing live selection-independent
 path. See marker_presence_matches_document_parents_including_flattened_rows.
+
+### Large table layout notifications (#129)
+
+For large tables without saved column widths, the view can use the
+validated map width without resolving every cell from the first row.
+Explicit widths and malformed maps retain the original width lookup.
+The gutter can use the existing current-document RegularGrid for an
+exact cell or first block, with ordinary lookup elsewhere. Large grids
+publish decoration revisions after the event batch under the original
+owner. Frame, line and hit-test geometry still updates immediately.
+See marker_lookup_preserves_table_and_document_boundaries and
+large_grid_tracks_keep_explicit_widths_and_spans.
