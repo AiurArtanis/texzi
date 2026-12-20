@@ -4,6 +4,46 @@ use super::*;
 use crate::rich_projection::text_map::VERBATIM_UNITS;
 
 #[test]
+fn rich_text_cuts_match_utf16_slices_and_keep_marked_run_identity() {
+    let schema = manager().schema().clone();
+    let underline = schema.mark("underline", None).unwrap();
+    for raw in [
+        "𠀀a中\r\ne\u{301}👩🏽‍💻ש\u{5b8}ع\u{200f}🇨🇳",
+        "A👩B😀C",
+        "👩",
+        "a",
+    ] {
+        let units: Vec<_> = raw.encode_utf16().collect();
+        // The model floors a split surrogate, even within a grapheme.
+        let floor = |pos: usize| {
+            let pos = pos.min(units.len());
+            if matches!(units.get(pos).copied(), Some(0xdc00..=0xdfff)) {
+                pos - 1
+            } else {
+                pos
+            }
+        };
+        for marks in [vec![], vec![underline.clone()]] {
+            let leaf = schema.text(raw, marks);
+            let positions = (0..=units.len() + 1).chain([usize::MAX]);
+            for from in positions.clone() {
+                for to in positions.clone() {
+                    let start = floor(from);
+                    let end = floor(to).max(start);
+                    let expected = String::from_utf16(&units[start..end]).unwrap();
+                    let cut = leaf.cut(from, to);
+                    assert_eq!(cut.text(), Some(expected.as_str()), "{from}..{to}");
+                    assert_eq!(cut.utf16_len(), end - start);
+                    assert_eq!(cut.node_size(), end - start);
+                    assert_eq!(cut.ptr_eq(&leaf), expected == raw);
+                    assert!(cut.same_markup(&leaf));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn single_line_word_changes_preserve_the_whole_tree_and_every_boundary() {
     let schema = manager().schema().clone();
     for tail in ["", "  ", "\n", "  \r\n"] {
