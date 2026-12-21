@@ -318,6 +318,9 @@ fn toolbar_icon_button(
         FormatAction::Paragraph | FormatAction::BlockActions
     );
     icon_button_base(29.0)
+        .when(matches!(tool.action, FormatAction::Image), |button| {
+            button.test_id("texzi.rich.image-properties")
+        })
         .w(px(if dropdown { 35.0 } else { 29.0 }))
         .disabled(disabled)
         .app_class("group")

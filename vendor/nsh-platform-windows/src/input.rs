@@ -1949,10 +1949,16 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
-fn inside_menu_bar(view: &NshView) -> bool {
+fn preserves_field_on_blank_press(view: &NshView) -> bool {
     let mut current = Some(view.clone());
     while let Some(view) = current {
-        if view.state().props.accessibility.role == nsh_core::AccessibilityRole::Menubar {
+        let state = view.state();
+        let control = &state.props.accessibility;
+        if control.role == nsh_core::AccessibilityRole::Menubar
+            || (control.role == nsh_core::AccessibilityRole::Button
+                && control.state.disabled
+                && state.props.test_id.as_deref() == Some("texzi.rich.image-properties"))
+        {
             return true;
         }
         current = view.parent_view();
@@ -2095,7 +2101,8 @@ fn down(
                     == crate::app_window::window_of(surface, &hit.view)
                 // A menu bar's non-focusable triggers target the current
                 // field for native edit roles such as Undo and Select All.
-                && !inside_menu_bar(&hit.view)
+                // An unavailable image command is also inert, including its icon.
+                && !preserves_field_on_blank_press(&hit.view)
             {
                 // A press on no stop (blank space) leaves the field of its
                 // window, as one on a stop does: the field is drawn here,
@@ -3410,6 +3417,32 @@ mod tests {
     }
 
     use crate::geom::rect;
+
+    #[test]
+    fn disabled_image_hit_keeps_the_field_only_inside_its_button() {
+        let root = root();
+        let button = view(&root, 2, ViewKind::View, rect(4., 4., 29., 29.));
+        let icon = view(&button, 3, ViewKind::View, rect(6., 6., 16., 16.));
+        {
+            let mut state = button.state_mut();
+            state.props.test_id = Some("texzi.rich.image-properties".into());
+            state.props.accessibility.role = nsh_core::AccessibilityRole::Button;
+            state.props.accessibility.state.disabled = true;
+            state.events.set(EventKind::Press, true);
+        }
+        let hit = |x| pick(&root, x, 16., true).unwrap().view;
+        assert_eq!(hit(16.).id(), icon.id());
+        assert_eq!(hit(5.).id(), button.id());
+        assert!(!crate::keyboard::is_stop(&button));
+        assert!(preserves_field_on_blank_press(&hit(16.)));
+        assert!(preserves_field_on_blank_press(&hit(5.)));
+        assert!(!preserves_field_on_blank_press(&hit(40.)));
+        button.state_mut().props.accessibility.state.disabled = false;
+        assert!(!preserves_field_on_blank_press(&hit(16.)));
+        button.state_mut().props.accessibility.state.disabled = true;
+        button.state_mut().props.test_id = None;
+        assert!(!preserves_field_on_blank_press(&hit(16.)));
+    }
 
     /// Selectable text shows its edit menu, unless its selectable view, or
     /// a view between them, listens to `onContextMenu`, which hears the
