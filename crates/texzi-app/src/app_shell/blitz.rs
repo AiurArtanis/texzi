@@ -623,10 +623,16 @@ impl Blitz {
         }
     }
 
+    // Both actions deliver the committed Markdown. A rich-view serialization
+    // would lose source spelling and could apply a rejected edit a second time.
+    fn markdown_payload(&self) -> Result<(nsh_base::editor::ExternalSnapshot, String), String> {
+        let snapshot = self.source.snapshot()?;
+        let text = snapshot.rope.to_string();
+        Ok((snapshot, text))
+    }
+
     fn draft(&self) -> Result<String, String> {
-        self.source
-            .snapshot()
-            .map(|snapshot| snapshot.rope.to_string())
+        self.markdown_payload().map(|(_, text)| text)
     }
 
     fn has_draft(&self) -> bool {
@@ -838,7 +844,7 @@ impl Blitz {
             let Some(invocation) = self.invocation.get_untracked() else {
                 return;
             };
-            let Ok(snapshot) = self.source.snapshot() else {
+            let Ok((snapshot, text)) = self.markdown_payload() else {
                 return;
             };
             let Some(permit) = self.ticket.take() else {
@@ -852,7 +858,6 @@ impl Blitz {
             self.pending.replace(Some(attempt.clone()));
             self.feedback.set(None);
             self.sending.set(true);
-            let text = snapshot.rope.to_string();
             #[cfg(test)]
             if let Invocation::WritebackProbe(probe) = invocation {
                 let blitz = self.clone();
@@ -3180,6 +3185,52 @@ mod tests {
                 assert_eq!(before.revision, after.revision);
                 assert_eq!(before.view_epoch, after.view_epoch);
                 assert_eq!(before.selections, after.selections);
+            }
+        }
+
+        #[test]
+        fn formatted_blitz_copy_and_writeback_deliver_the_same_source_revision() {
+            const SOURCE: &str =
+                "# 中文\n\n**重点** 与 [链接](https://example.org)\n\n- 一\n- 二\n\n`let x = 3;`\n";
+            for toggles in 0..=2 {
+                let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+                let _clock = clock.enter();
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::with_draft(Some(target.clone()), SOURCE);
+                for mode in ["纯文本", "富文本"].into_iter().take(toggles) {
+                    mounted.press(mode);
+                }
+                assert_blitz_document(&mut mounted.core, &mounted.blitz, toggles != 1, SOURCE);
+                let (copy, disabled) = mounted.controls["复制"];
+                assert!(!disabled);
+                assert!(
+                    mounted
+                        .core
+                        .component_event(copy, EventKind::Press, &EventPayload::None)
+                );
+                let items = mounted.settle();
+                let clipboard: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MountItem::Command {
+                            command: Command::SetClipboard(text),
+                            ..
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(clipboard, [SOURCE]);
+                assert!(target.insertions.borrow().is_empty());
+                assert!(mounted.core.component_event(
+                    ROOT_ID,
+                    EventKind::ClipboardWrite,
+                    &EventPayload::Map(vec![("written", PayloadValue::Bool(true))])
+                ));
+                mounted.settle();
+                assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+                assert_eq!(&*target.insertions.borrow(), &[SOURCE]);
             }
         }
 
