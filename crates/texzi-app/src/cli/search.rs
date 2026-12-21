@@ -11,21 +11,16 @@ use super::{
 };
 use crate::{quick_open, workspace::resolve_workspace_root};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{self, Read},
-    ops::ControlFlow,
-    path::Path,
-    sync::atomic::AtomicBool,
-};
+use std::{fs, ops::ControlFlow, path::Path, sync::atomic::AtomicBool};
 
-const MAX_FOLDER_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_FOLDER_FILE_BYTES: u64 = crate::folder_subject::LIMIT as u64;
 
 struct Discovery {
     report: Report,
     visited: usize,
     scanned_text: usize,
     skipped: usize,
+    content: [usize; 4],
     io_errors: usize,
     limits: Vec<&'static str>,
 }
@@ -43,6 +38,7 @@ impl Discovery {
             visited: 0,
             scanned_text: 0,
             skipped: 0,
+            content: [0; 4],
             io_errors: 0,
             limits: Vec::new(),
         }
@@ -143,40 +139,6 @@ impl Discovery {
     }
 }
 
-/// A directory search accepts the same strict UTF-8 files as the sidebar.
-/// Recheck the opened file and limit the read if it grew after enumeration.
-fn folder_text(path: &Path) -> io::Result<Option<String>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if quick_open::linked(&meta) || !meta.is_file() || meta.len() > MAX_FOLDER_FILE_BYTES {
-        return Ok(None);
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_FOLDER_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FOLDER_FILE_BYTES || bytes.contains(&0) {
-        return Ok(None);
-    }
-    let Ok(mut text) = String::from_utf8(bytes) else {
-        return Ok(None);
-    };
-    if text.starts_with('\u{feff}') {
-        text.drain(..'\u{feff}'.len_utf8());
-    }
-    if text.contains('\r') {
-        text = text.replace("\r\n", "\n").replace('\r', "\n");
-    }
-    Ok(Some(text))
-}
-
 struct Search<'a> {
     matcher: Matcher,
     hits: &'a mut Vec<Value>,
@@ -215,15 +177,24 @@ impl Search<'_> {
         relative: &str,
         bytes: u64,
     ) -> ControlFlow<()> {
-        if bytes > MAX_FOLDER_FILE_BYTES {
-            run.skipped += 1;
+        use crate::folder_subject::{self, Skip};
+        let result = if bytes > MAX_FOLDER_FILE_BYTES {
+            Err(Skip::Large)
         } else {
-            // With an exact fit, keep the same entry/byte limits and ask the
-            // matcher for zero rows. It stops at the first additional match.
-            match folder_text(path) {
-                Ok(Some(text)) => return self.text(run, path, relative, &text),
-                Ok(None) => run.skipped += 1,
-                Err(error) => run.io_error(path, error),
+            folder_subject::read(path, &AtomicBool::new(false))
+        };
+        match result {
+            Ok(subject) => return self.text(run, path, relative, &subject.text),
+            Err(Skip::Io(error)) => run.io_error(path, error),
+            Err(reason) => {
+                run.skipped += 1;
+                let i = match reason {
+                    Skip::Large => 0,
+                    Skip::LongLine => 1,
+                    Skip::Encoding => 2,
+                    _ => 3,
+                };
+                run.content[i] += 1;
             }
         }
         ControlFlow::Continue(())
@@ -249,6 +220,14 @@ pub(super) fn search(args: &SearchArgs) -> Report {
         run.report.negative();
     }
     run.report.data.insert("hits".into(), Value::Array(hits));
+    let [large, line, encoding, binary] = run.content;
+    run.report.data.insert("skippedContent".into(),json!({"large":large,"longLine":line,"unsupportedEncoding":encoding,"binaryOrInvalid":binary}));
+    run.report.data.insert(
+        "coverageIncomplete".into(),
+        json!(
+            run.skipped > 0 || run.io_errors > 0 || !run.limits.is_empty() || run.report.code > 1
+        ),
+    );
     run.finish(stats)
 }
 

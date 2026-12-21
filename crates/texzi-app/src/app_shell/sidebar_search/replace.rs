@@ -9,8 +9,9 @@ use texzi_document::{
 };
 use texzi_search::pcre::Piece;
 
-const MAX_FILE_OUTPUT: usize = 2 * FOLDER_SEARCH_BYTES;
-const MAX_PREVIEW_BYTES: usize = 24 * FOLDER_SEARCH_BYTES;
+const DISK_REPLACE_BYTES: usize = 1024 * 1024;
+const MAX_FILE_OUTPUT: usize = 2 * DISK_REPLACE_BYTES;
+const MAX_PREVIEW_BYTES: usize = 24 * DISK_REPLACE_BYTES;
 const MAX_UNDO_BYTES: usize = 2 * MAX_PREVIEW_BYTES;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1191,11 +1192,11 @@ fn plan_file(
     if is_open(&path, &identity, open) {
         return Err(Skip::Open);
     }
-    if identity.len as usize > FOLDER_SEARCH_BYTES || identity.len as usize > budget {
+    if identity.len as usize > DISK_REPLACE_BYTES || identity.len as usize > budget {
         return Err(Skip::Unavailable);
     }
     let original = identity
-        .complete_bytes(FOLDER_SEARCH_BYTES as u64, cancel)
+        .complete_bytes(DISK_REPLACE_BYTES as u64, cancel)
         .map_err(|_| Skip::Unavailable)?;
     identity.verify_path(&path).map_err(|_| Skip::Changed)?;
     if original.contains(&0) {
@@ -1470,7 +1471,7 @@ mod tests {
         fs::write(root.join("binary"), b"cat\0").unwrap();
         fs::File::create(root.join("large"))
             .unwrap()
-            .set_len((FOLDER_SEARCH_BYTES + 1) as u64)
+            .set_len((DISK_REPLACE_BYTES + 1) as u64)
             .unwrap();
         fs::create_dir(root.join(".git")).unwrap();
         fs::write(root.join(".git").join("ignored"), b"cat").unwrap();

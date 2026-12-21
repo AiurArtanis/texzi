@@ -105,7 +105,6 @@ use std::os::windows::fs::MetadataExt;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    io::Read,
     ops::Range,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -265,7 +264,7 @@ impl SearchStatus {
 }
 
 const FOLDER_SEARCH_HITS: usize = 200;
-const FOLDER_SEARCH_BYTES: usize = 1024 * 1024;
+const FOLDER_SEARCH_BYTES: usize = texzi_app::folder_subject::LIMIT;
 
 fn is_markdown(path: &Path) -> bool {
     path.extension()
@@ -2350,6 +2349,15 @@ impl Shell {
         restored_view: Option<session_recovery::EditorView>,
         defer_restored_rich: bool,
     ) -> Result<Rc<Document>, String> {
+        self.open_with_encoding_hint(path, restored_view, defer_restored_rich, None)
+    }
+    fn open_with_encoding_hint(
+        self: &Rc<Self>,
+        path: PathBuf,
+        restored_view: Option<session_recovery::EditorView>,
+        defer_restored_rich: bool,
+        encoding: Option<texzi_document::files::Encoding>,
+    ) -> Result<Rc<Document>, String> {
         if self.folder_replace.reserves(&path, None) || self.handoff_pending.get() {
             return Err(crate::i18n::text("shell.waitForReplacementUndoOrThisFile").into());
         }
@@ -2394,7 +2402,7 @@ impl Shell {
             &file,
             LARGE_BYTES - 1,
             &AtomicBool::new(false),
-            None,
+            encoding,
         ) {
             Ok(prepared) => prepared,
             Err(crate::editor_owner::PrepareError::LineLimit(encoding)) => {
@@ -8354,7 +8362,15 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
             shell.focus_group(2);
             right
         } else {
-            shell.open_canonical_with_view(path, None)?
+            shell.open_with_encoding_hint(
+                path,
+                None,
+                false,
+                hit.stamp
+                    .as_ref()
+                    .filter(|v| v.gbk)
+                    .map(|_| texzi_document::files::Encoding::GbkWebEncodingRs0844),
+            )?
         };
         if !doc.editable_body_ready() {
             return Err(crate::i18n::text("shell.fileNowOpensAsReadCurrentStatus").into());
@@ -8556,7 +8572,7 @@ mod tests {
             status.summary,
             format!("搜索完成 · 命中 {} 处", report.hits.len())
         );
-        assert!(status.counts.contains("1 个 UTF-8 文本"));
+        assert!(status.counts.contains("1 个文件"));
         assert!(status.budget.contains("200 处"));
         assert!(!report.cancelled);
         let report = sidebar_search::scan_folder(
