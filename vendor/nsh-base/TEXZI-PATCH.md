@@ -210,3 +210,7 @@ large_grid_tracks_keep_explicit_widths_and_spans.
 Expose the existing extended-grapheme iterator as a hidden text helper
 for the Windows adapter. It uses the editor's locked unicode-segmentation
 dependency. No editor model, history, or offset conversion changes.
+
+## Spotlight horizontal navigation (#235)
+
+`command.rs` reports explicit vertical result navigation, binds non-repeating Right only when requested outside IME composition, and routes nested sheet keys while retaining the parent list and query. See `spotlight_horizontal_*` and `spotlight_applies_arrow_and_enter_to_real_scoped_results`.

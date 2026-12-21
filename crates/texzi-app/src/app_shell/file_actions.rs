@@ -392,6 +392,34 @@ fn field(s: Rc<Shell>, r: Request) -> View {
         ))
         .child(text(tr("files.enter")).text_size(px(11.0)))
 }
+/// Keep the target captured by the result, even if the active tab changes.
+pub(super) fn spotlight_file(
+    s: &Rc<Shell>,
+    path: PathBuf,
+    tab: Option<Target>,
+    root: Option<PathBuf>,
+    key: &str,
+) {
+    let hit = Hit {
+        path: Some(path),
+        tab,
+        root,
+    };
+    let action = match key {
+        "full" => Full,
+        "relative" => Relative,
+        "reveal" => Reveal,
+        "trash" => Trash,
+        "rename" => Rename,
+        _ => return,
+    };
+    if allowed(s, &hit, action) {
+        start(s, &hit, action);
+    } else {
+        s.explain(tr("files.error"), &changed());
+    }
+}
+
 fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
     if !allowed(s, h, action) {
         return;

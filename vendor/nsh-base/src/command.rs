@@ -442,6 +442,12 @@ pub struct CommandProps {
     /// and Shift+Tab request another page. Changing the page starts the
     /// highlight at its first enabled result without changing the query.
     pub scope_page: Prop<Option<u32>>,
+    /// Optional horizontal navigation after explicit result navigation.
+    #[prop(default)]
+    pub horizontal: Prop<bool>,
+    /// Delegate navigation to a nested sheet without rebuilding the list.
+    #[prop(default)]
+    pub child_active: Prop<bool>,
     /// In a compact list, reveal a whole highlighted item ahead of its
     /// section heading. A changed query or scope opens a fresh result
     /// viewport for the first enabled item, keeping the search field.
@@ -561,6 +567,15 @@ pub enum CommandEvent {
     /// Tab requests the next scope page, Shift+Tab the previous one.
     #[args(backward)]
     ScopePage(bool),
+    /// The user explicitly moved into the results.
+    #[args(id)]
+    Navigate(SharedString),
+    /// Right on the current result.
+    #[args(id)]
+    Expand(SharedString),
+    /// Left, Up, Down or Enter inside a nested sheet.
+    #[args(key)]
+    ChildKey(SharedString),
     /// The shown result count for the current scope, including disabled items.
     #[args(count)]
     ResultCountChange(u32),
@@ -1060,6 +1075,33 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                 },
             );
         };
+        if props.child_active.get() && !composing.get() {
+            for key in ["left", "up", "down", "enter"] {
+                bind(
+                    key,
+                    When::Always,
+                    matches!(key, "up" | "down"),
+                    Rc::new(move || cx.emit(CommandEvent::ChildKey(key.into()))),
+                );
+            }
+            return;
+        }
+        if props.horizontal.get() && !composing.get() {
+            bind(
+                "right",
+                When::Always,
+                false,
+                Rc::new(move || {
+                    if let Some(id) = palette
+                        .highlight
+                        .get_untracked()
+                        .and_then(|i| palette.id_of(i))
+                    {
+                        cx.emit(CommandEvent::Expand(id));
+                    }
+                }),
+            );
+        }
         if searchable && scoped.get() {
             for (keys, backward) in [("tab", false), ("shift+tab", true)] {
                 bind(
@@ -1078,7 +1120,22 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
             ("end", Move::Last, When::NotEditing),
         ];
         for (keys, by, when) in moves {
-            bind(keys, when, true, Rc::new(move || palette.move_by(by)));
+            bind(
+                keys,
+                when,
+                true,
+                Rc::new(move || {
+                    palette.move_by(by);
+                    if matches!(keys, "up" | "down")
+                        && let Some(id) = palette
+                            .highlight
+                            .get_untracked()
+                            .and_then(|i| palette.id_of(i))
+                    {
+                        cx.emit(CommandEvent::Navigate(id));
+                    }
+                }),
+            );
         }
         bind(
             "pageup",
@@ -1213,7 +1270,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                         })
                         .on_change(move |text: &str| edited(text))
                         .on_submit(move |_: &str| {
-                            if !composing.get_untracked() {
+                            if !composing.get_untracked() && !props.child_active.get_untracked() {
                                 palette.accept();
                             }
                         }),

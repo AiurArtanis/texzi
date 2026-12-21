@@ -1,4 +1,5 @@
 use super::*;
+mod branch;
 
 const COMPATIBILITY_COMMANDS: [&str; 2] =
     ["texzi.commandPalette.open", "texzi.navigation.quickOpen"];
@@ -414,6 +415,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         }
     };
     let radius = px(if spotlight { CARD_RADIUS } else { 15.0 });
+    let nested = branch::State::new();
+    let expand = s.clone();
+    let navigate = s.clone();
     let content = view()
         .rounded(radius)
         .overflow_hidden()
@@ -421,12 +425,27 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         .child(
             nsh_base::command()
                 .component_ref(&command)
+                .horizontal(move ||spotlight && nested.row.with(Option::is_some))
+                .child_active(move||nested.active())
+                .on_navigate(move |id:&SharedString| if spotlight { nested.row.set(Some(id.clone())) })
+                .on_highlight_change(move|id:&Option<SharedString>| if nested.row.get_untracked().is_some(){nested.row.set(id.clone())})
+                .on_expand(move |id:&SharedString|{
+                    if !spotlight||composing.get_untracked()||nested.row.get_untracked().as_ref()!=Some(id){return;}
+                    if branch::toggle(id){expand.toggle_writing_mode(writing_modes::Mode::Typewriter);return;}
+                    let page=if id.as_ref()==branch::PALETTE {branch::Page::theme()}
+                    else if let Some(path)=file_candidates.with_untracked(|(_,_,paths)|paths.get(id).cloned()){
+                        branch::Page::file(&expand,id,path)
+                    }else{return};
+                    nested.index.set(0);
+                    nested.page.set(Some(page));
+                })
+                .on_child_key(move|key:&SharedString|nested.key(&navigate,key))
                 .clear_query_on_escape(!spotlight)
                 .scope_page(move || spotlight.then(|| scope.get() as u32))
                 .prefer_full_result_rows(move || short.get())
                 .on_scope_page(move |backward: &bool| {
                     if panel.get_untracked() == "spotlight" {
-                        scope.set(scope.get_untracked().page(*backward));
+                        nested.row.set(None);scope.set(scope.get_untracked().page(*backward));
                     }
                 })
                 .on_result_count_change(move |count: &u32| {
@@ -545,6 +564,16 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .group_style(|s| s.px(px(12.0)).py(px(4.0)).text_size(px(font_size("meta")))
                     .font_weight(FontWeight::SEMIBOLD).text_color(description))
                 .render_item(move |entry: &nsh_base::CommandEntry| {
+                    let row_id=entry.id.clone();
+                    let cue=if spotlight && !entry.disabled && branch::toggle(&entry.id){
+                        let owner=icon_shell.clone();
+                        Some(view().rounded_full().bg(||color("iris-soft")).px(px(7.)).child(text(move||crate::i18n::text(if owner.writing_mode_active(writing_modes::Mode::Typewriter){"spotlight.branchOn"}else{"spotlight.branchOff"}))))
+                    }else if spotlight && !entry.disabled && (entry.id.as_ref()==branch::PALETTE||file_candidates.with_untracked(|(_,_,paths)|paths.contains_key(&entry.id))){
+                        let owner=icon_shell.clone();
+                        Some(view().flex_row().gap(px(4.)).items_center()
+                            .child((entry.id.as_ref()==branch::PALETTE).then(||text(move||branch::palette_label(owner.settings.palette())).text_size(px(font_size("meta")))))
+                            .child(shell_glyph("chevron-right",14.)))
+                    }else{None};
                     let is_setting = entry.id.starts_with("setting:");
                     let is_history = entry.id.starts_with("history:");
                     let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
@@ -601,6 +630,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     view()
                         .flex_row()
                         .items_center()
+                        .when(spotlight,|v|v.border(px(1.)).rounded(px(7.)).border_color(move||if nested.row.get().as_ref()==Some(&row_id){color("iris-border")}else{AdaptiveColor::TRANSPARENT}))
                         .min_h(px(if entry.disabled { 22.0 } else { 30.0 }))
                         .when(spotlight, |content| content.h(px(RESULT_ROW_HEIGHT)))
                         .gap(px(8.0))
@@ -617,6 +647,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                                 .number_of_lines(1).text_overflow(EllipsizeMode::Head)
                                 .text_size(px(font_size("meta"))).state_inline_style(result_path_style)
                         }))
+                        .child(cue)
                         .child((!caps.is_empty()).then(|| {
                             view().flex_row().gap(px(3.0)).flex_shrink_0().children(caps)
                         }))
@@ -632,6 +663,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     composing.set(*active);
                 })
                 .on_query_change(move |q: &SharedString| {
+                    nested.row.set(None);nested.page.set(None);
                     if let Some(command) = (files && !composing.get_untracked()).then(|| q.strip_prefix('>')).flatten() {
                         query.set(command.trim_start().to_owned());
                         if spotlight {
@@ -690,7 +722,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         }
                     }
                 })
-                .on_cancel(move |_: &()| cancel.close_panel()),
+                .on_cancel(move |_: &()| if nested.active(){nested.back(&cancel)}else{cancel.close_panel()}),
         )
         .child(spotlight.then(|| spotlight_scopes(scope, composing, command)))
         .child(spotlight.then(|| {
@@ -755,5 +787,20 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         } else {
             local_glass_surface(radius)
         })
-        .child(content)
+        .child(
+            content
+                .accessibility_elements_hidden(move || nested.active())
+                .style_when(
+                    move || nested.active(),
+                    |style| {
+                        style
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .opacity(0.)
+                            .pointer_events(PointerEvents::None)
+                    },
+                ),
+        )
+        .child(nested.view(s, height))
 }
