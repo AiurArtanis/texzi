@@ -1102,9 +1102,33 @@ fn mounted_spotlight_writing_modes_and_history_use_their_icon_slots() {
         (QuickScope::History, "history-result"),
         (QuickScope::Files, "file-result"),
     ] {
-        app.update(move |shell, _| shell.open_spotlight(scope));
+        app.update(move |shell, _| {
+            if scope == QuickScope::Files {
+                shell.run("texzi.navigation.quickOpen");
+            } else {
+                shell.open_spotlight(scope);
+            }
+        });
         app.input(app.field("搜索文件、命令或设置…"), NAME);
         let row = app.named(AccessibilityRole::Option, NAME);
+        if scope == QuickScope::Files {
+            assert!(
+                app.texts.iter().any(|(&node, value)| {
+                    app.under(node, row)
+                        && value == "icon-slot-fixture"
+                        && app.core.measure(node).is_some()
+                }),
+                "quickOpen must show the unique stem while keeping the filename on the option"
+            );
+            assert!(
+                app.props.iter().any(|(&node, props)| {
+                    app.under(node, row)
+                        && props.accessibility.label.as_deref()
+                            == Some(r"C:	exzi-test\icon-slot-fixture.md")
+                }),
+                "the path under the result must remain accessible"
+            );
+        }
         app.check_icon(&mut issues, row, reference);
         for label in ["全部", "文件", "历史", "命令"] {
             let scope = app.named(AccessibilityRole::Button, &format!("搜索范围：{label}"));

@@ -624,7 +624,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             .collect::<Vec<_>>()
                     }).unwrap_or_default();
                     let target_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned());
-                    let compact_title = if !spotlight && entry.id.starts_with("file:") {
+                    let compact_title = if entry.id.starts_with("file:") {
                         let id = entry.id.strip_prefix("file:").and_then(|id| id.parse::<u64>().ok());
                         icon_shell.docs.with_untracked(|docs| docs.iter()
                             .find(|doc| Some(doc.id) == id)
