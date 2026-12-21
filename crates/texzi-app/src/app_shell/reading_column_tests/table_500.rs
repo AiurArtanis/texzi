@@ -115,6 +115,7 @@ fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
         2 * grid.len(),
         start.elapsed()
     );
+    let mut before_edit = 0.;
     for (index, pos) in [2, 3, 0, 1].map(|idx| (idx, positions[idx])) {
         let file = doc.clone();
         let y = inspect(&mut core, move || {
@@ -127,6 +128,7 @@ fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
             api.set_scroll_top(y);
             y
         });
+        before_edit = y;
         let offset = Point::new(px(0.), px(y));
         core.set_scroll_offset(scroll, offset, u32::MAX);
         core.component_event(
@@ -172,7 +174,7 @@ fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
         let api = file.rich_reference.api::<RichEditorApi>().unwrap();
         assert_eq!(api.selection().head as usize, position(&file, 64));
         assert_eq!(session.node_rect(2), Some(grid[0][0]));
-        assert_eq!(api.scroll_top(), 0.);
+        assert_eq!(api.scroll_top(), before_edit);
         shell.run("texzi.edit.undo");
     });
     settle_layout(&mut core, |_| {});
