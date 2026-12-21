@@ -4867,12 +4867,39 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let gutter_width = move || {
         numbered_lines.with(|(lines, _)| nsh_base::rich_editor::view::source_gutter_width(*lines))
     };
-    let available = signal(Size {
-        width: px(0.0),
-        height: px(0.0),
+    // Do not prime the text engine with a narrow-column width that it
+    // would replay on the next edit. Only infer the initial padding when
+    // the whole ordinary editor has a conservative lower bound.
+    let initial_wide = untracked(|| {
+        if !cfg!(windows)
+            || second
+            || !rich_mode.get()
+            || s.is_bookshelf()
+            || s.zen.get()
+            || s.zen_window.changing.get()
+            || s.split.get().is_some()
+            || s.recovery_split.borrow().is_some()
+            || s.settings_pane.get().is_some()
+            || s.settings_active()
+            || !s.panel.get().is_empty()
+            || s.toolbox_visible()
+            || doc.pending_mode.get().is_some()
+            || s.preference(settings::MINIMAP) != "off"
+        {
+            return false;
+        }
+        window_metrics::responsive_client_width().is_some_and(|client| {
+            let side = window_metrics::sidebar_width(client, s.sidebar_preference(), false);
+            // Both group margins, the paper border and a rounding allowance.
+            client - metric("rail") - side - 2.0 * (4.0 + shell_border().0) - 4.0 >= 600.0
+        })
     });
+    let available = signal(None::<Size<Points>>);
     let horizontal_inset = computed(move || {
-        if available.get().width.0 >= 600.0 {
+        if available
+            .get()
+            .map_or(initial_wide, |size| size.width.0 >= 600.0)
+        {
             24.0
         } else {
             8.0
@@ -4902,7 +4929,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         if progress == 1.0 {
             return Some(target);
         }
-        let viewport = available.get().width.0;
+        let viewport = available.get().map_or(0.0, |size| size.width.0);
         if viewport <= 0.0 {
             return normal();
         }
@@ -5346,8 +5373,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         fullscreen_zen::Chrome::Prose,
     )
     .on_layout(move |bounds: &Bounds<Points>| {
-        if available.get_untracked() != bounds.size {
-            available.set(bounds.size);
+        if available.get_untracked() != Some(bounds.size) {
+            available.set(Some(bounds.size));
         }
     })
     .child(content);
