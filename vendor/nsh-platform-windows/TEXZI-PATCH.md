@@ -273,3 +273,14 @@ grapheme on an LTR, attachment-free, uncut layout. Retain native handling
 for covered, custom, differently styled or unresolved ranges. No text
 normalization or manual glyph positioning. See mixed_font_tests for
 UTF-16 caret and selection edges, adjacent CJK, marks, and style boundaries.
+
+## Blitz foreground and input ownership (#164, v0.7.1)
+
+The global hotkey is registered on the Surface host. The workbench lives
+in the separately declared `main` AppWindow. Capture and resume now require
+the unique live main HWND and the original attached receiver. On first show
+or explicit focus, only a foreground `texzi-blitz` can receive the marked
+keyboard Input from main or an empty focus slot. Other controls, dialogs
+and background windows are excluded. This adds no permission or write path.
+See `blitz_focus_only_hands_the_main_receiver_to_a_foreground_draft` and
+the application's queued notice and mounted origin tests.

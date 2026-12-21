@@ -86,9 +86,6 @@ pub struct NativeShortcutRegistration {
 impl NativeShortcutRegistration {
     /// Called from WM_HOTKEY before enqueuing a cross-thread activation.
     pub fn foreground_input(self) -> Option<Option<nsh_core::NodeId>> {
-        if crate::window::foreground().0 as usize != self.hwnd {
-            return None;
-        }
         let surface = HOT_KEYS.with(|h| {
             h.borrow()
                 .iter()
@@ -96,11 +93,13 @@ impl NativeShortcutRegistration {
                 .surface
                 .upgrade()
         })?;
+        let (main, hwnd) = crate::app_window::workbench(&surface)?;
+        if crate::window::foreground() != hwnd {
+            return None;
+        }
         Some(
             crate::text_input::focused(&surface)
-                .filter(|v| {
-                    v.attached() && crate::app_window::window_of(&surface, v) == nsh_core::ROOT_ID
-                })
+                .filter(|v| v.attached() && crate::app_window::window_of(&surface, v) == main)
                 .map(|v| v.id()),
         )
     }
