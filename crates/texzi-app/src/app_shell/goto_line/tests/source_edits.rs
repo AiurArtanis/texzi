@@ -221,6 +221,19 @@ fn double_tick_input(text: &str) {
         );
         if n == 1 {
             check("``", 1);
+        } else if n == 2 {
+            // Typing over the initial auto-close only moves the live caret.
+            let target = doc.clone();
+            observe(&mut mounted, move || {
+                let api = target.reference.api::<EditorApi>().unwrap();
+                assert_eq!(
+                    api.selections(),
+                    vec![nsh_base::editor::EditorSelection::caret(
+                        EditorPosition::new(0, 2)
+                    )]
+                );
+            });
+            assert_eq!(doc.source.snapshot().unwrap().rope.to_string(), &text[..n]);
         } else {
             check(&text[..n], n);
         }
