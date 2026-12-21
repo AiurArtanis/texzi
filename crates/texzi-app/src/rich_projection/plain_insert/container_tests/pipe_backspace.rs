@@ -1,6 +1,7 @@
 //! A literal pipe inside a paragraph is not a table. Exercise both the
 //! mounted key binding and the large Store transaction without a GUI.
 use super::*;
+use crate::rich_projection::source_action_tests;
 use crate::rich_projection::text_map::VERBATIM_UNITS;
 use crate::{editor_owner::NativeView, rich_owner::ModeGate};
 use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
@@ -115,6 +116,14 @@ fn short_first_mounted_edit_cycle() {
             expected.insert_str(BYTE, word);
             assert!(view.current_body().unwrap().to_utf8() == expected.as_bytes());
             assert_eq!(snap.revision, step as u64);
+            if let Some(next) = WORDS.get(step + 1) {
+                gate.with_visible_projection(snap.revision, |p| {
+                    let to = p.rich_position(at).unwrap();
+                    let from = to - usize::from(next.len() < word.len());
+                    source_action_tests::measure(p, from..to);
+                })
+                .unwrap();
+            }
             eprintln!("PIPE_CYCLE step={step} byte={at} full={full}");
             assert_eq!(full, 0);
             // Separate history entries without a timer or remount. The common
@@ -243,6 +252,15 @@ fn short_first_insert_and_backspace_import_only_the_changed_paragraph() {
 }
 
 #[test]
+#[ignore = "explicit #129 short-middle/last with cold projection and full history"]
+fn short_middle_and_last_import_only_the_changed_paragraph() {
+    for at in [589_997, 1_179_997] {
+        let imports = insert_and_erase(short_document(), at, 20_001);
+        assert_eq!(imports, [(Some(58), 0), (Some(57), 0)]);
+    }
+}
+
+#[test]
 #[ignore = "explicit #129 single paragraph, full source/UTF-16 map and history at three sites"]
 fn single_paragraph_preserves_the_full_map_on_insert_and_erase() {
     let raw = short_document().replace('\n', " ");
@@ -343,10 +361,14 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
                 let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
                 assert_eq!(p.source_position(step.from), Some(range.start));
                 assert_eq!(p.source_position(step.to), Some(range.end));
+                if blocks > 1 {
+                    source_action_tests::measure(p, step.from..step.to);
+                }
+                let block = &p.blocks[state.doc().resolve(step.from).unwrap().index(0)];
                 BlockEdit::plan(
                     BlockKind::Paragraph,
                     &p.source,
-                    p.blocks[0].source.clone(),
+                    block.source.clone(),
                     range.clone(),
                     text,
                 )

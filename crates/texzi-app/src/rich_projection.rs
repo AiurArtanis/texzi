@@ -48,6 +48,8 @@ mod references;
 mod resources;
 mod selected_blocks;
 mod sidebar_positions;
+#[cfg(test)]
+mod source_action_tests;
 pub(crate) mod table_alignment;
 pub(crate) mod table_clear;
 mod table_header;
@@ -165,6 +167,32 @@ pub struct Projection {
     pub(crate) pending_break: Option<PendingBreak>,
 }
 pub(crate) use resources::new_image_source;
+
+// Only an entire top-level node can be a source action. These are cumulative
+// model sizes, not authored byte ranges (which may include empty paragraphs).
+// At an exact boundary keep looking: the node on its right owns the start.
+fn source_action_target<'a>(
+    blocks: impl Iterator<Item = &'a Block>,
+    range: Range<usize>,
+) -> Option<(usize, &'a Block)> {
+    if range.is_empty() {
+        return None;
+    }
+    let mut base: usize = 0;
+    for (index, block) in blocks.enumerate() {
+        let end = base.checked_add(block.node.node_size())?;
+        if end > range.start {
+            return (base == range.start
+                && end == range.end
+                && block.has_source_action()
+                && block.frontmatter.is_none())
+            .then_some((index, block));
+        }
+        base = end;
+    }
+    None
+}
+
 pub(crate) fn headerless_table_marker() -> &'static str {
     table_header::MARKER
 }
@@ -802,17 +830,8 @@ impl Projection {
         if step.slice.open_start != 0 || step.slice.open_end != 0 {
             return Ok(None);
         }
-        let mut base = 0;
-        let target = self.blocks.iter().enumerate().find_map(|(index, block)| {
-            let end = base + block.node.node_size();
-            let exact = block.has_source_action()
-                && block.frontmatter.is_none()
-                && step.from == base
-                && step.to == end;
-            base = end;
-            exact.then_some((index, block))
-        });
-        let Some((index, block)) = target else {
+        let Some((index, block)) = source_action_target(self.blocks.iter(), step.from..step.to)
+        else {
             return Ok(None);
         };
         let sole_empty_paragraph = if self.doc.child_count() == 1
