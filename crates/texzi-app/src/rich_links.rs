@@ -132,6 +132,8 @@ fn closer(ch: char) -> Option<usize> {
 }
 
 fn scan_urls(text: &str, mut found: impl FnMut(Range<usize>, &str)) {
+    #[cfg(test)]
+    decoration_tests::scanned(text.len());
     let mut chars = text.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {
         if !matches!(ch, 'h' | 'H') || scheme_len(&text[start..]).is_none() {
@@ -297,6 +299,8 @@ fn decorate(
         ));
     };
     doc.descendants(&mut |node, pos, _, _| {
+        #[cfg(test)]
+        decoration_tests::visited();
         if node.ty().spec().code {
             return false;
         }
@@ -435,5 +439,7 @@ pub(crate) fn plugin(
     })
 }
 
+#[cfg(test)]
+mod decoration_tests;
 #[cfg(test)]
 mod tests;
