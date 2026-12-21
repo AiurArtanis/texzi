@@ -166,23 +166,32 @@ impl Tree {
             return false;
         }
         let id = items[i].id;
-        let resize = items[i].node.node_size() != new.node_size();
+        let old_size = items[i].node.node_size();
+        let new_size = new.node_size();
         items[i].node = new.clone();
         self.changed_roots.clear();
         self.changed_roots.push(id);
-        if resize {
+        if old_size != new_size {
             // Remove the entire old suffix first: even an ordinary paste
             // can move a start exactly onto another block's former start.
-            for &(start, _) in &geo.text_order[i + 1..] {
-                self.by_pos.remove(&(start - 1));
+            let (prefix, tail) = geo.text_order.split_at_mut(i + 1);
+            if prefix.len() < tail.len() {
+                self.by_pos.clear();
+                for &(start, id) in prefix.iter() {
+                    self.by_pos.insert(start - 1, id);
+                }
+            } else {
+                for &(start, _) in tail.iter() {
+                    self.by_pos.remove(&(start - 1));
+                }
             }
-            let mut pos = geo.text_order[i].0 - 1 + new.node_size();
-            for (entry, item) in geo.text_order[i + 1..].iter_mut().zip(&items[i + 1..]) {
-                self.positions.insert(item.id, pos);
-                self.by_pos.insert(pos, item.id);
-                entry.0 = pos + 1;
-                geo.texts.get_mut(&item.id).unwrap().start = pos + 1;
-                pos += item.node.node_size();
+            // All subsequent paragraphs are unchanged, so their starts
+            // move by the exact same amount in document coordinates.
+            for (start, id) in tail.iter_mut() {
+                *start = *start - old_size + new_size;
+                *self.positions.get_mut(id).unwrap() = *start - 1;
+                self.by_pos.insert(*start - 1, *id);
+                geo.texts.get_mut(id).unwrap().start = *start;
             }
         }
         true

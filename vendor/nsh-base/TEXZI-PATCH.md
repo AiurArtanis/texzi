@@ -238,3 +238,13 @@ On Windows the synthetic wheel sink can arm one bound scroll node. The source pa
 ## Markdown source delimiters
 
 The source editor extends an adjacent backtick run without auto-inserting another closer. The mounted markdown_source_double_ticks tests cover typing, caret positions, history and persisted bytes. Selection wrapping and stepping over an existing closer retain precedence.
+
+## Flat paragraph position updates (#129)
+
+After the existing single-paragraph identity and shape checks, shift the
+unchanged suffix by the exact node-size delta. When the prefix is shorter,
+clear the reverse index and restore the prefix before adding the suffix.
+This avoids one removal and one size query per trailing block on early edits.
+No model, layout, selection or public API changes. Compare against full walk
+with flat_paragraph_patch_matches_full_walk_and_rejects_moves and exercise
+mounted RichEditor edits on a long document.
