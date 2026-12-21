@@ -22,5 +22,3 @@ nsh-platform-windows = { path = "vendor/nsh-platform-windows" }
 [patch.crates-io]
 markdown = { path = "vendor/markdown" }
 
-[profile.release]
-opt-level = "s"
