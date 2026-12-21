@@ -273,3 +273,7 @@ grapheme on an LTR, attachment-free, uncut layout. Retain native handling
 for covered, custom, differently styled or unresolved ranges. No text
 normalization or manual glyph positioning. See mixed_font_tests for
 UTF-16 caret and selection edges, adjacent CJK, marks, and style boundaries.
+
+## Spotlight dismissal (#238)
+
+The workbench requests a 120 ms ease-in delete. `transition.rs` confines that commit's removal animation to the marked sheet. Its live opacity also drives the exit transform in `view.rs`. The departing sheet is hidden in `access.rs` while the existing dying-view guards exclude it from pointer and keyboard routing. Reopening mounts independent IDs. Verify with the Spotlight scrim and immediate reopen tests, then check Windows UIA and reduced motion.

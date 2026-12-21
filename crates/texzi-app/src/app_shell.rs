@@ -3886,6 +3886,19 @@ impl Shell {
     }
 
     fn hide_quick(&self) {
+        if self.panel.with_untracked(|p| p == SPOTLIGHT_PANEL)
+            && !nsh_core::element::reduce_motion()
+        {
+            // The logical owner and its input unmount immediately. Only
+            // the old mount IDs animate out, never a reopened command.
+            nsh_core::element::animate_layout(nsh_core::LayoutAnimation {
+                delete: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::bezier(0.4, 0.0, 1.0, 1.0),
+                    120.0,
+                )),
+                ..Default::default()
+            });
+        }
         self.quick_composing.set(false);
         self.find_panel.close();
         self.cancel_quick(false);
@@ -7388,12 +7401,28 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                 })
                 .child(spotlight::quick_panel(quick.clone(), &mode));
             Some(if spotlight {
+                let enter = animated_value(if nsh_core::element::reduce_motion() {
+                    1.0
+                } else {
+                    0.0
+                });
+                if !nsh_core::element::reduce_motion() {
+                    enter.timing(
+                        1.0,
+                        150.0,
+                        nsh_core::element::Easing::Bezier(0.22, 1.0, 0.36, 1.0),
+                    );
+                }
+                let y = enter.interpolate(&[0.0, 1.0], &[-6.0, 0.0]);
+                let zoom = enter.interpolate(&[0.0, 1.0], &[0.985, 1.0]);
                 view()
+                    .test_id("texzi.spotlight.sheet")
+                    .bind_opacity(&enter)
                     .absolute()
                     .inset(px(0.0))
                     .z_index(20)
                     .child(spotlight::scrim(quick.clone()))
-                    .child(card)
+                    .child(card.bind_translate_y(&y).bind_scale(&zoom))
                     .into_element()
             } else {
                 card.into_element()

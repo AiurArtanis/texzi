@@ -1249,6 +1249,20 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
 }
 
 #[test]
+fn spotlight_immediate_reopen_owns_a_new_query_input() {
+    let mut h = Harness::new();
+    let old = h.input.unwrap();
+    h.query("old-query");
+    assert!(h.press("escape").consumed());
+    assert!(h.input.is_none());
+    h.reopen();
+    assert_ne!(h.input.unwrap(), old);
+    h.query("appearance.palette");
+    assert_eq!(h.state().query, "appearance.palette");
+    assert_eq!(h.state().panel, "spotlight");
+}
+
+#[test]
 fn spotlight_horizontal_navigation_preserves_parent_and_primary_action() {
     let mut h = Harness::new();
     h.query("appearance.palette");

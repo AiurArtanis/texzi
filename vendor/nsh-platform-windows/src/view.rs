@@ -280,7 +280,11 @@ impl ViewState {
         let t = &self.style.transform;
         let animated = self.anim.transform.iter().any(Option::is_some);
         let extra = self.live.as_ref().and_then(|l| l.extra());
-        if extra.is_none() && (t.ops().is_empty() || (!animated && t.is_identity())) {
+        let closing = self.spotlight_exit();
+        if closing.is_none()
+            && extra.is_none()
+            && (t.ops().is_empty() || (!animated && t.is_identity()))
+        {
             return None;
         }
         let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
@@ -312,7 +316,17 @@ impl ViewState {
         if let Some(extra) = extra {
             m = crate::transition::apply_extra(extra, m, h);
         }
+        if let Some(progress) = closing {
+            let zoom = 1.0 - 0.01 * progress;
+            m = m.translate(0.0, -4.0 * progress).scale(zoom, zoom);
+        }
         Some(m.translate_3d(-ox, -oy, -oz))
+    }
+
+    pub(crate) fn spotlight_exit(&self) -> Option<f32> {
+        let live = self.live.as_ref()?;
+        (live.dying() && self.props.test_id.as_deref() == Some("texzi.spotlight.sheet"))
+            .then(|| 1.0 - live.opacity())
     }
 
     /// Where a child at `frame` (with its `shift`) goes in this view's
