@@ -4607,7 +4607,7 @@ mod tests {
 
     #[test]
     fn flat_paragraph_patch_matches_full_walk_and_rejects_moves() {
-        use crate::rich_editor::tables::test_util::{doc, p};
+        use crate::rich_editor::tables::test_util::{doc, p, table, td, tr};
         let views = NodeViews::default();
         let full = |tree: &mut Tree, d: &Node| {
             let mut geo = Geometry::default();
@@ -4632,14 +4632,28 @@ mod tests {
             }
             geo
         };
-        let mut blocks = vec![p("a"), p("b"), p("c"), p("d")];
+        let mut blocks = vec![p("a"), p("b"), p("c"), p("d"), p("中"), p("😀")];
         let mut tree = Tree::default();
         let mut reference = Tree::default();
         let d = doc(blocks.clone());
         let mut geo = full(&mut tree, &d);
         full(&mut reference, &d);
-        for (i, value) in [(0, "abcd"), (2, "中😀"), (3, "e"), (0, ""), (1, "XY")] {
-            blocks[i] = p(value);
+        let original = blocks[1].clone();
+        let edited = p("中😀e\u{301}");
+        // Prefix reconstruction with a nonzero prefix, then undo and redo
+        // with the identical nodes. Exercise suffix removal at the midpoint.
+        for (i, replacement) in [
+            (0, p("abcd")),
+            (1, edited.clone()),
+            (1, original),
+            (1, edited),
+            (2, p("中😀")),
+            (3, p("e")),
+            (5, p("")),
+            (0, p("")),
+            (1, p("XY")),
+        ] {
+            blocks[i] = replacement;
             let next = doc(blocks.clone());
             assert!(tree.patch_paragraph(&mut geo, &views, &next));
             let expected = full(&mut reference, &next);
@@ -4651,6 +4665,17 @@ mod tests {
             for (&id, t) in &geo.texts {
                 assert_eq!(t.start, expected.texts[&id].start);
             }
+        }
+        let mut mixed = blocks.clone();
+        mixed[0] = p("longer");
+        mixed[4] = table(vec![tr(vec![td("nested")])]);
+        let mut inserted = blocks.clone();
+        inserted.insert(1, p("extra"));
+        for invalid in [blocks.clone(), mixed, inserted] {
+            assert!(!tree.patch_paragraph(&mut geo, &views, &doc(invalid)));
+            assert_eq!(tree.positions, reference.positions);
+            assert_eq!(tree.by_pos, reference.by_pos);
+            assert_eq!(tree.children, reference.children);
         }
         let mut duplicate = blocks.clone();
         duplicate[0] = blocks[2].clone();
