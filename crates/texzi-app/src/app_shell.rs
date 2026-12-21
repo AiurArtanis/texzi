@@ -6028,12 +6028,16 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
                     let icon = doc
                         .path
                         .with(|path| path.as_deref().map_or("open-docs", breadcrumbs::file_icon));
-                    breadcrumbs::file_row(icon, tab_actions::file_list_title(&shell, &doc), is_active)
-                        .accessibility_label(title)
-                        .on_select(move |_: &()| {
-                            focus.focus_open_document(id);
-                        })
-                        .into_element()
+                    breadcrumbs::file_row(
+                        icon,
+                        tab_actions::file_list_title(&shell, &doc),
+                        is_active,
+                    )
+                    .accessibility_label(title)
+                    .on_select(move |_: &()| {
+                        focus.focus_open_document(id);
+                    })
+                    .into_element()
                 })
                 .collect();
             if shell.settings_tab.get() != SettingsTab::Closed {
