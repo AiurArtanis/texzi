@@ -946,7 +946,7 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
         let reading = api.visible_reading_anchor();
         let mut next = follow.get();
         let reading_mode = next.follows_scroll(
-            state.revision.0,
+            state.revision,
             caret,
             api.scroll_top(),
             api.viewport_caret_top().is_some(),
