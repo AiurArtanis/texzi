@@ -271,7 +271,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect::<Vec<_>>();
                 paths.extend(display_path.map(|path| (id.clone(), path)));
-                nsh_base::CommandItem::new(id, d.name())
+                nsh_base::CommandItem::new(id, tab_actions::short_title(&candidates, d).0)
                     .keywords(keywords)
                     .group(if !spotlight {
                         crate::i18n::text("spotlight.open")
@@ -578,7 +578,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             .collect::<Vec<_>>()
                     }).unwrap_or_default();
                     let result_path = spotlight.then(|| file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned())).flatten();
-                    let label = result_path.as_deref()
+                    let label = result_path.as_deref().filter(|_| !entry.id.starts_with("file:"))
                         .and_then(Path::file_name)
                         .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| entry.label.clone());
