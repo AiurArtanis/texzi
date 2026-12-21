@@ -435,10 +435,11 @@ fn run(s: &Rc<Shell>, r: Request, name: String) {
     let shell = s.clone();
     s.owner.run(move || {
         spawn(async move {
-            let result = execute(&shell, r, name).await;
+            let mut title = "files.error";
+            let result = execute(&shell, r, name, &mut title).await;
             shell.saving_explicitly.set(false);
             if let Err(e) = result {
-                shell.explain(tr("files.error"), &e)
+                shell.explain(tr(title), &e)
             } else {
                 shell.restore_editor_focus()
             }
@@ -615,7 +616,31 @@ fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
     });
     session_recovery::checkpoint(s, true);
 }
-async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> {
+fn paste_problem(kind: std::io::ErrorKind, dest: &Path) -> Option<(&'static str, String)> {
+    let (title, key) = match kind {
+        std::io::ErrorKind::AlreadyExists => {
+            ("files.pasteConflictTitle", "files.pasteConflictBody")
+        }
+        std::io::ErrorKind::PermissionDenied => ("files.pasteDeniedTitle", "files.pasteDeniedBody"),
+        _ => return None,
+    };
+    Some((
+        title,
+        crate::i18n::format(
+            key,
+            &[
+                ("dest", &display_path(dest.parent()?)),
+                ("name", &dest.file_name()?.to_string_lossy()),
+            ],
+        ),
+    ))
+}
+async fn execute(
+    s: &Rc<Shell>,
+    r: Request,
+    name: String,
+    title: &mut &'static str,
+) -> Result<(), String> {
     let Request { entry, hit, action } = r;
     match action {
         NewFile => {
@@ -700,6 +725,20 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
                     .map(PathBuf::as_path),
             );
             let target = result.map_err(|e| e.to_string())?.map_err(|e| {
+                if action == Paste
+                    && original.folder
+                    && let Some((key, mut message)) = paste_problem(e.kind(), &dest)
+                {
+                    *title = key;
+                    if !moving && e.kind() != std::io::ErrorKind::AlreadyExists && dest.exists() {
+                        s.expanded.update(|_| {});
+                        message = crate::i18n::format(
+                            "files.partial",
+                            &[("path", &display_path(&dest)), ("error", &message)],
+                        );
+                    }
+                    return message;
+                }
                 if moving || e.kind() == std::io::ErrorKind::AlreadyExists {
                     return e.to_string();
                 }
