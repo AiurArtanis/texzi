@@ -1,0 +1,188 @@
+//! #239: the first 500 data rows of windows_performance_fixtures.py.
+//! Workbench + DirectWrite, without a platform window, disk I/O or IME.
+use super::*;
+use nsh_core::{EventPayload, PayloadValue};
+use nsh_platform_windows::DWriteTextEngine;
+
+fn sample() -> String {
+    let mut raw = String::from("| name | payload |\n| --- | --- |\n");
+    for i in 0..500 {
+        raw.push_str(&format!(
+            "| {i:05} | 中文 **bold** {:02} {}|\n",
+            i % 100,
+            "x".repeat(28)
+        ));
+    }
+    assert_eq!(raw.len(), 29533);
+    raw
+}
+
+#[component]
+fn Table500Fixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture(&sample()),
+        Some("table.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+fn position(doc: &Document, byte: usize) -> usize {
+    let revision = doc.source.snapshot().unwrap().revision;
+    doc.gate
+        .with_visible_projection(revision, |p| p.rich_position(byte))
+        .flatten()
+        .unwrap()
+}
+
+#[test]
+fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
+    MOUNTED.with(|fixture| fixture.take());
+    let window = Size::new(px(960.), px(720.));
+    let mut core = Core::new(DWriteTextEngine::default(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    core.set_task_runtime(rt.handle().clone());
+    let start = Instant::now();
+    core.mount_root(&Root::new::<Table500Fixture>(|| ()));
+    let mut scroll = None;
+    let mut extents = HashMap::new();
+    let mut mount_items = 0;
+    let mut mounted_texts = 0;
+    settle_layout(&mut core, |item| {
+        mount_items += 1;
+        match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("rich-editor-document-scroll") =>
+            {
+                scroll = Some(id)
+            }
+            MountItem::Text { .. } => mounted_texts += 1,
+            MountItem::ScrollContent { id, size } => {
+                extents.insert(id, size);
+            }
+            _ => {}
+        }
+    });
+    let scroll = scroll.unwrap();
+    let content = extents[&scroll];
+    let viewport = core.measure(scroll).unwrap().frame.size;
+    let max = (content.height - viewport.height).0;
+    assert!(max > 0.);
+    let (shell, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+    let raw = sample();
+    let file = doc.clone();
+    let (grid, positions) = inspect(&mut core, move || {
+        let state = file.gate.session().state();
+        let table = state.doc().child(0);
+        assert_eq!(table.ty().name(), "table");
+        assert_eq!(table.child_count(), 501);
+        let session = file.gate.session();
+        let mut y = f32::NEG_INFINITY;
+        let mut base = 1;
+        let mut grid = Vec::new();
+        for i in 0..501 {
+            let row = table.child(i);
+            assert_eq!(row.child_count(), 2);
+            let first = base + 1;
+            let last = first + row.child(0).node_size();
+            let left = session.node_rect(first).expect("measured column one");
+            let right = session.node_rect(last).expect("measured column two");
+            assert!(left.origin.y.0 > y && left.size.height.0 > 0.);
+            assert!(left.size.width.0 > 0. && right.size.width.0 > 0.);
+            assert!(right.origin.x > left.origin.x);
+            assert!((left.origin.y - right.origin.y).0.abs() < 1.);
+            y = left.origin.y.0;
+            grid.push([left, right]);
+            base += row.node_size();
+        }
+        let positions = [36, 63, 63 + 250 * 59, 63 + 499 * 59].map(|byte| position(&file, byte));
+        (grid, positions)
+    });
+    eprintln!(
+        "#239 rows={} cells={} mounted_texts={mounted_texts} mount_items={mount_items} extent={content:?} elapsed_to_geometry={:?}",
+        grid.len(),
+        2 * grid.len(),
+        start.elapsed()
+    );
+    for (index, pos) in [2, 3, 0, 1].map(|idx| (idx, positions[idx])) {
+        let file = doc.clone();
+        let y = inspect(&mut core, move || {
+            let api = file.rich_reference.api::<RichEditorApi>().unwrap();
+            api.set_selection(pos as u32, pos as u32);
+            assert_eq!(api.selection().head as usize, pos);
+            let caret = file.gate.session().coords_at_pos(pos).unwrap();
+            assert!(caret.size.height.0 > 0.);
+            let y = (caret.origin.y.0 - 100.).clamp(0., max);
+            api.set_scroll_top(y);
+            y
+        });
+        let offset = Point::new(px(0.), px(y));
+        core.set_scroll_offset(scroll, offset, u32::MAX);
+        core.component_event(
+            scroll,
+            EventKind::Scroll,
+            &EventPayload::Map(vec![
+                ("offset", PayloadValue::Point(offset)),
+                ("contentSize", PayloadValue::Size(content)),
+                ("size", PayloadValue::Size(viewport)),
+            ]),
+        );
+        settle_layout(&mut core, |_| {});
+        let file = doc.clone();
+        inspect(&mut core, move || {
+            let api = file.rich_reference.api::<RichEditorApi>().unwrap();
+            let top = api.viewport_caret_top().unwrap();
+            assert!(
+                top >= 0. && top < viewport.height.0,
+                "{index} top={top} y={y}"
+            );
+            assert!((api.scroll_top() - y).abs() < 1.);
+        });
+    }
+    let file = doc.clone();
+    inspect(&mut core, move || {
+        file.rich_reference
+            .api::<RichEditorApi>()
+            .unwrap()
+            .insert_text("X".into())
+    });
+    let mut edit_items = 0;
+    settle_layout(&mut core, |_| edit_items += 1);
+    let mut expected = raw.clone();
+    expected.insert(63, 'X');
+    eprintln!(
+        "#239 edit_items={edit_items} elapsed_to_edit={:?}",
+        start.elapsed()
+    );
+    let file = doc.clone();
+    inspect(&mut core, move || {
+        assert_eq!(file.source.snapshot().unwrap().rope.to_string(), expected);
+        let session = file.gate.session();
+        let api = file.rich_reference.api::<RichEditorApi>().unwrap();
+        assert_eq!(api.selection().head as usize, position(&file, 64));
+        assert_eq!(session.node_rect(2), Some(grid[0][0]));
+        assert_eq!(api.scroll_top(), 0.);
+        shell.run("texzi.edit.undo");
+    });
+    settle_layout(&mut core, |_| {});
+    assert_eq!(
+        inspect(&mut core, move || doc
+            .source
+            .snapshot()
+            .unwrap()
+            .rope
+            .to_string()),
+        raw
+    );
+}
