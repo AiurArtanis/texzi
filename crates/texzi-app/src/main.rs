@@ -178,7 +178,7 @@ mod app {
             12.0,
             &format!("max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] text-(--ink-2) {}", margins(12.0, 10.0)),
         ).into());
-        let outer_list = format!("{} {}", space("pl", 22.0), margins(0.0, 12.0));
+        let outer_list = format!("{} {}", space("pl", 22.0), margins(2.0, 12.0));
         let quote_edge = if zen {
             "border-(--iris)"
         } else {
@@ -191,7 +191,7 @@ mod app {
                 "horizontalRule".into(),
                 format!("h-[1px] bg-(--muted-readable) {}", margins(8.0, 8.0)),
             ),
-            ("paragraph".into(), space("mb", 12.0)),
+            ("paragraph".into(), space("mb", 10.0)),
             ("heading".into(), "font-semibold".into()),
             (
                 "codeBlock".into(),
@@ -208,7 +208,7 @@ mod app {
                 "blockquote".into(),
                 format!(
                     "border-l-[3px] {quote_edge} rounded-r-lg bg-muted text-(--ink-2) px-[14px] py-[8px] {}",
-                    margins(12.0, 12.0)
+                    margins(12.0, 14.0)
                 ),
             ),
             ("bulletList".into(), outer_list.clone()),
@@ -260,6 +260,7 @@ mod app {
             ("subsequentListParagraph".into(), space("mt", 10.0)),
             ("afterBlankLine".into(), space("mt", 7.0)),
             ("lastListItem".into(), "mb-0".into()),
+            ("headingTwoAfterOne".into(), space("mt", 12.0)),
             ("firstDocumentBlock".into(), "mt-0".into()),
             ("lastDocumentParagraph".into(), "mb-0".into()),
         ]));
