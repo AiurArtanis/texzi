@@ -614,8 +614,8 @@ mod tests {
         }
     }
 
-    fn settle_geometry(
-        core: &mut Core<ApproxTextEngine>,
+    fn settle_geometry<E: nsh_core::TextEngine>(
+        core: &mut Core<E>,
         labels: &mut BTreeMap<String, NodeId>,
         mut geometry: Option<&mut ShelfGeometry>,
     ) {
@@ -720,6 +720,16 @@ mod tests {
 
     #[test]
     fn bookshelf_pair_and_its_controls_stay_inside_the_live_sidebar_scroll_slot() {
+        check_shelf_geometry(|| ApproxTextEngine, 14.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bookshelf_pair_titles_remain_readable_with_directwrite() {
+        check_shelf_geometry(nsh_platform_windows::DWriteTextEngine::default, 24.0);
+    }
+
+    fn check_shelf_geometry<E: nsh_core::TextEngine>(engine: impl Fn() -> E, short_width: f32) {
         fn contains(container: nsh_core::Measurement, item: nsh_core::Measurement) -> bool {
             let tolerance = px(1.0);
             item.frame.size.width.0 > 0.0
@@ -735,7 +745,7 @@ mod tests {
         for down in [false, true] {
             SHELF_DOWN.set(down);
             let size = Size::new(px(960.0), px(640.0));
-            let mut core = Core::new(ApproxTextEngine, size);
+            let mut core = Core::new(engine(), size);
             core.set_environment(nsh_core::element::Environment {
                 os: Os::Windows,
                 window: size,
@@ -804,7 +814,14 @@ mod tests {
                         "{case} group={i} title={} button={} slot={}",
                         text.frame.size.width.0, button.frame.size.width.0, slot.frame.size.width.0
                     );
-                    assert!(text.frame.size.width.0 >= 24.0, "{case} {stem} {text:?}");
+                    // ApproxTextEngine assigns 7 DIP per character to the
+                    // complete two-character short title. DirectWrite uses CJK advances.
+                    let minimum = if stem == SHORT_STEM {
+                        short_width
+                    } else {
+                        24.0
+                    };
+                    assert!(text.frame.size.width.0 >= minimum, "{case} {stem} {text:?}");
                     halves[i] = button;
                 }
                 if down {
