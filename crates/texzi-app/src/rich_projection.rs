@@ -700,6 +700,10 @@ impl Projection {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }
+                    if let Some((edit, verified)) = table_clear::clear_edge(self, next, step) {
+                        *projection = Some(verified);
+                        return Ok(vec![edit]);
+                    }
                     if let Some((edit, verified)) = quote_edges::insert_marked(self, next, step)? {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
