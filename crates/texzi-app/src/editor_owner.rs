@@ -174,6 +174,12 @@ impl NativeView {
         after: &ExternalSnapshot,
         at: Option<usize>,
     ) {
+        #[cfg(windows)]
+        nsh_platform_windows::synthetic_edits::flow::published(
+            std::ptr::from_ref(self).addr(),
+            after.revision,
+            false,
+        );
         // A synchronous session subscriber may already have edited or saved.
         let hint = at.and_then(|at| {
             if serial != self.change_serial() {
@@ -193,6 +199,12 @@ impl NativeView {
             })
         });
         self.changed(hint);
+        #[cfg(windows)]
+        nsh_platform_windows::synthetic_edits::flow::published(
+            std::ptr::from_ref(self).addr(),
+            after.revision,
+            true,
+        );
     }
 
     fn changed(&self, hint: Option<RichInsert>) {

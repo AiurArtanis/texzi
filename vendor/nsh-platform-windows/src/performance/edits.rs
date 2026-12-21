@@ -8,6 +8,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+pub mod flow;
+
 const SIZE: usize = 1_180_000;
 const WORDS: [&str; 10] = ["", "X", "", "A", "AB", "ABC", "ABCD", "ABC", "AB", "A"];
 
@@ -126,6 +128,7 @@ struct Run {
     revision: u64,
     done: usize,
     source_sink_len: usize,
+    flow: flow::Flow,
     costs: [(u64, u64, u64); 7],
     rows: std::collections::BTreeMap<u64, Location>,
     input: i64,
@@ -253,6 +256,7 @@ impl Case {
         }
         r.commit = now;
         if cost::RECORD.get().is_some() {
+            r.flow = Default::default();
             r.costs = Default::default();
             cost::GENERATION.store(r.done + 1, std::sync::atomic::Ordering::Release);
         }
@@ -470,7 +474,8 @@ fn token(view: &NshView, rich: bool) -> Option<u64> {
 #[derive(Default)]
 pub(super) struct Observer {
     input: std::cell::RefCell<Option<Target>>,
-    mounted: std::cell::RefCell<Vec<WeakView>>,
+    mounted: std::cell::RefCell<Vec<(WeakView, Option<std::rc::Rc<flow::Packet>>)>>,
+    packet: std::cell::Cell<Option<std::rc::Rc<flow::Packet>>>,
 }
 
 #[derive(Clone)]
@@ -480,6 +485,8 @@ pub(super) struct Paint {
     token: u64,
     location: Location,
     painted: bool,
+    packet: Option<std::rc::Rc<flow::Packet>>,
+    draw: Option<Box<flow::Draw>>,
 }
 
 impl Observer {
@@ -519,7 +526,7 @@ impl Observer {
             return None;
         }
         let mut found: Option<Paint> = None;
-        for weak in self.mounted.borrow().iter() {
+        for (weak, packet) in self.mounted.borrow().iter() {
             let Some(view) = weak.upgrade() else { continue };
             let Some(token) = token(&view, case.rich) else {
                 continue;
@@ -542,6 +549,8 @@ impl Observer {
                 token,
                 location,
                 painted: false,
+                packet: packet.clone(),
+                draw: None,
             });
         }
         found
@@ -583,7 +592,12 @@ impl super::Trace {
             && observer.input.borrow().is_some()
             && case.run.lock().is_ok_and(|r| !r.failed && r.commit > 0)
         {
-            observer.mounted.borrow_mut().push(view.downgrade());
+            let packet = observer.packet.take();
+            observer
+                .mounted
+                .borrow_mut()
+                .push((view.downgrade(), packet.clone()));
+            observer.packet.set(packet);
         }
     }
     pub(super) fn finish_edit(&self, paint: Option<Paint>, end: i64) {
@@ -627,6 +641,14 @@ impl super::Trace {
             next,
             SIZE + new.len()
         );
+        if case.rich && cost::RECORD.get().is_some() {
+            self.batch_line(&r.flow.line(
+                r.done,
+                r.revision,
+                p.packet.as_deref(),
+                p.draw.as_deref(),
+            ));
+        }
         r.close_costs(self);
         self.batch_line(&line);
         r.done += 1;

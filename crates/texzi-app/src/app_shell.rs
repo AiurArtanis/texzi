@@ -4858,6 +4858,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         let gate = doc.gate.clone();
         computed(move || {
             if rich_mode.get() && shell.preference(settings::LINE_NUMBERS) == true {
+                #[cfg(windows)]
+                let _marks = nsh_platform_windows::synthetic_edits::flow::marks(|| {
+                    std::ptr::from_ref(gate.selection_view()).addr()
+                });
                 gate.source_line_marks()
             } else {
                 (0, Vec::new())

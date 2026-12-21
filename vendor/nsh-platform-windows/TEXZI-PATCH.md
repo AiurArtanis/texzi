@@ -307,3 +307,14 @@ workbench's `disabled_image_is_pickable_but_not_a_keyboard_stop`.
 ## Synthetic wheel attribution (#226)
 
 The opt-in manual probe carries the editor paint offset on the matching engine batch. Only the bound scroll and a frame for its own paint layer can attest which queued request supplied a rounded pixel. Present, activity, direction and final queue checks stay in force. Test rounded_neighbours and only_the_bound_scroll.
+
+## Synthetic rich edit phase boundaries (#129, #226)
+
+On the existing ten-edit rich COST1 gate only, carry an in-process batch stamp
+from Surface submission through the Text mount on the witnessed row. Time
+window_frame readiness, drawing and presentation on the original main pass.
+Only a successful PERF3 edit emits numeric FLOW1 boundaries. Missing or
+reentrant points are not estimated. No external identifiers, document text,
+extra frame requests or callbacks are exported. No dependency or upstream
+manifest change. Check edits::flow plus scripts/test_windows_edit_trace.py,
+including stale packets, missing markers, overlap and ordinary-stream rejection.

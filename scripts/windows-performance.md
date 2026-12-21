@@ -91,6 +91,22 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 
 仅给上述 10 笔合成进程额外设置 `TEXZI_SYNTHETIC_EDIT_STAGES=1`。同一 events.txt 在每条 edit 前（或退出时未完成的提交前）另写 `TEXZI_COST1 序号 后修订` 和七组整数，每组为调用次数、累计工作量、累计纳秒。顺序为富文 sync_tree（原块数）、DirectWrite prepare（UTF-8 字节）、measure、first_baseline、layout（均为 UTF-16 单元）、record（录制次数）、paint（字形运行段数）。仅统计同进程在该次 Store 回执后进入并在结算前完成的调用，包含同期其它控件。阶段会嵌套或并行，不能相加或归为某一行的独占耗时。无记录不推断为零。该场带额外开销，普通校验器按多余记录拒收，不进入正常分位数。首窗出现前的等待另查，未发起输入不能据此推断瓶颈。
 
+### 富文十笔分段（FLOW1）
+
+只在上述 COST1 已启用、单组富文且十笔的进程生效。启动方式、原稿与锚点验证不变。每笔成功的文件顺序为 FLOW1、COST1、PERF3 edit。三条记录共享序号和后修订，十笔加首行共 31 条，全流校验。缺行、错代、截尾或失败结尾均不准入。源模式 COST1 和普通 PERF3 不加此行。用 `python scripts/windows_edit_trace.py short-first-rich-10 events.txt --flow` 单独判读，另核同包身份、屏幕和存盘。只输出诊断，禁止纳入分位数。
+
+`TEXZI_FLOW1 序号 后修订` 之后依次为下列十六个数字。除三个计数或序号外，均为原始 QPC，与 PERF3 同频。时间差换算成毫秒时乘 1000 再除首行频率。时间 0 表示缺点，不能补零耗时。无法绑定正文批或成功帧时保留原件，解析器拒收；可选点缺失时输出 null。
+
+| 字段 | 观测边界 |
+| --- | --- |
+| session、published | 同一正文的 session.commit 返回后进入 publish_rich_change、发出变更通知后。Store 至 session 包含会话前处理和同步回调。published 不代表订阅方已处理完。 |
+| marksCalls、marksFirst、marksLast | 工作台原有富文行号派生次数、首次进入和最后返回。关闭行号时应缺点，多次时是外包区间。 |
+| batch、submit、apply、applied | 本笔提交后挂载批的局部序号、引擎发送前、平台应用起止。只选最后写入本次成功画出字形的那个正文节点的 Text 批，不把相邻批当作同批。平台重入绘制时可能尚无应用终点。 |
+| attempts、firstAttempt | 提交后原主窗进入 window_frame 的次数和首个入口，含未就绪或无关重绘，不能归为丢帧。 |
+| request、ready、draw、drawn、present | 最终成功帧进入 window_frame、交换链可用、draw_into 起止、调用交换链 present 前。末点沿用 PERF3 成功返回的 QPC，不声称屏幕已扫描显示。 |
+
+同一成功帧的 request→ready→draw→drawn→present→呈交按相邻点分段。引擎 submit→apply 为渠道等待，apply→applied 为平台应用。批应用可能与绘制重入，行号派生与 COST1 子项也会交叠，均不可直接加总。published→submit 包括未单独标记的响应式工作、引擎布局和调度，applied→request 仅在顺序成立时报告排队间隙。不要把任一区间全归为单个函数或操作系统等待。
+
 ## #226 同包校准（只用于隔离合成稿）
 
 这是两场独立的负控。使用同一已核验 ZIP 和同一 GUI SHA，各起全新进程、全新目录。保留实际包和环境身份、原始回执、UIA 和图像。校准场不进入启动、输入或滚动分位数。不要把旧包、改包和新包合算。

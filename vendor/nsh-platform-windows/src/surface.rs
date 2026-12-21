@@ -38,7 +38,11 @@ use crate::{
 
 /// What the engine thread sends the main thread.
 enum Message {
-    Batch(MountBatch, Option<(NodeId, f32)>),
+    Batch(
+        MountBatch,
+        Option<(NodeId, f32)>,
+        Option<Box<crate::performance::edits::flow::Packet>>,
+    ),
     Error(String),
     Frame,
     HotUpdateFailed,
@@ -99,7 +103,11 @@ impl MountSink for Sink {
             .and_then(nsh_base::editor::wheel_sample::take);
         #[cfg(not(feature = "editor"))]
         let offset = None;
-        self.send(Message::Batch(batch, offset));
+        self.send(Message::Batch(
+            batch,
+            offset,
+            crate::performance::edits::flow::submit(),
+        ));
     }
 
     fn report_error(&self, message: &str) {
@@ -1033,8 +1041,11 @@ impl Surface {
     /// Handles what the engine sent; true when it applied a batch.
     fn handle(self: &Rc<Self>, message: Message) -> bool {
         match message {
-            Message::Batch(batch, offset) => {
-                self.apply(&batch);
+            Message::Batch(batch, offset, packet) => {
+                {
+                    let _scope = self.performance.as_ref().and_then(|t| t.applying(packet));
+                    self.apply(&batch);
+                }
                 if let Some(trace) = &self.performance {
                     trace.applied_scroll(&batch, offset);
                 }

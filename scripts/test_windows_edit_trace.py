@@ -38,6 +38,39 @@ class Trace(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 verify(sealed(lines), self.case)
 
+    def test_rich_diagnostic_is_separate_and_keeps_overlap_and_missing(self):
+        lines = fixture()[:1]
+        for i, edit in enumerate(fixture()[1:], 1):
+            t = i * 50 + 5
+            points = [t+2, t+3, 0, 0, 0, 2, t+7, t+8, 0, 2, t+1,
+                      t+9, t+12, t+13, t+15, t+17]
+            lines += [f"TEXZI_FLOW1 {i} {i+1} " + " ".join(map(str, points)),
+                      f"TEXZI_COST1 {i} {i+1}" + " 1 2 3" * 7, edit]
+        raw = sealed(lines)
+        report = verify(raw, self.case, flow=True)
+        self.assertFalse(report["eligibleForLatency"])
+        self.assertNotIn("byAction", report)
+        self.assertIsNone(report["events"][0]["qpc"]["applied"])
+        self.assertEqual(report["events"][0]["qpc"]["drawn"], 70)
+        with self.assertRaises(ValueError):
+            verify(raw, self.case)
+        for row, index, value in ((1, 1, "2"), (2, 2, "9"), (1, 8, "0"),
+                                  (1, 12, "1"), (1, 9, "80"), (1, 15, "61"), (1, 18, "0"),
+                                  (2, 3, "0"), (3, 7, "3")):
+            bad = lines.copy()
+            parts = bad[row].split()
+            parts[index] = value
+            bad[row] = " ".join(parts)
+            with self.subTest(row=row, index=index), self.assertRaises(ValueError):
+                verify(sealed(bad), self.case, flow=True)
+        with self.assertRaises(ValueError):
+            verify(raw, "short-first-source-10", flow=True)
+        with self.assertRaises(ValueError):
+            verify(sealed(fixture()), self.case, flow=True)
+        for bad in (sealed(lines[0:2] + lines[3:]), raw[:-1], raw.replace(b" 70 ", b" 69 ")):
+            with self.assertRaises(ValueError):
+                verify(bad, self.case, flow=True)
+
     def test_reject_cross_run_or_incomplete(self):
         data = sealed(fixture())
         for raw in (data[:-1], data.replace(b"end", b"failed"), data.replace(b" 55 ", b" 54 "),
