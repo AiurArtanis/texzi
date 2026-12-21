@@ -247,6 +247,7 @@ impl Menu {
                 suffix,
                 disabled,
                 reason.cloned(),
+                (i < TOOLS.len()).then(|| selected_format(&self.doc.gate, &self.doc.source, icon)),
                 next.is_none(),
                 move || {
                     if !menu.valid()
@@ -269,14 +270,10 @@ impl Menu {
     fn paragraph(self: &Rc<Self>) -> View {
         let state = self.doc.gate.session().state();
         let from = state.selection().resolved_from();
-        let current = if from.depth > 0 {
-            from.parent()
-                .attrs()
-                .get("level")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-        } else {
-            u64::MAX
+        let current = match from.parent().ty().name() {
+            "paragraph" => Some(0),
+            "heading" => from.parent().attrs().get("level").and_then(|v| v.as_u64()),
+            _ => None,
         };
         let mut rows = surface();
         for level in 0u8..=6 {
@@ -301,20 +298,30 @@ impl Menu {
                 }
             };
             let key = invoke.clone();
+            let page = self.page;
             on_key_with(
                 [
                     "ctrl+0", "ctrl+1", "ctrl+2", "ctrl+3", "ctrl+4", "ctrl+5", "ctrl+6",
                 ][level as usize],
                 KeyOptions {
                     when: nsh_core::keymap::When::Always,
+                    // These seven shortcuts are local to the open style menu;
+                    // e.g. Ctrl+2 must not change the active document group.
+                    for_focus: true,
                     repeat: false,
                     ..Default::default()
                 },
-                move |_| key(),
+                move |_| {
+                    if page.get_untracked() == Some(Page::Paragraph) {
+                        key()
+                    }
+                },
             );
             rows = rows.child(row(
-                if current == u64::from(level) {
+                if current == Some(u64::from(level)) {
                     "check-confirm"
+                } else if level == 0 {
+                    "markdown-doc"
                 } else {
                     "heading"
                 },
@@ -322,6 +329,7 @@ impl Menu {
                 format!("Ctrl+{level}"),
                 false,
                 None,
+                Some(current == Some(u64::from(level))),
                 true,
                 invoke,
             ));
@@ -330,6 +338,19 @@ impl Menu {
     }
     fn block(self: &Rc<Self>, request: RichEditorBlockMenu) -> View {
         use RichBlockAction::*;
+        // A grip selects the paragraph node, so the list style lives on
+        // the nearest enclosing list. Nested lists need the innermost one.
+        let state = self.doc.gate.session().state();
+        let from = state.selection().resolved_from();
+        let current = state
+            .doc()
+            .node_at(request.pos as usize)
+            .and_then(|node| block_kind(node.ty().name()))
+            .or_else(|| {
+                (1..=from.depth)
+                    .rev()
+                    .find_map(|depth| block_kind(from.node(depth).ty().name()))
+            });
         let mut rows = surface();
         for (icon, label, kind) in [
             ("list-ordered", "block.numberedList", Ordered),
@@ -360,6 +381,7 @@ impl Menu {
                 String::new(),
                 !self.doc.gate.can_block_action(&request, action),
                 None,
+                (!request.insert_only).then_some(current == Some(kind)),
                 true,
                 move || {
                     if menu.valid()
@@ -385,6 +407,7 @@ impl Menu {
                 self.shortcut(Some(id)),
                 format_unavailable(&self.shell, &self.doc, id).is_some(),
                 None,
+                None,
                 true,
                 move || {
                     if menu.valid() && format_unavailable(&menu.shell, &menu.doc, id).is_none() {
@@ -396,18 +419,32 @@ impl Menu {
         rows
     }
 }
+fn block_kind(name: &str) -> Option<RichBlockAction> {
+    use RichBlockAction::*;
+    match name {
+        "orderedList" => Some(Ordered),
+        "bulletList" => Some(Bullet),
+        "taskList" => Some(Todo),
+        "blockquote" => Some(Quote),
+        "codeBlock" => Some(Code),
+        _ => None,
+    }
+}
+
 fn surface() -> View {
     view().w_full().p(px(6.)).gap(px(2.))
 }
 fn separator() -> impl IntoElement {
     nsh_base::menu_separator().h(px(1.)).my(px(3.)).bg(divider)
 }
+#[allow(clippy::too_many_arguments)]
 fn row(
     icon: &'static str,
     name: String,
     key: String,
     disabled: bool,
     reason: Option<String>,
+    checked: Option<bool>,
     close: bool,
     run: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -415,8 +452,11 @@ fn row(
         .accessibility_label(name.clone())
         .disabled(disabled)
         .close_on_select(close)
+        .checked(checked)
         .rounded(px(6.))
-        .app_class(CONTROL_STATES)
+        .app_class(Some(SharedString::from(format!(
+            "{CONTROL_STATES} checked:bg-(--selected-bg) checked:text-(--iris)"
+        ))))
         .child(
             view()
                 .flex_row()
@@ -426,7 +466,12 @@ fn row(
                 .gap(px(6.))
                 .min_h(px(28.))
                 .text_size(px(12.))
-                .child(shell_glyph(icon, 16.))
+                .child(
+                    view()
+                        .w(px(16.))
+                        .flex_shrink_0()
+                        .child(shell_glyph(icon, 16.)),
+                )
                 .child(text(name).flex_1().min_w(px(0.)))
                 .child(reason.map(|why| {
                     text(why)
@@ -434,6 +479,10 @@ fn row(
                         .text_color(secondary_foreground)
                         .flex_1()
                 }))
+                .child(
+                    (checked == Some(true) && icon != "check-confirm")
+                        .then(|| shell_glyph("check-confirm", 13.)),
+                )
                 .child(
                     text(key)
                         .text_size(px(11.))

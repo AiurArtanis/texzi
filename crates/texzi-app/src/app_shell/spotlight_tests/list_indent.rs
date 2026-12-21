@@ -225,11 +225,12 @@ fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
         .menu_nodes
         .iter()
         .filter_map(|(&id, item)| {
-            (item.role == nsh_core::AccessibilityRole::Menuitem).then_some((
-                id,
-                item.label.as_deref()?,
-                item.state.disabled,
-            ))
+            matches!(
+                item.role,
+                nsh_core::AccessibilityRole::Menuitem
+                    | nsh_core::AccessibilityRole::MenuItemCheckbox
+            )
+            .then_some((id, item.label.as_deref()?, item.state.disabled))
         })
         .collect();
     entries.sort_by_key(|(id, _, _)| harness.core.measure(*id).map(|m| m.page.y.0 as i32));
@@ -443,6 +444,47 @@ fn toolbar_dropdowns_keep_block_requests_inside_the_workbench() {
                 .any(|item| item.label.as_deref() == Some(expected) && !item.state.disabled),
             "{trigger}: {expected}"
         );
+        let (&popup_id, _) = h
+            .menu_nodes
+            .iter()
+            .find(|(_, item)| item.role == nsh_core::AccessibilityRole::Menu)
+            .expect("menu");
+        let popup = h.core.measure(popup_id).expect("menu bounds");
+        let anchor = h.core.measure(button).unwrap();
+        assert!(
+            (popup.page.x.0 - anchor.page.x.0).abs() <= 1.,
+            "{trigger} left alignment"
+        );
+        assert!(
+            (popup.page.y.0 - anchor.page.y.0 - anchor.frame.size.height.0 - 4.).abs() <= 1.,
+            "{trigger} vertical anchor"
+        );
+        if trigger == "当前块操作" {
+            let mut labels = h
+                .menu_nodes
+                .iter()
+                .filter_map(|(&id, item)| {
+                    if !h.is_exposed_within(id, popup_id) {
+                        return None;
+                    }
+                    let y = h.core.measure(id)?.page.y.0;
+                    Some((y, item.label.as_deref()?))
+                })
+                .collect::<Vec<_>>();
+            labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(
+                labels.iter().map(|v| v.1).collect::<Vec<_>>(),
+                [
+                    "有序列表",
+                    "无序列表",
+                    "任务列表",
+                    "引用",
+                    "代码块",
+                    "上移 Markdown 块",
+                    "下移 Markdown 块"
+                ]
+            );
+        }
         checked(&mut h, |shell| {
             assert_eq!(
                 shell
@@ -457,4 +499,143 @@ fn toolbar_dropdowns_keep_block_requests_inside_the_workbench() {
             )
         });
     }
+}
+
+// A menu button is a keyboard stop, unlike the text receiver for Harness::press.
+fn toolbar_key(h: &mut Harness, key: &str) {
+    let stroke = super::Keystroke::parse_with(key, false).unwrap();
+    let id = h
+        .keys
+        .as_ref()
+        .unwrap()
+        .find_at(nsh_core::ROOT_ID, stroke, false, true, false)
+        .fired()
+        .unwrap_or_else(|| panic!("no toolbar binding for {key}"));
+    assert!(h.core.component_event(
+        nsh_core::ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(nsh_core::PayloadValue::Number(id as f64))
+    ));
+    h.settle();
+    h.core.run_frame(std::time::Instant::now());
+    h.settle();
+}
+
+#[test]
+fn toolbar_keyboard_opens_at_its_trigger_and_applies_the_local_heading() {
+    use nsh_core::{AccessibilityRole, Checked};
+    let mut h = Harness::new();
+    h.pump_editor_layout = true;
+    assert!(h.press("escape").consumed());
+    checked(&mut h, |shell| {
+        shell.add_with_mode(
+            NativeView::fixture("before\n\nbody\n"),
+            Some("heading-menu.md".into()),
+            Some(true),
+        );
+    });
+    checked(&mut h, |shell| caret(&shell.current().unwrap(), "body"));
+    let button = h
+        .control_labels
+        .iter()
+        .find_map(|(&id, label)| (label == "段落样式").then_some(id))
+        .unwrap();
+    h.core
+        .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+    h.core
+        .set_states(button, nsh_core::tailwind::state::FOCUSED);
+    assert!(
+        h.core
+            .component_event(button, EventKind::Focus, &EventPayload::None)
+    );
+    h.settle();
+    toolbar_key(&mut h, "down");
+    let first = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.label.as_deref() == Some("正文") && item.state.checked == Some(Checked::True))
+                .then_some(id)
+        })
+        .expect("checked body paragraph");
+    let menu = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.role == AccessibilityRole::Menu && h.is_exposed_within(first, id)).then_some(id)
+        })
+        .unwrap();
+    let trigger = h.core.measure(button).unwrap();
+    let popup = h.core.measure(menu).unwrap();
+    assert!((popup.page.x.0 - trigger.page.x.0).abs() <= 1.);
+    assert!((popup.page.y.0 - trigger.page.y.0 - trigger.frame.size.height.0 - 4.).abs() <= 1.);
+    toolbar_key(&mut h, "ctrl+2");
+    checked(&mut h, |shell| {
+        let d = shell.current().unwrap();
+        assert!(!shell.second_active.get());
+        assert_eq!(
+            d.source.snapshot().unwrap().rope.to_string(),
+            "before\n\n## body\n"
+        );
+        assert_eq!(d.source.can_history(), (true, false));
+    });
+}
+
+#[test]
+fn narrow_more_format_menu_is_bounded_and_cancel_keeps_source() {
+    use nsh_core::{AccessibilityRole, Size, prelude::px};
+    let mut h = Harness::new_at(Size::new(px(335.), px(390.)));
+    h.pump_editor_layout = true;
+    assert!(h.press("escape").consumed());
+    checked(&mut h, |s| {
+        s.add_with_mode(
+            NativeView::fixture("body\n"),
+            Some("narrow-toolbar.md".into()),
+            Some(true),
+        );
+    });
+    checked(&mut h, |shell| caret(&shell.current().unwrap(), "body"));
+    let button = h
+        .format_buttons
+        .iter()
+        .copied()
+        .find(|id| h.core.measure(*id).is_some())
+        .expect("visible overflow");
+    assert!(
+        h.core
+            .component_event(button, EventKind::Press, &EventPayload::None)
+    );
+    h.settle();
+    h.core.run_frame(std::time::Instant::now());
+    h.settle();
+    let image = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.label.as_deref() == Some("图片属性") && item.state.disabled).then_some(id)
+        })
+        .expect("disabled image row");
+    let menu = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.role == AccessibilityRole::Menu && h.is_exposed_within(image, id)).then_some(id)
+        })
+        .unwrap();
+    let popup = h.core.measure(menu).unwrap();
+    let right = popup.page.x.0 + popup.frame.size.width.0;
+    let bottom = popup.page.y.0 + popup.frame.size.height.0;
+    assert!(popup.page.x.0 >= 0. && right <= 335. && popup.frame.size.width.0 > 200.);
+    assert!(popup.page.y.0 >= 0. && bottom <= 390. && popup.frame.size.height.0 > 0.);
+    assert!(
+        h.core
+            .component_event(menu, EventKind::Cancel, &EventPayload::None)
+    );
+    h.settle();
+    assert!(!h.is_exposed_within(image, menu));
+    checked(&mut h, |s| {
+        let doc = s.current().unwrap();
+        assert_eq!(doc.source.snapshot().unwrap().rope.to_string(), "body\n");
+        assert_eq!(doc.source.can_history(), (false, false));
+    });
 }
