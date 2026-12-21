@@ -67,6 +67,12 @@ pub struct RichEditorClasses {
     /// A node a node selection holds (after its node's classes).
     #[prop(skip_none)]
     pub selected_node: Option<SharedString>,
+    /// Display only: cycle (default), numeric, or path.
+    #[prop(skip_none)]
+    pub ordered_list_style: Option<SharedString>,
+    /// Sorted positions of items preceded by a blank source line.
+    #[prop(skip_none)]
+    pub loose_list_items: Option<Vec<u32>>,
     /// The marker of a list's item (`•`, `◦`, `▪` by depth, or `1.`, `a.`, `i.`), for
     /// lists whose node spec's `extra.listMarker` is `"bullet"` or
     /// `"ordered"`: placed in the indent before the item, its end against

@@ -995,6 +995,22 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             props.classes.with(|c| {
                 let mut list = parts::node_classes(c, &it.node);
                 it.context.extend_classes(c, &mut list);
+                if matches!(it.node.ty().name(), "listItem" | "taskItem")
+                    && let Some(items) = &c.loose_list_items
+                {
+                    class_rv.doc_rev.get();
+                    if let Some(pos) = class_rv
+                        .block_pos(it.id)
+                        .and_then(|p| u32::try_from(p).ok())
+                        && items.binary_search(&pos).is_ok()
+                        && let Some(class) = c
+                            .block_contexts
+                            .as_ref()
+                            .and_then(|m| m.get("afterBlankLine"))
+                    {
+                        list.push(class.clone());
+                    }
+                }
                 list.extend(decorations);
                 if selected && let Some(s) = c.part(Part::SelectedNode) {
                     list.push(s.to_string());
@@ -1382,26 +1398,39 @@ fn marker_text(rv: &Rv, it: &BlockItem, terminal: bool) -> Option<String> {
     let list = at.parent();
     match marker_kind(list)? {
         ListMarker::Ordered => {
-            let attr = list
-                .ty()
-                .spec()
-                .extra
-                .get("listMarkerStart")
-                .and_then(Value::as_str)
-                .unwrap_or("start");
-            let start = list.attrs().get(attr).and_then(Value::as_i64).unwrap_or(1);
-            let n = start + at.index(at.depth) as i64;
-            // Nested numbered lists count 1., a., i. in turn, as Google Docs
-            // and Notion do, so each level reads apart.
-            let depth = (0..at.depth)
-                .filter(|&d| marker_kind(at.node(d)) == Some(ListMarker::Ordered))
-                .count();
-            let label = format!("{}.", ordered_label(depth, n));
+            let mut path = Vec::new();
+            for d in 0..=at.depth {
+                let parent = at.node(d);
+                if marker_kind(parent) != Some(ListMarker::Ordered) {
+                    continue;
+                }
+                let attr = parent
+                    .ty()
+                    .spec()
+                    .extra
+                    .get("listMarkerStart")
+                    .and_then(Value::as_str)
+                    .unwrap_or("start");
+                let start = parent
+                    .attrs()
+                    .get(attr)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1);
+                path.push(start.saturating_add(at.index(d) as i64));
+            }
+            let n = path.pop()?;
+            let start = n.saturating_sub(at.index(at.depth) as i64);
+            let mode = rv.props.classes.with(|c| c.ordered_list_style.clone());
+            let label = numbered_marker(mode.as_deref(), &path, n);
             if !terminal {
                 return Some(label);
             }
             let widest = (0..list.child_count() as i64)
-                .map(|i| ordered_label(depth, start + i).chars().count() + 1)
+                .map(|i| {
+                    numbered_marker(mode.as_deref(), &path, start.saturating_add(i))
+                        .chars()
+                        .count()
+                })
                 .max()
                 .unwrap_or(0);
             Some(format!("{label:>widest$} "))
@@ -1418,6 +1447,22 @@ fn marker_text(rv: &Rv, it: &BlockItem, terminal: bool) -> Option<String> {
                 bullet.to_owned()
             })
         }
+    }
+}
+
+fn numbered_marker(mode: Option<&str>, parents: &[i64], n: i64) -> String {
+    match mode {
+        Some("numeric") => format!("{n}."),
+        Some("path") => format!(
+            "{}.",
+            parents
+                .iter()
+                .chain(std::iter::once(&n))
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join("-")
+        ),
+        _ => format!("{}.", ordered_label(parents.len(), n)),
     }
 }
 
@@ -1500,6 +1545,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                 parts::join(list)
             })
         };
+        let width = (label.chars().count() as f32 * 12. + 8.).max(32.);
         let marker = text(label).app_class(typography);
         // A terminal's is in flow before the content, its own spaces
         // aligning it (`marker_text`).
@@ -1511,7 +1557,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                 .right(relative(1.0))
                 // A box wide enough for numbers, the marker at its end, as
                 // TextView places its markers.
-                .w(px(32.0))
+                .w(px(width))
                 .pe(px(6.0))
                 .text_right(),
         };
