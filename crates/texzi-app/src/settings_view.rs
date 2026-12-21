@@ -733,7 +733,13 @@ fn control(
     if id == settings::PALETTE {
         return palette_choices(settings, state, root).into_element();
     }
-    if matches!(id, settings::DEFAULT_ENCODING | settings::TAB_DISPLAY_WIDTH) {
+    if matches!(
+        id,
+        settings::DEFAULT_ENCODING
+            | settings::TAB_DISPLAY_WIDTH
+            | settings::ORDERED_STYLE
+            | settings::LIST_SPACING
+    ) {
         return dynamic(move || {
             let scope = selected_root(&state, root);
             Some(dropdown_picker(

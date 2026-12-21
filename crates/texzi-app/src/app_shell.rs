@@ -25,6 +25,7 @@ mod icon_slot_tests;
 mod language_picker;
 mod large_file;
 mod line_endings;
+mod list_display;
 mod mode_switch;
 pub(crate) mod notifications;
 mod outline_panel;
@@ -5136,7 +5137,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     })
                                     .classes(move || {
                                         let size = typography.rich_body_font_size() * zoomed.page_zoom.scale();
-                                        crate::app::rich_classes_with_inset(size, "", zen.get())
+                                        list_display::classes(&typography,&zoomed,size,zen.get())
                                     })
                                     .table_display_width(move || table_display_width.get())
                                     .auto_focus(move || {

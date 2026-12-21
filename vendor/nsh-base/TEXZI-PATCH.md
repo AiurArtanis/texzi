@@ -210,3 +210,13 @@ large_grid_tracks_keep_explicit_widths_and_spans.
 Expose the existing extended-grapheme iterator as a hidden text helper
 for the Windows adapter. It uses the editor's locked unicode-segmentation
 dependency. No editor model, history, or offset conversion changes.
+
+## Rich list presentation (#114, #236)
+
+The optional RichEditorClasses fields ordered_list_style and loose_list_items
+affect only the view. An ordered marker can cycle, show the numeric ancestor
+path, or use decimal digits at each depth. Unordered ancestors are skipped.
+The application supplies sorted item positions from the visible projection
+for extra spacing after authored blank lines. No transaction, import, or
+serialization code changes. Check numbered_marker_preserves_ordered_ancestors,
+blank_list_gaps and rich_editor_trigger_and_reading_width on updates.
