@@ -167,9 +167,9 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
         s.owner.run(|| {
             spawn(async move {
                 registration.await;
-                if worker_cancel.load(Ordering::Acquire) {
-                    return;
-                }
+                // A cancellation during watch registration must still publish
+                // the cancelled state for this generation. scan_documents checks
+                // the flag before opening any file.
                 let report = blocking(move || {
                     scan_documents(root, query, flags, worker_cancel, rules, delta, drafts)
                 })
@@ -181,7 +181,8 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
                 s.search_cancel.take();
                 s.searching.set(false);
                 match report {
-                    Ok(report) => {
+                    Ok(mut report) => {
+                        report.cancelled |= cancel.load(Ordering::Acquire);
                         if report.file_limit && !report.cancelled {
                             if let Some(root) = s.root.get_untracked() {
                                 s.warn_scan_limit(root);

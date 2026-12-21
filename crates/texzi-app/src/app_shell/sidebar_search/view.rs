@@ -937,6 +937,10 @@ fn grouped_results(
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| display_path(relative));
                     let count = matches.len();
+                    let memory = matches
+                        .first()
+                        .and_then(|hit| hit.stamp.as_ref())
+                        .is_some_and(|stamp| stamp.draft.is_some());
                     let parent = relative
                         .parent()
                         .filter(|parent| !parent.as_os_str().is_empty())
@@ -981,6 +985,11 @@ fn grouped_results(
                                             .number_of_lines(1),
                                         ),
                                 )
+                                .child(memory.then(|| {
+                                    text(crate::i18n::text("replaceFiles.draft"))
+                                        .text_size(px(font_size("meta")))
+                                        .text_color(secondary_foreground)
+                                }))
                                 .child(parent.map(|parent| {
                                     text(parent)
                                         .w_full()

@@ -607,7 +607,9 @@ impl Controller {
                                 "replaceFiles.picked",
                                 &[("picked", &picked)],
                             )))
-                            .child(receipt.map(label))
+                            .child(
+                                receipt.map(|report| scroll().max_h(px(100.)).child(label(report))),
+                            )
                             .child(
                                 action(crate::i18n::text(
                                     "replaceFiles.previewSelectedReplacements",
@@ -1064,8 +1066,19 @@ impl Controller {
                     mut skipped,
                     ..
                 } = preview;
-                let mut outcomes = Vec::new();
+                let mut outcomes = preview
+                    .rejected
+                    .iter()
+                    .map(|path| {
+                        format!(
+                            "{} · {}",
+                            display_path(path),
+                            crate::i18n::text("replaceFiles.expired")
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let mut drafted = 0;
+                let mut draft_matches = 0;
                 for plan in preview.drafts {
                     let Some(shell) = weak.upgrade() else { return };
                     let name = display_path(&plan.draft.path);
@@ -1074,6 +1087,7 @@ impl Controller {
                     let label = match result {
                         Ok(()) => {
                             drafted += 1;
+                            draft_matches += count;
                             "replaceFiles.draftDone"
                         }
                         Err(reason) => {
@@ -1144,8 +1158,8 @@ impl Controller {
                 let mut receipt = crate::i18n::format(
                     "replaceFiles.success",
                     &[
-                        ("written", &written),
-                        ("matches", &matches),
+                        ("written", &(written + drafted)),
+                        ("matches", &(matches + draft_matches)),
                         ("summary", &skipped.summary()),
                     ],
                 );

@@ -54,6 +54,7 @@ impl Toggle {
 }
 
 pub(super) struct State {
+    filtered: Signal<bool>,
     busy: Signal<bool>,
     sidebar_session: RefCell<Option<sidebar::LocalSession>>,
     sidebar_wants_scope: Cell<bool>,
@@ -97,6 +98,7 @@ impl State {
         Self {
             sidebar_session: RefCell::new(None),
             sidebar_wants_scope: Cell::new(false),
+            filtered: signal(false),
             busy: signal(false),
             query: signal(String::new()),
             replacement: signal(String::new()),
@@ -190,6 +192,7 @@ impl State {
         format!("{scope} · {pattern} · {casing}")
     }
     pub(super) fn close(&self) {
+        self.filtered.set(false);
         self.supersede();
         self.retire_query();
         self.outside_panel.set(false);
@@ -434,6 +437,9 @@ pub(super) fn install(s: &Rc<Shell>) {
             return;
         };
         let ver = (snapshot.revision.0, rich);
+        if rich {
+            s.find_panel.filtered.set(false);
+        }
         if is_open(&panel) || sidebar {
             bound.gate.selection_view().track_selection();
             untracked(|| {
@@ -532,6 +538,9 @@ fn query_changed(s: &Rc<Shell>, query: &str) {
         return;
     }
     s.find_panel.retire_query();
+    if query.is_empty() {
+        s.find_panel.filtered.set(false);
+    }
     s.find_panel.query.set(query.to_owned());
     if s.find_panel.composing_query.get() {
         s.find_panel.supersede();
@@ -634,7 +643,7 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
             anchor,
             previous: intent == Intent::Navigate(true),
             viewport: band.clone(),
-            select_all: intent == Intent::SelectAll,
+            select_all: intent == Intent::SelectAll || st.filtered.get(),
             preview_limit: if sidebar::showing(&s) {
                 texzi_search::MAX_PREVIEWS
             } else {
@@ -780,6 +789,9 @@ fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
                     && !(sidebar::showing(s) && intent == Intent::Count)
                     && !matches!(&intent, Intent::SelectAll | Intent::Replace { .. }),
             );
+            if st.filtered.get() {
+                return;
+            }
             if let Intent::Replace { all, template } = &intent {
                 // The rendered projection and the Markdown source have different
                 // matches. Only this source scan can authorize the requested edit.
@@ -907,6 +919,9 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
         format!("{scope} · {pos}/{total}{wrap}")
     };
     st.status.set(message.clone());
+    if st.filtered.get() {
+        return;
+    }
     if navigate && (wrapped || st.outside_panel.get()) {
         s.notice.set(message);
     }
@@ -1029,12 +1044,24 @@ pub(super) fn navigate(s: &Rc<Shell>, previous: bool) {
     }
 }
 pub(super) fn select_all(s: &Rc<Shell>) {
+    if s.find_panel.filtered.get() {
+        s.find_panel
+            .status
+            .set(crate::i18n::text("find.linesGuard").into());
+        return;
+    }
     let Some(doc) = target(s) else { return };
     if source_mode(s, &doc) {
         refresh(s, Intent::SelectAll, false);
     }
 }
 pub(super) fn replace(s: &Rc<Shell>, all: bool) {
+    if s.find_panel.filtered.get() {
+        s.find_panel
+            .status
+            .set(crate::i18n::text("find.linesGuard").into());
+        return;
+    }
     let Some(doc) = target(s) else { return };
     let st = &s.find_panel;
     if st.is_replace_blocked() || st.editing() || doc.gate.busy() || s.modal.get() {
