@@ -802,7 +802,7 @@ mod trace_file_tests {
         }));
         let batch = |id| {
             let mut frame = nsh_core::Bounds::default();
-            frame.origin.y = nsh_core::px(-5.);
+            frame.origin.y = nsh_core::Points(-5.);
             nsh_core::MountBatch {
                 items: vec![nsh_core::MountItem::Frame { id, frame }],
             }
