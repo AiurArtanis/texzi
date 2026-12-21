@@ -77,7 +77,7 @@ pub(super) fn chip(s: &Rc<Shell>, doc: &Rc<Document>) -> impl IntoElement + use<
             if enable {
                 refresh(&shell, Intent::Count, false)
             } else {
-                shell.find_panel.status.set(String::new())
+                leave_filter(&shell)
             }
             shell.find_panel.query_input.focus();
         })
