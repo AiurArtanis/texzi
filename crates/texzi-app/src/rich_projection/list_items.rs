@@ -696,6 +696,18 @@ fn quoted_item_break(
     verified(projection, next, vec![(at..at, insertion)])?.pop()
 }
 
+/// An open paragraph slice extends the current item. Align any subsequent
+/// paragraphs with the authored marker, excluding an inline task checkbox.
+pub(super) fn paste_column(p: &Projection, caret: &ResolvedPos, byte: usize) -> Option<usize> {
+    let block = p.blocks.get(caret.index(0))?;
+    let relative = caret.pos.checked_sub(caret.before(1))?;
+    let item = item_sources(block, &p.source, LaterParagraphs::Allow)?
+        .into_iter()
+        .find(|item| item.paragraph.start <= relative && relative <= item.paragraph.end)?;
+    (item.head.body.start <= byte && byte <= item.paragraph_source_end)
+        .then_some(item.head.content_column)
+}
+
 fn paragraph_break(
     projection: &Projection,
     next: &Node,
