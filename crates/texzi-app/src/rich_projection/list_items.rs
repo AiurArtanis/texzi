@@ -5,7 +5,7 @@ use markdown::mdast;
 use nsh_base::rich_editor::{
     formats::DocFormat,
     model::{Fragment, Node, ResolvedPos, Schema},
-    state::Transaction,
+    state::{EditorState, Transaction},
     transform::{ReplaceAroundStep, ReplaceStep, Step},
 };
 use std::ops::Range;
@@ -1206,6 +1206,80 @@ fn clear_nested_text(p: &Projection, next: &Node, step: &ReplaceStep) -> Option<
             vec![(item.span.start..item.span.start, "\n".into()), delete],
         )
     })
+}
+
+impl Projection {
+    /// NSH clones the old list start when lifting its first item. The new
+    /// first item already has an authored number, which need not be start+1.
+    /// Align that one attribute before validating the original lift step.
+    pub(crate) fn ordered_remainder(
+        &self,
+        old: &EditorState,
+        next: &EditorState,
+        applied: &[Transaction],
+    ) -> Option<(EditorState, Transaction)> {
+        let [input] = applied else { return None };
+        let [step] = input.steps.as_slice() else {
+            return None;
+        };
+        let step = step.as_any().downcast_ref::<ReplaceAroundStep>()?;
+        if step.insert != 0
+            || step.slice.open_start != 0
+            || step.slice.open_end != 1
+            || step.slice.content.child_count() != 1
+            || step.structure
+            || input.docs.first()? != &self.doc
+            || !old.selection().empty()
+            || old.selection().as_text().is_none()
+            || input.origin().is_some()
+        {
+            return None;
+        }
+        let caret = old.selection().resolved_from();
+        if caret.depth != 3 || caret.index(1) != 0 || caret.node(1).ty().name() != "orderedList" {
+            return None;
+        }
+        let block = self.blocks.get(caret.index(0))?;
+        let list = &block.node;
+        let first = list.first_child()?;
+        if list.child_count() < 2
+            || first.child_count() != 1
+            || !step.slice.content.child(0).same_markup(list)
+            || step.from != caret.before(1)
+            || step.to != caret.after(2)
+            || step.gap_from != caret.start(2)
+            || step.gap_to != caret.end(2)
+        {
+            return None;
+        }
+        let items = item_sources(block, &self.source, LaterParagraphs::Allow)?;
+        let following = items.get(1)?;
+        if following.parent.is_some() || following.previous != Some(0) {
+            return None;
+        }
+        let marker = self.source.get(following.head.marker.clone())?;
+        let number = marker.strip_suffix(['.', ')'])?.parse::<u32>().ok()?;
+        if list.attrs().get("start")?.as_u64()? == u64::from(number) {
+            return None;
+        }
+        let at = step.from + first.child(0).node_size();
+        let remainder = next.doc().node_at(at)?;
+        if !remainder.same_markup(list) || remainder.child_count() + 1 != list.child_count() {
+            return None;
+        }
+        let mut normalize = next.tr();
+        normalize
+            .set_node_attribute(at, "start", number.into())
+            .ok()?;
+        let (state, mut extra) = next.apply_transaction(normalize).ok()?;
+        if extra.len() != 1
+            || state.selection().head() != next.selection().head()
+            || state.selection().anchor() != next.selection().anchor()
+        {
+            return None;
+        }
+        Some((state, extra.pop()?))
+    }
 }
 
 pub(super) fn transaction_edits(
