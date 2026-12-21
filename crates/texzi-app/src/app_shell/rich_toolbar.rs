@@ -312,6 +312,7 @@ fn toolbar_icon_button(
 ) -> nsh_base::ButtonElement {
     let selected = active.clone();
     let unavailable = disabled.clone();
+    let hint_disabled = disabled.clone();
     let label = move || crate::i18n::text(tool.label);
     let dropdown = matches!(
         tool.action,
@@ -330,7 +331,7 @@ fn toolbar_icon_button(
             tool.glyph,
             label,
             tool.command().unwrap_or(""),
-            || true,
+            move || !matches!(tool.action, FormatAction::Image) || !hint_disabled(),
         ))
         .selected(active.clone())
         .child(
