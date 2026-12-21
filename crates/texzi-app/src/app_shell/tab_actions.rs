@@ -251,7 +251,7 @@ impl State {
         self.locked.with(|keys| keys.contains(&tab.lock_key()))
     }
 
-    fn toggle_lock(&self, tab: Target) {
+    pub(super) fn toggle_lock(&self, tab: Target) {
         let key = tab.lock_key();
         self.locked.update(|keys| {
             if let Some(index) = keys.iter().position(|other| *other == key) {

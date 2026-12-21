@@ -1249,6 +1249,56 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
 }
 
 #[test]
+fn spotlight_horizontal_navigation_preserves_parent_and_primary_action() {
+    let mut h = Harness::new();
+    h.query("appearance.palette");
+    assert!(!h.press("right").consumed());
+    assert!(!h.press("shift+right").consumed());
+    assert!(h.press("down").consumed());
+    h.composition(true);
+    assert!(!h.press("right").consumed());
+    h.composition(false);
+    for back in ["left", "escape"] {
+        assert!(h.press("right").consumed());
+        assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+        assert!(h.press("down").consumed());
+        assert!(h.press(back).consumed());
+        assert!(!h.frame_regions.contains_key("texzi.spotlight.branch"));
+        assert_eq!(h.state().query, "appearance.palette");
+        assert_eq!(h.state().panel, "spotlight");
+    }
+    assert!(h.press("enter").consumed());
+    assert!(h.state().settings);
+}
+
+#[test]
+fn spotlight_horizontal_toggle_ignores_repeat_and_keeps_query() {
+    let mut h = Harness::new();
+    let id = crate::native_menu::TYPEWRITER_COMMAND;
+    h.query(id);
+    assert!(h.press("down").consumed());
+    for expected in [true, false] {
+        assert!(h.press("right").consumed());
+        assert!(
+            h.keys
+                .as_ref()
+                .unwrap()
+                .find(Keystroke::parse_with("right", false).unwrap(), true, true)
+                .fired()
+                .is_none()
+        );
+        rich_origin::checked(&mut h, move |s| {
+            assert_eq!(
+                s.writing_mode_active(super::writing_modes::Mode::Typewriter),
+                expected
+            )
+        });
+        assert_eq!(h.state().query, id);
+        assert_eq!(h.state().panel, "spotlight");
+    }
+}
+
+#[test]
 fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     let mut harness = Harness::new();
     assert_eq!(harness.state().current.as_deref(), Some(FIRST));

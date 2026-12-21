@@ -220,3 +220,7 @@ The application supplies sorted item positions from the visible projection
 for extra spacing after authored blank lines. No transaction, import, or
 serialization code changes. Check numbered_marker_preserves_ordered_ancestors,
 blank_list_gaps and rich_editor_trigger_and_reading_width on updates.
+
+## Spotlight horizontal navigation (#235)
+
+`command.rs` reports explicit vertical result navigation, binds non-repeating Right only when requested outside IME composition, and routes nested sheet keys while retaining the parent list and query. See `spotlight_horizontal_*` and `spotlight_applies_arrow_and_enter_to_real_scoped_results`.
