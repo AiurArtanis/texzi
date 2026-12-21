@@ -172,16 +172,25 @@ fn side(
             && second_active.get() == second
             && !(shelf && pair.get().is_some_and(|pair| pair.suspended))
     };
+    let half_width = signal(f32::INFINITY);
     let icon = move || {
-        if let Some(kind) = path.with(|path| path.as_deref().and_then(file_kind)) {
-            file_type_chip(kind).into_element()
-        } else {
-            view()
-                .flex_shrink_0()
-                .text_color(secondary_foreground)
-                .child(shell_glyph(FILES_ICON, 12.0))
-                .into_element()
+        // Keep the 24 DIP close target and room for two label glyphs before
+        // spending space on the optional file chip, gaps and dirty marker.
+        if shelf && !down.get() && half_width.get() < 24.0 + 16.0 + 12.0 + 2.0 * font_size("label")
+        {
+            return None;
         }
+        Some(
+            if let Some(kind) = path.with(|path| path.as_deref().and_then(file_kind)) {
+                file_type_chip(kind).into_element()
+            } else {
+                view()
+                    .flex_shrink_0()
+                    .text_color(secondary_foreground)
+                    .child(shell_glyph(FILES_ICON, 12.0))
+                    .into_element()
+            },
+        )
     };
     let word = tab_actions::document_tab_title(shell.clone(), doc.clone());
     let badge = when(
@@ -266,6 +275,9 @@ fn side(
         button.child(dynamic(icon)).child(word).child(badge)
     };
     let half = view()
+        .when(shelf, |half| {
+            half.on_layout(move |b: &Bounds<Points>| half_width.set(b.size.width.0))
+        })
         .group_named(TAB_CLOSE_GROUP)
         .w_full()
         .flex_1()
@@ -788,6 +800,11 @@ mod tests {
                         contains(button, text),
                         "axis={down} client={width} stem={stem:?} button={button:?} text={text:?}"
                     );
+                    eprintln!(
+                        "{case} group={i} title={} button={} slot={}",
+                        text.frame.size.width.0, button.frame.size.width.0, slot.frame.size.width.0
+                    );
+                    assert!(text.frame.size.width.0 >= 24.0, "{case} {stem} {text:?}");
                     halves[i] = button;
                 }
                 if down {
