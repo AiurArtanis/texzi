@@ -244,6 +244,9 @@ impl PluginSpec for QuietClipboard {
         let native_target = !text_target || table_cell(from) || table_cell(last);
         let compare_text = !html.is_empty() && !text.is_empty();
         if native_target && !compare_text {
+            if html.is_empty() && text_target && selection.empty() && table_cell(from) {
+                return cell_link_slice(state, text);
+            }
             return None;
         }
         let blocks = if html.is_empty() {
@@ -436,6 +439,41 @@ impl PasteDestination {
         }
         super::owner(self.owner).is_some_and(|owner| owner.session.paste_text(text))
     }
+}
+
+/// Native paste rules can turn bold into a mark yet leave relative Markdown
+/// links in the same line as literal text. Accept a single inline paragraph
+/// only when the native Markdown writer can reproduce it byte for byte.
+/// TSV, private/HTML slices and literal paste keep their own dispatch paths.
+fn cell_link_slice(state: &EditorState, text: &str) -> Option<Slice> {
+    use nsh_base::rich_editor::extensions::link;
+
+    if !text.contains("](") || text.contains(['\t', '\r', '\n', '|']) {
+        return None;
+    }
+    let format = MarkdownFormat::default().keep_bare_web_urls_as_text();
+    let blocks = format.parse_fragment(state.schema(), text).ok()?;
+    let [paragraph] = blocks.children() else {
+        return None;
+    };
+    if paragraph.ty().name() != "paragraph" || !paragraph.content().iter().all(Node::is_text) {
+        return None;
+    }
+    let mut relative = false;
+    for mark in paragraph.content().iter().flat_map(Node::marks) {
+        if mark.ty.name() == "link" {
+            let href = mark.attrs.get("href")?.as_str()?;
+            if !quiet_core::paste::relative_link(href)
+                || !link::is_allowed_uri(href, &[])
+                || link::link_options(state).is_some_and(|options| !options.allows(href))
+            {
+                return None;
+            }
+            relative = true;
+        }
+    }
+    (relative && format.serialize_fragment(paragraph.content()) == text)
+        .then(|| Slice::new(paragraph.content().clone(), 0, 0))
 }
 
 fn clipboard_core(blocks: Vec<Block>) -> Core {
