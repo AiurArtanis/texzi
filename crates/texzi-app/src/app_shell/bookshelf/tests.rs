@@ -523,6 +523,8 @@ fn CompactDesk() -> impl IntoElement {
     shell
         .settings
         .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()));
+    // Replace the startup scratch tab with exactly the four restored documents.
+    shell.docs.update(|docs| docs.clear());
     shell.compact_drawer.set(true);
     for name in ["first.md", "A/纪要.md", "B/纪要.md", "纪要.txt"] {
         shell.add_with_mode(NativeView::fixture("稿"), Some(name.into()), Some(false));
