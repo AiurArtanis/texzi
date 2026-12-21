@@ -197,6 +197,12 @@ fn markdown_source_double_ticks_around_word() {
 }
 
 fn double_tick_input(text: &str) {
+    for isolate in [false, true] {
+        typed_delimiter(text, isolate);
+    }
+}
+
+fn typed_delimiter(text: &str, isolate: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -210,10 +216,12 @@ fn double_tick_input(text: &str) {
         assert_eq!(snapshot.rope.to_string(), expected);
         assert_eq!(snapshot.selections.ranges, [(byte, byte)]);
     };
+    let mut last_group_start = 0;
     for n in 1..=text.len() {
+        let depth = history(&doc).0;
         // Isolate the last delimiter in history. Ordinary consecutive typing
         // within the 750 ms merge window is intentionally one transaction.
-        if n == text.len() {
+        if isolate && n == text.len() {
             std::thread::sleep(std::time::Duration::from_millis(800));
         }
         mounted.event(
@@ -224,6 +232,9 @@ fn double_tick_input(text: &str) {
                 count: n as u32,
             },
         );
+        if history(&doc).0 > depth {
+            last_group_start = n - 1;
+        }
         if n == 1 {
             check("``", 1);
         } else if n == 2 {
@@ -245,7 +256,16 @@ fn double_tick_input(text: &str) {
     }
     save(&mut mounted, &shell, &doc, &file.0, text);
     mounted.key_in("ctrl+z", true);
-    check(&text[..text.len() - 1], text.len() - 1);
+    if isolate {
+        assert_eq!(last_group_start, text.len() - 1);
+        check(&text[..last_group_start], last_group_start);
+    } else {
+        assert!(last_group_start >= 2);
+        assert_eq!(
+            body_bytes(&mut mounted, &doc),
+            text.as_bytes()[..last_group_start]
+        );
+    }
     mounted.key_in("ctrl+y", true);
     check(text, text.len());
     drop(mounted);
