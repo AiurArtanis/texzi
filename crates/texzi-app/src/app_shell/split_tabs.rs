@@ -729,7 +729,10 @@ mod tests {
         check_shelf_geometry(nsh_platform_windows::DWriteTextEngine::default, 24.0);
     }
 
-    fn check_shelf_geometry<E: nsh_core::TextEngine>(engine: impl Fn() -> E, short_width: f32) {
+    fn check_shelf_geometry<E: nsh_core::TextEngine + 'static>(
+        engine: impl Fn() -> E,
+        short_width: f32,
+    ) {
         fn contains(container: nsh_core::Measurement, item: nsh_core::Measurement) -> bool {
             let tolerance = px(1.0);
             item.frame.size.width.0 > 0.0
