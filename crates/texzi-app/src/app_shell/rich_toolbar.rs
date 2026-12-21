@@ -4,6 +4,7 @@ use nsh_base::rich_editor::{state::Selection, view::EditorSession};
 use nsh_core::{color::rgb, element::tokens};
 use std::{cell::RefCell, collections::BTreeMap};
 
+mod menus;
 #[cfg(test)]
 mod press_tests;
 
@@ -193,13 +194,24 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                                                     .bg(divider)
                                                     .accessible(false)
                                             }))
-                                            .child(toolbar_action(
-                                                owner.clone(),
-                                                document.clone(),
-                                                second,
-                                                tool,
-                                                availability,
-                                            ))
+                                            .child(match tool.action {
+                                                FormatAction::Paragraph
+                                                | FormatAction::BlockActions => menus::dropdown(
+                                                    owner.clone(),
+                                                    document.clone(),
+                                                    second,
+                                                    tool,
+                                                )
+                                                .into_element(),
+                                                _ => toolbar_action(
+                                                    owner.clone(),
+                                                    document.clone(),
+                                                    second,
+                                                    tool,
+                                                    availability,
+                                                )
+                                                .into_element(),
+                                            })
                                     },
                                 )
                             }))
@@ -216,7 +228,7 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                         view()
                             .element_ref(&focus)
                             .flex_shrink_0()
-                            .child(format_button(
+                            .child(menus::more(
                                 format_shell.clone(),
                                 format_doc.clone(),
                                 second,

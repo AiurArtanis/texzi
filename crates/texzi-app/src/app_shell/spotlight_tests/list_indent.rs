@@ -1,6 +1,4 @@
-use super::{
-    EventKind, EventPayload, Harness, MenuItem, PayloadValue, ROOT_ID, rich_origin::checked,
-};
+use super::{EventKind, EventPayload, Harness, rich_origin::checked};
 use crate::{app_shell::Document, editor_owner::NativeView, rich_projection::Projection};
 use nsh_base::{editor::ExternalDocument, rich_editor::view::RichEditorApi};
 use std::{fs, path::PathBuf, rc::Rc, time::SystemTime};
@@ -223,14 +221,19 @@ fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
             .component_event(button, EventKind::Press, &EventPayload::None)
     );
     harness.settle();
-    let actual: Vec<_> = harness
-        .popup_items
+    let mut entries: Vec<_> = harness
+        .menu_nodes
         .iter()
-        .filter_map(|item| match item {
-            MenuItem::Action(action) => Some(action.label.split(" · ").next().unwrap()),
-            _ => None,
+        .filter_map(|(&id, item)| {
+            (item.role == nsh_core::AccessibilityRole::Menuitem).then_some((
+                id,
+                item.label.as_deref()?,
+                item.state.disabled,
+            ))
         })
         .collect();
+    entries.sort_by_key(|(id, _, _)| harness.core.measure(*id).map(|m| m.page.y.0 as i32));
+    let actual: Vec<_> = entries.iter().map(|(_, label, _)| *label).collect();
     assert_eq!(
         actual,
         [
@@ -253,29 +256,21 @@ fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
             "复制为 Markdown（未选文字时复制整篇）",
         ]
     );
-    let action = harness
-        .popup_items
+    let action = entries
         .iter()
-        .find_map(|item| match item {
-            MenuItem::Action(action) if action.label == "缩进" && action.enabled => {
-                Some(action.id)
-            }
-            _ => None,
-        })
-        .expect("enabled list indent in the actual popup");
+        .find(|(_, label, disabled)| *label == "缩进" && !*disabled)
+        .expect("enabled list indent in the actual popup")
+        .0;
     assert!(harness.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(action)))])
+        action,
+        EventKind::Press,
+        &EventPayload::Press(nsh_core::PressEvent {
+            position: Default::default(),
+            page_position: Default::default(),
+            modifiers: Default::default(),
+            clicks: 1
+        })
     ));
-    harness.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![
-            ("id", PayloadValue::Number(0.0)),
-            ("closed", PayloadValue::Bool(true)),
-        ]),
-    );
     harness.settle();
     checked(&mut harness, |shell| {
         let doc = shell.current().unwrap();
@@ -354,14 +349,12 @@ fn delayed_format_menu_yields_to_the_mounted_source_editor() {
     );
     h.settle();
     let action = h
-        .popup_items
+        .menu_nodes
         .iter()
-        .find_map(|item| match item {
-            MenuItem::Action(a) if a.enabled && a.label == "粗体" => Some(a.id),
-            _ => None,
+        .find_map(|(&id, item)| {
+            (item.label.as_deref() == Some("粗体") && !item.state.disabled).then_some(id)
         })
         .expect("enabled Bold from the right format menu");
-
     // A queued command can reach the engine before the native popup result.
     // Ctrl+D transfers the same document to Source and selects the current word.
     h.pump_editor_layout = true;
@@ -384,19 +377,17 @@ fn delayed_format_menu_yields_to_the_mounted_source_editor() {
         .component_event(sink, EventKind::Focus, &EventPayload::None);
     h.settle();
     h.focus_log.clear();
-    assert!(h.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(action)))])
+    // The retired row no longer accepts late presses after unmount.
+    assert!(!h.core.component_event(
+        action,
+        EventKind::Press,
+        &EventPayload::Press(nsh_core::PressEvent {
+            position: Default::default(),
+            page_position: Default::default(),
+            modifiers: Default::default(),
+            clicks: 1
+        })
     ));
-    h.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![
-            ("id", PayloadValue::Number(0.0)),
-            ("closed", PayloadValue::Bool(true)),
-        ]),
-    );
     h.settle();
     h.core.run_frame(Instant::now());
     h.settle();

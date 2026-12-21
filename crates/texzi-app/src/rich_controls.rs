@@ -52,7 +52,9 @@ impl ResourceControls {
             return false;
         };
         self.gate.selection_view().track_selection();
-        let _ = self.source.body_snapshot();
+        let Some(snapshot) = self.source.body_snapshot() else {
+            return false;
+        };
         let state = session.state();
         let selection = state.selection();
         selection.to() - selection.from() <= 1
@@ -60,6 +62,9 @@ impl ResourceControls {
                 .doc()
                 .node_at(selection.from())
                 .is_some_and(|node| node.ty().name() == "image")
+            && self.gate.with_visible_projection(snapshot.revision.0, |p| {
+                p.resource_at(selection.from(), ResourceKind::Image).is_ok()
+            }) == Some(true)
     }
 
     pub fn begin(&self, kind: ResourceKind) -> Result<(), String> {
