@@ -267,12 +267,61 @@ pub(crate) fn resolved_target(
     }
 }
 
+struct CachedLinks {
+    doc: Node,
+    decorations: DecorationSet,
+    // An explicit link may have no decoration because the source resolver
+    // or the opener rejected it. Either must be consulted on a new root.
+    link_free: bool,
+}
+
+impl CachedLinks {
+    /// Automatic detection is confined to one textblock. If no previous
+    /// block contributed even a candidate, no sibling range needs rebasing.
+    fn changed_paragraph<'a>(&self, doc: &'a Node) -> Option<(&'a Node, usize)> {
+        if !self.link_free || doc.child_count() < 2 || doc.child_count() != self.doc.child_count() {
+            return None;
+        }
+        let mut changed = None;
+        let mut pos = 0;
+        for (old, new) in self.doc.content().iter().zip(doc.content().iter()) {
+            #[cfg(test)]
+            decoration_tests::compared();
+            if old.ptr_eq(new) {
+                if changed.is_none() {
+                    pos += new.node_size();
+                }
+            } else if changed.is_some()
+                || old.ty().name() != "paragraph"
+                || new.ty().name() != "paragraph"
+                || !new.is_textblock()
+            {
+                return None;
+            } else {
+                changed = Some((new, pos));
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
 fn decorate(
     doc: &Node,
     can_open: &dyn Fn(&LinkTarget) -> bool,
     marked_source: &MarkedSource<'_>,
 ) -> DecorationSet {
+    scan_document(doc, can_open, marked_source, None).decorations
+}
+
+fn scan_document(
+    doc: &Node,
+    can_open: &dyn Fn(&LinkTarget) -> bool,
+    marked_source: &MarkedSource<'_>,
+    previous: Option<&CachedLinks>,
+) -> CachedLinks {
     let mut result = Vec::new();
+    let mut explicit = false;
     let mut add = |target: LinkTarget| {
         let title = target
             .title
@@ -298,7 +347,7 @@ fn decorate(
             attrs.into_iter().collect(),
         ));
     };
-    doc.descendants(&mut |node, pos, _, _| {
+    let mut visit = |node: &Node, pos: usize| {
         #[cfg(test)]
         decoration_tests::visited();
         if node.ty().spec().code {
@@ -310,6 +359,7 @@ fn decorate(
             for child in node.content().iter() {
                 let end = at + child.node_size();
                 if child.marks().iter().any(|mark| mark.ty.name() == "link") {
+                    explicit = true;
                     let mut next = at;
                     while next < end {
                         let Some(target) = resolved_target(doc, next, marked_source) else {
@@ -328,15 +378,24 @@ fn decorate(
             return false;
         }
         true
-    });
-    DecorationSet::create(doc, result)
+    };
+    if let Some((node, pos)) = previous.and_then(|cache| cache.changed_paragraph(doc)) {
+        visit(node, pos);
+    } else {
+        doc.descendants(&mut |node, pos, _, _| visit(node, pos));
+    }
+    CachedLinks {
+        doc: doc.clone(),
+        link_free: !explicit && result.is_empty(),
+        decorations: DecorationSet::create(doc, result),
+    }
 }
 
 struct RichLinks<F, V, R> {
     open: F,
     can_open: V,
     marked_source: R,
-    cache: Mutex<Option<(Node, DecorationSet)>>,
+    cache: Mutex<Option<CachedLinks>>,
 }
 
 fn precise_target(
@@ -362,14 +421,20 @@ where
 {
     fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
         let mut cache = self.cache.lock().ok()?;
-        if let Some((doc, decorations)) = &*cache
-            && doc.ptr_eq(state.doc())
+        if let Some(previous) = &*cache
+            && previous.doc.ptr_eq(state.doc())
         {
-            return Some(decorations.clone());
+            return Some(previous.decorations.clone());
         }
-        let decorations = decorate(state.doc(), &self.can_open, &self.marked_source);
-        *cache = Some((state.doc().clone(), decorations.clone()));
-        Some(decorations)
+        let next = scan_document(
+            state.doc(),
+            &self.can_open,
+            &self.marked_source,
+            cache.as_ref(),
+        );
+        let result = next.decorations.clone();
+        *cache = Some(next);
+        Some(result)
     }
 
     fn completed_click_target(

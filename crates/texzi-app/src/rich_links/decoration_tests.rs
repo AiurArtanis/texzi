@@ -13,10 +13,17 @@ use std::{
 struct Work {
     nodes: usize,
     bytes: usize,
+    pairs: usize,
 }
 
 thread_local! {
-    static WORK: Cell<Work> = const { Cell::new(Work { nodes: 0, bytes: 0 }) };
+    static WORK: Cell<Work> = const { Cell::new(Work { nodes: 0, bytes: 0, pairs: 0 }) };
+}
+
+pub(super) fn compared() {
+    let mut work = WORK.get();
+    work.pairs += 1;
+    WORK.set(work);
 }
 
 pub(super) fn scanned(bytes: usize) {
@@ -86,7 +93,14 @@ fn last_host_letter_across_marks_and_neighbor_utf16_shift_match_full_scan() {
     assert_eq!(moved.find(None, None)[0].from, start + 2);
     assert_eq!(rescan.nodes, 3);
     assert_eq!(observe(&live, &shifted).1, Work::default());
-    assert_eq!(work, Work { nodes: 1, bytes: 9 });
+    assert_eq!(
+        work,
+        Work {
+            nodes: 1,
+            bytes: 9,
+            pairs: 3
+        }
+    );
 }
 
 #[test]
@@ -219,7 +233,10 @@ fn mounted_link_work_matches_cold_decorations_at_every_revision() {
     thread_local! {
         static LIVE: RefCell<Option<Plugin>> = const { RefCell::new(None) };
     }
-    let raw = format!("中文 English 😀 | 0123456789 {}\n\n", "x".repeat(24)).repeat(20_000);
+    fn original() -> String {
+        format!("中文 English 😀 | 0123456789 {}\n\n", "x".repeat(24)).repeat(20_000)
+    }
+    let raw = original();
     assert_eq!(
         format!("{:x}", Sha256::digest(raw.as_bytes())),
         "49094af107c5bd8078ec1c02f854ea840c3e5173bc8d7c8542c20fcc2fe3596c"
@@ -257,13 +274,14 @@ fn mounted_link_work_matches_cold_decorations_at_every_revision() {
             let view = gate.selection_view();
             let snap = view.snapshot().unwrap();
             eprintln!(
-                "LINK_WORK step={step} revision={} bytes={} cold_nodes={} cold_bytes={} live_nodes={} live_bytes={} cold_ns={} live_ns={}",
+                "LINK_WORK step={step} revision={} bytes={} cold_nodes={} cold_bytes={} live_nodes={} live_bytes={} pairs={} cold_ns={} live_ns={}",
                 snap.revision,
                 snap.rope.len_bytes(),
                 old.1.nodes,
                 old.1.bytes,
                 new.1.nodes,
                 new.1.bytes,
+                new.1.pairs,
                 old.2,
                 new.2
             );
@@ -272,6 +290,9 @@ fn mounted_link_work_matches_cold_decorations_at_every_revision() {
             assert_eq!(observe(&live, &state).1, Work::default());
             if let Some(word) = WORDS.get(step) {
                 let at = AT + word.len();
+                let mut expected = original();
+                expected.insert_str(AT, word);
+                assert!(view.current_body().unwrap().to_utf8() == expected.as_bytes());
                 assert_eq!(snap.selections.ranges, [(at, at)]);
                 assert_eq!(snap.revision, step as u64);
                 assert_eq!(full, 0);
@@ -279,6 +300,7 @@ fn mounted_link_work_matches_cold_decorations_at_every_revision() {
                     old.1,
                     Work {
                         nodes: 20_001,
+                        pairs: 0,
                         bytes: 1_140_000 + word.len()
                     }
                 );
@@ -287,6 +309,7 @@ fn mounted_link_work_matches_cold_decorations_at_every_revision() {
                         new.1,
                         Work {
                             nodes: 1,
+                            pairs: 20_001,
                             bytes: 57 + word.len()
                         }
                     );
@@ -295,5 +318,5 @@ fn mounted_link_work_matches_cold_decorations_at_every_revision() {
             }
         }),
     );
-    LIVE.take();
+    drop(LIVE.take());
 }
