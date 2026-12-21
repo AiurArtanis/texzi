@@ -282,6 +282,21 @@ impl PluginSpec for QuietClipboard {
         {
             return None;
         }
+        // Quiet's inline reader strips a final ')' even when it belongs
+        // to the URL, and its writer then escapes only one side. Use the
+        // native paste/link policy for one complete HTTP(S) token instead.
+        if selection.empty()
+            && html.is_empty()
+            && from.depth == 1
+            && parent.ty().name() == "paragraph"
+            && text.contains(['(', ')'])
+            && (text.starts_with("https://") || text.starts_with("http://"))
+            && nsh_base::rich_editor::extensions::link::find_links(text, "https", &[])
+                .iter()
+                .any(|link| link.value == text && link.href == text)
+        {
+            return None;
+        }
         let mut core = clipboard_core(vec![Block::text("")]);
         let use_html = !blocks.is_empty() && !html_restates_text(&blocks, text);
         if use_html {

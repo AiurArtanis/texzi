@@ -96,6 +96,12 @@ fn decoded_atom(
             a += length;
             continue;
         }
+        // A single trailing space is discarded by mdast before a soft
+        // line ending. The next LF still owns only its original byte.
+        if !code && tail.starts_with(" \n") && expected[b..].starts_with('\n') {
+            a += 1;
+            continue;
+        }
         // mdast removes quote/list continuation prefixes. Map each remaining
         // line independently; never attach those structural bytes to text.
         if a == 0 || raw[..a].ends_with('\n') {
