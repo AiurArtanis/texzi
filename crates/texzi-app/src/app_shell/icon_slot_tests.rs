@@ -1124,7 +1124,7 @@ fn mounted_spotlight_writing_modes_and_history_use_their_icon_slots() {
                 app.props.iter().any(|(&node, props)| {
                     app.under(node, row)
                         && props.accessibility.label.as_deref()
-                            == Some(r"C:	exzi-test\icon-slot-fixture.md")
+                            == Some(r"C:\texzi-test\icon-slot-fixture.md")
                 }),
                 "the path under the result must remain accessible"
             );

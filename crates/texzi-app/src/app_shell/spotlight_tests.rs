@@ -1848,6 +1848,12 @@ fn spotlight_file_result_focuses_second_same_named_tab_without_dismantling_pair(
     assert!(harness.press("tab").consumed());
     assert_eq!(harness.state().scope, QuickScope::Files);
     assert_eq!(harness.results.map(|(_, count)| count), Some(1));
+    let row = harness.active_descendants[&harness.input.unwrap()];
+    assert!(
+        harness.texts.iter().any(|(&id, value)| {
+            value == "同名.md  east" && harness.is_exposed_within(id, row)
+        })
+    );
     assert!(harness.press("down").consumed());
     assert!(harness.press("enter").consumed());
     let after = harness.state();

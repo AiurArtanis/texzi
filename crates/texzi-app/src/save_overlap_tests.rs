@@ -1654,6 +1654,9 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
                         nsh_core::element::DialogButtonStyle::Cancel
                     ));
                 }
+                if !direct && (1..=3).contains(&step) {
+                    assert_eq!(dialog.title.as_deref(), Some("比较磁盘版本 · note"));
+                }
                 if step == 2 {
                     let message = dialog.message.as_ref().unwrap();
                     assert!(
