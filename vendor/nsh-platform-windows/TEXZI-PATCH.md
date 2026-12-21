@@ -303,3 +303,7 @@ belongs to the disabled `texzi.rich.image-properties` button. Normal
 buttons and blank space keep their existing focus behavior. Covered by
 `disabled_image_hit_keeps_the_field_only_inside_its_button` and the
 workbench's `disabled_image_is_pickable_but_not_a_keyboard_stop`.
+
+## Synthetic wheel attribution (#226)
+
+The opt-in manual probe carries the editor paint offset on the matching engine batch. Only the bound scroll and a frame for its own paint layer can attest which queued request supplied a rounded pixel. Present, activity, direction and final queue checks stay in force. Test rounded_neighbours and only_the_bound_scroll.

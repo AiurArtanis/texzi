@@ -257,6 +257,7 @@ pub(crate) struct Trace {
     failed: Cell<bool>,
     manual: bool,
     binding: RefCell<Option<Binding>>,
+    wheel_node: std::cell::OnceCell<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     motion: RefCell<Motion>,
     frequency: i64,
     forwarding: Cell<Option<(f32, f32)>>,
@@ -564,6 +565,45 @@ impl Trace {
         }
     }
 
+    #[cfg(feature = "editor")]
+    pub(crate) fn wheel_node(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        self.manual
+            .then(|| self.wheel_node.get_or_init(Default::default).clone())
+    }
+
+    // Only a frame for this exact bound paint layer in this same engine
+    // commit can carry the logical origin. Never consult the latest hit offset.
+    pub(crate) fn applied_scroll(
+        &self,
+        batch: &nsh_core::MountBatch,
+        offset: Option<(nsh_core::NodeId, f32)>,
+    ) {
+        if !self.manual {
+            return;
+        }
+        let binding = self.binding.borrow();
+        let Some(bound) = binding.as_ref() else {
+            return;
+        };
+        let (Some(layer), Some(scroll)) = (bound.layer.upgrade(), bound.scroll.upgrade()) else {
+            return;
+        };
+        for item in batch.items.iter().rev() {
+            if let nsh_core::MountItem::Frame { id, frame } = item
+                && *id == layer.id()
+            {
+                let y = -frame.origin.y.0;
+                self.motion.borrow_mut().commit(
+                    offset
+                        .filter(|(id, _)| *id == scroll.id())
+                        .map(|(_, raw)| raw),
+                    y,
+                );
+                break;
+            }
+        }
+    }
+
     pub(crate) fn frame(&self, scale: f32) -> Frame {
         Frame {
             cjk: self.cjk,
@@ -614,6 +654,11 @@ impl Trace {
             if frame.binding.as_ref().and_then(Binding::at_start) == Some(true)
                 && self.motion.borrow_mut().bind_scale(frame.scale)
             {
+                if let Some(node) = self.wheel_node.get()
+                    && let Some(scroll) = frame.binding.as_ref().and_then(|b| b.scroll.upgrade())
+                {
+                    node.store(scroll.id(), std::sync::atomic::Ordering::Release);
+                }
                 self.binding.replace(frame.binding);
                 self.arm_diagnostics(None);
                 self.arm_verdicts();
@@ -741,6 +786,51 @@ mod trace_file_tests {
             &wrong.join("local"),
             &wrong.join("roaming")
         ));
+    }
+
+    #[test]
+    fn only_the_bound_scroll_and_layer_in_one_batch_resolve_rounded_neighbours() {
+        let mut trace = Trace::default();
+        trace.manual = true;
+        let editor = NshView::new(1, ViewKind::View);
+        let scroll = NshView::new(2, ViewKind::View);
+        let layer = NshView::new(3, ViewKind::View);
+        trace.binding.replace(Some(Binding {
+            editor: editor.downgrade(),
+            scroll: scroll.downgrade(),
+            layer: layer.downgrade(),
+        }));
+        let batch = |id| {
+            let mut frame = nsh_core::Bounds::default();
+            frame.origin.y = nsh_core::px(-5.);
+            nsh_core::MountBatch {
+                items: vec![nsh_core::MountItem::Frame { id, frame }],
+            }
+        };
+        let mut motion = trace.motion.borrow_mut();
+        motion.bind_scale(1.);
+        motion.notch(0, 1000);
+        motion.request(4.1, 1, 1000);
+        motion.request(4.8, 2, 1000);
+        drop(motion);
+        for (layer, offset) in [
+            (4, Some((2, 4.8))),
+            (3, None),
+            (3, Some((1, 4.8))),
+            (3, Some((2, 4.7))),
+        ] {
+            trace.applied_scroll(&batch(layer), offset);
+            assert_eq!(
+                trace.motion.borrow_mut().submit(5., 3, 1000),
+                Some("unmatched")
+            );
+        }
+        trace.applied_scroll(&batch(3), Some((2, 4.8)));
+        assert_eq!(
+            trace.motion.borrow_mut().submit(5., 4, 1000),
+            Some("scroll")
+        );
+        assert!(trace.motion.borrow().settled());
     }
 
     #[test]

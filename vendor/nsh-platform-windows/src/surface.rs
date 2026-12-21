@@ -38,7 +38,7 @@ use crate::{
 
 /// What the engine thread sends the main thread.
 enum Message {
-    Batch(MountBatch),
+    Batch(MountBatch, Option<(NodeId, f32)>),
     Error(String),
     Frame,
     HotUpdateFailed,
@@ -71,6 +71,8 @@ static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Forwards batches from the engine thread to the main thread.
 struct Sink {
+    #[cfg(feature = "editor")]
+    wheel: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// The window to wake (an `HWND` as an integer: window handles may be
     /// used from any thread, `PostMessage` is thread-safe).
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
@@ -90,7 +92,14 @@ impl Sink {
 
 impl MountSink for Sink {
     fn submit(&self, batch: MountBatch) {
-        self.send(Message::Batch(batch));
+        #[cfg(feature = "editor")]
+        let offset = self
+            .wheel
+            .as_ref()
+            .and_then(nsh_base::editor::wheel_sample::take);
+        #[cfg(not(feature = "editor"))]
+        let offset = None;
+        self.send(Message::Batch(batch, offset));
     }
 
     fn report_error(&self, message: &str) {
@@ -555,6 +564,8 @@ impl Surface {
         let (tx, rx) = crossbeam_channel::unbounded();
         let pending = Arc::new(AtomicBool::new(false));
         let sink = Sink {
+            #[cfg(feature = "editor")]
+            wheel: self.performance.as_ref().and_then(|t| t.wheel_node()),
             hwnd: self.hwnd.clone(),
             tx,
             pending: pending.clone(),
@@ -1022,8 +1033,11 @@ impl Surface {
     /// Handles what the engine sent; true when it applied a batch.
     fn handle(self: &Rc<Self>, message: Message) -> bool {
         match message {
-            Message::Batch(batch) => {
+            Message::Batch(batch, offset) => {
                 self.apply(&batch);
+                if let Some(trace) = &self.performance {
+                    trace.applied_scroll(&batch, offset);
+                }
                 return true;
             }
             Message::Error(message) => {

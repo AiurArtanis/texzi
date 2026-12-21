@@ -160,7 +160,12 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                         .absolute()
                         .left_0()
                         .right_0()
-                        .top(move || Length::from(-paint_ed.scroll_y.get()))
+                        .top(move || {
+                            let offset = paint_ed.scroll_y.get();
+                            #[cfg(windows)]
+                            super::wheel_sample::observe(|| paint_ed.vscroll.node(), offset.0);
+                            Length::from(-offset)
+                        })
                         .flex_row()
                         .items_stretch()
                         .child(gutter(ed.clone(), Layer::Paint, pointer))

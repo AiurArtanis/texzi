@@ -112,12 +112,27 @@ impl Recorder {
 pub(crate) struct Motion {
     last: Option<i64>,
     pending: VecDeque<f32>,
+    committed: Option<(f32, f32)>,
     shown: f32,
     scale: f32,
     requested: f32,
 }
 
 impl Motion {
+    pub(crate) fn commit(&mut self, raw: Option<f32>, painted: f32) {
+        self.committed = raw.map(|y| {
+            // A later request must not retroactively authenticate this batch.
+            (
+                if self.pending.contains(&y) {
+                    y
+                } else {
+                    f32::NAN
+                },
+                painted,
+            )
+        });
+    }
+
     pub(crate) fn settled(&self) -> bool {
         self.pending.is_empty()
     }
@@ -221,8 +236,17 @@ impl Motion {
         if painted < self.shown {
             return Some(("unmatched", "reverse"));
         }
-        // Preserve exact-match priority and never choose between neighbours.
-        let (index, reason) = if let Some(i) = self.pending.iter().position(|&v| v == painted) {
+        // The same commit must identify an actual queued request and its
+        // rounded frame. Without this witness retain the original rejection.
+        let (index, reason) = if let Some((raw, frame)) = self.committed {
+            if frame != painted || !self.matches_pixel(raw, painted) {
+                return Some(("unmatched", "frame"));
+            }
+            let Some(i) = self.pending.iter().position(|&v| v == raw) else {
+                return Some(("unmatched", "no_candidate"));
+            };
+            (i, if raw == painted { "exact" } else { "pixel" })
+        } else if let Some(i) = self.pending.iter().position(|&v| v == painted) {
             (i, "exact")
         } else {
             let mut near = self
@@ -238,6 +262,7 @@ impl Motion {
             }
             (i, "pixel")
         };
+        self.committed = None;
         self.pending.drain(..=index);
         self.shown = painted;
         Some((
@@ -383,6 +408,41 @@ mod tests {
         assert_eq!(m.moved(12., 8, 1000), None);
         assert_eq!(m.decide(8., 9, 1000), Some(("scroll_more", "pixel")));
         assert_eq!(m.decide(12., 10, 1000), Some(("scroll", "exact")));
+    }
+
+    #[test]
+    fn rounded_neighbours_require_the_same_batch_and_exact_queued_offset() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut m = Motion::default();
+            m.bind_scale(scale);
+            m.notch(0, 1000);
+            let first = 4.1 / scale;
+            let second = 4.8 / scale;
+            let pixel = 5. / scale;
+            assert_eq!(m.moved(first, 1, 1000), Some("motion"));
+            assert_eq!(m.moved(second, 2, 1000), None);
+            assert_eq!(m.decide(pixel, 3, 1000), Some(("unmatched", "ambiguous")));
+            let mut delayed = m.clone();
+            delayed.commit(Some(first), pixel);
+            assert_eq!(delayed.submit(pixel, 4, 1000), Some("scroll_more"));
+            assert!(!delayed.settled());
+            assert_eq!(delayed.submit(pixel, 5, 1000), None);
+            delayed.commit(Some(first), 6. / scale);
+            assert_eq!(delayed.submit(6. / scale, 6, 1000), Some("unmatched"));
+            assert!(!delayed.settled());
+
+            let mut late = m.clone();
+            late.commit(Some(pixel), pixel);
+            late.moved(pixel, 4, 1000);
+            assert_eq!(late.submit(pixel, 5, 1000), Some("unmatched"));
+            assert!(!late.settled());
+            m.commit(Some(second), pixel);
+            assert_eq!(m.clone().submit(6. / scale, 6, 1000), Some("unmatched"));
+            assert_eq!(m.clone().submit(pixel, 250, 1000), Some("unmatched"));
+            assert_eq!(m.submit(pixel, 7, 1000), Some("scroll"));
+            assert!(m.settled());
+            assert_eq!(m.submit(pixel, 8, 1000), None);
+        }
     }
 
     #[test]
