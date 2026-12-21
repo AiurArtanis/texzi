@@ -696,11 +696,13 @@ impl Projection {
                         *projection = Some(updated);
                         return Ok(vec![edit]);
                     }
-                    if let Some((edit, verified)) = local_patch::text_step(self, next, step) {
+                    // The parser may pad a shortened row with an implicit last
+                    // cell. Preserve an explicit caret seam before trying that.
+                    if let Some((edit, verified)) = table_clear::clear_edge(self, next, step) {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }
-                    if let Some((edit, verified)) = table_clear::clear_edge(self, next, step) {
+                    if let Some((edit, verified)) = local_patch::text_step(self, next, step) {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }

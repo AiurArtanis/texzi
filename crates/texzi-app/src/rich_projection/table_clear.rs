@@ -94,7 +94,8 @@ pub(super) fn clear_edge(
     let mut raw = p.source.clone();
     raw.replace_range(a..b, "|");
     let verified = Projection::parse_live(next, raw).ok()?;
-    (&verified.doc == next).then_some(((a..b, "|".into()), verified))
+    (&verified.doc == next && verified.source_position(step.from).is_some())
+        .then_some(((a..b, "|".into()), verified))
 }
 
 pub(super) fn verified(
