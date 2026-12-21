@@ -248,8 +248,7 @@ pub(in crate::app_shell) fn overlay(
                             Toggle::Selection,
                             "selection-filter",
                             crate::i18n::text("find.findInSelection"),
-                        ))
-                        .child(lines::chip(&s, &doc)),
+                        )),
                 );
             let button_group = || {
                 view()
@@ -388,6 +387,9 @@ pub(in crate::app_shell) fn overlay(
                         .pr(px(4.0))
                         .text_color(crate::origami::local_glass_description("muted-readable"))
                         .text_size(px(11.0))
+                        // Start the continuation row with the filter. Keeping the 404 DIP
+                        // card leaves no room beside all four flags and the query input.
+                        .child(lines::chip(&s, &doc))
                         .child(
                             text(move || {
                                 crate::i18n::format(
