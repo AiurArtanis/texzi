@@ -116,7 +116,11 @@ $windowsPackageExecutables | ForEach-Object {
 
 $zipName = Get-WindowsCandidateZipName $commit $Target
 $zipPath = Join-Path $OutputDirectory $zipName
+$compression = [Diagnostics.Stopwatch]::StartNew()
 Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zipPath
+$compression.Stop()
+# A build-log measurement only. The candidate and its file list stay unchanged.
+python scripts/windows_size.py $zipPath --compression-ms $compression.ElapsedMilliseconds
 $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
 "$zipHash  $zipName" | Set-Content -LiteralPath (Join-Path $OutputDirectory 'SHA256SUMS.txt') -Encoding ascii
 Confirm-WindowsCandidate -Directory $OutputDirectory -Commit $commit -RunId $runId -RunAttempt $runAttempt -Target $Target
