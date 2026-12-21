@@ -466,6 +466,10 @@ impl Harness {
                         ));
                         self.list_layout = Some(frame);
                     }
+                    // Anchored menus derive their scroll viewport from the actual overlay room.
+                    JsEvent::Event(id, EventKind::Position, payload) if self.pump_editor_layout => {
+                        self.core.component_event(id, EventKind::Position, &payload);
+                    }
                     JsEvent::Event(id, EventKind::Layout, payload) if self.pump_editor_layout => {
                         self.core.component_event(id, EventKind::Layout, &payload);
                     }
