@@ -655,3 +655,6 @@ fn editor_status_stays_clear_of_first_line_and_releases_its_space() {
         assert_eq!(core.measure(first).unwrap().page.y, original);
     }
 }
+
+#[cfg(windows)]
+mod first_width;
