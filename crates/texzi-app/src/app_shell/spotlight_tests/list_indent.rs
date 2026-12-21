@@ -626,7 +626,7 @@ fn narrow_more_format_menu_is_bounded_and_cancel_keeps_source() {
     let right = popup.page.x.0 + popup.frame.size.width.0;
     let bottom = popup.page.y.0 + popup.frame.size.height.0;
     assert!(popup.page.x.0 >= 0. && right <= 335. && popup.frame.size.width.0 > 200.);
-    assert!(popup.page.y.0 >= 0. && bottom <= 390. && popup.frame.size.height.0 > 0.);
+    assert!(popup.page.y.0 >= 0. && bottom <= 390. && popup.frame.size.height.0 > 0., "popup top={} bottom={bottom}, trigger={:?}",popup.page.y.0,h.core.measure(button).map(|m| (m.page.y.0,m.frame.size.height.0)));
     assert!(
         h.core
             .component_event(menu, EventKind::Cancel, &EventPayload::None)
