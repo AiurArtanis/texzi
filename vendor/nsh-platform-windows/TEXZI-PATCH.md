@@ -273,3 +273,10 @@ grapheme on an LTR, attachment-free, uncut layout. Retain native handling
 for covered, custom, differently styled or unresolved ranges. No text
 normalization or manual glyph positioning. See mixed_font_tests for
 UTF-16 caret and selection edges, adjacent CJK, marks, and style boundaries.
+
+### Workbench Open owner (#228)
+
+The open-file and open-folder requests use the same live AppWindow check
+as Save As on the dedicated COM apartment. Revalidate the owner after
+dialog configuration and cancel on detachment. Generic Surface requests
+keep their previous owner. See file_requests::tests for both picker types.

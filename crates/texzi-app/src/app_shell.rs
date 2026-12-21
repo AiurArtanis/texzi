@@ -2629,11 +2629,19 @@ impl Shell {
             &self.owner,
             self.modal.clone(),
             || {
-                pick_paths(if folder {
+                let request = if folder {
                     OpenDialog::folders()
                 } else {
                     OpenDialog::files().multiple(true)
-                })
+                };
+                #[cfg(not(test))]
+                {
+                    nsh_platform_windows::pick_workbench_paths(&self.draft_dialog_host, request)
+                }
+                #[cfg(test)]
+                {
+                    pick_paths(request)
+                }
             },
             move |result| match result {
                 Ok(Some(paths)) => {
