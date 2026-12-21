@@ -183,7 +183,11 @@ impl Plan {
         blocking(move || draft.baseline(&root, &AtomicBool::new(false)))
             .await
             .map_err(|_| Skip::Unavailable)??;
-        if !search.current(shell) || shell.modal.get() || shell.saving_explicitly.get() {
+        if !search.current(shell)
+            || shell.modal.get()
+            || shell.saving_explicitly.get()
+            || shell.auto_saving.get() == Some(self.draft.id)
+        {
             return Err(Skip::Stale);
         }
         let doc = shell
@@ -213,7 +217,10 @@ impl Plan {
             return Err(Skip::Stale);
         }
         match doc.source.submit_find_replace(epoch, self.bulk) {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                doc.auto_save.protect_revision(doc.source.dirty_revision());
+                Ok(())
+            }
             _ => Err(Skip::Stale),
         }
     }

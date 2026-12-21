@@ -1019,7 +1019,7 @@ impl Shell {
                                 view.restore_in_mode(&doc, start_rich);
                             }
                             if job.large.restored_draft.get_untracked().is_some() {
-                                doc.auto_save.ignore_restored(doc.source.dirty_revision());
+                                doc.auto_save.protect_revision(doc.source.dirty_revision());
                             }
                             job.large.close();
                             shell.docs.update(|docs| {
