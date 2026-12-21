@@ -280,3 +280,7 @@ The open-file and open-folder requests use the same live AppWindow check
 as Save As on the dedicated COM apartment. Revalidate the owner after
 dialog configuration and cancel on detachment. Generic Surface requests
 keep their previous owner. See file_requests::tests for both picker types.
+
+## Spotlight dismissal (#238)
+
+The workbench requests a 120 ms ease-in delete. `transition.rs` confines that commit's removal animation to the marked sheet. Its live opacity also drives the exit transform in `view.rs`. The departing sheet is hidden in `access.rs` while the existing dying-view guards exclude it from pointer and keyboard routing. Reopening mounts independent IDs. Verify with the Spotlight scrim and immediate reopen tests, then check Windows UIA and reduced motion.
