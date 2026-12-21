@@ -1757,9 +1757,12 @@ fn draft_revision(mode: &'static str) {
         auto_save: Some((path.clone(), mode)),
         configure: RefCell::new(Some(Box::new(|shell| {
             let s = shell.clone();
-            on_key("f4", move |_| s.replace_named_test_draft());
-            let s = shell.clone();
-            on_key("f3", move |_| {
+            let undo = Cell::new(false);
+            on_key("f4", move |_| {
+                if !undo.replace(!undo.get()) {
+                    s.replace_named_test_draft();
+                    return;
+                }
                 let d = s.current().unwrap();
                 let snapshot = d.source.snapshot().unwrap();
                 d.source
@@ -1792,7 +1795,7 @@ fn draft_revision(mode: &'static str) {
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
     assert!(harness.sample(&mut core, &probe).dirty);
-    harness.key(&mut core, "f3");
+    harness.key(&mut core, "f4");
     assert_eq!(harness.sample(&mut core, &probe).bytes, b"!original");
     harness.key(&mut core, "f4");
     let deadline = Instant::now() + Duration::from_secs(3);
