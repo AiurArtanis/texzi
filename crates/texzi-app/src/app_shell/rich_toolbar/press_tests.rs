@@ -40,6 +40,39 @@ fn ToolbarActionFixture(props: FixtureProps) -> impl IntoElement {
         .on_press(move |_: &()| selected.update(|value| *value = !*value))
 }
 
+#[component]
+fn DisabledImageFixture() -> impl IntoElement {
+    toolbar_icon_button(slot(7, "image"), || false, || true)
+}
+
+#[test]
+fn disabled_image_is_pickable_but_not_a_keyboard_stop() {
+    let size = Size::new(px(100.), px(100.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_tokens(nsh_base::tokens_of(None).unwrap());
+    core.mount_root(&Root::new::<DisabledImageFixture>(|| ()));
+    let mut seen = false;
+    for _ in 0..4 {
+        core.run_component_tasks();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                if let MountItem::ViewProps { props, .. } = item
+                    && props.test_id.as_deref() == Some("texzi.rich.image-properties")
+                {
+                    assert_eq!(props.accessibility.role, AccessibilityRole::Button);
+                    assert!(props.accessibility.state.disabled && !props.focus_stop(true));
+                    assert!(!matches!(
+                        props.pointer_events,
+                        PointerEvents::None | PointerEvents::BoxNone
+                    ));
+                    seen = true;
+                }
+            }
+        }
+    }
+    assert!(seen);
+}
+
 struct Mounted {
     core: Core<ApproxTextEngine>,
     button: NodeId,

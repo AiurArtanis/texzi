@@ -295,3 +295,11 @@ keyboard Input from main or an empty focus slot. Other controls, dialogs
 and background windows are excluded. This adds no permission or write path.
 See `blitz_focus_only_hands_the_main_receiver_to_a_foreground_draft` and
 the application's queued notice and mounted origin tests.
+
+## Disabled image properties (#230)
+
+Windows pointer-down keeps the current field when the non-focusable hit
+belongs to the disabled `texzi.rich.image-properties` button. Normal
+buttons and blank space keep their existing focus behavior. Covered by
+`disabled_image_hit_keeps_the_field_only_inside_its_button` and the
+workbench's `disabled_image_is_pickable_but_not_a_keyboard_stop`.
