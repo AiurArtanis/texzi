@@ -211,6 +211,11 @@ fn double_tick_input(text: &str) {
         assert_eq!(snapshot.selections.ranges, [(byte, byte)]);
     };
     for n in 1..=text.len() {
+        // Isolate the last delimiter in history. Ordinary consecutive typing
+        // within the 750 ms merge window is intentionally one transaction.
+        if n == text.len() {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
         mounted.event(
             input,
             EventKind::ChangeText,
