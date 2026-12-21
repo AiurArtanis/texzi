@@ -3,13 +3,14 @@ use nsh_core::{AttachmentAlignments, AttributedText, TextEngine, TextLayout, Tex
 use nsh_platform_windows::DWriteTextEngine;
 
 #[derive(Default)]
-struct ReadingEngine {
+pub(super) struct ReadingEngine {
+    pub(super) table: Rc<RefCell<Vec<(char, f32, u128)>>>,
     native: DWriteTextEngine,
     widths: Rc<RefCell<Vec<f32>>>,
 }
 
 impl TextEngine for ReadingEngine {
-    type Prepared = (<DWriteTextEngine as TextEngine>::Prepared, bool);
+    type Prepared = (<DWriteTextEngine as TextEngine>::Prepared, bool, bool);
 
     fn prepare(&self, text: &AttributedText) -> Self::Prepared {
         self.prepare_aligned(text, &AttachmentAlignments::default())
@@ -18,6 +19,9 @@ impl TextEngine for ReadingEngine {
         (
             self.native.prepare_aligned(text, a),
             text.text.contains("long reading line."),
+            text.text.starts_with("中文 bold")
+                || text.text.len() == 5 && text.text.bytes().all(|b| b.is_ascii_digit())
+                || matches!(text.text.as_str(), "name" | "payload"),
         )
     }
     fn measure(&self, p: &Self::Prepared, width: Option<Points>) -> Size<Points> {
@@ -26,10 +30,26 @@ impl TextEngine for ReadingEngine {
         {
             self.widths.borrow_mut().push(w.0);
         }
-        self.native.measure(&p.0, width)
+        let started = Instant::now();
+        let value = self.native.measure(&p.0, width);
+        if p.2 {
+            self.table.borrow_mut().push((
+                'm',
+                width.map_or(-1., |x| x.0),
+                started.elapsed().as_micros(),
+            ));
+        }
+        value
     }
     fn layout(&self, p: &Self::Prepared, size: Size<Points>) -> TextLayout {
-        self.native.layout(&p.0, size)
+        let started = Instant::now();
+        let value = self.native.layout(&p.0, size);
+        if p.2 {
+            self.table
+                .borrow_mut()
+                .push(('l', size.width.0, started.elapsed().as_micros()));
+        }
+        value
     }
     fn first_baseline(&self, p: &Self::Prepared, width: Points) -> Option<Points> {
         self.native.first_baseline(&p.0, width)

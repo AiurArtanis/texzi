@@ -2,7 +2,7 @@
 //! Workbench + DirectWrite, without a platform window, disk I/O or IME.
 use super::*;
 use nsh_core::{EventPayload, PayloadValue};
-use nsh_platform_windows::DWriteTextEngine;
+thread_local! { static SIDEBAR: Cell<f32> = const { Cell::new(232.) }; }
 
 fn sample() -> String {
     let mut raw = String::from("| name | payload |\n| --- | --- |\n");
@@ -20,6 +20,7 @@ fn sample() -> String {
 #[component]
 fn Table500Fixture() -> impl IntoElement {
     let shell = Shell::new();
+    shell.sidebar_width.set(SIDEBAR.get());
     let doc = shell.add_with_mode(
         NativeView::fixture(&sample()),
         Some("table.md".into()),
@@ -39,9 +40,18 @@ fn position(doc: &Document, byte: usize) -> usize {
 
 #[test]
 fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
+    for side in [232., 240.] {
+        SIDEBAR.set(side);
+        run_table(side);
+    }
+}
+fn run_table(side: f32) {
     MOUNTED.with(|fixture| fixture.take());
     let window = Size::new(px(960.), px(720.));
-    let mut core = Core::new(DWriteTextEngine::default(), window);
+    let engine = super::first_width::ReadingEngine::default();
+    let calls = engine.table.clone();
+    let mut core = Core::new(engine, window);
+    let mut leaves = HashMap::new();
     core.set_environment(Environment {
         os: Os::Windows,
         window,
@@ -67,7 +77,15 @@ fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
             {
                 scroll = Some(id)
             }
-            MountItem::Text { .. } => mounted_texts += 1,
+            MountItem::Text { id, text, .. } => {
+                mounted_texts += 1;
+                if text.text.starts_with("中文 bold")
+                    || text.text.len() == 5 && text.text.bytes().all(|b| b.is_ascii_digit())
+                    || matches!(text.text.as_str(), "name" | "payload")
+                {
+                    *leaves.entry(id).or_insert(0usize) += 1;
+                }
+            }
             MountItem::ScrollContent { id, size } => {
                 extents.insert(id, size);
             }
@@ -106,7 +124,8 @@ fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
             grid.push([left, right]);
             base += row.node_size();
         }
-        let positions = [36, 63, 63 + 250 * 59, 63 + 499 * 59].map(|byte| position(&file, byte));
+        let positions =
+            [36, 63, 63 + 250 * 59, 63 + 499 * 59, 3, 10].map(|byte| position(&file, byte));
         (grid, positions)
     });
     eprintln!(
@@ -115,8 +134,26 @@ fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
         2 * grid.len(),
         start.elapsed()
     );
+    let mut groups = std::collections::BTreeMap::new();
+    for (kind, w, us) in calls.take() {
+        let item = groups.entry((kind, w.to_bits())).or_insert((w, 0, 0u128));
+        item.1 += 1;
+        item.2 += us;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
+    format!("{grid:?}{content:?}{viewport:?}").hash(&mut digest);
+    eprintln!(
+        "side={side} distinct={} repeated={} DWrite={:?} first={:?} grid={:x}",
+        leaves.len(),
+        leaves.values().filter(|n| **n > 1).count(),
+        groups.values(),
+        grid[0],
+        digest.finish()
+    );
+    assert_eq!(leaves.len(), 1002);
     let mut before_edit = 0.;
-    for (index, pos) in [2, 3, 0, 1].map(|idx| (idx, positions[idx])) {
+    for (index, pos) in [4, 5, 2, 3, 0, 1].map(|idx| (idx, positions[idx])) {
         let file = doc.clone();
         let y = inspect(&mut core, move || {
             let api = file.rich_reference.api::<RichEditorApi>().unwrap();
@@ -124,6 +161,12 @@ fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
             assert_eq!(api.selection().head as usize, pos);
             let caret = file.gate.session().coords_at_pos(pos).unwrap();
             assert!(caret.size.height.0 > 0.);
+            let hit = file.gate.session().pos_at_coords(Point::new(
+                caret.origin.x,
+                caret.origin.y + caret.size.height * 0.5,
+            ));
+            eprintln!("pos={pos} hit={hit:?} caret={caret:?}");
+            assert_eq!(hit, Some(pos));
             let y = (caret.origin.y.0 - 100.).clamp(0., max);
             api.set_scroll_top(y);
             y
