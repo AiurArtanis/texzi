@@ -27,6 +27,7 @@ pub(crate) mod mark_preview;
 mod reading_marks;
 mod selection_history;
 mod slash;
+mod source_handoff;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
     markdown_adapter::InputBasis,
@@ -76,6 +77,7 @@ pub struct RichOwner {
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
+    source_rule: Cell<Option<(texzi_document::StateToken, usize)>>,
     selection_history: RefCell<HashMap<texzi_document::StateToken, selection_history::Witness>>,
     note_history: RefCell<HashMap<texzi_document::StateToken, Vec<usize>>>,
     slash: Signal<Option<SlashMenu>>,
@@ -245,6 +247,7 @@ impl RichOwner {
             native,
             projection: RefCell::new(p),
             selection_history: Default::default(),
+            source_rule: Cell::new(None),
             note_history: Default::default(),
             slash: signal(None),
             slash_serial: Cell::new(0),
@@ -575,6 +578,7 @@ impl RichOwner {
         } else {
             None
         };
+        let erased_rule = self.erase_source_rule(&old, &mut tr)?;
         let selected_body = self.projection.borrow().selected_body(&old, &mut tr);
         let (mut next, mut applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         if self.commit_paragraph_drop(&current, &old, &next, &applied)? {
@@ -595,6 +599,9 @@ impl RichOwner {
                 let plan = parallel::prepare(&p, &old, &next, &applied)?;
                 multi_scope = Some(plan.scopes);
                 (plan.edits, Some(plan.projection))
+            } else if let Some((range, verified)) = erased_rule {
+                multi_scope = Some(vec![range.clone()]);
+                (vec![(range, String::new())], Some(verified))
             } else if rule_input.is_none()
                 && let Some((aligned, normalization)) = p.ordered_remainder(&old, &next, &applied)
             {
@@ -1908,7 +1915,10 @@ impl ModeGate {
         next.slash_trigger.set(self.slash_trigger.get());
         let origin = self.source.snapshot()?;
         let state = next.session.state();
-        let destination = {
+        let rule = source_handoff::selected_rule(&next.projection.borrow(), &origin.selections)?;
+        let destination = if let Some(at) = rule {
+            NodeSelection::create(state.doc(), at)
+        } else {
             let projection = next.projection.borrow();
             let pending = self.implicit_table_roundtrip.borrow();
             let cell = pending.as_ref().filter(|saved| {
@@ -1938,6 +1948,17 @@ impl ModeGate {
         let mut tr = state.tr();
         tr.set_selection(destination);
         let restored = state.apply(tr).map_err(|e| e.to_string())?;
+        source_handoff::check_cells(
+            &next.projection.borrow(),
+            &origin.selections,
+            restored.selection(),
+        )?;
+        if let Some(at) = rule {
+            next.source_rule.set(
+                next.selection_checkpoint(restored.selection())
+                    .map(|(token, _)| (token, at)),
+            );
+        }
         next.session.update_state(restored);
         next.activate()?;
         self.source.fence();
