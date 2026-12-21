@@ -6,7 +6,9 @@ use nsh_base::rich_editor::view::RichEditorClasses;
 pub(super) fn classes(shell: &Shell, doc: &Document, size: f32, zen: bool) -> RichEditorClasses {
     let mut classes = crate::app::rich_classes_with_inset(size, "", zen);
     let mode = shell.preference(settings::ORDERED_STYLE);
-    classes.ordered_list_style = mode.as_str().map(SharedString::from);
+    classes.ordered_list_style = mode
+        .as_str()
+        .map(|value| SharedString::from(value.to_owned()));
     if shell.preference(settings::LIST_SPACING) == "loose" {
         let scale = size / crate::origami::font_size("richBody");
         if let Some(nodes) = &mut classes.nodes {

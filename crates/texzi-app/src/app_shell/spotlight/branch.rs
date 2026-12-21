@@ -121,7 +121,7 @@ pub(super) struct State {
 impl State {
     pub(super) fn new() -> Self {
         Self {
-            page: signal(None),
+            page: signal_with(None, SignalEquals::Never),
             index: signal(0),
             row: signal(None),
             list: element_ref(),
