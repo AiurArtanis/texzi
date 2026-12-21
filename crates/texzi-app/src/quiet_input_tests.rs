@@ -1,5 +1,6 @@
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
 pub(crate) mod clipboard;
+mod feedback;
 mod parity;
 mod reference_syntax;
 mod replace_paste;
