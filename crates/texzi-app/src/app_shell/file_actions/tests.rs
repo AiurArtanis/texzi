@@ -255,3 +255,31 @@ fn moving_a_folder_preserves_dirty_split_views_and_ignores_late_replacements() {
     fs::remove_dir(root.join("moved")).unwrap();
     fs::remove_dir(root).unwrap();
 }
+#[test]
+fn repeated_folder_paste_explains_conflict_and_permission_separately() {
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.), px(500.)));
+    inspect(&mut core, move || {
+        let dest = Path::new("ToCopy").join("Nested");
+        for (lang, conflict, denied) in [
+            (crate::i18n::Language::Chinese, "重命名", "没有权限"),
+            (
+                crate::i18n::Language::English,
+                "Rename",
+                "permission was denied",
+            ),
+        ] {
+            nsh_core::prelude::global::<crate::i18n::Language>().set(lang);
+            let (title, message) = paste_problem(std::io::ErrorKind::AlreadyExists, &dest).unwrap();
+            assert!(
+                message.contains(conflict)
+                    && message.contains("ToCopy")
+                    && message.contains("Nested")
+            );
+            let (other, reason) =
+                paste_problem(std::io::ErrorKind::PermissionDenied, &dest).unwrap();
+            assert_ne!(tr(title), tr(other));
+            assert!(reason.contains(denied) && reason.contains("ToCopy"));
+            assert!(paste_problem(std::io::ErrorKind::InvalidInput, &dest).is_none());
+        }
+    });
+}
