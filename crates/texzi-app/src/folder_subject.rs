@@ -69,13 +69,20 @@ fn read_chunks(input: &mut impl Read, chunk: usize, cancel: &AtomicBool) -> Resu
     let bytes: Arc<[u8]> = raw.into();
     let loaded = match LoadedBytes::decode_cancellable(bytes.clone(), None, stopped) {
         Ok(v) => v,
+        Err(_) if stopped() => return Err(Skip::Cancelled),
         Err(FileError::EncodingChoiceRequired) => {
             let v = LoadedBytes::decode_cancellable(
                 bytes.clone(),
                 Some(Encoding::GbkWebEncodingRs0844),
                 stopped,
             )
-            .map_err(|_| Skip::Binary)?;
+            .map_err(|_| {
+                if stopped() {
+                    Skip::Cancelled
+                } else {
+                    Skip::Binary
+                }
+            })?;
             if encode(v.text(), v.format()).as_deref().ok() != Some(bytes.as_ref()) {
                 return Err(Skip::Encoding);
             }
@@ -113,6 +120,23 @@ fn read_chunks(input: &mut impl Read, chunk: usize, cancel: &AtomicBool) -> Resu
 mod tests {
     use super::*;
     use texzi_document::files::Format;
+    #[test]
+    fn cancellation_at_decoder_handoff_does_not_count_as_binary() {
+        struct CancelAtEof<'a>(&'a AtomicBool);
+        impl Read for CancelAtEof<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                Ok(0)
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut input = "中文\r\n".as_bytes().chain(CancelAtEof(&cancel));
+        assert!(matches!(
+            read_chunks(&mut input, 7, &cancel),
+            Err(Skip::Cancelled)
+        ));
+    }
+
     #[test]
     fn folder_seven_byte_reads_preserve_boundaries_and_reject_incomplete_subjects() {
         let c = AtomicBool::new(false);

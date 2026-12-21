@@ -28,6 +28,7 @@ pub(super) use view::{display_status, overlay, source_marks, source_viewport};
 #[derive(PartialEq)]
 enum Intent {
     Count,
+    RestoreCount,
     Navigate(bool),
     AfterReplace(usize),
     SelectAll,
@@ -551,6 +552,21 @@ fn query_changed(s: &Rc<Shell>, query: &str) {
     }
 }
 
+fn leave_filter(s: &Rc<Shell>) {
+    let Some(doc) = target(s) else { return };
+    let st = &s.find_panel;
+    // A pending filter count or navigation must never become a request to
+    // move the editor caret just because the overlay has since disappeared.
+    if st.index_ready.get() && valid(s, &doc, st.generation.get()) {
+        st.supersede();
+        let hit = st.current.borrow().clone();
+        present(s, &doc, hit, false, false);
+        view::request_marks(s, &doc, true);
+    } else {
+        refresh(s, Intent::RestoreCount, false);
+    }
+}
+
 fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
     let Some(doc) = target(s) else { return };
     set_version(s, &doc);
@@ -787,7 +803,10 @@ fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
                 index.results.wrapped,
                 may_select
                     && !(sidebar::showing(s) && intent == Intent::Count)
-                    && !matches!(&intent, Intent::SelectAll | Intent::Replace { .. }),
+                    && !matches!(
+                        &intent,
+                        Intent::RestoreCount | Intent::SelectAll | Intent::Replace { .. }
+                    ),
             );
             if st.filtered.get() {
                 return;
