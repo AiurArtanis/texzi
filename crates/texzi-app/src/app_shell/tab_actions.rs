@@ -5,7 +5,7 @@ const CHEVRON_RIGHT: &str = "chevron-right";
 const TAB_SCROLLBAR_LABEL: &str = "横向滚动打开的标签";
 const TAB_SCROLLBAR_HEIGHT: f32 = 5.0;
 
-fn tab_stem(path: &Path) -> Option<String> {
+pub(super) fn tab_stem(path: &Path) -> Option<String> {
     path.file_stem()
         .filter(|stem| !stem.is_empty())
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -61,9 +61,10 @@ pub(super) fn short_title(shell: &Shell, doc: &Document) -> (String, bool) {
     let Some(path) = doc.path.get() else {
         return (doc.name(), false);
     };
-    let paths = shell
+    let mut paths = shell
         .docs
         .with(|docs| docs.iter().filter_map(|d| d.path.get()).collect::<Vec<_>>());
+    paths.extend(shell.split.get().and_then(|doc| doc.path.get()));
     short_path(&path, &paths)
 }
 
@@ -91,6 +92,7 @@ pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl In
         .on_layout(move |b: &Bounds<Points>| available.set(b.size.width.0))
         .child(
             view()
+                .test_id("texzi.tab.intrinsic")
                 .absolute()
                 .left(px(0.0))
                 .top(px(0.0))

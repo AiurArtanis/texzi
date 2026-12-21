@@ -42,12 +42,6 @@ pub(super) fn placement(id: u64, primary: u64, secondary: Option<u64>) -> Placem
     }
 }
 
-fn file_stem(path: &Path) -> Option<String> {
-    path.file_stem()
-        .filter(|name| !name.is_empty())
-        .map(|name| name.to_string_lossy().into_owned())
-}
-
 pub(super) fn render(
     shell: Rc<Shell>,
     first: Rc<Document>,
@@ -188,17 +182,7 @@ fn side(
                 .into_element()
         }
     };
-    let word_doc = doc.clone();
-    let word = text(move || {
-        path.with(|path| path.as_deref().and_then(file_stem))
-            .unwrap_or_else(|| word_doc.untitled_name())
-    })
-    .min_w(px(0.0))
-    .flex_shrink(1.0)
-    .whitespace_nowrap()
-    .text_size(px(font_size("label")))
-    .number_of_lines(1)
-    .text_overflow(EllipsizeMode::Tail);
+    let word = tab_actions::document_tab_title(shell.clone(), doc.clone());
     let badge = when(
         move || save_status::is_dirty(&doc),
         || {
@@ -529,6 +513,7 @@ mod tests {
 
     #[derive(Default)]
     struct ShelfGeometry {
+        intrinsic: BTreeSet<NodeId>,
         parents: BTreeMap<NodeId, NodeId>,
         stems: BTreeMap<NodeId, &'static str>,
         scrolls: BTreeSet<NodeId>,
@@ -553,10 +538,14 @@ mod tests {
                 MountItem::Delete { id } => {
                     self.parents.remove(id);
                     self.stems.remove(id);
+                    self.intrinsic.remove(id);
                     self.scrolls.remove(id);
                     self.selected.remove(id);
                 }
                 MountItem::ViewProps { id, props } => {
+                    if props.test_id.as_deref() == Some("texzi.tab.intrinsic") {
+                        self.intrinsic.insert(*id);
+                    }
                     if props.accessibility.state.selected {
                         self.selected.insert(*id);
                     } else {
@@ -590,7 +579,9 @@ mod tests {
 
         fn text_in_button(&self, button: NodeId, stem: &str) -> NodeId {
             let matching = |(&node, &name): (&NodeId, &&str)| {
-                name == stem && self.ancestors(node).any(|parent| parent == button)
+                name == stem
+                    && !self.ancestors(node).any(|p| self.intrinsic.contains(&p))
+                    && self.ancestors(node).any(|parent| parent == button)
             };
             let mut matches = self.stems.iter().filter(|entry| matching(*entry));
             let (&node, _) = matches
@@ -650,6 +641,7 @@ mod tests {
 
     #[test]
     fn paired_labels_strip_only_the_final_extension() {
+        use tab_actions::tab_stem as file_stem;
         assert_eq!(
             file_stem(Path::new("report.v2.md")).as_deref(),
             Some("report.v2")
