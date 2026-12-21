@@ -282,20 +282,36 @@ impl PluginSpec for QuietClipboard {
         {
             return None;
         }
-        // Quiet's inline reader strips a final ')' even when it belongs
-        // to the URL, and its writer then escapes only one side. Use the
-        // native paste/link policy for one complete HTTP(S) token instead.
+        // Quiet's inline reader discards a final ')' even when it
+        // belongs to the URL. Bind one full token to one native link;
+        // never pass a changed label or destination through its writer.
         if selection.empty()
             && html.is_empty()
             && from.depth == 1
             && parent.ty().name() == "paragraph"
             && text.contains(['(', ')'])
-            && (text.starts_with("https://") || text.starts_with("http://"))
-            && nsh_base::rich_editor::extensions::link::find_links(text, "https", &[])
+            && text.split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+            })
+            && !text.chars().any(char::is_whitespace)
+        {
+            use nsh_base::rich_editor::{extensions::link, model::Attrs};
+            if link::find_links(text, "https", &[])
                 .iter()
                 .any(|link| link.value == text && link.href == text)
-        {
-            return None;
+                && link::is_allowed_uri(text, &[])
+                && link::link_options(state)
+                    .is_none_or(|options| options.allows(text) && options.auto_links(text))
+                && let Some(ty) = state.schema().mark_type("link")
+            {
+                let mut attrs = Attrs::new();
+                attrs.insert("href".into(), text.into());
+                if let Ok(mark) = ty.create(Some(attrs)) {
+                    let node = state.schema().text(text, vec![mark]);
+                    return Some(Slice::new(vec![node].into(), 0, 0));
+                }
+            }
+            return Some(slice_from_text(state.schema(), text, from));
         }
         let mut core = clipboard_core(vec![Block::text("")]);
         let use_html = !blocks.is_empty() && !html_restates_text(&blocks, text);
