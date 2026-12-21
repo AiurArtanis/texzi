@@ -129,6 +129,7 @@ impl WorkAreaTracker {
 
 /// A window of the app's own.
 pub(crate) struct AppWindow {
+    role: EditorWindow,
     /// The dialog root it shows.
     id: NodeId,
     hwnd: HWND,
@@ -178,6 +179,85 @@ pub(crate) struct AppWindow {
     /// The state last reported.
     state: Cell<Option<WindowState>>,
     work_area: Option<WorkAreaTracker>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorWindow {
+    Workbench,
+    Draft,
+    Other,
+}
+
+impl EditorWindow {
+    fn declared(id: &str) -> Self {
+        match id {
+            "main" => Self::Workbench,
+            "texzi-blitz" => Self::Draft,
+            _ => Self::Other,
+        }
+    }
+}
+
+// The registration HWND hosts the Surface, not Texzi's declared main window.
+// Never fall back to that hidden host for a detached or ambiguous editor.
+pub(crate) fn workbench(surface: &Surface) -> Option<(NodeId, HWND)> {
+    unique_workbench(surface.windows.borrow().iter().map(|w| {
+        (
+            w.role,
+            w.opened.get() && !w.closed.get() && !w.hidden.get(),
+            (w.id, w.hwnd),
+        )
+    }))
+}
+
+fn unique_workbench<T>(windows: impl IntoIterator<Item = (EditorWindow, bool, T)>) -> Option<T> {
+    let mut active = windows.into_iter().filter_map(|(role, live, identity)| {
+        (role == EditorWindow::Workbench && live).then_some(identity)
+    });
+    let main = active.next()?;
+    active.next().is_none().then_some(main)
+}
+
+fn draft_can_receive(
+    role: EditorWindow,
+    foreground: bool,
+    busy: bool,
+    previous: Option<EditorWindow>,
+) -> bool {
+    role == EditorWindow::Draft
+        && foreground
+        && !busy
+        && matches!(previous, None | Some(EditorWindow::Workbench))
+}
+
+// auto_focus can run before the draft owns keyboard focus. Only complete the
+// handoff on first show or an explicit Focus request, never on later paints.
+fn focus_draft_input(surface: &Rc<Surface>, window: &AppWindow) {
+    if window.role != EditorWindow::Draft || window.hidden.get() || window.closed.get() {
+        return;
+    }
+    let previous = crate::text_input::focused(surface)
+        .map(|v| get(surface, window_of(surface, &v)).map_or(EditorWindow::Other, |w| w.role));
+    if !draft_can_receive(
+        window.role,
+        crate::window::foreground() == window.hwnd,
+        crate::system::dialog_shown(surface)
+            || crate::keyboard::focused_in(surface, window.id).is_some(),
+        previous,
+    ) {
+        return;
+    }
+    let Some(field) = control_with_id(&window.view, "texzi.blitz.keyboard-input") else {
+        return;
+    };
+    if field.kind() == nsh_core::ViewKind::Input
+        && field.attached()
+        && window_of(surface, &field) == window.id
+        && crate::window::foreground() == window.hwnd
+    {
+        let _root = enter(surface, window.id);
+        crate::text_input::restore_menu_focus(surface, &field);
+    }
 }
 
 /// The window showing dialog root `id`.
@@ -439,6 +519,9 @@ pub(crate) fn command(
                 window.hidden.set(false);
                 hold_owner(&window);
                 crate::shell::request(hwnd, request);
+                if matches!(request, WindowRequest::Focus) {
+                    focus_draft_input(surface, &window);
+                }
                 crate::file_drop::sync(surface);
             }
             request @ (WindowRequest::SetBounds(_)
@@ -541,6 +624,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         None
     };
     let window = Rc::new(AppWindow {
+        role: EditorWindow::declared(&options.id),
         id,
         hwnd,
         view: view.clone(),
@@ -679,6 +763,7 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
     surface.drain();
     paint(surface, window);
     crate::window::show(window.hwnd);
+    focus_draft_input(surface, window);
     if let Some(trace) = &surface.performance {
         trace.display_begin(&window.view, window.hwnd);
     }
@@ -1734,6 +1819,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blitz_capture_resolves_only_the_unique_live_declared_main() {
+        let main = (EditorWindow::declared("main"), true, (7, 71));
+        let hidden = (EditorWindow::declared("main"), false, (9, 91));
+        let host = (EditorWindow::declared(""), true, (0, 21));
+        let draft = (EditorWindow::declared("texzi-blitz"), true, (8, 81));
+        assert_eq!(unique_workbench([host, hidden, draft]), None);
+        assert_eq!(unique_workbench([host, hidden, draft, main]), Some((7, 71)));
+        assert_eq!(unique_workbench([main, (main.0, true, (10, 101))]), None);
+    }
+
+    #[test]
+    fn blitz_focus_only_hands_the_main_receiver_to_a_foreground_draft() {
+        let main = EditorWindow::declared("main");
+        let draft = EditorWindow::declared("texzi-blitz");
+        let other = EditorWindow::declared("other");
+        assert!(draft_can_receive(draft, true, false, Some(main)));
+        assert!(draft_can_receive(draft, true, false, None));
+        for prior in [draft, other] {
+            assert!(!draft_can_receive(draft, true, false, Some(prior)));
+        }
+        assert!(!draft_can_receive(draft, false, false, Some(main)));
+        assert!(!draft_can_receive(draft, true, true, None));
+        assert!(!draft_can_receive(main, true, false, None));
+        assert!(!draft_can_receive(other, true, false, None));
+    }
+
+    #[test]
     fn win10_blitz_region_has_no_rectangular_caption_backdrop_or_shadow() {
         for (id, build, clipped) in [
             ("texzi-blitz", 19045, true),
@@ -1926,6 +2038,7 @@ mod tests {
         )
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
+            role: EditorWindow::Other,
             id,
             hwnd,
             view,
@@ -1985,6 +2098,7 @@ mod tests {
         )
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
+            role: EditorWindow::Other,
             id,
             hwnd,
             view: view.clone(),

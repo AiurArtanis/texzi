@@ -218,7 +218,7 @@ pub(super) struct Blitz {
     opened_once: Cell<bool>,
     native_title: Cell<&'static str>,
     #[cfg(windows)]
-    external_activation_attempted: Cell<bool>,
+    opening_source: RefCell<Option<windows::ShortcutSource>>,
     host: WindowRef,
     window: RefCell<Option<WindowRef>>,
 }
@@ -284,7 +284,7 @@ impl Blitz {
             opened_once: Cell::new(false),
             native_title: Cell::new(""),
             #[cfg(windows)]
-            external_activation_attempted: Cell::new(false),
+            opening_source: RefCell::default(),
             host: current_window(),
             window: RefCell::default(),
         })
@@ -458,8 +458,6 @@ impl Blitz {
             self.gate.to_rich();
         }
         #[cfg(windows)]
-        self.external_activation_attempted.set(false);
-        #[cfg(windows)]
         self.submit_keys.reset();
         #[cfg(windows)]
         {
@@ -594,6 +592,7 @@ impl Blitz {
     fn closed(&self) {
         #[cfg(windows)]
         {
+            self.opening_source.take();
             self.draft_open
                 .store(false, std::sync::atomic::Ordering::Release);
             self.revoke();
@@ -1137,21 +1136,33 @@ impl Blitz {
         }
         let window = current_window();
         #[cfg(windows)]
-        if matches!(
-            self.invocation.get_untracked(),
-            Some(Invocation::External(_))
-        ) {
+        if let Some(source) = self.opening_source.take() {
+            // A known foreground may have no safe insertion adapter. It still
+            // gets the same normal activation request, only while unchanged.
+            let source = RefCell::new(Some(source));
             let blitz = self.clone();
             let draft = window.clone();
+            let generation = self.generation.get();
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
             effect(move || {
-                if blitz.external_activation_attempted.get()
-                    || !draft.state().is_some_and(|state| state.visible)
-                {
+                let Some(state) = draft.state().filter(|s| s.visible) else {
                     return;
-                }
-                blitz.external_activation_attempted.set(true);
-                if let Some(Invocation::External(target)) = blitz.invocation.get_untracked()
-                    && target.has_focus()
+                };
+                let Some(source) = source.take() else { return };
+                if !state.focused
+                    && generation == blitz.generation.get()
+                    && !blitz.motion.folding.get_untracked()
+                    && std::time::Instant::now() < deadline
+                    && source.is_current()
+                    && match blitz.invocation.get_untracked() {
+                        Some(Invocation::External(target)) => target.has_focus(),
+                        Some(
+                            Invocation::NoAdapter(..)
+                            | Invocation::UnverifiedHost(..)
+                            | Invocation::Unavailable(_),
+                        ) => true,
+                        _ => false,
+                    }
                 {
                     draft.focus();
                 }

@@ -284,3 +284,14 @@ keep their previous owner. See file_requests::tests for both picker types.
 ## Spotlight dismissal (#238)
 
 The workbench requests a 120 ms ease-in delete. `transition.rs` confines that commit's removal animation to the marked sheet. Its live opacity also drives the exit transform in `view.rs`. The departing sheet is hidden in `access.rs` while the existing dying-view guards exclude it from pointer and keyboard routing. Reopening mounts independent IDs. Verify with the Spotlight scrim and immediate reopen tests, then check Windows UIA and reduced motion.
+
+## Blitz foreground and input ownership (#164, v0.7.1)
+
+The global hotkey is registered on the Surface host. The workbench lives
+in the separately declared `main` AppWindow. Capture and resume now require
+the unique live main HWND and the original attached receiver. On first show
+or explicit focus, only a foreground `texzi-blitz` can receive the marked
+keyboard Input from main or an empty focus slot. Other controls, dialogs
+and background windows are excluded. This adds no permission or write path.
+See `blitz_focus_only_hands_the_main_receiver_to_a_foreground_draft` and
+the application's queued notice and mounted origin tests.

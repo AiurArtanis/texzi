@@ -115,6 +115,12 @@ pub(super) fn install(
                 Capture::Bound(source) if !draft_open => super::placement::sample(&source.identity),
                 _ => None,
             };
+            // Keep the pinned foreground only for a one-shot opening request.
+            // This is independent of adapter eligibility and never issues a permit.
+            let opening = match &notice.source {
+                Capture::Bound(source) if !draft_open => Some(source.identity.clone()),
+                _ => None,
+            };
             let action = notice.consume(
                 &owner,
                 registration,
@@ -127,18 +133,23 @@ pub(super) fn install(
             }
             match action {
                 Some(Action::Local(serial, input, until)) => {
+                    let generation = blitz.generation.get();
                     if run_on_main_thread(move || registration.foreground_input())
                         .await
                         .ok()
                         == Some(Some(input))
                         && active()
+                        && generation == blitz.generation.get()
                         && Instant::now() < until
                     {
                         blitz.open(blitz.local_invocation(serial, input));
                     }
                 }
                 Some(Action::FocusDraft) => blitz.focus_window(),
-                Some(Action::Open(invocation)) => blitz.open_at(invocation, anchor),
+                Some(Action::Open(invocation)) => {
+                    blitz.opening_source.replace(opening);
+                    blitz.open_at(invocation, anchor);
+                }
                 None => {}
             }
         }
