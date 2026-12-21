@@ -203,6 +203,12 @@ fn side(
         .items_center()
         .gap(px(5.0))
         .px(px(6.0))
+        // In a horizontal shelf pair the chip and close target are fixed.
+        // Spend less on spacing so the title still has room beside them.
+        .style_when(
+            move || shelf && !down.get(),
+            |style| style.gap(px(2.0)).px(px(1.0)),
+        )
         .min_w(px(0.0))
         .rounded(px(metric("tabRadius") - 2.0))
         .app_class(CONTROL_STATES)
