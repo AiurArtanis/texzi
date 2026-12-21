@@ -68,6 +68,13 @@ pub(super) fn short_title(shell: &Shell, doc: &Document) -> (String, bool) {
     short_path(&path, &paths)
 }
 
+// The open-files menu and the accessible command option identify a file by
+// name, including its extension. Only collisions require a directory suffix.
+pub(super) fn file_list_title(shell: &Shell, doc: &Document) -> String {
+    let (title, collision) = short_title(shell, doc);
+    if collision { title } else { doc.name() }
+}
+
 #[test]
 fn shortest_distinct_tab_titles_follow_open_peers() {
     let paths = ["A/资料/纪要.md", "B/资料/纪要.md", "纪要.txt", "C/纪要.md"].map(PathBuf::from);

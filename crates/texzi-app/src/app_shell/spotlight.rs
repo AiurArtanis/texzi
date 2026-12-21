@@ -272,7 +272,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect::<Vec<_>>();
                 paths.extend(display_path.map(|path| (id.clone(), path)));
-                nsh_base::CommandItem::new(id, tab_actions::short_title(&candidates, d).0)
+                // Keep the result name searchable and spoken with its extension.
+                // The compact switcher has its own visual title below.
+                nsh_base::CommandItem::new(id, tab_actions::file_list_title(&candidates, d))
                     .keywords(keywords)
                     .group(if !spotlight {
                         crate::i18n::text("spotlight.open")
@@ -621,10 +623,18 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             .map(|key| spotlight_shortcut_cap(key.to_owned(), spotlight))
                             .collect::<Vec<_>>()
                     }).unwrap_or_default();
-                    let result_path = spotlight.then(|| file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned())).flatten();
+                    let target_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned());
+                    let compact_title = if !spotlight && entry.id.starts_with("file:") {
+                        let id = entry.id.strip_prefix("file:").and_then(|id| id.parse::<u64>().ok());
+                        icon_shell.docs.with_untracked(|docs| docs.iter()
+                            .find(|doc| Some(doc.id) == id)
+                            .map(|doc| SharedString::from(tab_actions::short_title(&icon_shell, doc).0)))
+                    } else { None };
+                    let result_path = spotlight.then_some(target_path).flatten();
                     let label = result_path.as_deref().filter(|_| !entry.id.starts_with("file:"))
                         .and_then(Path::file_name)
                         .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+                        .or(compact_title)
                         .unwrap_or_else(|| entry.label.clone());
                     let path = result_path
                         .map(|path| {
