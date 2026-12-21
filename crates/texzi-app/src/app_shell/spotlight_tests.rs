@@ -1741,6 +1741,32 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
 }
 
 #[test]
+fn spotlight_horizontal_file_branch_retains_query_and_opens_the_exact_peer() {
+    PAIR.with(|paired| paired.set(true));
+    let mut h = Harness::new();
+    h.query("east");
+    assert!(h.press("tab").consumed());
+    assert!(h.press("down").consumed());
+    assert!(h.press("right").consumed());
+    assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+    assert!(h.press("escape").consumed());
+    assert_eq!(h.state().query, "east");
+    assert_eq!(h.state().scope, QuickScope::Files);
+    assert_eq!(
+        h.state().current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/west/同名.md"))
+    );
+    assert!(h.press("right").consumed());
+    assert!(h.press("enter").consumed());
+    assert!(h.state().panel.is_empty());
+    assert!(h.state().pair.unwrap().second_active);
+    assert_eq!(
+        h.state().current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/east/同名.md"))
+    );
+}
+
+#[test]
 fn spotlight_file_result_focuses_second_same_named_tab_without_dismantling_pair() {
     PAIR.with(|paired| paired.set(true));
     let mut harness = Harness::new();

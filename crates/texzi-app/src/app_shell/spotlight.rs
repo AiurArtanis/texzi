@@ -425,7 +425,10 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         .child(
             nsh_base::command()
                 .component_ref(&command)
-                .horizontal(move ||spotlight && nested.row.with(Option::is_some))
+                .horizontal(move || spotlight && nested.row.with(|row| row.as_ref().is_some_and(|id| {
+                    id.as_ref() == branch::PALETTE || branch::toggle(id)
+                        || file_candidates.with(|(_, _, paths)| paths.contains_key(id))
+                })))
                 .child_active(move||nested.active())
                 .on_navigate(move |id:&SharedString| if spotlight { nested.row.set(Some(id.clone())) })
                 .on_highlight_change(move|id:&Option<SharedString>| if nested.row.get_untracked().is_some(){nested.row.set(id.clone())})
@@ -676,7 +679,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                 })
                 .on_select(move |id: &SharedString| {
-                    if composing.get() {
+                    if composing.get() || nested.active() {
                         return;
                     }
                     let command = id.strip_prefix("action:").unwrap_or(id);

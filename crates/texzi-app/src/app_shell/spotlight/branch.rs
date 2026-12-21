@@ -41,7 +41,10 @@ impl Page {
                         .map(|d| Target::Document(d.id))
                 })
             });
-        let mut rows = vec![("full", tr("files.full"))];
+        let mut rows = vec![
+            ("open", tr("command.texzi.file.open")),
+            ("full", tr("files.full")),
+        ];
         let inside = root.as_ref().is_some_and(|r| path.starts_with(r));
         if inside {
             rows.push(("relative", tr("files.relative")));
@@ -89,6 +92,12 @@ impl Page {
                 return;
             }
             match key {
+                "open" => {
+                    if !s.focus_open_document(id) {
+                        s.restore_editor_focus();
+                    }
+                    return;
+                }
                 "close" => return tab_actions::request_close(s, target),
                 "lock" => {
                     s.tab_actions.toggle_lock(target);
@@ -102,6 +111,38 @@ impl Page {
                     return;
                 }
                 _ => {}
+            }
+        }
+        if tab.is_none() {
+            if s.root.get() != *root || tab_actions::interactions_blocked(s) {
+                s.explain(tr("files.error"), tr("files.changed"));
+                return;
+            }
+            if key == "open" {
+                s.open(path);
+                s.restore_editor_focus();
+                return;
+            }
+            if key == "full" && !root.as_ref().is_some_and(|r| path.starts_with(r)) {
+                // Recent files outside the current root expose only their
+                // displayed path. Never elevate them to workspace entries.
+                let display = display_path(path);
+                let shell = s.clone();
+                s.owner.run(move || {
+                    spawn(async move {
+                        if !matches!(
+                            nsh_core::element::set_clipboard(display).await,
+                            nsh_core::element::ClipboardWrite::Written
+                        ) {
+                            shell.explain(
+                                tr("files.error"),
+                                tr("large.clipboardDidNotConfirmTheCopy"),
+                            );
+                        }
+                    })
+                });
+                s.restore_editor_focus();
+                return;
             }
         }
         file_actions::spotlight_file(s, path.clone(), *tab, root.clone(), key);
