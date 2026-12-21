@@ -837,6 +837,35 @@ impl ClosedBranch {
     }
 }
 
+/// A missing caret rectangle during reflow is not a scroll. Only switch
+/// from editing to reading after the viewport moves with a stable selection.
+#[derive(Clone, Copy, Default)]
+struct OutlineFollow {
+    last: Option<(u64, Option<usize>, f32)>,
+    reading: bool,
+}
+
+impl OutlineFollow {
+    fn follows_scroll(
+        &mut self,
+        revision: u64,
+        caret: Option<usize>,
+        top: f32,
+        visible: bool,
+    ) -> bool {
+        self.reading = !visible
+            && match self.last {
+                Some((rev, head, old_top)) if rev == revision && head == caret => {
+                    self.reading || top != old_top
+                }
+                Some(_) => false,
+                None => top > 0.0,
+            };
+        self.last = Some((revision, caret, top));
+        self.reading
+    }
+}
+
 fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
     let target = doc.clone();
     let revision = computed(move || target.source.body_snapshot().map(|snap| snap.revision.0));
@@ -893,6 +922,7 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
         });
     });
     let target = doc.clone();
+    let follow = Cell::new(OutlineFollow::default());
     let active_byte = computed(move || {
         let native = target.gate.selection_view();
         native.track_selection();
@@ -914,7 +944,15 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
             return caret;
         };
         let reading = api.visible_reading_anchor();
-        if api.viewport_caret_top().is_some() {
+        let mut next = follow.get();
+        let reading_mode = next.follows_scroll(
+            state.revision.0,
+            caret,
+            api.scroll_top(),
+            api.viewport_caret_top().is_some(),
+        );
+        follow.set(next);
+        if !reading_mode {
             return caret;
         }
         reading
@@ -2260,6 +2298,28 @@ mod tests {
                 .get(id)
                 .is_some_and(|label| label == "H1 第一章")
         }));
+    }
+
+    #[test]
+    fn typing_in_one_section_does_not_follow_transient_missing_caret_geometry() {
+        let text = "# 功能\n\n说明\n\n# bug\n\n- 输入abc";
+        let (entries, _) = extract(text).unwrap();
+        let mut follow = OutlineFollow::default();
+        let mut selected = |revision, head, top, visible| {
+            let reading = follow.follows_scroll(revision, Some(head), top, visible);
+            active_entry(&entries, if reading { 0 } else { head })
+        };
+        let end = text.len();
+        assert_eq!(selected(1, end, 40., true), Some(1));
+        // Preedit, commits, a Latin character, undo, and a late layout.
+        for (rev, head) in [(1, end), (2, end + 3), (3, end + 4), (4, end + 3)] {
+            assert_eq!(selected(rev, head, 40., false), Some(1));
+            assert_eq!(selected(rev, head, 40., true), Some(1));
+        }
+        assert_eq!(selected(4, end + 3, 0., false), Some(0));
+        assert_eq!(selected(4, end + 3, 0., false), Some(0));
+        assert_eq!(selected(4, end, 0., false), Some(1));
+        assert_eq!(selected(4, 3, 0., false), Some(0));
     }
 
     #[test]
