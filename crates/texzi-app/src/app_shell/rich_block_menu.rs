@@ -33,7 +33,7 @@ pub(super) fn handler(
             return;
         }
         if let Some(reply) = doc.toolbar_request.take() {
-            reply.set(Some(*request));
+            reply.try_set(Some(*request));
             return;
         }
         let at = point(px(request.page_x), px(request.page_y));
