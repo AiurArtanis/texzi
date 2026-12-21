@@ -716,8 +716,9 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
     let details = signal(false);
     let status = s.clone();
     let detail = s.clone();
-    let valid_details =
-        move || folder_current(&detail) && detail.search_notice.with(|n| !n.budget.is_empty());
+    let valid_details = computed(move || {
+        folder_current(&detail) && detail.search_notice.with(|n| !n.budget.is_empty())
+    });
     let notice = s.search_notice;
     let message = computed(move || {
         if !available.get() {
@@ -732,7 +733,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         if folder_current(&status) {
             let notice = notice.get();
             if notice.no_matches {
-                return crate::i18n::text("search.noMatches").into();
+                return crate::i18n::text("folderSearch.zero").into();
             }
             return notice.summary;
         }
@@ -757,6 +758,15 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         .child(replace.view(&s))
         .child(
             view()
+                .rounded(px(10.))
+                .px(px(6.))
+                .py(px(3.))
+                .app_class(CONTROL_STATES)
+                .on_press(move |_: &()| {
+                    if valid_details.get() {
+                        details.update(|v| *v = !*v)
+                    }
+                })
                 .flex_row()
                 .gap(px(4.0))
                 .text_size(px(font_size("meta")))

@@ -30,7 +30,7 @@ Texzi — Windows 文本编辑器命令行
   texzi --help | --version
 
 search 和 files 省略路径时使用当前目录。可用 -- 结束选项后传入以 - 开头的路径或查询。
-目录搜索默认最多检查 2000 项、返回 200 处，只读不超过 1 MiB 的 UTF-8 文本。单文件可指定编码。
+目录搜索默认最多检查 2000 项、返回 200 处，分块读取 UTF-8、带 BOM 的 UTF-16 和可往返 GBK，文件 16 MiB、单行 1 MiB，coverageIncomplete 和 skippedContent 显示漏搜及原因。单文件可指定编码。
 支持的编码: utf-8、utf-16le、utf-16be、gbk、gb18030、windows-1252。行列从 1 起算，列按字素。
 inspect 与 eol 的完整模型上限为 256 MiB 和 200 万行。--stdout 只输出一个文件的转换后字节。
 open 启动同目录 texzi-app.exe，--wait 等待该窗口退出。右键菜单由当前用户显式安装或移除。

@@ -215,6 +215,7 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
 pub(super) struct FileStamp {
     length: usize,
     digest: [u8; 32],
+    pub(super) gbk: bool,
     raw_digest: Option<[u8; 32]>,
 }
 
@@ -227,6 +228,7 @@ impl FileStamp {
         Self {
             length: rope.len_bytes(),
             digest: hash.finalize().into(),
+            gbk: false,
             raw_digest: None,
         }
     }
@@ -398,6 +400,8 @@ impl Matcher {
 }
 
 enum Admitted {
+    Long,
+    Encoding,
     Text,
     Unsupported,
     Large,
@@ -412,6 +416,8 @@ pub(super) struct SearchReport {
     pub(super) hits: Vec<SearchHit>,
     pub(super) scanned: usize,
     skipped: usize,
+    long_line: usize,
+    encoding: usize,
     unsupported: usize,
     large: usize,
     ignored: usize,
@@ -431,20 +437,21 @@ impl SearchReport {
     }
 
     pub(super) fn status(&self) -> SearchStatus {
+        let incomplete = self.limited || self.skipped > self.ignored || !self.errors.is_empty();
         let completion = if self.cancelled {
             crate::i18n::text("folderSearch.canceled")
+        } else if incomplete {
+            crate::i18n::text("folderSearch.partial")
         } else {
             crate::i18n::text("folderSearch.searchComplete")
         };
-        let mut summary = self.failure.clone().unwrap_or_else(|| {
+        let summary = self.failure.clone().unwrap_or_else(|| {
             crate::i18n::format(
                 "folderSearch.summary",
                 &[("completion", &completion), ("count", &self.hits.len())],
             )
         });
-        if self.limited {
-            summary.push_str(crate::i18n::text("folderSearch.incompleteResults"));
-        }
+
         let counts = crate::i18n::format(
             "folderSearch.counts",
             &[("scanned", &self.scanned), ("skipped", &self.skipped)],
@@ -461,13 +468,16 @@ impl SearchReport {
             "folderSearch.detail",
             &[
                 ("unsupported", &self.unsupported),
+                ("line", &self.long_line),
+                ("encoding", &self.encoding),
+                ("limit", &usize::from(self.file_limit)),
                 ("large", &self.large),
                 ("ignored", &self.ignored),
             ],
         );
-        let other = self
-            .skipped
-            .saturating_sub(self.unsupported + self.large + self.ignored);
+        let other = self.skipped.saturating_sub(
+            self.unsupported + self.large + self.ignored + self.long_line + self.encoding,
+        );
         if other > 0 {
             detail.push_str(&crate::i18n::format(
                 "folderSearch.other",
@@ -483,8 +493,8 @@ impl SearchReport {
             counts,
             budget,
             detail,
-            limited: self.limited && !self.cancelled,
-            no_matches: !self.limited
+            limited: incomplete && !self.cancelled,
+            no_matches: !incomplete
                 && !self.cancelled
                 && self.failure.is_none()
                 && self.hits.is_empty(),
@@ -566,6 +576,14 @@ fn patch_index(
         }
         if let Some(kind) = previous.admitted.remove(&path) {
             match kind {
+                Admitted::Long => {
+                    previous.long_line -= 1;
+                    previous.skipped -= 1;
+                }
+                Admitted::Encoding => {
+                    previous.encoding -= 1;
+                    previous.skipped -= 1;
+                }
                 Admitted::Text => previous.scanned -= 1,
                 Admitted::Large => {
                     previous.large -= 1;
@@ -665,60 +683,42 @@ fn scan_update(
             result.limited = true;
             break;
         }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(v) => v,
-            Err(error) => {
+        use texzi_app::folder_subject::{self, Skip};
+        let subject = match folder_subject::read(&path, &cancel) {
+            Ok(subject) => subject,
+            Err(Skip::Cancelled) => {
+                result.cancelled = true;
+                break;
+            }
+            Err(Skip::Io(error)) => {
                 result.skip(&path, error);
                 continue;
             }
+            Err(reason) => {
+                result.skipped += 1;
+                let kind = match reason {
+                    Skip::Large => {
+                        result.large += 1;
+                        Admitted::Large
+                    }
+                    Skip::LongLine => {
+                        result.long_line += 1;
+                        Admitted::Long
+                    }
+                    Skip::Encoding => {
+                        result.encoding += 1;
+                        Admitted::Encoding
+                    }
+                    _ => {
+                        result.unsupported += 1;
+                        Admitted::Unsupported
+                    }
+                };
+                result.admitted.insert(path, kind);
+                continue;
+            }
         };
-        if meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
-            result.skipped += 1;
-            continue;
-        }
-        if !meta.is_file() {
-            result.skipped += 1;
-            continue;
-        }
-        if meta.len() > FOLDER_SEARCH_BYTES as u64 {
-            result.skipped += 1;
-            result.large += 1;
-            result.admitted.insert(path, Admitted::Large);
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if let Err(error) = std::fs::File::open(&path).and_then(|file| {
-            file.take(FOLDER_SEARCH_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-        }) {
-            result.skip(&path, error);
-            continue;
-        }
-        if bytes.len() > FOLDER_SEARCH_BYTES {
-            result.skipped += 1;
-            result.large += 1;
-            result.admitted.insert(path, Admitted::Large);
-            continue;
-        }
-        if bytes.contains(&0) {
-            result.skipped += 1;
-            result.unsupported += 1;
-            result.admitted.insert(path, Admitted::Unsupported);
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            result.skipped += 1;
-            result.unsupported += 1;
-            result.admitted.insert(path, Admitted::Unsupported);
-            continue;
-        };
-        // Share the editor's byte coordinates for mixed line endings and UTF-8 BOM.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let rope = if text.contains('\r') {
-            Rope::from_str(&text.replace("\r\n", "\n").replace('\r', "\n"))
-        } else {
-            Rope::from_str(text)
-        };
+        let rope = Rope::from_str(&subject.text);
         result.scanned += 1;
         result.admitted.insert(path.clone(), Admitted::Text);
         match matcher.ranges(
@@ -729,7 +729,9 @@ fn scan_update(
             &cancel,
         ) {
             Ok(Matches { ranges, more }) if !ranges.is_empty() => {
-                let stamp = Arc::new(FileStamp::new(&rope).include_original(&bytes));
+                let mut stamp = FileStamp::new(&rope).include_original(&subject.bytes);
+                stamp.gbk = subject.gbk;
+                let stamp = Arc::new(stamp);
                 result.hits.extend(
                     ranges
                         .into_iter()
