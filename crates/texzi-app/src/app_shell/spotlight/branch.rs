@@ -2,32 +2,110 @@ use super::*;
 use crate::{i18n::text as tr, origami::PaletteId};
 use tab_actions::Target;
 
-pub(super) const PALETTE: &str = "setting:appearance.palette";
-pub(super) fn toggle(id: &str) -> bool {
-    id.strip_prefix("action:").unwrap_or(id) == crate::native_menu::TYPEWRITER_COMMAND
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Control {
+    Typewriter,
+    Toggle(&'static str),
+    Pick(&'static str),
 }
-pub(super) fn palette_label(id: PaletteId) -> &'static str {
-    crate::i18n::registry_text(&format!("palette.{}", id.key()), id.label())
+
+pub(super) fn control(id: &str) -> Option<Control> {
+    if id.strip_prefix("action:").unwrap_or(id) == crate::native_menu::TYPEWRITER_COMMAND {
+        return Some(Control::Typewriter);
+    }
+    let setting = id.strip_prefix("setting:")?;
+    let key = settings::ENABLED
+        .iter()
+        .copied()
+        .find(|key| *key == setting)?;
+    let spec = settings::definition(key);
+    match spec["type"].as_str()? {
+        "enum"
+            if spec["options"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()) =>
+        {
+            Some(Control::Pick(key))
+        }
+        "boolean" => Some(Control::Toggle(key)),
+        _ => None,
+    }
+}
+
+// Keep a folder override local. An inherited user/default preference
+// remains a user preference and never silently creates a folder override.
+fn preference(shell: &Shell, key: &str) -> (serde_json::Value, Option<PathBuf>) {
+    let root = shell.root.get();
+    let (value, source) = shell.settings.effective(key, root.as_deref());
+    (value, root.filter(|_| source == "当前文件夹"))
+}
+
+fn options(key: &str) -> &'static [serde_json::Value] {
+    settings::definition(key)["options"].as_array().unwrap()
+}
+
+fn label(key: &str, item: &'static serde_json::Value) -> &'static str {
+    if key == settings::PALETTE {
+        let id = PaletteId::from_key(item["value"].as_str().unwrap());
+        return crate::i18n::registry_text(&format!("palette.{}", id.key()), id.label());
+    }
+    settings_view::option_label(key, item)
+}
+
+impl Control {
+    pub(super) fn caption(self, shell: &Shell) -> &'static str {
+        let enabled = match self {
+            Self::Typewriter => shell.writing_mode_active(writing_modes::Mode::Typewriter),
+            Self::Toggle(key) => preference(shell, key).0 == true,
+            Self::Pick(key) => {
+                let value = preference(shell, key).0;
+                return options(key)
+                    .iter()
+                    .find(|o| o["value"] == value)
+                    .map_or("", |o| label(key, o));
+            }
+        };
+        tr(if enabled {
+            "spotlight.branchOn"
+        } else {
+            "spotlight.branchOff"
+        })
+    }
+
+    pub(super) fn expand(self, shell: &Rc<Shell>) -> Option<Page> {
+        match self {
+            Self::Typewriter => shell.toggle_writing_mode(writing_modes::Mode::Typewriter),
+            Self::Toggle(key) => {
+                let (value, root) = preference(shell, key);
+                shell
+                    .settings
+                    .apply(key, root.as_deref(), Some((!value.as_bool()?).into()));
+            }
+            Self::Pick(key) => {
+                let (value, scope) = preference(shell, key);
+                let rows = options(key);
+                return Some(Page {
+                    heading: settings_view::setting_name(key).into(),
+                    file: None,
+                    setting: Some((key, scope)),
+                    current: rows.iter().position(|o| o["value"] == value),
+                    rows: rows.iter().map(|o| ("", label(key, o))).collect(),
+                });
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct Page {
     heading: String,
     file: Option<(PathBuf, Option<Target>, Option<PathBuf>)>,
+    setting: Option<(&'static str, Option<PathBuf>)>,
+    pub(super) current: Option<usize>,
     rows: Vec<(&'static str, &'static str)>,
 }
 impl Page {
-    pub(super) fn theme() -> Self {
-        Self {
-            heading: crate::i18n::registry_text("setting.appearance.palette.name", "主题配色")
-                .into(),
-            file: None,
-            rows: PaletteId::ALL
-                .into_iter()
-                .map(|id| (id.key(), palette_label(id)))
-                .collect(),
-        }
-    }
     pub(super) fn file(shell: &Shell, id: &str, path: PathBuf) -> Self {
         let root = shell.root.get();
         let tab = id
@@ -70,6 +148,8 @@ impl Page {
         }
         Self {
             heading: display_path(&path),
+            current: None,
+            setting: None,
             file: Some((path, tab, root)),
             rows,
         }
@@ -77,8 +157,16 @@ impl Page {
     fn execute(&self, s: &Rc<Shell>, index: usize) {
         let key = self.rows[index].0;
         let Some((path, tab, root)) = &self.file else {
-            s.settings.apply(settings::PALETTE, None, Some(key.into()));
-            s.close_panel();
+            if let Some((id, scope)) = &self.setting
+                && preference(s, id).1 == *scope
+                && s.settings.apply(
+                    id,
+                    scope.as_deref(),
+                    Some(options(id)[index]["value"].clone()),
+                )
+            {
+                s.close_panel();
+            }
             return;
         };
         s.hide_quick();
@@ -201,7 +289,7 @@ impl State {
         dynamic(move || {
             self.page.get().map(|page| {
                 let back = s.clone();
-                let palette = s.settings.palette().key();
+                let current = page.current;
                 view()
                     .test_id("texzi.spotlight.branch")
                     .p(px(8.))
@@ -229,13 +317,23 @@ impl State {
                     .child(
                         scroll()
                             .element_ref(&self.list)
+                            .on_layout(move |b: &Bounds<Points>| {
+                                let offset =
+                                    (self.index.get_untracked() + 1) as f32 * 32. - b.size.height.0;
+                                if offset > 0. {
+                                    self.list.scroll_to(
+                                        nsh_core::geometry::point(px(0.), px(offset)),
+                                        false,
+                                    );
+                                }
+                            })
                             .max_h(move || px((height.get() - 112.).max(40.)))
                             .child(
                                 view().children(
                                     page.rows
                                         .iter()
                                         .enumerate()
-                                        .map(|(i, &(key, label))| {
+                                        .map(|(i, &(_, label))| {
                                             let run = s.clone();
                                             let action = page.clone();
                                             center_action(nsh_base::button())
@@ -264,9 +362,11 @@ impl State {
                                                 .selected(move || self.index.get() == i)
                                                 .accessibility_label(label)
                                                 .child(
-                                                    view().w(px(16.)).child((key == palette).then(
-                                                        || shell_glyph("check-confirm", 16.),
-                                                    )),
+                                                    view().w(px(16.)).child(
+                                                        (current == Some(i)).then(|| {
+                                                            shell_glyph("check-confirm", 16.)
+                                                        }),
+                                                    ),
                                                 )
                                                 .child(text(label))
                                                 .on_press(move |_: &()| action.execute(&run, i))

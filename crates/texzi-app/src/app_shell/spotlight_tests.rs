@@ -1286,6 +1286,71 @@ fn spotlight_horizontal_navigation_preserves_parent_and_primary_action() {
 }
 
 #[test]
+fn spotlight_horizontal_setting_uses_numeric_option_and_boolean_without_retargeting_enter() {
+    use crate::settings::{FONT_SIZE, LINE_NUMBERS, TAB_DISPLAY_WIDTH};
+    let mut h = Harness::new();
+    h.query(FONT_SIZE);
+    assert!(h.press("down").consumed());
+    assert!(!h.press("right").consumed());
+
+    h.with_shell(|s| {
+        assert!(s.settings.apply(LINE_NUMBERS, None, Some(false.into())));
+        assert!(s.settings.apply(TAB_DISPLAY_WIDTH, None, Some(2.into())));
+    });
+    h.query(LINE_NUMBERS);
+    assert!(h.press("down").consumed());
+    for expected in [true, false] {
+        assert!(h.press("right").consumed());
+        h.with_shell(move |s| assert_eq!(s.settings.effective(LINE_NUMBERS, None).0, expected));
+        assert_eq!(h.state().query, LINE_NUMBERS);
+        assert!(!h.frame_regions.contains_key("texzi.spotlight.branch"));
+    }
+
+    h.query(TAB_DISPLAY_WIDTH);
+    assert!(h.press("down").consumed());
+    assert!(h.press("right").consumed());
+    assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+    assert!(h.press("down").consumed());
+    assert!(h.press("enter").consumed());
+    assert!(h.state().panel.is_empty());
+    h.with_shell(|s| assert_eq!(s.settings.effective(TAB_DISPLAY_WIDTH, None).0, 4));
+}
+
+#[test]
+fn spotlight_horizontal_child_preserves_scrolled_active_result_and_input() {
+    let mut h = Harness::new_at(Size::new(px(335.), px(240.)));
+    h.query("appearance.");
+    let input = h.input.unwrap();
+    let list = h.list.unwrap();
+    let row = (0..12)
+        .find_map(|_| {
+            assert!(h.press("down").consumed());
+            let active = *h.active_descendants.get(&input)?;
+            let label = h.options.get(&active)?;
+            (label.ends_with("appearance.iconEdition")
+                && h.list_scroll.is_some_and(|offset| offset.y.0 > 0.))
+            .then_some(active)
+        })
+        .expect("scrolled icon edition result");
+    let offset = h.list_scroll.unwrap();
+    let y = h.core.measure(row).unwrap().page.y;
+    for key in ["left", "escape"] {
+        assert!(h.press("right").consumed());
+        assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+        h.query("delayed edit");
+        assert_eq!(h.state().query, "appearance.");
+        assert!(h.press("down").consumed());
+        assert!(h.press(key).consumed());
+        assert_eq!(h.input, Some(input));
+        assert_eq!(h.list, Some(list));
+        assert_eq!(h.active_descendants.get(&input), Some(&row));
+        assert_eq!(h.list_scroll, Some(offset));
+        assert_eq!(h.core.measure(row).unwrap().page.y, y);
+        assert_eq!(h.focus_request, Some(input));
+    }
+}
+
+#[test]
 fn spotlight_horizontal_toggle_ignores_repeat_and_keeps_query() {
     let mut h = Harness::new();
     let id = crate::native_menu::TYPEWRITER_COMMAND;

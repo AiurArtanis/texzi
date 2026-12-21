@@ -229,4 +229,4 @@ blank_list_gaps and rich_editor_trigger_and_reading_width on updates.
 
 ## Spotlight horizontal navigation (#235)
 
-`command.rs` reports explicit vertical result navigation, binds non-repeating Right only when requested outside IME composition, and routes nested sheet keys while retaining the parent list and query. See `spotlight_horizontal_*` and `spotlight_applies_arrow_and_enter_to_real_scoped_results`.
+`command.rs` reports explicit vertical result navigation, binds non-repeating Right only when requested outside IME composition, and routes nested sheet keys while retaining the parent list and query. While a child is active the bound field stays read-only and ignores delayed edits, so returning keeps the original query, highlight and scroll position. See `spotlight_horizontal_*` and `spotlight_applies_arrow_and_enter_to_real_scoped_results`.

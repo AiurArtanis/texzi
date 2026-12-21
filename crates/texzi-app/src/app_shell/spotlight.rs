@@ -426,7 +426,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
             nsh_base::command()
                 .component_ref(&command)
                 .horizontal(move || spotlight && nested.row.with(|row| row.as_ref().is_some_and(|id| {
-                    id.as_ref() == branch::PALETTE || branch::toggle(id)
+                    branch::control(id).is_some()
                         || file_candidates.with(|(_, _, paths)| paths.contains_key(id))
                 })))
                 .child_active(move||nested.active())
@@ -434,12 +434,14 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .on_highlight_change(move|id:&Option<SharedString>| if nested.row.get_untracked().is_some(){nested.row.set(id.clone())})
                 .on_expand(move |id:&SharedString|{
                     if !spotlight||composing.get_untracked()||nested.row.get_untracked().as_ref()!=Some(id){return;}
-                    if branch::toggle(id){expand.toggle_writing_mode(writing_modes::Mode::Typewriter);return;}
-                    let page=if id.as_ref()==branch::PALETTE {branch::Page::theme()}
+                    let page=if let Some(control) = branch::control(id) {
+                        let Some(page) = control.expand(&expand) else { return; };
+                        page
+                    }
                     else if let Some(path)=file_candidates.with_untracked(|(_,_,paths)|paths.get(id).cloned()){
                         branch::Page::file(&expand,id,path)
                     }else{return};
-                    nested.index.set(0);
+                    nested.index.set(page.current.unwrap_or(0));
                     nested.page.set(Some(page));
                 })
                 .on_child_key(move|key:&SharedString|nested.key(&navigate,key))
@@ -568,15 +570,25 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     .font_weight(FontWeight::SEMIBOLD).text_color(description))
                 .render_item(move |entry: &nsh_base::CommandEntry| {
                     let row_id=entry.id.clone();
-                    let cue=if spotlight && !entry.disabled && branch::toggle(&entry.id){
-                        let owner=icon_shell.clone();
-                        Some(view().rounded_full().bg(||color("iris-soft")).px(px(7.)).child(text(move||crate::i18n::text(if owner.writing_mode_active(writing_modes::Mode::Typewriter){"spotlight.branchOn"}else{"spotlight.branchOff"}))))
-                    }else if spotlight && !entry.disabled && (entry.id.as_ref()==branch::PALETTE||file_candidates.with_untracked(|(_,_,paths)|paths.contains_key(&entry.id))){
-                        let owner=icon_shell.clone();
-                        Some(view().flex_row().gap(px(4.)).items_center()
-                            .child((entry.id.as_ref()==branch::PALETTE).then(||text(move||branch::palette_label(owner.settings.palette())).text_size(px(font_size("meta")))))
-                            .child(shell_glyph("chevron-right",14.)))
-                    }else{None};
+                    let cue = if spotlight && !entry.disabled {
+                        let owner = icon_shell.clone();
+                        let current = branch::control(&entry.id);
+                        match current {
+                            Some(control @ (branch::Control::Typewriter | branch::Control::Toggle(_))) => Some(
+                                view().rounded_full().bg(|| color("iris-soft")).px(px(7.))
+                                    .child(text(move || control.caption(&owner)))
+                            ),
+                            _ if current.is_some() || file_candidates.with_untracked(|(_, _, paths)| paths.contains_key(&entry.id)) => Some(
+                                view().flex_row().gap(px(4.)).items_center()
+                                    .child(current.map(|control| text(move || control.caption(&owner))
+                                        .text_size(px(font_size("meta"))).number_of_lines(1)
+                                        .max_w(px(if compact { 74. } else { 150. }))
+                                        .text_overflow(EllipsizeMode::Tail)))
+                                    .child(shell_glyph("chevron-right",14.))
+                            ),
+                            _ => None,
+                        }
+                    } else { None };
                     let is_setting = entry.id.starts_with("setting:");
                     let is_history = entry.id.starts_with("history:");
                     let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
