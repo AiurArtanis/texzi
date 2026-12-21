@@ -35,6 +35,16 @@ class WheelAudit(unittest.TestCase):
     def check(self):
         return audit(self.root, 1000, 1400, 11400)
 
+    def test_late_burst_is_rejected_even_with_complete_sidecar(self):
+        self.trace["events"][14:] = [
+            f"TEXZI_PERF1 {kind} 0 {10400 + gap}"
+            for kind, gap in (("wheel", 0), ("motion", 2), ("scroll", 10),
+                              ("motion", 12), ("scroll", 26))]
+        self.emit()
+        report = self.check()
+        self.assertEqual(report["counts"]["wheel"], 2)
+        self.assertIn("wheel input outside delivery window", report["errors"])
+
     def test_refresh_not_qpc(self):
         for hz in (60, 144):
             self.write("display.txt", f"TEXZI_DISPLAY1 stable 2560 1440 120 1.25 {hz}")

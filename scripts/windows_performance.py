@@ -74,6 +74,10 @@ def scroll_intervals(events, frequency, start, end):
             raise ValueError("invalid wheel/scroll timestamp")
         previous = b
         if kind in ("wheel", "notch"):
+            # Only input is bounded by the delivery phase. A legitimate
+            # last notch may generate motion and Presents during the drain.
+            if b - start >= 8 * frequency:
+                raise ValueError("wheel input outside delivery window")
             new = notch is None or (b - notch) * 4 >= frequency
             if (kind == "wheel") != new:
                 raise ValueError("incorrect wheel boundary")
