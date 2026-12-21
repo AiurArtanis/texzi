@@ -186,3 +186,71 @@ fn source_punctuation_ime_commit_and_paste_preserve_exact_disk_bytes() {
         assert_eq!(body_bytes(&mut reopened, &doc), expected.as_bytes());
     }
 }
+#[test]
+fn markdown_source_double_ticks_with_literal_tick() {
+    double_tick_input("``a`b``");
+}
+
+#[test]
+fn markdown_source_double_ticks_around_word() {
+    double_tick_input("``abc``");
+}
+
+fn double_tick_input(text: &str) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let file = FixtureFile::new("");
+    let (mut mounted, shell, doc) = mount(&file.0, &runtime);
+    focus_input(&mut mounted);
+    let input = *mounted.inputs.first().unwrap();
+    let check = |expected: &str, byte: usize| {
+        let snapshot = doc.source.snapshot().unwrap();
+        assert_eq!(snapshot.rope.to_string(), expected);
+        assert_eq!(snapshot.selections.ranges, [(byte, byte)]);
+    };
+    for n in 1..=text.len() {
+        mounted.event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text[..n].to_owned(),
+                count: n as u32,
+            },
+        );
+        if n == 1 {
+            check("``", 1);
+        } else {
+            check(&text[..n], n);
+        }
+    }
+    save(&mut mounted, &shell, &doc, &file.0, text);
+    mounted.key_in("ctrl+z", true);
+    check(&text[..text.len() - 1], text.len() - 1);
+    mounted.key_in("ctrl+y", true);
+    check(text, text.len());
+    drop(mounted);
+    let (mut reopened, shell, doc) = mount(&file.0, &runtime);
+    assert_eq!(body_bytes(&mut reopened, &doc), text.as_bytes());
+    focus_input(&mut reopened);
+    let target = doc.clone();
+    let end = EditorPosition::new(0, text.len() as u32);
+    observe(&mut reopened, move || {
+        target
+            .reference
+            .api::<EditorApi>()
+            .unwrap()
+            .set_selections(vec![nsh_base::editor::EditorSelection::caret(end)]);
+    });
+    let input = *reopened.inputs.first().unwrap();
+    reopened.event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "。".into(),
+            count: 1,
+        },
+    );
+    save(&mut reopened, &shell, &doc, &file.0, &format!("{text}。"));
+}
