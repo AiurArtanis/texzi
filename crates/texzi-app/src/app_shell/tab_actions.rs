@@ -11,27 +11,127 @@ fn tab_stem(path: &Path) -> Option<String> {
         .map(|stem| stem.to_string_lossy().into_owned())
 }
 
+fn short_path(path: &Path, paths: &[PathBuf]) -> (String, bool) {
+    let stem = tab_stem(path).unwrap_or_default();
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut label = stem.clone();
+    let mut depth = 0;
+    let mut duplicate = false;
+    for peer in paths {
+        if save_status::same_path(path, peer)
+            || !tab_stem(peer).is_some_and(|name| name.eq_ignore_ascii_case(&stem))
+        {
+            continue;
+        }
+        duplicate = true;
+        if path
+            .file_name()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case(peer.file_name().unwrap_or_default())
+        {
+            let common = path
+                .components()
+                .rev()
+                .skip(1)
+                .zip(peer.components().rev().skip(1))
+                .take_while(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+                .count();
+            depth = depth.max(common + 1);
+        }
+    }
+    if duplicate {
+        label = filename.into_owned();
+    }
+    if depth != 0 {
+        let mut dirs: Vec<_> = path
+            .components()
+            .rev()
+            .skip(1)
+            .take(depth)
+            .map(|p| p.as_os_str().to_string_lossy())
+            .collect();
+        dirs.reverse();
+        label.push_str("  ");
+        label.push_str(&dirs.join("/"));
+    }
+    (label, duplicate)
+}
+
+pub(super) fn short_title(shell: &Shell, doc: &Document) -> (String, bool) {
+    let Some(path) = doc.path.get() else {
+        return (doc.name(), false);
+    };
+    let paths = shell
+        .docs
+        .with(|docs| docs.iter().filter_map(|d| d.path.get()).collect::<Vec<_>>());
+    short_path(&path, &paths)
+}
+
+#[test]
+fn shortest_distinct_tab_titles_follow_open_peers() {
+    let paths = ["A/资料/纪要.md", "B/资料/纪要.md", "纪要.txt", "C/纪要.md"].map(PathBuf::from);
+    assert_eq!(short_path(&paths[0], &paths).0, "纪要.md  A/资料");
+    assert_eq!(short_path(&paths[3], &paths).0, "纪要.md  C");
+    assert_eq!(short_path(&paths[2], &paths).0, "纪要.txt");
+    assert_eq!(short_path(&paths[0], &paths[..1]), ("纪要".into(), false));
+}
+
 pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
-    let full_name = doc.clone();
+    let full = doc.clone();
+    let title = computed(move || short_title(&shell, &doc));
+    let available = signal(0.0f32);
+    let natural = signal(0.0f32);
+    // Middle trimming maps both ends back to the original UTF-16 range.
+    // Measure an unconstrained copy with the same inherited font instead.
     view()
+        .relative()
         .min_w(px(0.0))
         .flex_shrink(1.0)
         .overflow_hidden()
+        .on_layout(move |b: &Bounds<Points>| available.set(b.size.width.0))
         .child(
-            text(move || {
-                if !shell.is_bookshelf()
-                    && !shell.drawer().get()
-                    && let Some(stem) = doc.path.with(|path| path.as_deref().and_then(tab_stem))
-                {
-                    return stem;
-                }
-                doc.name()
-            })
-            .text_size(px(font_size("label")))
-            .whitespace_nowrap()
-            .number_of_lines(1)
-            .text_overflow(EllipsizeMode::Middle)
-            .tooltip(nsh_base::tooltip().child(text(move || full_name.name()).max_w(px(340.0)))),
+            view()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .flex_row()
+                .pointer_events(PointerEvents::None)
+                .opacity(0.0)
+                .accessibility_elements_hidden(true)
+                .child(
+                    text(move || title.get().0)
+                        .flex_shrink_0()
+                        .text_size(px(font_size("label")))
+                        .whitespace_nowrap()
+                        .on_text_layout(move |g| {
+                            natural.set(g.lines().first().map_or(0.0, |line| line.width.0))
+                        }),
+                ),
+        )
+        .child(
+            text(move || title.get().0)
+                .text_size(px(font_size("label")))
+                .whitespace_nowrap()
+                .number_of_lines(1)
+                .text_overflow(EllipsizeMode::Middle)
+                .tooltip(
+                    nsh_base::tooltip()
+                        .disabled(move || !title.get().1 && natural.get() <= available.get())
+                        .child(
+                            text(move || {
+                                if title.get().1 {
+                                    full.path
+                                        .get()
+                                        .as_deref()
+                                        .map(display_path)
+                                        .unwrap_or_else(|| full.name())
+                                } else {
+                                    full.name()
+                                }
+                            })
+                            .max_w(px(340.0)),
+                        ),
+                ),
         )
 }
 

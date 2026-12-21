@@ -37,10 +37,11 @@ fn near(actual: f32, expected: f32) {
 
 #[test]
 fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
-    const SLOTS: [&str; 3] = [
+    const SLOTS: [&str; 4] = [
         "texzi.bookshelf.desk",
         "texzi.bookshelf.divider",
         "texzi.bookshelf.library",
+        "texzi.bookshelf.add",
     ];
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -89,7 +90,7 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         });
         (SLOTS.map(|slot| slots[slot]), parents.clone(), settings_tab)
     };
-    let ([desk, grip, library], parent_of, _) = settle(&mut core);
+    let ([desk, grip, library, add], parent_of, _) = settle(&mut core);
     let shell = WORKBENCH.take().unwrap();
     let doc = inspect(&mut core, {
         let shell = shell.clone();
@@ -101,6 +102,12 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         core.measure(desk).unwrap().page.y.0 - core.measure(outer).unwrap().page.y.0,
         8.0,
     );
+    let button = core.measure(add).unwrap();
+    let panel = core.measure(desk).unwrap();
+    near(button.frame.size.width.0, 28.0);
+    near(button.frame.size.height.0, 28.0);
+    assert!(panel.page.x.0 + panel.frame.size.width.0 - button.page.x.0 >= 44.0);
+    assert!(panel.page.y.0 + panel.frame.size.height.0 - button.page.y.0 >= 36.0);
     let upper = height(&core, desk);
     let total = upper + height(&core, library);
     near(height(&core, grip), HANDLE);
@@ -140,7 +147,7 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
                 activated: None,
             })),
         );
-        assert_eq!(settle(&mut core).0, [desk, grip, library]);
+        assert_eq!(settle(&mut core).0, [desk, grip, library, add]);
         near(height(&core, desk), upper + delta);
         let saved = inspect(&mut core, {
             let shell = shell.clone();
@@ -166,7 +173,7 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         move || shell.show_settings()
     });
     let (nodes, _, settings) = settle(&mut core);
-    assert_eq!(nodes, [desk, grip, library]);
+    assert_eq!(nodes, [desk, grip, library, add]);
     assert!(settings.is_some());
     near(height(&core, desk), resized);
     inspect(&mut core, move || {

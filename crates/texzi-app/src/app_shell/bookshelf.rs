@@ -308,6 +308,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .p(px(1.0))
+                        .pb(px(44.0))
                         .gap(px(4.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
                         .child(workbench_tabs(shell, true)),
@@ -315,11 +316,13 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         )
         .child(
             view()
+                .absolute()
+                .right(px(16.0))
+                .bottom(px(8.0))
                 .flex_row()
-                .h(px(24.0))
-                .flex_shrink_0()
+                .gap(px(4.0))
                 .items_center()
-                .justify_end()
+                .pointer_events(PointerEvents::BoxNone)
                 .child(when(
                     move || docs.with(Vec::is_empty),
                     || {
@@ -333,8 +336,17 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                     },
                 ))
                 .child(
-                    icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 24.0, 14.0)
-                        .on_press(move |_: &()| create.run("texzi.file.new")),
+                    view()
+                        .test_id("texzi.bookshelf.add")
+                        .rounded(px(8.0))
+                        .bg(spotlight::card_paper)
+                        .style_when(spotlight::frosted_backdrop, |style| {
+                            style.backdrop_blur(px(14.0))
+                        })
+                        .child(
+                            icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 28.0, 14.0)
+                                .on_press(move |_: &()| create.run("texzi.file.new")),
+                        ),
                 )
                 .child(compact.then(|| {
                     icon_button(
