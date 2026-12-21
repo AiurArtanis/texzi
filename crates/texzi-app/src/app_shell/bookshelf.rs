@@ -267,6 +267,10 @@ pub(super) fn sidebar(shell: Rc<Shell>, compact: bool) -> impl IntoElement {
     )
 }
 
+// Keep the scroll slot and tab outlines full width. Only inset row contents
+// clear of the two floating controls, including when a row is partly scrolled.
+pub(super) const CORNER_GUTTER: f32 = 16.0 + 28.0 + 4.0 - 1.0;
+
 fn desk(shell: Rc<Shell>, compact: bool) -> View {
     let docs = shell.docs;
     let create = shell.clone();
@@ -312,8 +316,6 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .p(px(1.0))
-                        // Leave the corner targets clear without an opaque footer.
-                        .pr(px(16.0 + 28.0 + 4.0))
                         .pb(px(44.0))
                         .gap(px(4.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
@@ -439,6 +441,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
         .w_full()
         .min_w(px(0.0))
         .h(px(42.0))
+        .pr(px(CORNER_GUTTER))
         .flex_shrink_0()
         .flex_row()
         .items_center()

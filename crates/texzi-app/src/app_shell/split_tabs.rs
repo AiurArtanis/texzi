@@ -111,6 +111,7 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
         })
         .style_when(move || shelf && down.get(), |pair| pair.flex_col())
         .px(px(2.0))
+        .when(shelf, |pair| pair.pr(px(2.0 + super::bookshelf::CORNER_GUTTER)))
         .gap(px(2.0))
         .rounded(px(metric("tabRadius")))
         .border(border_width)
@@ -793,8 +794,18 @@ mod tests {
                         halves[0].page.x + halves[0].frame.size.width <= halves[1].page.x + px(1.0)
                     );
                 }
+                // Even when scrolled under a floating corner, both halves
+                // and their close buttons stay before its left edge.
+                let corner_left = slot.page.x + slot.frame.size.width - px(16.0 + 28.0);
+                for half in halves {
+                    assert!(half.page.x + half.frame.size.width < corner_left, "{case}");
+                }
                 for close in ["关闭编辑组 1 的标签", "关闭编辑组 2"] {
                     let button = core.measure(labels[close]).unwrap();
+                    assert!(
+                        button.page.x + button.frame.size.width < corner_left,
+                        "{case}"
+                    );
                     assert!(
                         contains(pair, button),
                         "axis={down} client={width} close={close}"

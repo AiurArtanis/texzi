@@ -6657,7 +6657,7 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .pr(px(6.0))
+        .pr(px(6.0 + if shelf { bookshelf::CORNER_GUTTER } else { 0.0 }))
         .bg(move || {
             if settings_tab.get() == SettingsTab::Active {
                 current_color("tab-active-bg")
