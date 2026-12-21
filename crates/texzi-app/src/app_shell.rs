@@ -4870,7 +4870,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     // Do not prime the text engine with a narrow-column width that it
     // would replay on the next edit. Only infer the initial padding when
     // the whole ordinary editor has a conservative lower bound.
-    let initial_wide = untracked(|| {
+    let initial_column = untracked(|| {
         if !cfg!(windows)
             || second
             || !rich_mode.get()
@@ -4886,14 +4886,19 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             || doc.pending_mode.get().is_some()
             || s.preference(settings::MINIMAP) != "off"
         {
-            return false;
+            return None;
         }
-        window_metrics::responsive_client_width().is_some_and(|client| {
+        window_metrics::responsive_client_width().and_then(|client| {
             let side = window_metrics::sidebar_width(client, s.sidebar_preference(), false);
             // Both group margins, the paper border and a rounding allowance.
-            client - metric("rail") - side - 2.0 * (4.0 + shell_border().0) - 4.0 >= 600.0
+            let width = client - metric("rail") - side - 2.0 * (4.0 + shell_border().0);
+            (width - 4.0 >= 600.0).then_some(width)
         })
     });
+    let initial_wide = initial_column.is_some();
+    let initial_table = initial_column.filter(|_| untracked(|| s.inline_sidebar_open()));
+    #[cfg(all(test, windows))]
+    let initial_table = initial_table.filter(|_| !reading_column_tests::NO_TABLE_HINT.get());
     let available = signal(None::<Size<Points>>);
     let horizontal_inset = computed(move || {
         if available
@@ -4941,8 +4946,15 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         height: px(0.0),
     });
     let path_mode = computed(move || !shelf.get() && !rich_mode.get());
+    // A zero-width layout is a real report. Only before the first report can
+    // a normal, inline sidebar seed the table tracks from the paper cap.
+    let provisional = signal(initial_table);
     let table_display_width = computed(move || {
-        let width = paper_size.get().width.0 - horizontal_inset.get() * 2.0 - gutter_width();
+        let paper = match provisional.get() {
+            Some(limit) => reading_width.get().map_or(limit, |w| w.0.min(limit)),
+            None => paper_size.get().width.0,
+        };
+        let width = paper - horizontal_inset.get() * 2.0 - gutter_width();
         (width > 0.0 && !zen.get()).then(|| px(width))
     });
 
@@ -4968,6 +4980,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             if paper_size.get_untracked() != bounds.size {
                 paper_size.set(bounds.size);
             }
+            if provisional.get_untracked().is_some(){provisional.set(None);}
         })
         .child(when(
             move || zen.get(),

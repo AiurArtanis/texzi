@@ -42,10 +42,15 @@ fn position(doc: &Document, byte: usize) -> usize {
 fn rich_table_500_first_input_keeps_grid_and_recovers_remote_rows() {
     for side in [232., 240.] {
         SIDEBAR.set(side);
-        run_table(side);
+        NO_TABLE_HINT.set(false);
+        let normal = run_table(side);
+        NO_TABLE_HINT.set(true);
+        let control = run_table(side);
+        NO_TABLE_HINT.set(false);
+        assert_eq!(normal, control);
     }
 }
-fn run_table(side: f32) {
+fn run_table(side: f32) -> u64 {
     MOUNTED.with(|fixture| fixture.take());
     let window = Size::new(px(960.), px(720.));
     let engine = super::first_width::ReadingEngine::default();
@@ -152,6 +157,14 @@ fn run_table(side: f32) {
         digest.finish()
     );
     assert_eq!(leaves.len(), 1002);
+    assert_eq!(grid[0][0].size.width.0, (818. - side) * 0.5);
+    let count = groups
+        .iter()
+        .filter(|((k, _), _)| *k == 'l')
+        .map(|(_, (_, n, _))| n)
+        .sum::<usize>();
+    eprintln!("no_hint={} layout_count={count}", NO_TABLE_HINT.get());
+    assert_eq!(count, if NO_TABLE_HINT.get() { 2004 } else { 1002 });
     let mut before_edit = 0.;
     for (index, pos) in [4, 5, 2, 3, 0, 1].map(|idx| (idx, positions[idx])) {
         let file = doc.clone();
@@ -230,4 +243,5 @@ fn run_table(side: f32) {
             .to_string()),
         raw
     );
+    digest.finish()
 }

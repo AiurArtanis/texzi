@@ -10,6 +10,7 @@ mod image_rhythm;
 mod table_500;
 
 thread_local! {
+    pub(super) static NO_TABLE_HINT: Cell<bool> = const { Cell::new(false) };
     static START_RICH: Cell<bool> = const { Cell::new(true) };
     static MOUNTED: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
 }
