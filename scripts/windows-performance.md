@@ -130,3 +130,27 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 `foreign` 和 `interrupted` 同样保留拒收。尾行为
 `TEXZI_WHEEL1 end或failed 原账总数 原账校验和 侧录条数`。任一序号、事件、
 尾行或计数不符即弃用侧录。正式取数仍只按原账判定，任何拒收均不得由侧录抵消。
+
+### 连续滚轮诊断复核（只读，不进分位数）
+
+沿用开头的 ZIP、EXE、commit、run 和 attempt 核验。每场新建合成根，
+分别做首读校准、慢帧校准、连续滚轮诊断和普通主动滚轮。各场独立归档。
+连续诊断沿用普通场两稿及写盘顺序，在 TRACE_FILE、WHEEL、DIAGNOSTICS
+之外，同时设 `TEXZI_SYNTHETIC_DISPLAY=1`、`TEXZI_SYNTHETIC_WHEEL_VERDICTS=1`，
+关闭校准和其它输入场。单次诊断可检查到达、处理、位移；要查跨手势失配，
+需保持同窗同稿，在至少 10 秒的区间内向下连续滚动，末次提交后留足 250 ms。
+退出后把该场原始 QPC 频率及起止读数传给脚本。以下示例的 `$h` 是当次
+启动器回执，`$root` 是当次合成根。
+
+```powershell
+python scripts/windows_wheel_audit.py $root --qpc-frequency $h.wheelHz --wheel-start $h.wheelStart --wheel-end $h.wheelEnd
+```
+
+脚本核对 `events.txt` 原账、`wheel-verdicts.txt` 逐笔序号和原因、
+`diagnostics.txt` 三阶段与 `display.txt`。输出 JSON 分列 `qpcFrequency` 和
+`display.displayRefreshHz`，按原序号、当时已开启的段数和 QPC 列出每次拒收。
+侧录损坏、原账拒收、阶段缺失、显示模式不稳定等均非零退出，保留全部原件。
+无侧录的旧场不能倒推原因。退出 0 只说明诊断记录内部一致，显示器及到达
+回执本身不含原账校验和，仍须外部核对同次进程、同包、活动稿和首尾文件摘要。
+不得以诊断场或未拒收的局部段落替代普通场。普通场去掉 DIAGNOSTICS、POINTER
+和 WHEEL_VERDICTS；仅在实际显示模式确为 60 Hz 时对照 60 Hz 预算。
