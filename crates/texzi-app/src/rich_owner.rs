@@ -596,6 +596,15 @@ impl RichOwner {
                 multi_scope = Some(plan.scopes);
                 (plan.edits, Some(plan.projection))
             } else if rule_input.is_none()
+                && let Some((aligned, normalization)) = p.ordered_remainder(&old, &next, &applied)
+            {
+                // Verify through the same structural and whole-tree guards.
+                // No replacement is authorized for the following marker.
+                let verified = p.transaction_edits_with_projection(aligned.doc(), &applied)?;
+                next = aligned;
+                applied.push(normalization);
+                verified
+            } else if rule_input.is_none()
                 && let Some((edit, verified)) = p.terminal_edit(&old, &next, &applied)
             {
                 multi_scope = Some(vec![edit.0.clone()]);

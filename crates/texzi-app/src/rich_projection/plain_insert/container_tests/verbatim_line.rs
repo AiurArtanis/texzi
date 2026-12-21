@@ -44,6 +44,71 @@ fn rich_text_cuts_match_utf16_slices_and_keep_marked_run_identity() {
 }
 
 #[test]
+fn rich_text_joins_keep_link_targets_and_utf16_coordinates() {
+    use nsh_base::rich_editor::model::{Fragment, Slice};
+
+    let schema = manager().schema().clone();
+    for (a, b) in [
+        ("甲𠀀e", "\u{301}文"),
+        ("👩🏽", "\u{200d}💻a"),
+        ("אב🇨", "🇳ع\u{200f}"),
+    ] {
+        for dest in ["#x", "#y"] {
+            let raw = format!("[{a}](#x)😀[{b}]({dest})");
+            let doc = Projection::parse(&schema, raw).unwrap().doc;
+            let p = doc.child(0);
+            assert_eq!(p.child_count(), 3);
+            let (left, right) = (p.child(0), p.child(2));
+            assert_eq!(left.same_markup(right), dest == "#x");
+            let lhs = Fragment::from(left.clone());
+            let rhs = Fragment::from(right.clone());
+            let joined = lhs.append(&rhs);
+            let seam = a.encode_utf16().count();
+            let deleted = doc.replace(seam + 1, seam + 3, &Slice::empty()).unwrap();
+            deleted.check().unwrap();
+            let expected = if dest == "#x" {
+                format!("[{a}{b}](#x)")
+            } else {
+                format!("[{a}](#x)[{b}]({dest})")
+            };
+            let cold = Projection::parse(&schema, expected).unwrap().doc;
+            assert_eq!(deleted, cold);
+            for runs in [&joined, deleted.child(0).content()] {
+                assert_eq!(runs, cold.child(0).content());
+                assert_eq!(runs.size(), seam + b.encode_utf16().count());
+                if dest == "#x" {
+                    let run = runs.child(0);
+                    assert_eq!(run.utf16_len(), runs.size());
+                    assert_eq!(&run.cut(0, seam), left);
+                    assert_eq!(&run.cut(seam, runs.size()), right);
+                } else {
+                    assert_eq!(runs.child_count(), 2);
+                    assert!(runs.child(0).ptr_eq(left));
+                    assert!(runs.child(1).ptr_eq(right));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_surrogate_prefix_keeps_the_original_right_run_on_delete() {
+    use nsh_base::rich_editor::model::Slice;
+
+    // Model-only boundary: the low half of the first pair rounds down.
+    // The empty left piece cannot replace the surviving right node's identity.
+    let schema = manager().schema().clone();
+    let doc = Projection::parse(&schema, "[𠀀](#x)中[A](#x)".into())
+        .unwrap()
+        .doc;
+    let right = doc.child(0).child(2);
+    let result = doc.replace(2, 4, &Slice::empty()).unwrap();
+    result.check().unwrap();
+    assert_eq!(result.child(0).child_count(), 1);
+    assert!(result.child(0).child(0).ptr_eq(right));
+}
+
+#[test]
 fn single_line_word_changes_preserve_the_whole_tree_and_every_boundary() {
     let schema = manager().schema().clone();
     for tail in ["", "  ", "\n", "  \r\n"] {

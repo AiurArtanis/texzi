@@ -5,7 +5,7 @@ use markdown::mdast;
 use nsh_base::rich_editor::{
     formats::DocFormat,
     model::{Fragment, Node, ResolvedPos, Schema},
-    state::Transaction,
+    state::{EditorState, Transaction},
     transform::{ReplaceAroundStep, ReplaceStep, Step},
 };
 use std::ops::Range;
@@ -696,6 +696,18 @@ fn quoted_item_break(
     verified(projection, next, vec![(at..at, insertion)])?.pop()
 }
 
+/// An open paragraph slice extends the current item. Align any subsequent
+/// paragraphs with the authored marker, excluding an inline task checkbox.
+pub(super) fn paste_column(p: &Projection, caret: &ResolvedPos, byte: usize) -> Option<usize> {
+    let block = p.blocks.get(caret.index(0))?;
+    let relative = caret.pos.checked_sub(caret.before(1))?;
+    let item = item_sources(block, &p.source, LaterParagraphs::Allow)?
+        .into_iter()
+        .find(|item| item.paragraph.start <= relative && relative <= item.paragraph.end)?;
+    (item.head.body.start <= byte && byte <= item.paragraph_source_end)
+        .then_some(item.head.content_column)
+}
+
 fn paragraph_break(
     projection: &Projection,
     next: &Node,
@@ -1152,6 +1164,124 @@ pub(super) fn delete_items(
     (&projected.doc == next).then_some(((range, String::new()), projected))
 }
 
+// A marker with no following text cannot interrupt its parent's paragraph.
+// Keep the actual marker and author indentation, introducing a separator
+// only for the first nested item and only when deletion alone does not work.
+fn clear_nested_text(p: &Projection, next: &Node, step: &ReplaceStep) -> Option<Vec<Edit>> {
+    if step.structure || step.slice.size() != 0 || step.from >= step.to {
+        return None;
+    }
+    let at = p.doc.resolve(step.from).ok()?;
+    if at.depth < 5
+        || at.parent_offset != 0
+        || step.to != at.end(at.depth)
+        || at.parent().ty().name() != "paragraph"
+        || !matches!(at.node(at.depth - 1).ty().name(), "listItem" | "taskItem")
+        || at.index(at.depth - 2) != 0
+    {
+        return None;
+    }
+    let block = p.blocks.get(at.index(0))?;
+    let (range, marked) = selected_break_source(p, block, &at, step.to)?;
+    if marked {
+        return None;
+    }
+    let items = item_sources(block, &p.source, LaterParagraphs::Reject)?;
+    let item = items
+        .iter()
+        .find(|it| it.paragraph.start + at.before(1) == step.from)?;
+    let parent = items.get(item.parent?)?;
+    if item.head.body != range
+        || item.previous.is_some()
+        || parent.paragraph.is_empty()
+        || p.source.get(parent.paragraph_source_end..item.span.start)? != "\n"
+    {
+        return None;
+    }
+    let delete = (range, String::new());
+    verified(p, next, vec![delete.clone()]).or_else(|| {
+        verified(
+            p,
+            next,
+            vec![(item.span.start..item.span.start, "\n".into()), delete],
+        )
+    })
+}
+
+impl Projection {
+    /// NSH clones the old list start when lifting its first item. The new
+    /// first item already has an authored number, which need not be start+1.
+    /// Align that one attribute before validating the original lift step.
+    pub(crate) fn ordered_remainder(
+        &self,
+        old: &EditorState,
+        next: &EditorState,
+        applied: &[Transaction],
+    ) -> Option<(EditorState, Transaction)> {
+        let [input] = applied else { return None };
+        let [step] = input.steps.as_slice() else {
+            return None;
+        };
+        let step = step.as_any().downcast_ref::<ReplaceAroundStep>()?;
+        if step.insert != 0
+            || step.slice.open_start != 0
+            || step.slice.open_end != 1
+            || step.slice.content.child_count() != 1
+            || step.structure
+            || input.docs.first()? != &self.doc
+            || !old.selection().empty()
+            || old.selection().as_text().is_none()
+            || input.origin().is_some()
+        {
+            return None;
+        }
+        let caret = old.selection().resolved_from();
+        if caret.depth != 3 || caret.index(1) != 0 || caret.node(1).ty().name() != "orderedList" {
+            return None;
+        }
+        let block = self.blocks.get(caret.index(0))?;
+        let list = &block.node;
+        let first = list.first_child()?;
+        if list.child_count() < 2
+            || first.child_count() != 1
+            || !step.slice.content.child(0).same_markup(list)
+            || step.from != caret.before(1)
+            || step.to != caret.after(2)
+            || step.gap_from != caret.start(2)
+            || step.gap_to != caret.end(2)
+        {
+            return None;
+        }
+        let items = item_sources(block, &self.source, LaterParagraphs::Allow)?;
+        let following = items.get(1)?;
+        if following.parent.is_some() || following.previous != Some(0) {
+            return None;
+        }
+        let marker = self.source.get(following.head.marker.clone())?;
+        let number = marker.strip_suffix(['.', ')'])?.parse::<u32>().ok()?;
+        if list.attrs().get("start")?.as_u64()? == u64::from(number) {
+            return None;
+        }
+        let at = step.from + first.child(0).node_size();
+        let remainder = next.doc().node_at(at)?;
+        if !remainder.same_markup(list) || remainder.child_count() + 1 != list.child_count() {
+            return None;
+        }
+        let mut normalize = next.tr();
+        normalize
+            .set_node_attribute(at, "start", number.into())
+            .ok()?;
+        let (state, mut extra) = next.apply_transaction(normalize).ok()?;
+        if extra.len() != 1
+            || state.selection().head() != next.selection().head()
+            || state.selection().anchor() != next.selection().anchor()
+        {
+            return None;
+        }
+        Some((state, extra.pop()?))
+    }
+}
+
 pub(super) fn transaction_edits(
     projection: &Projection,
     next: &Node,
@@ -1215,6 +1345,11 @@ pub(super) fn transaction_edits(
                 || (0..s.slice.content.child_count()).any(|i| !s.slice.content.child(i).is_text())
         });
     if !structural {
+        if let Some(step) = replace
+            && let Some(edits) = clear_nested_text(projection, next, step)
+        {
+            return Ok(Some(edits));
+        }
         return Ok(None);
     }
     if let Some(step) = replace {

@@ -265,3 +265,38 @@ fn restored_table_at_word_keeps_the_original_import_and_history() {
     check(&changed, 64, (1, 0));
     eprintln!("TABLE_PROOF matched original, edit, undo, redo with source ownership");
 }
+
+#[test]
+fn feedback_table_500_data_rows_has_exact_anchors_and_history() {
+    // First 500 data rows of scripts/windows_performance_fixtures.py. This
+    // is the new user limit, not a timing or visible-window assertion.
+    let mut raw = String::from("| name | payload |\n| --- | --- |\n");
+    for i in 0..500 {
+        writeln!(
+            raw,
+            "| {i:05} | 中文 **bold** {:02} {}|",
+            i % 100,
+            "x".repeat(28)
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&raw)),
+        "24a8b1d1f80c618d423e31da4d0ac63680a609f53320940d9535ce8c42065d93"
+    );
+    let p = Projection::parse(manager().schema(), raw.clone()).unwrap();
+    assert_eq!(p.doc.child(0).child_count(), 501);
+    assert_eq!(p.rich_position(63), Some(46));
+    check_reader(&p);
+    for at in [3, 63, 63 + 250 * 59, 63 + 499 * 59] {
+        let pos = p.rich_position(at).unwrap();
+        assert_eq!(p.source_position(pos), Some(at));
+        let mut expected = raw.clone();
+        expected.insert(at, '界');
+        let case = serde_json::json!({"id":"table-500","source":raw,"caretByte":at,
+            "requiresEdit":true,"autoCjkSpacing":false,"exactKeySequence":true,
+            "steps":[{"text":"界","ownUndo":true,"selection":[pos+1,pos+1]}],
+            "final":expected});
+        crate::quiet_input_tests::run_case(&case, "\n");
+    }
+}

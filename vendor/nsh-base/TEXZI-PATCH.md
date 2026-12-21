@@ -52,6 +52,12 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Rich editor
 
+- At equal-mark text seams, `Fragment::append` keeps the left markup and
+  `add_node` keeps the right. Both reuse the checked sum of the two
+  immutable UTF-16 lengths for nonempty runs. Empty pieces retain the
+  existing identity check. See `rich_text_joins_keep_link_targets_and_utf16_coordinates`
+  and `empty_surrogate_prefix_keeps_the_original_right_run_on_delete`.
+
 - Text prefixes and suffixes in `rich_editor/model/node.rs` seek the cut
   point from the nearer end of the immutable run. An exact scalar boundary
   lets the slice inherit its UTF-16 length by subtraction. Cuts inside a

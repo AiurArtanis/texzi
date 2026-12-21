@@ -354,6 +354,30 @@ impl Node {
         }
     }
 
+    /// The caller has checked the seam and chosen which side supplies the
+    /// markup. UTF-16 lengths add even when a grapheme spans both runs.
+    pub(super) fn with_joined_text(&self, left: &Node, right: &Node) -> Node {
+        debug_assert!(self.ptr_eq(left) || self.ptr_eq(right));
+        debug_assert!(left.same_markup(right));
+        let a = left.text().unwrap_or("");
+        let b = right.text().unwrap_or("");
+        let text = format!("{a}{b}");
+        if !a.is_empty()
+            && !b.is_empty()
+            && let Some(len) = left.utf16_len().checked_add(right.utf16_len())
+        {
+            return Self::new_sized_text(
+                self.0.ty.clone(),
+                Arc::from(text),
+                self.0.marks.clone(),
+                len,
+            );
+        }
+        // A cut inside a surrogate can leave an empty piece. Preserve the
+        // original identity check and recount for any unproven join.
+        self.with_text(text)
+    }
+
     /// The part of the node between `from` and `to` (offsets in its content,
     /// or in its text for a text node).
     pub fn cut(&self, from: usize, to: usize) -> Node {
@@ -726,12 +750,7 @@ fn add_node(child: Node, target: &mut Vec<Node>) {
         && child.is_text()
         && child.same_markup(last)
     {
-        let text = format!(
-            "{}{}",
-            last.text().unwrap_or(""),
-            child.text().unwrap_or("")
-        );
-        *last = child.with_text(text);
+        *last = child.with_joined_text(last, &child);
         return;
     }
     target.push(child);

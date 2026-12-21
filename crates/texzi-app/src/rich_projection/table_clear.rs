@@ -54,6 +54,50 @@ pub(crate) fn transaction(state: &EditorState) -> Result<Transaction, String> {
 }
 
 type Edit = (Range<usize>, String);
+
+/// An unframed edge cell loses its delimiter to the row frame when emptied.
+/// Supply the missing outer pipe; never take a pipe from the next cell.
+pub(super) fn clear_edge(
+    p: &Projection,
+    next: &Node,
+    step: &nsh_base::rich_editor::transform::ReplaceStep,
+) -> Option<(Edit, Projection)> {
+    if step.from >= step.to || step.structure || step.slice.size() != 0 {
+        return None;
+    }
+    let from = p.doc.resolve(step.from).ok()?;
+    if from.depth != 4
+        || from.node(1).ty().name() != "table"
+        || from.parent_offset != 0
+        || step.to != from.end(4)
+        || from.parent().child_count() != 1
+    {
+        return None;
+    }
+    let block = p.blocks.get(from.index(0))?;
+    let a = block.unique_text_source(step.from - from.before(1))?;
+    let b = block.unique_text_source(step.to - from.before(1))?;
+    let text = from.parent().child(0);
+    if block.opaque || !text.marks().is_empty() || p.source.get(a..b)? != text.text()? {
+        return None;
+    }
+    let row = from.node(2);
+    let before = p.source[..a].rsplit('\n').next()?;
+    let after = p.source[b..].split('\n').next()?;
+    if !(from.index(2) == 0 && before.trim().is_empty() && after.trim_start().starts_with('|')
+        || from.index(2) + 1 == row.child_count()
+            && after.trim().is_empty()
+            && before.trim_end().ends_with('|'))
+    {
+        return None;
+    }
+    let mut raw = p.source.clone();
+    raw.replace_range(a..b, "|");
+    let verified = Projection::parse_live(next, raw).ok()?;
+    (&verified.doc == next && verified.source_position(step.from).is_some())
+        .then_some(((a..b, "|".into()), verified))
+}
+
 pub(super) fn verified(
     p: &Projection,
     next: &Node,
