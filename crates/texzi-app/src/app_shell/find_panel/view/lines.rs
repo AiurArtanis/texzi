@@ -31,7 +31,7 @@ fn lines(rope: &Rope, ranges: &[Range<usize>]) -> Vec<Line> {
     rows
 }
 
-pub(super) fn chip(s: &Rc<Shell>, doc: &Rc<Document>) -> impl IntoElement {
+pub(super) fn chip(s: &Rc<Shell>, doc: &Rc<Document>) -> impl IntoElement + use<> {
     let on = s.find_panel.filtered;
     let shell = s.clone();
     let owner = doc.clone();
