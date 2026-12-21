@@ -8346,31 +8346,48 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
     shell.sidebar_selected.set(None);
     let Some(root) = shell.root.get() else { return };
     let opened = || -> Result<_, String> {
-        let path = hit.path.canonicalize().map_err(|e| e.to_string())?;
-        if !path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
-            return Err(crate::i18n::text("shell.fileMovedOutsideTheWorkspaceSearchAgain").into());
-        }
-        let matches = |doc: &Rc<Document>| {
-            doc.path.with(|p| {
-                p.as_ref()
-                    .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-            })
-        };
-        let doc = if let Some(current) = shell.current().filter(&matches) {
-            current
-        } else if let Some(right) = shell.split.get().filter(&matches) {
-            shell.focus_group(2);
-            right
+        let doc = if let Some((id, revision)) = hit.stamp.as_ref().and_then(|s| s.draft) {
+            let changed = crate::i18n::text("shell.contentChangedSearchAgain");
+            let doc = shell
+                .docs
+                .with_untracked(|ds| ds.iter().find(|d| d.id == id).cloned())
+                .ok_or(changed)?;
+            if doc.source.search_snapshot()?.0.revision.0 != revision
+                || !shell.focus_open_document(id)
+            {
+                return Err(changed.into());
+            }
+            shell.current().filter(|d| d.id == id).unwrap_or(doc)
         } else {
-            shell.open_with_encoding_hint(
-                path,
-                None,
-                false,
-                hit.stamp
-                    .as_ref()
-                    .filter(|v| v.gbk)
-                    .map(|_| texzi_document::files::Encoding::GbkWebEncodingRs0844),
-            )?
+            let path = hit.path.canonicalize().map_err(|e| e.to_string())?;
+            if !path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
+                return Err(
+                    crate::i18n::text("shell.fileMovedOutsideTheWorkspaceSearchAgain").into(),
+                );
+            }
+            let matches = |doc: &Rc<Document>| {
+                doc.path.with(|p| {
+                    p.as_ref()
+                        .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                })
+            };
+            let doc = if let Some(current) = shell.current().filter(&matches) {
+                current
+            } else if let Some(right) = shell.split.get().filter(&matches) {
+                shell.focus_group(2);
+                right
+            } else {
+                shell.open_with_encoding_hint(
+                    path,
+                    None,
+                    false,
+                    hit.stamp
+                        .as_ref()
+                        .filter(|v| v.gbk)
+                        .map(|_| texzi_document::files::Encoding::GbkWebEncodingRs0844),
+                )?
+            };
+            doc
         };
         if !doc.editable_body_ready() {
             return Err(crate::i18n::text("shell.fileNowOpensAsReadCurrentStatus").into());
