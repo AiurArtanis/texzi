@@ -4397,7 +4397,11 @@ impl Shell {
                             |reason| format!("{label} · {reason}"),
                         );
                         MenuItem::new(caption)
-                            .disabled(reason.is_some())
+                            .disabled(
+                                reason.is_some()
+                                    || (matches!(action, FormatAction::Image)
+                                        && !doc.controls.resources.image_target()),
+                            )
                             .on_select(move || {
                                 if shell.second_active.get() == second
                                     && !shell.escape_blocked()
@@ -4499,6 +4503,7 @@ impl Shell {
                 return;
             }
             FormatAction::Link => doc.controls.resources.begin(ResourceKind::Link),
+            FormatAction::Image if !doc.controls.resources.image_target() => return,
             FormatAction::Image => doc.controls.resources.begin(ResourceKind::Image),
             FormatAction::Table => return self.open_table_toolbox(doc),
             FormatAction::CodeLanguage => doc.controls.code.begin(),
