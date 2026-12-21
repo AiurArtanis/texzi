@@ -1,4 +1,5 @@
 use super::*;
+mod branch;
 
 const COMPATIBILITY_COMMANDS: [&str; 2] =
     ["texzi.commandPalette.open", "texzi.navigation.quickOpen"];
@@ -34,7 +35,7 @@ pub(super) const SCRIM_ID: &str = "texzi.spotlight.scrim";
 pub(super) const CARD_ID: &str = "texzi.spotlight.card";
 const SCOPE_HELP: &str = "Tab / Shift+Tab 切换范围";
 
-fn frosted_backdrop() -> bool {
+pub(super) fn frosted_backdrop() -> bool {
     nsh_core::element::tokens().number("workbench-mica") == Some(1.0)
 }
 
@@ -50,7 +51,7 @@ fn card_border() -> Points {
     })
 }
 
-fn card_paper() -> AdaptiveColor {
+pub(super) fn card_paper() -> AdaptiveColor {
     let paper = color("paper");
     if opaque_card() {
         paper
@@ -271,7 +272,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect::<Vec<_>>();
                 paths.extend(display_path.map(|path| (id.clone(), path)));
-                nsh_base::CommandItem::new(id, d.name())
+                // Keep the result name searchable and spoken with its extension.
+                // The compact switcher has its own visual title below.
+                nsh_base::CommandItem::new(id, tab_actions::file_list_title(&candidates, d))
                     .keywords(keywords)
                     .group(if !spotlight {
                         crate::i18n::text("spotlight.open")
@@ -414,6 +417,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         }
     };
     let radius = px(if spotlight { CARD_RADIUS } else { 15.0 });
+    let nested = branch::State::new();
+    let expand = s.clone();
+    let navigate = s.clone();
     let content = view()
         .rounded(radius)
         .overflow_hidden()
@@ -421,12 +427,32 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         .child(
             nsh_base::command()
                 .component_ref(&command)
+                .horizontal(move || spotlight && nested.row.with(|row| row.as_ref().is_some_and(|id| {
+                    branch::control(id).is_some()
+                        || file_candidates.with(|(_, _, paths)| paths.contains_key(id))
+                })))
+                .child_active(move||nested.active())
+                .on_navigate(move |id:&SharedString| if spotlight { nested.row.set(Some(id.clone())) })
+                .on_highlight_change(move|id:&Option<SharedString>| if nested.row.get_untracked().is_some(){nested.row.set(id.clone())})
+                .on_expand(move |id:&SharedString|{
+                    if !spotlight||composing.get_untracked()||nested.row.get_untracked().as_ref()!=Some(id){return;}
+                    let page=if let Some(control) = branch::control(id) {
+                        let Some(page) = control.expand(&expand) else { return; };
+                        page
+                    }
+                    else if let Some(path)=file_candidates.with_untracked(|(_,_,paths)|paths.get(id).cloned()){
+                        branch::Page::file(&expand,id,path)
+                    }else{return};
+                    nested.index.set(page.current.unwrap_or(0));
+                    nested.page.set(Some(page));
+                })
+                .on_child_key(move|key:&SharedString|nested.key(&navigate,key))
                 .clear_query_on_escape(!spotlight)
                 .scope_page(move || spotlight.then(|| scope.get() as u32))
                 .prefer_full_result_rows(move || short.get())
                 .on_scope_page(move |backward: &bool| {
                     if panel.get_untracked() == "spotlight" {
-                        scope.set(scope.get_untracked().page(*backward));
+                        nested.row.set(None);scope.set(scope.get_untracked().page(*backward));
                     }
                 })
                 .on_result_count_change(move |count: &u32| {
@@ -545,6 +571,26 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .group_style(|s| s.px(px(12.0)).py(px(4.0)).text_size(px(font_size("meta")))
                     .font_weight(FontWeight::SEMIBOLD).text_color(description))
                 .render_item(move |entry: &nsh_base::CommandEntry| {
+                    let row_id=entry.id.clone();
+                    let cue = if spotlight && !entry.disabled {
+                        let owner = icon_shell.clone();
+                        let current = branch::control(&entry.id);
+                        match current {
+                            Some(control @ (branch::Control::Typewriter | branch::Control::Toggle(_))) => Some(
+                                view().rounded_full().bg(|| color("iris-soft")).px(px(7.))
+                                    .child(text(move || control.caption(&owner)))
+                            ),
+                            _ if current.is_some() || file_candidates.with_untracked(|(_, _, paths)| paths.contains_key(&entry.id)) => Some(
+                                view().flex_row().gap(px(4.)).items_center()
+                                    .child(current.map(|control| text(move || control.caption(&owner))
+                                        .text_size(px(font_size("meta"))).number_of_lines(1)
+                                        .max_w(px(if compact { 74. } else { 150. }))
+                                        .text_overflow(EllipsizeMode::Tail)))
+                                    .child(shell_glyph("chevron-right",14.))
+                            ),
+                            _ => None,
+                        }
+                    } else { None };
                     let is_setting = entry.id.starts_with("setting:");
                     let is_history = entry.id.starts_with("history:");
                     let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
@@ -570,17 +616,25 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             shell.writing_mode_active(mode)
                         })
                     } else {
-                        shell_glyph(glyph, 15.0)
+                        shell_glyph(glyph, if is_history || is_setting || is_file { 15.0 } else { 16.0 })
                     };
                     let caps = entry.shortcut.as_ref().map(|keys| {
                         keys.split(" / ").take(if compact { 1 } else { 3 })
                             .map(|key| spotlight_shortcut_cap(key.to_owned(), spotlight))
                             .collect::<Vec<_>>()
                     }).unwrap_or_default();
-                    let result_path = spotlight.then(|| file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned())).flatten();
-                    let label = result_path.as_deref()
+                    let target_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned());
+                    let compact_title = if entry.id.starts_with("file:") {
+                        let id = entry.id.strip_prefix("file:").and_then(|id| id.parse::<u64>().ok());
+                        icon_shell.docs.with_untracked(|docs| docs.iter()
+                            .find(|doc| Some(doc.id) == id)
+                            .map(|doc| SharedString::from(tab_actions::short_title(&icon_shell, doc).0)))
+                    } else { None };
+                    let result_path = spotlight.then_some(target_path).flatten();
+                    let label = result_path.as_deref().filter(|_| !entry.id.starts_with("file:"))
                         .and_then(Path::file_name)
                         .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+                        .or(compact_title)
                         .unwrap_or_else(|| entry.label.clone());
                     let path = result_path
                         .map(|path| {
@@ -601,6 +655,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     view()
                         .flex_row()
                         .items_center()
+                        .when(spotlight,|v|v.border(px(1.)).rounded(px(7.)).border_color(move||if nested.row.get().as_ref()==Some(&row_id){color("iris-border")}else{AdaptiveColor::TRANSPARENT}))
                         .min_h(px(if entry.disabled { 22.0 } else { 30.0 }))
                         .when(spotlight, |content| content.h(px(RESULT_ROW_HEIGHT)))
                         .gap(px(8.0))
@@ -617,6 +672,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                                 .number_of_lines(1).text_overflow(EllipsizeMode::Head)
                                 .text_size(px(font_size("meta"))).state_inline_style(result_path_style)
                         }))
+                        .child(cue)
                         .child((!caps.is_empty()).then(|| {
                             view().flex_row().gap(px(3.0)).flex_shrink_0().children(caps)
                         }))
@@ -632,6 +688,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     composing.set(*active);
                 })
                 .on_query_change(move |q: &SharedString| {
+                    nested.row.set(None);nested.page.set(None);
                     if let Some(command) = (files && !composing.get_untracked()).then(|| q.strip_prefix('>')).flatten() {
                         query.set(command.trim_start().to_owned());
                         if spotlight {
@@ -644,10 +701,16 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                 })
                 .on_select(move |id: &SharedString| {
-                    if composing.get() {
+                    if composing.get() || nested.active() {
                         return;
                     }
                     let command = id.strip_prefix("action:").unwrap_or(id);
+                    if spotlight && matches!(command, "texzi.edit.selectAll" | "texzi.selection.line")
+                        && (run.quick_focus_origin.borrow().as_ref().is_some_and(|origin| origin.rich)
+                            || run.current().is_some_and(|doc| doc.displayed_rich()))
+                    {
+                        return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.selectionTargetChanged"));
+                    }
                     if spotlight && command == crate::rich_links::OPEN_COMMAND {
                         return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.theEditorForThisLinkChanged"));
                     }
@@ -684,7 +747,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         }
                     }
                 })
-                .on_cancel(move |_: &()| cancel.close_panel()),
+                .on_cancel(move |_: &()| if nested.active(){nested.back(&cancel)}else{cancel.close_panel()}),
         )
         .child(spotlight.then(|| spotlight_scopes(scope, composing, command)))
         .child(spotlight.then(|| {
@@ -749,5 +812,20 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         } else {
             local_glass_surface(radius)
         })
-        .child(content)
+        .child(
+            content
+                .accessibility_elements_hidden(move || nested.active())
+                .style_when(
+                    move || nested.active(),
+                    |style| {
+                        style
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .opacity(0.)
+                            .pointer_events(PointerEvents::None)
+                    },
+                ),
+        )
+        .child(nested.view(s, height))
 }

@@ -218,7 +218,7 @@ pub(super) struct Blitz {
     opened_once: Cell<bool>,
     native_title: Cell<&'static str>,
     #[cfg(windows)]
-    external_activation_attempted: Cell<bool>,
+    opening_source: RefCell<Option<windows::ShortcutSource>>,
     host: WindowRef,
     window: RefCell<Option<WindowRef>>,
 }
@@ -284,7 +284,7 @@ impl Blitz {
             opened_once: Cell::new(false),
             native_title: Cell::new(""),
             #[cfg(windows)]
-            external_activation_attempted: Cell::new(false),
+            opening_source: RefCell::default(),
             host: current_window(),
             window: RefCell::default(),
         })
@@ -458,8 +458,6 @@ impl Blitz {
             self.gate.to_rich();
         }
         #[cfg(windows)]
-        self.external_activation_attempted.set(false);
-        #[cfg(windows)]
         self.submit_keys.reset();
         #[cfg(windows)]
         {
@@ -594,6 +592,7 @@ impl Blitz {
     fn closed(&self) {
         #[cfg(windows)]
         {
+            self.opening_source.take();
             self.draft_open
                 .store(false, std::sync::atomic::Ordering::Release);
             self.revoke();
@@ -624,10 +623,16 @@ impl Blitz {
         }
     }
 
+    // Both actions deliver the committed Markdown. A rich-view serialization
+    // would lose source spelling and could apply a rejected edit a second time.
+    fn markdown_payload(&self) -> Result<(nsh_base::editor::ExternalSnapshot, String), String> {
+        let snapshot = self.source.snapshot()?;
+        let text = snapshot.rope.to_string();
+        Ok((snapshot, text))
+    }
+
     fn draft(&self) -> Result<String, String> {
-        self.source
-            .snapshot()
-            .map(|snapshot| snapshot.rope.to_string())
+        self.markdown_payload().map(|(_, text)| text)
     }
 
     fn has_draft(&self) -> bool {
@@ -839,7 +844,7 @@ impl Blitz {
             let Some(invocation) = self.invocation.get_untracked() else {
                 return;
             };
-            let Ok(snapshot) = self.source.snapshot() else {
+            let Ok((snapshot, text)) = self.markdown_payload() else {
                 return;
             };
             let Some(permit) = self.ticket.take() else {
@@ -853,7 +858,6 @@ impl Blitz {
             self.pending.replace(Some(attempt.clone()));
             self.feedback.set(None);
             self.sending.set(true);
-            let text = snapshot.rope.to_string();
             #[cfg(test)]
             if let Invocation::WritebackProbe(probe) = invocation {
                 let blitz = self.clone();
@@ -1137,21 +1141,33 @@ impl Blitz {
         }
         let window = current_window();
         #[cfg(windows)]
-        if matches!(
-            self.invocation.get_untracked(),
-            Some(Invocation::External(_))
-        ) {
+        if let Some(source) = self.opening_source.take() {
+            // A known foreground may have no safe insertion adapter. It still
+            // gets the same normal activation request, only while unchanged.
+            let source = RefCell::new(Some(source));
             let blitz = self.clone();
             let draft = window.clone();
+            let generation = self.generation.get();
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
             effect(move || {
-                if blitz.external_activation_attempted.get()
-                    || !draft.state().is_some_and(|state| state.visible)
-                {
+                let Some(state) = draft.state().filter(|s| s.visible) else {
                     return;
-                }
-                blitz.external_activation_attempted.set(true);
-                if let Some(Invocation::External(target)) = blitz.invocation.get_untracked()
-                    && target.has_focus()
+                };
+                let Some(source) = source.take() else { return };
+                if !state.focused
+                    && generation == blitz.generation.get()
+                    && !blitz.motion.folding.get_untracked()
+                    && std::time::Instant::now() < deadline
+                    && source.is_current()
+                    && match blitz.invocation.get_untracked() {
+                        Some(Invocation::External(target)) => target.has_focus(),
+                        Some(
+                            Invocation::NoAdapter(..)
+                            | Invocation::UnverifiedHost(..)
+                            | Invocation::Unavailable(_),
+                        ) => true,
+                        _ => false,
+                    }
                 {
                     draft.focus();
                 }
@@ -3169,6 +3185,52 @@ mod tests {
                 assert_eq!(before.revision, after.revision);
                 assert_eq!(before.view_epoch, after.view_epoch);
                 assert_eq!(before.selections, after.selections);
+            }
+        }
+
+        #[test]
+        fn formatted_blitz_copy_and_writeback_deliver_the_same_source_revision() {
+            const SOURCE: &str =
+                "# 中文\n\n**重点** 与 [链接](https://example.org)\n\n- 一\n- 二\n\n`let x = 3;`\n";
+            for toggles in 0..=2 {
+                let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+                let _clock = clock.enter();
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::with_draft(Some(target.clone()), SOURCE);
+                for mode in ["纯文本", "富文本"].into_iter().take(toggles) {
+                    mounted.press(mode);
+                }
+                assert_blitz_document(&mut mounted.core, &mounted.blitz, toggles != 1, SOURCE);
+                let (copy, disabled) = mounted.controls["复制"];
+                assert!(!disabled);
+                assert!(
+                    mounted
+                        .core
+                        .component_event(copy, EventKind::Press, &EventPayload::None)
+                );
+                let items = mounted.settle();
+                let clipboard: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MountItem::Command {
+                            command: Command::SetClipboard(text),
+                            ..
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(clipboard, [SOURCE]);
+                assert!(target.insertions.borrow().is_empty());
+                assert!(mounted.core.component_event(
+                    ROOT_ID,
+                    EventKind::ClipboardWrite,
+                    &EventPayload::Map(vec![("written", PayloadValue::Bool(true))])
+                ));
+                mounted.settle();
+                assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+                assert_eq!(&*target.insertions.borrow(), &[SOURCE]);
             }
         }
 

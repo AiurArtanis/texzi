@@ -3,7 +3,7 @@
 use super::{Block, Projection, SourceEdit};
 use nsh_base::rich_editor::{
     model::Node,
-    state::Transaction,
+    state::{EditorState, TextSelection, Transaction, TransactionOrigin},
     transform::{ReplaceAroundStep, ReplaceStep, Step, Transform},
 };
 use std::ops::Range;
@@ -32,6 +32,284 @@ pub(super) fn edit(
 }
 
 impl Projection {
+    /// Deleting the entire text leaf is not a selection of the surrounding
+    /// Markdown. Keep invisible padding, or the fence and its language.
+    /// An indented block with no text, unlike a fence, becomes a paragraph.
+    pub(crate) fn selected_body(
+        &self,
+        old: &EditorState,
+        tr: &mut Transaction,
+    ) -> Option<Range<usize>> {
+        let selection = old.selection();
+        if selection.empty() || tr.get_meta("composition").is_some() {
+            return None;
+        }
+        let [step] = tr.steps.as_slice() else {
+            return None;
+        };
+        let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+        if step.structure
+            || step.slice.open_start != 0
+            || step.slice.open_end != 0
+            || (step.from, step.to) != (selection.from(), selection.to())
+            || old.doc() != &self.doc
+        {
+            return None;
+        }
+        // AllSelection replaces the top-level range with the schema's empty
+        // paragraph. Authorize the same checked block span as typing over it,
+        // including Cut, never infer this intent from the resulting tree.
+        if selection.is_all() {
+            if let [p] = step.slice.content.children()
+                && p.ty().name() == "paragraph"
+                && p.content().size() == 0
+            {
+                tr.set_meta(
+                    "texziQuietSelectedBlocks",
+                    serde_json::json!([selection.from(), selection.to(), ""]),
+                );
+            }
+            return None;
+        }
+        if selection.as_text().is_none() || step.slice.size() != 0 {
+            return None;
+        }
+        let at = selection.resolved_from();
+        if at.depth == 0
+            || !at.same_parent(selection.resolved_to())
+            || (step.from, step.to) != (at.start(at.depth), at.end(at.depth))
+        {
+            return None;
+        }
+        let block = self.blocks.get(at.index(0))?;
+        // Selecting all visible text inside a single item or a Setext title
+        // does not select its marker. Let the regular one-step writer verify
+        // the emptied structure instead of appending NSH's clearDocument.
+        if !block.opaque
+            && ((at.depth == 1
+                && block.node.ty().name() == "heading"
+                && self.source.get(block.source.clone())?.contains('\n'))
+                || (at.depth >= 3
+                    && at.parent().ty().name() == "paragraph"
+                    && matches!(at.node(at.depth - 1).ty().name(), "listItem" | "taskItem")))
+        {
+            tr.set_meta(
+                nsh_base::rich_editor::extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
+                true.into(),
+            );
+            return None;
+        }
+        if at.depth != 1 {
+            return None;
+        }
+        if block.opaque
+            || block.node.child_count() != 1
+            || !(block.node.ty().name() == "paragraph"
+                || self.blocks.len() == 1 && block.node.ty().name() == "codeBlock")
+        {
+            return None;
+        }
+        let leaf = block.node.child(0);
+        let literal = leaf.text()?;
+        if !leaf.marks().is_empty() || literal.contains('\r') {
+            return None;
+        }
+        let a = block.unique_text_source(1)?;
+        let b = block.unique_text_source(block.node.node_size() - 1)?;
+        if self.source.get(a..b)? != literal {
+            return None;
+        }
+        let (left, right) = if self.blocks.len() == 1 {
+            // An isolated fence must reach PREVENT_CLEAR_DOCUMENT below,
+            // even when its payload starts with a literal space or tab.
+            (
+                &self.source[..a],
+                self.source[b..]
+                    .strip_suffix('\n')
+                    .unwrap_or(&self.source[b..]),
+            )
+        } else {
+            (
+                &self.source[line_start(&self.source, a)..a],
+                self.source[b..].split('\n').next()?,
+            )
+        };
+        if literal.contains('\n') {
+            // A complete selection of the sole literal paragraph owns its
+            // internal soft breaks. clearDocument may append a markup step
+            // even though the empty paragraph is already the target. Keep
+            // padding and the final EOL outside this exact, reverified edit.
+            return (self.blocks.len() == 1
+                && block.node.ty().name() == "paragraph"
+                && horizontal(left)
+                && horizontal(right))
+            .then_some(a..b);
+        }
+        if horizontal(left) && horizontal(right) && (!left.is_empty() || !right.is_empty()) {
+            return Some(a..b);
+        }
+        let raw = self.source.get(block.source.clone())?;
+        if block.node.ty().name() == "codeBlock"
+            && (raw.starts_with("```") || raw.starts_with("~~~"))
+        {
+            // NSH would otherwise append a clearDocument conversion to an
+            // empty paragraph just because this is the only visible block.
+            tr.set_meta(
+                nsh_base::rich_editor::extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
+                true.into(),
+            );
+            return Some(a..b);
+        }
+        None
+    }
+
+    pub(crate) fn clear_body(
+        &self,
+        next: &EditorState,
+        range: Range<usize>,
+    ) -> Option<(SourceEdit, Projection)> {
+        if !next.selection().empty() || self.rich_position(range.start)? != next.selection().head()
+        {
+            return None;
+        }
+        verify(self, next.doc(), range, String::new())
+    }
+
+    /// Removing the entire first or last physical line can expose a soft
+    /// newline at the paragraph edge. Markdown keeps that newline as layout,
+    /// while NSH keeps it in the text leaf. Remove it only from the model.
+    /// A lazy continuation can require its own quote prefix after that
+    /// newline. Insert the prefix separately so the original EOL survives.
+    pub(crate) fn selected_soft_edge(
+        &self,
+        old: &EditorState,
+        next: &EditorState,
+        applied: &[Transaction],
+    ) -> Option<(Vec<SourceEdit>, Projection, EditorState, Transaction)> {
+        let selection = old.selection();
+        if selection.empty() || selection.as_text().is_none() || !next.selection().empty() {
+            return None;
+        }
+        let [input] = applied else { return None };
+        let [step] = input.steps.as_slice() else {
+            return None;
+        };
+        let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+        if step.structure
+            || step.slice.size() != 0
+            || step.slice.open_start != 0
+            || step.slice.open_end != 0
+            || input.get_meta("composition").is_some()
+            || (step.from, step.to) != (selection.from(), selection.to())
+            || next.selection().head() != step.from
+        {
+            return None;
+        }
+        let start = selection.resolved_from();
+        let end = selection.resolved_to();
+        let quote = start.depth > 1
+            && (1..start.depth)
+                .all(|d| start.node(d).ty().name() == "blockquote" && start.index(d) == 0);
+        if (start.depth != 1 && !quote)
+            || !start.same_parent(end)
+            || start.parent().ty().name() != "paragraph"
+        {
+            return None;
+        }
+        let block = self.blocks.get(start.index(0))?;
+        if block.opaque {
+            return None;
+        }
+        let first = start.parent_offset == 0;
+        let last = end.parent_offset == end.parent().content().size();
+        if first == last || (quote && !first) {
+            return None;
+        }
+        let caret = next.selection().resolved_from();
+        let (edge, lf) = if first {
+            (caret.node_after()?, step.from)
+        } else {
+            (caret.node_before()?, step.from.checked_sub(1)?)
+        };
+        if !edge.marks().is_empty()
+            || !(if first {
+                edge.text()?.starts_with('\n')
+            } else {
+                edge.text()?.ends_with('\n')
+            })
+        {
+            return None;
+        }
+        let base = start.before(1);
+        let a = block.unique_text_source(step.from.checked_sub(base)?)?;
+        let b = block.unique_text_source(step.to.checked_sub(base)?)?;
+        let literal = self.source.get(a..b)?;
+        let mut prefix = "";
+        if first {
+            prefix = self.source.get(line_start(&self.source, a)..a)?;
+            let mut padding = prefix;
+            for _ in 1..start.depth {
+                padding = padding.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+            }
+            if !horizontal(padding) || !self.source[b..].starts_with('\n') {
+                return None;
+            }
+        }
+        if literal.is_empty()
+            || literal.contains(['\r', '\n'])
+            || literal
+                != start.parent().content().text_between(
+                    start.parent_offset,
+                    end.parent_offset,
+                    None,
+                    None,
+                )
+            || (last && (b != block.source.end || !self.source[..a].ends_with('\n')))
+        {
+            return None;
+        }
+        let mut normalize = next.tr();
+        normalize.delete(lf, lf + 1).ok()?;
+        normalize.set_selection(TextSelection::create(normalize.doc(), lf, None));
+        normalize.set_origin(TransactionOrigin::Input);
+        let (state, mut extra) = next.apply_transaction(normalize).ok()?;
+        if extra.len() != 1 || state.selection().head() != lf || !state.selection().empty() {
+            return None;
+        }
+        let mut edits = vec![(a..b, String::new())];
+        let verified = if let Some((_, parsed)) = verify(self, state.doc(), a..b, String::new()) {
+            parsed
+        } else if quote {
+            // An empty quote line ends lazy continuation. Only the marker
+            // may be added, immediately before the original following line.
+            let at = b + 1;
+            let tail = self.source.get(at..block.source.end)?;
+            if tail.trim_start_matches([' ', '\t']).starts_with('>') || tail.is_empty() {
+                return None;
+            }
+            let marker = if tail.starts_with("    ") {
+                prefix.trim_end_matches([' ', '\t'])
+            } else {
+                prefix
+            };
+            let mut raw = self.source.clone();
+            raw.insert_str(at, marker);
+            raw.replace_range(a..b, "");
+            let parsed = Projection::parse_live(state.doc(), raw).ok()?;
+            if &parsed.doc != state.doc() {
+                return None;
+            }
+            edits.push((at..at, marker.into()));
+            parsed
+        } else {
+            return None;
+        };
+        if verified.source_position(lf).is_none() {
+            return None;
+        }
+        Some((edits, verified, state, extra.pop()?))
+    }
+
     /// A structural join can append an automatic LF-to-hardBreak conversion.
     /// Keep just the join when its original soft line round-trips as Setext.
     pub(crate) fn preserve_setext_soft_line(
@@ -594,6 +872,43 @@ fn line_start(source: &str, offset: usize) -> usize {
 
 fn horizontal(text: &str) -> bool {
     text.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+}
+
+/// An ordinary paragraph cleared by a text selection can leave its indentation
+/// and trailing whitespace on the same physical line. Require a complete blank
+/// separator on each non-document edge. A normal inter-paragraph gap, the
+/// indentation of following content, and heading separators do not qualify.
+/// Place the caret before the padding so subsequent input cannot turn four
+/// newly adjacent spaces into the indentation of a code block.
+pub(super) fn padded_blank(
+    gap: &str,
+    before: Option<&Block>,
+    after: Option<&Block>,
+) -> Option<(usize, usize)> {
+    if before.is_none() && after.is_none()
+        || before
+            .into_iter()
+            .chain(after)
+            .any(|b| b.has_source_action() || b.node.ty().name() != "paragraph")
+    {
+        return None;
+    }
+    let rest = if before.is_some() {
+        gap.strip_prefix("\n\n")?
+    } else {
+        gap
+    };
+    let anchor = gap.len() - rest.len();
+    let line = rest.split('\n').next()?;
+    if line.is_empty() || !horizontal(line) {
+        return None;
+    }
+    if after.is_none() {
+        return (rest.len() - line.len() <= 1).then_some((anchor, gap.len()));
+    }
+    let (separator, suffix) = rest.get(line.len() + 1..)?.split_once('\n')?;
+    (horizontal(separator) && suffix.bytes().all(|b| b == b'\n'))
+        .then_some((anchor, gap.len() - suffix.len()))
 }
 
 fn newlines(text: &str) -> bool {

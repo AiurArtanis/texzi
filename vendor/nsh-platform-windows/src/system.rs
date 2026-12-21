@@ -1640,7 +1640,7 @@ fn find_dialog(surface: &Surface, serial: u64) -> Option<Rc<DialogItem>> {
 
 /// Stops an owned overlay before allowing its request to settle.
 fn dismiss_owned(surface: &Surface, dialog: &DialogItem) -> bool {
-    if !dialog.has_uia() {
+    if matches!(dialog.reply, DialogReply::Core(_)) {
         return false;
     }
     dialog.closing.set(true);
@@ -2961,6 +2961,8 @@ enum DialogReply {
 /// An alert or action sheet, hosted by the root over the whole surface
 /// (it takes every pointer event: the dialog is modal).
 struct DialogItem {
+    /// A dismissible, single-action notice uses the normal Core reply route.
+    notice: Option<(Option<String>, Option<String>)>,
     recovered: Option<RecoveredDraftStyle>,
     /// The window of the app's own showing it (`ROOT_ID`: the main one).
     window: NodeId,
@@ -3219,7 +3221,7 @@ impl DialogItem {
     }
 
     fn has_uia(&self) -> bool {
-        !matches!(self.reply, DialogReply::Core(_))
+        self.notice.is_some() || !matches!(self.reply, DialogReply::Core(_))
     }
 
     fn close_reply(&self) {
@@ -4047,6 +4049,12 @@ fn layout_dialog(
         None => (None, ordinary_reply),
     };
     let item = Rc::new(DialogItem {
+        notice: (matches!(reply, DialogReply::Core(_))
+            && dialog.cancelable
+            && !sheet
+            && dialog.input.is_none()
+            && matches!(styles.as_slice(), [DialogButtonStyle::Default]))
+        .then(|| (dialog.title.clone(), dialog.message.clone())),
         recovered,
         window,
         key: surface.key(),
@@ -4518,6 +4526,10 @@ pub(crate) fn show_overwrite_for_access_test(
 pub(crate) struct RecoveryAccessibility(Rc<DialogItem>);
 
 impl RecoveryAccessibility {
+    pub(crate) fn is_notice(&self) -> bool {
+        self.0.notice.is_some()
+    }
+
     pub(crate) fn serial(&self) -> u64 {
         self.0.serial
     }
@@ -4556,12 +4568,18 @@ impl RecoveryAccessibility {
         if let DialogReply::SaveFailure { title, .. } = &self.0.reply {
             return title.as_deref();
         }
+        if let Some((title, _)) = &self.0.notice {
+            return title.as_deref();
+        }
         self.0.recovered.as_ref()?.title.as_deref()
     }
 
     pub(crate) fn description(&self) -> Option<&str> {
         if let DialogReply::SaveFailure { description, .. } = &self.0.reply {
             return description.as_deref();
+        }
+        if let Some((_, message)) = &self.0.notice {
+            return message.as_deref();
         }
         self.0.recovered.as_ref()?.description.as_deref()
     }

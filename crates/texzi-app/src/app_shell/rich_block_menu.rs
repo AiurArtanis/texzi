@@ -32,6 +32,10 @@ pub(super) fn handler(
         if !context.valid() {
             return;
         }
+        if let Some(reply) = doc.toolbar_request.take() {
+            reply.try_set(Some(*request));
+            return;
+        }
         let at = point(px(request.page_x), px(request.page_y));
         spawn(async move {
             if !context.valid() {

@@ -7,6 +7,7 @@ mod list_indent;
 mod live_material;
 mod native_mode_checks;
 mod rich_origin;
+mod selection_commands;
 mod wiki_link;
 
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};
@@ -464,6 +465,10 @@ impl Harness {
                             &EventPayload::Layout(frame),
                         ));
                         self.list_layout = Some(frame);
+                    }
+                    // Anchored menus derive their scroll viewport from the actual overlay room.
+                    JsEvent::Event(id, EventKind::Position, payload) if self.pump_editor_layout => {
+                        self.core.component_event(id, EventKind::Position, &payload);
                     }
                     JsEvent::Event(id, EventKind::Layout, payload) if self.pump_editor_layout => {
                         self.core.component_event(id, EventKind::Layout, &payload);
@@ -1248,6 +1253,135 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
 }
 
 #[test]
+fn spotlight_immediate_reopen_owns_a_new_query_input() {
+    let mut h = Harness::new();
+    let old = h.input.unwrap();
+    h.query("old-query");
+    assert!(h.press("escape").consumed());
+    assert!(h.input.is_none());
+    h.reopen();
+    assert_ne!(h.input.unwrap(), old);
+    h.query("appearance.palette");
+    assert_eq!(h.state().query, "appearance.palette");
+    assert_eq!(h.state().panel, "spotlight");
+}
+
+#[test]
+fn spotlight_horizontal_navigation_preserves_parent_and_primary_action() {
+    let mut h = Harness::new();
+    h.query("appearance.palette");
+    assert!(!h.press("right").consumed());
+    assert!(!h.press("shift+right").consumed());
+    assert!(h.press("down").consumed());
+    h.composition(true);
+    assert!(!h.press("right").consumed());
+    h.composition(false);
+    for back in ["left", "escape"] {
+        assert!(h.press("right").consumed());
+        assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+        assert!(h.press("down").consumed());
+        assert!(h.press(back).consumed());
+        assert!(!h.frame_regions.contains_key("texzi.spotlight.branch"));
+        assert_eq!(h.state().query, "appearance.palette");
+        assert_eq!(h.state().panel, "spotlight");
+    }
+    assert!(h.press("enter").consumed());
+    assert!(h.state().settings);
+}
+
+#[test]
+fn spotlight_horizontal_setting_uses_numeric_option_and_boolean_without_retargeting_enter() {
+    use crate::settings::{FONT_SIZE, LINE_NUMBERS, TAB_DISPLAY_WIDTH};
+    let mut h = Harness::new();
+    h.query(FONT_SIZE);
+    assert!(h.press("down").consumed());
+    assert!(!h.press("right").consumed());
+
+    h.with_shell(|s| {
+        assert!(s.settings.apply(LINE_NUMBERS, None, Some(false.into())));
+        assert!(s.settings.apply(TAB_DISPLAY_WIDTH, None, Some(2.into())));
+    });
+    h.query(LINE_NUMBERS);
+    assert!(h.press("down").consumed());
+    for expected in [true, false] {
+        assert!(h.press("right").consumed());
+        h.with_shell(move |s| assert_eq!(s.settings.effective(LINE_NUMBERS, None).0, expected));
+        assert_eq!(h.state().query, LINE_NUMBERS);
+        assert!(!h.frame_regions.contains_key("texzi.spotlight.branch"));
+    }
+
+    h.query(TAB_DISPLAY_WIDTH);
+    assert!(h.press("down").consumed());
+    assert!(h.press("right").consumed());
+    assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+    assert!(h.press("down").consumed());
+    assert!(h.press("enter").consumed());
+    assert!(h.state().panel.is_empty());
+    h.with_shell(|s| assert_eq!(s.settings.effective(TAB_DISPLAY_WIDTH, None).0, 4));
+}
+
+#[test]
+fn spotlight_horizontal_child_preserves_scrolled_active_result_and_input() {
+    let mut h = Harness::new_at(Size::new(px(335.), px(240.)));
+    h.query("appearance.");
+    let input = h.input.unwrap();
+    let list = h.list.unwrap();
+    let row = (0..12)
+        .find_map(|_| {
+            assert!(h.press("down").consumed());
+            let active = *h.active_descendants.get(&input)?;
+            let label = h.options.get(&active)?;
+            (label.ends_with("appearance.iconEdition")
+                && h.list_scroll.is_some_and(|offset| offset.y.0 > 0.))
+            .then_some(active)
+        })
+        .expect("scrolled icon edition result");
+    let offset = h.list_scroll.unwrap();
+    let y = h.core.measure(row).unwrap().page.y;
+    for key in ["left", "escape"] {
+        assert!(h.press("right").consumed());
+        assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+        h.query("delayed edit");
+        assert_eq!(h.state().query, "appearance.");
+        assert!(h.press("down").consumed());
+        assert!(h.press(key).consumed());
+        assert_eq!(h.input, Some(input));
+        assert_eq!(h.list, Some(list));
+        assert_eq!(h.active_descendants.get(&input), Some(&row));
+        assert_eq!(h.list_scroll, Some(offset));
+        assert_eq!(h.core.measure(row).unwrap().page.y, y);
+        assert_eq!(h.focus_request, Some(input));
+    }
+}
+
+#[test]
+fn spotlight_horizontal_toggle_ignores_repeat_and_keeps_query() {
+    let mut h = Harness::new();
+    let id = crate::native_menu::TYPEWRITER_COMMAND;
+    h.query(id);
+    assert!(h.press("down").consumed());
+    for expected in [true, false] {
+        assert!(h.press("right").consumed());
+        assert!(
+            h.keys
+                .as_ref()
+                .unwrap()
+                .find(Keystroke::parse_with("right", false).unwrap(), true, true)
+                .fired()
+                .is_none()
+        );
+        rich_origin::checked(&mut h, move |s| {
+            assert_eq!(
+                s.writing_mode_active(super::writing_modes::Mode::Typewriter),
+                expected
+            )
+        });
+        assert_eq!(h.state().query, id);
+        assert_eq!(h.state().panel, "spotlight");
+    }
+}
+
+#[test]
 fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     let mut harness = Harness::new();
     assert_eq!(harness.state().current.as_deref(), Some(FIRST));
@@ -1676,6 +1810,32 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
 }
 
 #[test]
+fn spotlight_horizontal_file_branch_retains_query_and_opens_the_exact_peer() {
+    PAIR.with(|paired| paired.set(true));
+    let mut h = Harness::new();
+    h.query("east");
+    assert!(h.press("tab").consumed());
+    assert!(h.press("down").consumed());
+    assert!(h.press("right").consumed());
+    assert!(h.frame_regions.contains_key("texzi.spotlight.branch"));
+    assert!(h.press("escape").consumed());
+    assert_eq!(h.state().query, "east");
+    assert_eq!(h.state().scope, QuickScope::Files);
+    assert_eq!(
+        h.state().current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/west/同名.md"))
+    );
+    assert!(h.press("right").consumed());
+    assert!(h.press("enter").consumed());
+    assert!(h.state().panel.is_empty());
+    assert!(h.state().pair.unwrap().second_active);
+    assert_eq!(
+        h.state().current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/east/同名.md"))
+    );
+}
+
+#[test]
 fn spotlight_file_result_focuses_second_same_named_tab_without_dismantling_pair() {
     PAIR.with(|paired| paired.set(true));
     let mut harness = Harness::new();
@@ -1688,6 +1848,12 @@ fn spotlight_file_result_focuses_second_same_named_tab_without_dismantling_pair(
     assert!(harness.press("tab").consumed());
     assert_eq!(harness.state().scope, QuickScope::Files);
     assert_eq!(harness.results.map(|(_, count)| count), Some(1));
+    let row = harness.active_descendants[&harness.input.unwrap()];
+    assert!(
+        harness.texts.iter().any(|(&id, value)| {
+            value == "同名.md  east" && harness.is_exposed_within(id, row)
+        })
+    );
     assert!(harness.press("down").consumed());
     assert!(harness.press("enter").consumed());
     let after = harness.state();

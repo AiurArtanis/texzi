@@ -334,7 +334,7 @@ impl<'a> DrawCx<'a> {
 
     /// What the window and the clips pushed so far leave visible (DIPs of
     /// the window), in the window's pass.
-    fn visible(&self) -> Option<D2D_RECT_F> {
+    pub(crate) fn visible(&self) -> Option<D2D_RECT_F> {
         let window = self.window?;
         let clip = self.clip_bounds();
         Some(D2D_RECT_F {
@@ -1926,6 +1926,10 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         placed,
         composed,
     } = frame;
+    let mut diagnostic = surface
+        .performance
+        .as_ref()
+        .and_then(|trace| trace.request(root));
     let Ok(gfx) = gfx::get() else { return false };
     if size.0 == 0 || size.1 == 0 {
         return false;
@@ -1961,6 +1965,9 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
     if !ready {
         return true;
     }
+    if let Some(d) = &mut diagnostic {
+        d.ready();
+    }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
         chain.drop_target();
     }
@@ -1974,6 +1981,9 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
     let window = Some((root, size));
     let fps = surface.fps();
     let started = fps.as_ref().map(|_| std::time::Instant::now());
+    if let Some(d) = &mut diagnostic {
+        d.start();
+    }
     let drawn = draw_into(
         surface,
         &gfx,
@@ -1984,9 +1994,17 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         None,
         window,
     );
+    if let Some(d) = &mut diagnostic {
+        d.drawn();
+    }
     let painted = started.map(|s| s.elapsed());
     match drawn {
-        Ok(drawn) => {
+        Ok(mut drawn) => {
+            if let (Some(trace), Some(frame)) = (&surface.performance, &mut drawn.performance)
+                && trace.main_pass(Some(root), false)
+            {
+                trace.calibrate_before_present(frame);
+            }
             if let Some(c) = composition
                 && let Err(err) = c.present(drawn.layers.len())
             {
@@ -1996,6 +2014,9 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                 return false;
             }
             let showing = fps.as_ref().map(|_| std::time::Instant::now());
+            if let (Some(d), Some(frame)) = (diagnostic, &mut drawn.performance) {
+                d.presenting(frame);
+            }
             if let Err(err) = chain.present(None) {
                 log::warn!("present failed: {err}");
                 *swap = None;

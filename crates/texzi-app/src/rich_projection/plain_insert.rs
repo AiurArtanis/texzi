@@ -7,6 +7,7 @@ use texzi_markdown::{
     mapping::shifted_range,
 };
 
+mod single_line;
 mod table_word;
 
 fn boundary(s: &str, byte: usize) -> bool {
@@ -22,7 +23,8 @@ pub(super) fn project(
     next: &Node,
     step: &ReplaceStep,
 ) -> Option<(SourceEdit, Projection)> {
-    if step.structure
+    if current.pending_break.is_some()
+        || step.structure
         || step.slice.open_start != 0
         || step.slice.open_end != 0
         || next.child_count() != current.blocks.len()
@@ -88,6 +90,11 @@ pub(super) fn project(
     }
     let at = block.unique_text_source(offset)?;
     let to = block.unique_text_source(end)?;
+    if kind == BlockKind::Paragraph
+        && let Some(change) = single_line::project(current, next, step, at..to, text)
+    {
+        return Some(change);
+    }
     let plan = BlockEdit::plan(kind, &current.source, span.clone(), at..to, text).ok()?;
     let paragraph = plan.replacement();
     if plan.requires_literal_paragraph()
@@ -208,11 +215,14 @@ fn rebuilt(
         source,
         doc: next.clone(),
         blocks,
+        paragraph_lines: Default::default(),
         handle_siblings: Default::default(),
         footnote_index: Default::default(),
         resources: Default::default(),
         authored_resources: Default::default(),
         literal_footnotes,
+        unbound_atoms: Vec::new(),
+        pending_break: None,
         generated_spaces: Default::default(),
     }
 }

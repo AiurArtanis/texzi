@@ -338,7 +338,11 @@ impl Shell {
                     let result = self
                         .save_dialog(|| {
                             let mut dialog = nsh_base::alert_dialog()
-                                .title(crate::i18n::text("external.compare"))
+                                .title(format!(
+                                    "{} · {}",
+                                    crate::i18n::text("external.compare"),
+                                    tab_actions::short_title(self, doc).0
+                                ))
                                 .description(description)
                                 .cancel("cancel", crate::i18n::text("common.cancel"));
                             if index > 0 {

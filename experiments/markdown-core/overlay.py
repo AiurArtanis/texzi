@@ -92,12 +92,13 @@ insert(mapping, key.replace("\n", eol), "w.map_units_built += units.len();")
 insert(paragraph, "let ast = super::import_format()", "w.local_calls += 1; w.local_bytes += paragraph.len(); w.paragraph_bytes += paragraph.len();")
 insert(paragraph, "for later in &mut blocks[index + 1..] {", "w.shifted_followers += 1; w.shifted_units += later.text_map.units.len();", after=True)
 # The original two candidates are the literal splice and code indentation.
-# Later revisions added independent edge-space and underscore rewrites.
+# Later revisions added edge-space, underscore and backslash/star rewrites.
 # Require the expected count, even when instrumenting a newer revision.
 patch_data = patches.read_bytes()
 expected_clones = 2 + sum(site in patch_data for site in (
     b"let Some((range, replacement)) = p.exposed_space(step)",
     b"fn underscore_seam(",
+    b"A preceding literal backslash can absorb the new star's escape.",
 ))
 insert(patches, "let mut raw = p.source.clone();", "w.candidate_source_clones += 1; w.candidate_clone_bytes += p.source.len();", expected=expected_clones)
 if "let source = plan.materialize();" in paragraph.read_text(encoding="utf8"):

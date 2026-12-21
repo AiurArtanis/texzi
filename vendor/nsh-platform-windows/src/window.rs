@@ -1395,6 +1395,12 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    if msg == WM_MOUSEWHEEL
+        && let Some(id) = data.window
+        && let Some(trace) = &surface.performance
+    {
+        trace.wheel_received(id);
+    }
     if surface.testing() && users_pointer(msg) {
         return None;
     }
@@ -1450,10 +1456,31 @@ fn handle(
     // A window of the app's own handles its frame itself; its input is
     // the surface's, in its root view.
     let _root = match data.window {
-        Some(id) => match crate::app_window::handle(surface, id, hwnd, msg, wparam, lparam) {
-            Some(result) => return result,
-            None => crate::app_window::enter(surface, id),
-        },
+        Some(id) => {
+            let handled = crate::app_window::handle(surface, id, hwnd, msg, wparam, lparam);
+            if let Some(trace) = &surface.performance
+                && matches!(
+                    msg,
+                    WM_PAINT
+                        | WM_NSH_PAINT
+                        | WM_SETFOCUS
+                        | WM_MOUSEMOVE
+                        | WM_MOUSELEAVE
+                        | WM_KILLFOCUS
+                )
+            {
+                trace.observe_pointer(
+                    surface,
+                    id,
+                    hwnd,
+                    matches!(msg, WM_MOUSELEAVE | WM_KILLFOCUS),
+                );
+            }
+            match handled {
+                Some(result) => return result,
+                None => crate::app_window::enter(surface, id),
+            }
+        }
         None => None,
     };
     let scale = match data.window {

@@ -186,3 +186,109 @@ fn source_punctuation_ime_commit_and_paste_preserve_exact_disk_bytes() {
         assert_eq!(body_bytes(&mut reopened, &doc), expected.as_bytes());
     }
 }
+#[test]
+fn markdown_source_double_ticks_with_literal_tick() {
+    double_tick_input("``a`b``");
+}
+
+#[test]
+fn markdown_source_double_ticks_around_word() {
+    double_tick_input("``abc``");
+}
+
+fn double_tick_input(text: &str) {
+    for isolate in [false, true] {
+        typed_delimiter(text, isolate);
+    }
+}
+
+fn typed_delimiter(text: &str, isolate: bool) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let file = FixtureFile::new("");
+    let (mut mounted, shell, doc) = mount(&file.0, &runtime);
+    focus_input(&mut mounted);
+    let input = *mounted.inputs.first().unwrap();
+    let check = |expected: &str, byte: usize| {
+        let snapshot = doc.source.snapshot().unwrap();
+        assert_eq!(snapshot.rope.to_string(), expected);
+        assert_eq!(snapshot.selections.ranges, [(byte, byte)]);
+    };
+    let mut last_group_start = 0;
+    for n in 1..=text.len() {
+        let depth = history(&doc).0;
+        // Isolate the last delimiter in history. Ordinary consecutive typing
+        // within the 750 ms merge window is intentionally one transaction.
+        if isolate && n == text.len() {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        mounted.event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text[..n].to_owned(),
+                count: n as u32,
+            },
+        );
+        if history(&doc).0 > depth {
+            last_group_start = n - 1;
+        }
+        if n == 1 {
+            check("``", 1);
+        } else if n == 2 {
+            // Typing over the initial auto-close only moves the live caret.
+            let target = doc.clone();
+            observe(&mut mounted, move || {
+                let api = target.reference.api::<EditorApi>().unwrap();
+                assert_eq!(
+                    api.selections(),
+                    vec![nsh_base::editor::EditorSelection::caret(
+                        EditorPosition::new(0, 2)
+                    )]
+                );
+            });
+            assert_eq!(doc.source.snapshot().unwrap().rope.to_string(), &text[..n]);
+        } else {
+            check(&text[..n], n);
+        }
+    }
+    save(&mut mounted, &shell, &doc, &file.0, text);
+    mounted.key_in("ctrl+z", true);
+    if isolate {
+        assert_eq!(last_group_start, text.len() - 1);
+        check(&text[..last_group_start], last_group_start);
+    } else {
+        assert!(last_group_start >= 2);
+        assert_eq!(
+            body_bytes(&mut mounted, &doc),
+            text.as_bytes()[..last_group_start]
+        );
+    }
+    mounted.key_in("ctrl+y", true);
+    check(text, text.len());
+    drop(mounted);
+    let (mut reopened, shell, doc) = mount(&file.0, &runtime);
+    assert_eq!(body_bytes(&mut reopened, &doc), text.as_bytes());
+    focus_input(&mut reopened);
+    let target = doc.clone();
+    let end = EditorPosition::new(0, text.len() as u32);
+    observe(&mut reopened, move || {
+        target
+            .reference
+            .api::<EditorApi>()
+            .unwrap()
+            .set_selections(vec![nsh_base::editor::EditorSelection::caret(end)]);
+    });
+    let input = *reopened.inputs.first().unwrap();
+    reopened.event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "。".into(),
+            count: 1,
+        },
+    );
+    save(&mut reopened, &shell, &doc, &file.0, &format!("{text}。"));
+}

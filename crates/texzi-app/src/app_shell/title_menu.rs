@@ -214,34 +214,35 @@ thread_local! {
     pub(super) static TEST_SAVE_BODY: Cell<Option<nsh_core::NodeId>> = const { Cell::new(None) };
 }
 
-enum SaveReceiver {
+enum EditorReceiver {
     Native(nsh_platform_windows::TextMenuTarget),
     #[cfg(test)]
     Mounted,
 }
 
-fn select_save(shell: &Rc<Shell>, id: &str) {
+fn select_editor_command(shell: &Rc<Shell>, id: &str) {
+    let save = id == "texzi.file.save";
+    debug_assert!(save || id == crate::native_menu::TYPEWRITER_COMMAND);
     let (generation, target) = close(shell);
     shell.run_checked(id, |shell| {
         let was_saving = shell.saving_explicitly.get();
         shell.run_ready(id);
         let Some(doc) = shell.current() else { return };
-        let (Some(path), Some(body)) = (doc.path.get(), doc.body.node()) else {
-            return;
-        };
+        let Some(body) = doc.body.node() else { return };
+        let path = doc.path.get();
         // Folder search can remain beside a focused document. Preserve that
         // exact layout, but never reclaim focus over a newly opened panel.
         let panel = shell.panel.get();
-        if was_saving
+        if (save && (was_saving || path.is_none()))
             || !matches!(panel.as_str(), "" | "folder")
             || doc.pending_mode.get().is_some()
         {
             return;
         }
         let receiver = match target {
-            Some(target) => SaveReceiver::Native(target),
+            Some(target) => EditorReceiver::Native(target),
             #[cfg(test)]
-            None if TEST_SAVE_BODY.take() == Some(body) => SaveReceiver::Mounted,
+            None if TEST_SAVE_BODY.take() == Some(body) => EditorReceiver::Mounted,
             None => return,
         };
         let rich = doc.displayed_rich();
@@ -266,16 +267,20 @@ fn select_save(shell: &Rc<Shell>, id: &str) {
                 || doc.displayed_rich() != rich
                 || doc.gate.busy()
                 || doc.controls.open()
-                || doc.path.get().as_ref() != Some(&path)
+                || doc.path.get() != path
             {
                 return;
             }
             match receiver {
-                SaveReceiver::Native(target) => {
+                EditorReceiver::Native(target) => {
                     let _ = run_on_main_thread(move || target.restore_saved_editor(body)).await;
                 }
                 #[cfg(test)]
-                SaveReceiver::Mounted => doc
+                EditorReceiver::Mounted if !rich => {
+                    doc.reference.api::<EditorApi>().unwrap().focus()
+                }
+                #[cfg(test)]
+                EditorReceiver::Mounted => doc
                     .rich_reference
                     .api::<nsh_base::rich_editor::view::RichEditorApi>()
                     .unwrap()
@@ -463,7 +468,16 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
                                 .text_size(px(10.0)),
                             ),
                     )
-                    .on_select(move |_: &()| run.run(id))
+                    // Only this toggle leaves the original editor in place.
+                    // Take its receiver before normal Select dismissal clears it.
+                    .close_on_select(mode != Mode::Typewriter)
+                    .on_select(move |_: &()| {
+                        if mode == Mode::Typewriter {
+                            select_editor_command(&run, id);
+                        } else {
+                            run.run(id);
+                        }
+                    })
             }))
             .into_element();
     }
@@ -497,7 +511,7 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
                                 finish(&run, generation, target, Some(role));
                             }
                         } else if id == "texzi.file.save" {
-                            select_save(&run, id);
+                            select_editor_command(&run, id);
                         } else {
                             run.run(id);
                         }

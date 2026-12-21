@@ -136,13 +136,20 @@ pub(super) fn replay(
             if !matches {
                 faults.push(format!("{stage}: disk and Store differ"));
             }
-            let model_matches = match case["expectTypedNote"].as_str() {
-                Some(token) if saved["raw"].as_str().unwrap().contains(token) => {
-                    crate::rich_projection::footnotes::tests::typed_and_reopened(
-                        &saved,
-                        &case["expectTypedNote"],
-                    )
+            let model_matches = match (
+                case["expectTypedNote"].as_str(),
+                case["pendingNotes"].get(stage),
+            ) {
+                (Some(token), None) if saved["raw"].as_str().unwrap().contains(token) => {
+                    crate::rich_projection::footnotes::tests::typed_and_reopened(&saved, token, 1)
                 }
+                // Only explicitly named history checkpoints before a definition
+                // exists can require literal, still editable references.
+                (None, Some(note)) => crate::rich_projection::footnotes::tests::typed_and_reopened(
+                    &saved,
+                    note["token"].as_str().unwrap(),
+                    note["count"].as_u64().unwrap() as usize,
+                ),
                 _ => saved["model"] == saved["reopened"],
             };
             if saved["dirty"] != false || !model_matches {
@@ -156,6 +163,7 @@ pub(super) fn replay(
         };
     let mut prior = act(Command::Inspect);
     let initial = prior.clone();
+    let mut last_saved = None;
     record("open", &prior);
     assert_eq!(prior["dirty"], false);
     assert_eq!(prior["undos"], 0);
@@ -273,7 +281,10 @@ pub(super) fn replay(
                     "{stage}: key did not publish a dirty Store revision"
                 ));
             }
-            if fs::read(file).unwrap().as_slice() != original.as_bytes() {
+            // A deliberate mid-sequence save establishes the disk baseline
+            // for every later key, including keys that are not saved yet.
+            let expected = last_saved.as_deref().unwrap_or(original);
+            if fs::read(file).unwrap().as_slice() != expected.as_bytes() {
                 faults.push(format!("{stage}: disk changed before explicit save"));
             }
             // The first failed key owns the failure. Later editing and saves
@@ -286,7 +297,11 @@ pub(super) fn replay(
             );
         }
         prior = if step["save"] == true {
-            save(&mut act, &format!("{stage}-save"), &mut faults)
+            let saved = save(&mut act, &format!("{stage}-save"), &mut faults);
+            if exact_keys {
+                last_saved = Some(saved["disk"].as_str().unwrap().to_owned());
+            }
+            saved
         } else {
             now
         };

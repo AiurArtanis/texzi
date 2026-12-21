@@ -281,6 +281,40 @@ pub(super) fn copy_fragments(
     Some(())
 }
 
+/// At a link's non-inclusive end, inherit_replacement_link appends
+/// exactly the original link mark over the newly typed text. It carries
+/// no second source edit. Do not accept arbitrary multi-step commands.
+pub(super) fn inherited_label(
+    p: &Projection,
+    next: &Node,
+    applied: &[nsh_base::rich_editor::state::Transaction],
+) -> Option<(SourceEdit, Projection)> {
+    use nsh_base::rich_editor::{state::TransactionOrigin, transform::AddMarkStep};
+    let [input] = applied else { return None };
+    let [replace, add] = input.steps.as_slice() else {
+        return None;
+    };
+    let step = replace.as_any().downcast_ref::<ReplaceStep>()?;
+    let mark = add.as_any().downcast_ref::<AddMarkStep>()?;
+    let [leaf] = step.slice.content.children() else {
+        return None;
+    };
+    if input.origin() != Some(&TransactionOrigin::Input)
+        || input.before() != &p.doc
+        || step.from >= step.to
+        || !leaf.is_text()
+        || leaf.marks().iter().any(|m| m.ty.name() == "link")
+        || mark.from != step.from
+        || mark.to != step.from + step.slice.size()
+        || mark.mark.ty.name() != "link"
+        || mark.mark.attrs().get(FROM_WIKI).and_then(|v| v.as_bool()) != Some(true)
+        || !p.doc.node_at(step.from)?.marks().contains(&mark.mark)
+    {
+        return None;
+    }
+    relabel(p, next, step)
+}
+
 pub(super) fn relabel(
     p: &Projection,
     next: &Node,
@@ -320,7 +354,59 @@ pub(super) fn relabel(
     let mut raw = p.source.clone();
     raw.replace_range(range.clone(), &text);
     let verified = Projection::parse_live(next, raw).ok()?;
-    (&verified.doc == next).then_some(((range, text), verified))
+    if &verified.doc == next {
+        return Some(((range, text), verified));
+    }
+    if !new.is_empty() || step.slice.size() != 0 || span != (step.from..step.to) {
+        return None;
+    }
+    delete_edge_label(p, next, &span, range)
+}
+
+/// Removing the entire first or last Wiki link can leave its *visible*
+/// separator at a paragraph edge, where Markdown discards a literal space.
+/// The hidden brackets mean exposed_space cannot prove a contiguous text
+/// range. Require the actual two link spans and one mapped space between.
+fn delete_edge_label(
+    p: &Projection,
+    next: &Node,
+    span: &Range<usize>,
+    source: Range<usize>,
+) -> Option<(SourceEdit, Projection)> {
+    use texzi_markdown::spelling::SPACE_ENTITY;
+    let from = p.doc.resolve(span.start).ok()?;
+    if from.depth != 1 || from.parent().ty().name() != "paragraph" {
+        return None;
+    }
+    let block = p.blocks.get(from.index(0))?;
+    let (space, byte, range) = if span.start == from.start(1) {
+        let (other, link) = p.wiki_at(&p.doc, span.end + 1)?;
+        if other.start != span.end + 1 || link.source.start != source.end + 1 {
+            return None;
+        }
+        (span.end, source.end, source.start..source.end + 1)
+    } else if span.end == from.end(1) {
+        let (other, link) = p.wiki_at(&p.doc, span.start.checked_sub(2)?)?;
+        if other.end + 1 != span.start || link.source.end + 1 != source.start {
+            return None;
+        }
+        (span.start - 1, link.source.end, link.source.end..source.end)
+    } else {
+        return None;
+    };
+    let local = space - from.before(1);
+    let unit = block.text_map.unit_at(local)?;
+    if unit.rich != (local..local + 1)
+        || p.source.get(unit.source.clone())? != " "
+        || unit.source.start != byte
+        || !p.doc.node_at(space)?.marks().is_empty()
+    {
+        return None;
+    }
+    let mut raw = p.source.clone();
+    raw.replace_range(range.clone(), SPACE_ENTITY);
+    let verified = Projection::parse_live(next, raw).ok()?;
+    (&verified.doc == next).then_some(((range, SPACE_ENTITY.to_owned()), verified))
 }
 
 /// Close and reopen the same authored link on a block/line break. Insertions

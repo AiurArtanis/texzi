@@ -54,6 +54,10 @@ mod native;
 mod navigation;
 mod notifications;
 mod performance;
+#[doc(hidden)]
+pub use performance::FirstPage as SyntheticFirstPage;
+#[doc(hidden)]
+pub use performance::edits as synthetic_edits;
 mod picker;
 mod presence;
 mod render;
@@ -90,8 +94,8 @@ pub use crate::decor::local_glass::{
 };
 pub use crate::file_drop::{FileDropInspection, FileDropPolicy, set_file_drop_admission};
 pub use crate::file_requests::{
-    pick_recovered_draft_save_path, pick_workbench_save_path, recycle_workspace_folder,
-    with_document_save_types, with_english_document_save_types,
+    pick_recovered_draft_save_path, pick_workbench_paths, pick_workbench_save_path,
+    recycle_workspace_folder, with_document_save_types, with_english_document_save_types,
 };
 pub use crate::global_shortcut::{
     NativeShortcutError, NativeShortcutOwner, NativeShortcutRegistration, register_native_shortcut,

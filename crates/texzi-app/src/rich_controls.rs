@@ -47,6 +47,26 @@ impl ResourceControls {
             empty_selection: signal(false),
         })
     }
+    pub(crate) fn image_target(&self) -> bool {
+        let Some(session) = self.gate.visible_session() else {
+            return false;
+        };
+        self.gate.selection_view().track_selection();
+        let Some(snapshot) = self.source.body_snapshot() else {
+            return false;
+        };
+        let state = session.state();
+        let selection = state.selection();
+        selection.to() - selection.from() <= 1
+            && state
+                .doc()
+                .node_at(selection.from())
+                .is_some_and(|node| node.ty().name() == "image")
+            && self.gate.with_visible_projection(snapshot.revision.0, |p| {
+                p.resource_at(selection.from(), ResourceKind::Image).is_ok()
+            }) == Some(true)
+    }
+
     pub fn begin(&self, kind: ResourceKind) -> Result<(), String> {
         if self.gate.busy() {
             return Err(crate::i18n::text(
@@ -430,6 +450,24 @@ mod tests {
                 });
             assert_eq!(matched, 2);
             roundtrip(&gate, &source, raw, &expected);
+        });
+    }
+    #[test]
+    fn image_target_tracks_caret_without_opening_or_changing_status() {
+        run(|| {
+            let raw = "plain ![alt](a.png) tail";
+            let source = NativeView::fixture(raw);
+            let (gate, controls) = at(&source, "![");
+            assert!(controls.image_target());
+            let session = gate.session();
+            let state = session.state();
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::create(state.doc(), 1, None));
+            session.dispatch(tr).unwrap();
+            assert!(!controls.image_target());
+            assert!(!controls.open.get());
+            assert!(gate.status.get().is_empty());
+            assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
         });
     }
     #[test]

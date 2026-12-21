@@ -169,7 +169,7 @@ mod app {
         classes.content = Some(
             typography(
                 default_body_size,
-                24.0,
+                default_body_size * 1.65,
                 &format!("font-(family-name:--font-body) {inset}"),
             )
             .into(),
@@ -178,13 +178,19 @@ mod app {
             12.0,
             &format!("max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] text-(--ink-2) {}", margins(12.0, 10.0)),
         ).into());
-        let outer_list = format!("{} {}", space("pl", 22.0), margins(4.0, 10.0));
+        let outer_list = format!("{} {}", space("pl", 22.0), margins(2.0, 12.0));
         let quote_edge = if zen {
             "border-(--iris)"
         } else {
             "border-(--active-paper-edge)"
         };
         let mut nodes = BTreeMap::from([
+            // A rule is an empty block. Paint its own hairline independently
+            // of the short, blinking gap caret at the block edge.
+            (
+                "horizontalRule".into(),
+                format!("h-[1px] bg-(--muted-readable) {}", margins(8.0, 8.0)),
+            ),
             ("paragraph".into(), space("mb", 10.0)),
             ("heading".into(), "font-semibold".into()),
             (
@@ -202,7 +208,7 @@ mod app {
                 "blockquote".into(),
                 format!(
                     "border-l-[3px] {quote_edge} rounded-r-lg bg-muted text-(--ink-2) px-[14px] py-[8px] {}",
-                    margins(12.0, 12.0)
+                    margins(12.0, 14.0)
                 ),
             ),
             ("bulletList".into(), outer_list.clone()),
@@ -227,12 +233,12 @@ mod app {
             ),
         ]);
         for (level, size, leading, top, bottom) in [
-            (1, 26.0, 36.0, 24.0, 12.0),
-            (2, 21.0, 30.0, 22.0, 8.0),
-            (3, 18.0, 26.0, 18.0, 6.0),
-            (4, 16.0, 24.0, 14.0, 4.0),
+            (1, 26.0, 36.0, 24.0, 10.0),
+            (2, 21.0, 30.0, 20.0, 8.0),
+            (3, 18.0, 26.0, 16.0, 6.0),
+            (4, 16.0, 24.0, 12.0, 4.0),
             (5, 15.0, 23.0, 12.0, 4.0),
-            (6, 14.0, 22.0, 10.0, 4.0),
+            (6, 14.0, 22.0, 12.0, 4.0),
         ] {
             nodes.insert(
                 format!("heading[level={level}]"),
@@ -248,10 +254,11 @@ mod app {
             ("imageParagraph".into(), margins(12.0, 10.0)),
             (
                 "nestedList".into(),
-                format!("{} {}", space("pl", 20.0), margins(3.0, 2.0)),
+                format!("{} {}", space("pl", 20.0), margins(3.0, 0.0)),
             ),
             ("listParagraph".into(), "mb-0".into()),
-            ("subsequentListParagraph".into(), space("mt", 6.0)),
+            ("subsequentListParagraph".into(), space("mt", 10.0)),
+            ("afterBlankLine".into(), space("mt", 7.0)),
             ("lastListItem".into(), "mb-0".into()),
             ("headingTwoAfterOne".into(), space("mt", 12.0)),
             ("firstDocumentBlock".into(), "mt-0".into()),

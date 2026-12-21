@@ -161,17 +161,19 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
             return;
         }
         let worker_cancel = cancel.clone();
+        let drafts = replace::drafts::capture(&s, &root);
         let registration = s.watch_registration();
         let weak = Rc::downgrade(&s);
         s.owner.run(|| {
             spawn(async move {
                 registration.await;
-                if worker_cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let report =
-                    blocking(move || scan_update(root, query, flags, worker_cancel, rules, delta))
-                        .await;
+                // A cancellation during watch registration must still publish
+                // the cancelled state for this generation. scan_documents checks
+                // the flag before opening any file.
+                let report = blocking(move || {
+                    scan_documents(root, query, flags, worker_cancel, rules, delta, drafts)
+                })
+                .await;
                 let Some(s) = weak.upgrade() else { return };
                 if s.search_generation.get() != generation || !folder_current(&s) {
                     return;
@@ -179,7 +181,8 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
                 s.search_cancel.take();
                 s.searching.set(false);
                 match report {
-                    Ok(report) => {
+                    Ok(mut report) => {
+                        report.cancelled |= cancel.load(Ordering::Acquire);
                         if report.file_limit && !report.cancelled {
                             if let Some(root) = s.root.get_untracked() {
                                 s.warn_scan_limit(root);
@@ -215,7 +218,10 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
 pub(super) struct FileStamp {
     length: usize,
     digest: [u8; 32],
+    pub(super) draft: Option<(u64, u64)>,
+    pub(super) gbk: bool,
     raw_digest: Option<[u8; 32]>,
+    disk_id: Option<texzi_document::files::save::SaveFileIdentity>,
 }
 
 impl FileStamp {
@@ -227,7 +233,10 @@ impl FileStamp {
         Self {
             length: rope.len_bytes(),
             digest: hash.finalize().into(),
+            draft: None,
+            gbk: false,
             raw_digest: None,
+            disk_id: None,
         }
     }
 
@@ -398,6 +407,8 @@ impl Matcher {
 }
 
 enum Admitted {
+    Long,
+    Encoding,
     Text,
     Unsupported,
     Large,
@@ -412,6 +423,8 @@ pub(super) struct SearchReport {
     pub(super) hits: Vec<SearchHit>,
     pub(super) scanned: usize,
     skipped: usize,
+    long_line: usize,
+    encoding: usize,
     unsupported: usize,
     large: usize,
     ignored: usize,
@@ -431,20 +444,21 @@ impl SearchReport {
     }
 
     pub(super) fn status(&self) -> SearchStatus {
+        let incomplete = self.limited || self.skipped > self.ignored || !self.errors.is_empty();
         let completion = if self.cancelled {
             crate::i18n::text("folderSearch.canceled")
+        } else if incomplete {
+            crate::i18n::text("folderSearch.partial")
         } else {
             crate::i18n::text("folderSearch.searchComplete")
         };
-        let mut summary = self.failure.clone().unwrap_or_else(|| {
+        let summary = self.failure.clone().unwrap_or_else(|| {
             crate::i18n::format(
                 "folderSearch.summary",
                 &[("completion", &completion), ("count", &self.hits.len())],
             )
         });
-        if self.limited {
-            summary.push_str(crate::i18n::text("folderSearch.incompleteResults"));
-        }
+
         let counts = crate::i18n::format(
             "folderSearch.counts",
             &[("scanned", &self.scanned), ("skipped", &self.skipped)],
@@ -461,13 +475,16 @@ impl SearchReport {
             "folderSearch.detail",
             &[
                 ("unsupported", &self.unsupported),
+                ("line", &self.long_line),
+                ("encoding", &self.encoding),
+                ("limit", &usize::from(self.file_limit)),
                 ("large", &self.large),
                 ("ignored", &self.ignored),
             ],
         );
-        let other = self
-            .skipped
-            .saturating_sub(self.unsupported + self.large + self.ignored);
+        let other = self.skipped.saturating_sub(
+            self.unsupported + self.large + self.ignored + self.long_line + self.encoding,
+        );
         if other > 0 {
             detail.push_str(&crate::i18n::format(
                 "folderSearch.other",
@@ -483,8 +500,8 @@ impl SearchReport {
             counts,
             budget,
             detail,
-            limited: self.limited && !self.cancelled,
-            no_matches: !self.limited
+            limited: incomplete && !self.cancelled,
+            no_matches: !incomplete
                 && !self.cancelled
                 && self.failure.is_none()
                 && self.hits.is_empty(),
@@ -566,6 +583,14 @@ fn patch_index(
         }
         if let Some(kind) = previous.admitted.remove(&path) {
             match kind {
+                Admitted::Long => {
+                    previous.long_line -= 1;
+                    previous.skipped -= 1;
+                }
+                Admitted::Encoding => {
+                    previous.encoding -= 1;
+                    previous.skipped -= 1;
+                }
                 Admitted::Text => previous.scanned -= 1,
                 Admitted::Large => {
                     previous.large -= 1;
@@ -590,6 +615,7 @@ fn patch_index(
     Some((previous, paths))
 }
 
+#[cfg(test)]
 fn scan_update(
     root: PathBuf,
     query: String,
@@ -597,6 +623,17 @@ fn scan_update(
     cancel: Arc<AtomicBool>,
     rules: crate::quick_open::FolderRules,
     delta: Option<Delta>,
+) -> SearchReport {
+    scan_documents(root, query, flags, cancel, rules, delta, vec![])
+}
+fn scan_documents(
+    root: PathBuf,
+    query: String,
+    flags: Flags,
+    cancel: Arc<AtomicBool>,
+    rules: crate::quick_open::FolderRules,
+    delta: Option<Delta>,
+    drafts: Vec<replace::drafts::Draft>,
 ) -> SearchReport {
     let mut result = SearchReport {
         max_files: rules.max_scan_files,
@@ -640,7 +677,7 @@ fn scan_update(
     };
     let patch = delta.and_then(|(report, names)| patch_index(&root, &policy, report, names));
     let incremental = patch.is_some();
-    let paths = if let Some((prior, paths)) = patch {
+    let mut paths = if let Some((prior, paths)) = patch {
         result = prior;
         paths
     } else {
@@ -654,6 +691,15 @@ fn scan_update(
     };
     #[cfg(test)]
     result.visited.clear();
+    if !incremental {
+        paths.extend(
+            drafts
+                .iter()
+                .filter(|d| d.unnamed())
+                .map(|d| d.path.clone()),
+        );
+    }
+    let mut seen = BTreeSet::new();
     for path in paths {
         #[cfg(test)]
         result.visited.push(path.clone());
@@ -665,59 +711,57 @@ fn scan_update(
             result.limited = true;
             break;
         }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(v) => v,
-            Err(error) => {
-                result.skip(&path, error);
+        use texzi_app::folder_subject::{self, Skip};
+        let named = drafts.iter().find(|d| d.path == path);
+        let alias = if named.is_none() && drafts.iter().any(|d| !d.unnamed()) {
+            texzi_document::files::paged::FileSource::open(&path)
+                .and_then(|f| f.save_identity())
+                .ok()
+        } else {
+            None
+        };
+        let draft = named.or_else(|| drafts.iter().find(|d| d.matches(&path, alias)));
+        let (rope, subject) = if let Some(d) = draft {
+            if !seen.insert(d.id) {
                 continue;
             }
-        };
-        if meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
-            result.skipped += 1;
-            continue;
-        }
-        if !meta.is_file() {
-            result.skipped += 1;
-            continue;
-        }
-        if meta.len() > FOLDER_SEARCH_BYTES as u64 {
-            result.skipped += 1;
-            result.large += 1;
-            result.admitted.insert(path, Admitted::Large);
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if let Err(error) = std::fs::File::open(&path).and_then(|file| {
-            file.take(FOLDER_SEARCH_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-        }) {
-            result.skip(&path, error);
-            continue;
-        }
-        if bytes.len() > FOLDER_SEARCH_BYTES {
-            result.skipped += 1;
-            result.large += 1;
-            result.admitted.insert(path, Admitted::Large);
-            continue;
-        }
-        if bytes.contains(&0) {
-            result.skipped += 1;
-            result.unsupported += 1;
-            result.admitted.insert(path, Admitted::Unsupported);
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            result.skipped += 1;
-            result.unsupported += 1;
-            result.admitted.insert(path, Admitted::Unsupported);
-            continue;
-        };
-        // Share the editor's byte coordinates for mixed line endings and UTF-8 BOM.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let rope = if text.contains('\r') {
-            Rope::from_str(&text.replace("\r\n", "\n").replace('\r', "\n"))
+            (d.snapshot.body.source().clone(), None)
         } else {
-            Rope::from_str(text)
+            let subject = match folder_subject::read(&path, &cancel) {
+                Ok(subject) => subject,
+                Err(Skip::Cancelled) => {
+                    result.cancelled = true;
+                    break;
+                }
+                Err(Skip::Io(error)) => {
+                    result.skip(&path, error);
+                    continue;
+                }
+                Err(reason) => {
+                    result.skipped += 1;
+                    let kind = match reason {
+                        Skip::Large => {
+                            result.large += 1;
+                            Admitted::Large
+                        }
+                        Skip::LongLine => {
+                            result.long_line += 1;
+                            Admitted::Long
+                        }
+                        Skip::Encoding => {
+                            result.encoding += 1;
+                            Admitted::Encoding
+                        }
+                        _ => {
+                            result.unsupported += 1;
+                            Admitted::Unsupported
+                        }
+                    };
+                    result.admitted.insert(path, kind);
+                    continue;
+                }
+            };
+            (Rope::from_str(&subject.text), Some(subject))
         };
         result.scanned += 1;
         result.admitted.insert(path.clone(), Admitted::Text);
@@ -729,7 +773,14 @@ fn scan_update(
             &cancel,
         ) {
             Ok(Matches { ranges, more }) if !ranges.is_empty() => {
-                let stamp = Arc::new(FileStamp::new(&rope).include_original(&bytes));
+                let mut stamp = FileStamp::new(&rope);
+                if let Some(subject) = subject {
+                    stamp = stamp.include_original(&subject.bytes);
+                    stamp.gbk = subject.gbk;
+                    stamp.disk_id = subject.identity;
+                }
+                stamp.draft = draft.map(|d| (d.id, d.snapshot.revision.0));
+                let stamp = Arc::new(stamp);
                 result.hits.extend(
                     ranges
                         .into_iter()
@@ -755,7 +806,7 @@ fn scan_update(
     if incremental && !cancelled() {
         if result.limited {
             // Preserve the deterministic first N matches when a delta reaches the hit limit.
-            return scan_update(root, query, flags, cancel, rules, None);
+            return scan_documents(root, query, flags, cancel, rules, None, drafts);
         }
         result
             .hits

@@ -42,12 +42,6 @@ pub(super) fn placement(id: u64, primary: u64, secondary: Option<u64>) -> Placem
     }
 }
 
-fn file_stem(path: &Path) -> Option<String> {
-    path.file_stem()
-        .filter(|name| !name.is_empty())
-        .map(|name| name.to_string_lossy().into_owned())
-}
-
 pub(super) fn render(
     shell: Rc<Shell>,
     first: Rc<Document>,
@@ -117,6 +111,7 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
         })
         .style_when(move || shelf && down.get(), |pair| pair.flex_col())
         .px(px(2.0))
+        .when(shelf, |pair| pair.pr(px(2.0 + super::bookshelf::CORNER_GUTTER)))
         .gap(px(2.0))
         .rounded(px(metric("tabRadius")))
         .border(border_width)
@@ -177,28 +172,27 @@ fn side(
             && second_active.get() == second
             && !(shelf && pair.get().is_some_and(|pair| pair.suspended))
     };
+    let half_width = signal(f32::INFINITY);
     let icon = move || {
-        if let Some(kind) = path.with(|path| path.as_deref().and_then(file_kind)) {
-            file_type_chip(kind).into_element()
-        } else {
-            view()
-                .flex_shrink_0()
-                .text_color(secondary_foreground)
-                .child(shell_glyph(FILES_ICON, 12.0))
-                .into_element()
+        // Keep the 24 DIP close target and room for two label glyphs before
+        // spending space on the optional file chip, gaps and dirty marker.
+        if shelf && !down.get() && half_width.get() < 24.0 + 16.0 + 12.0 + 2.0 * font_size("label")
+        {
+            return None;
         }
+        Some(
+            if let Some(kind) = path.with(|path| path.as_deref().and_then(file_kind)) {
+                file_type_chip(kind).into_element()
+            } else {
+                view()
+                    .flex_shrink_0()
+                    .text_color(secondary_foreground)
+                    .child(shell_glyph(FILES_ICON, 12.0))
+                    .into_element()
+            },
+        )
     };
-    let word_doc = doc.clone();
-    let word = text(move || {
-        path.with(|path| path.as_deref().and_then(file_stem))
-            .unwrap_or_else(|| word_doc.untitled_name())
-    })
-    .min_w(px(0.0))
-    .flex_shrink(1.0)
-    .whitespace_nowrap()
-    .text_size(px(font_size("label")))
-    .number_of_lines(1)
-    .text_overflow(EllipsizeMode::Tail);
+    let word = tab_actions::document_tab_title(shell.clone(), doc.clone());
     let badge = when(
         move || save_status::is_dirty(&doc),
         || {
@@ -218,6 +212,12 @@ fn side(
         .items_center()
         .gap(px(5.0))
         .px(px(6.0))
+        // In a horizontal shelf pair the chip and close target are fixed.
+        // Spend less on spacing so the title still has room beside them.
+        .style_when(
+            move || shelf && !down.get(),
+            |style| style.gap(px(2.0)).px(px(1.0)),
+        )
         .min_w(px(0.0))
         .rounded(px(metric("tabRadius") - 2.0))
         .app_class(CONTROL_STATES)
@@ -275,6 +275,9 @@ fn side(
         button.child(dynamic(icon)).child(word).child(badge)
     };
     let half = view()
+        .when(shelf, |half| {
+            half.on_layout(move |b: &Bounds<Points>| half_width.set(b.size.width.0))
+        })
         .group_named(TAB_CLOSE_GROUP)
         .w_full()
         .flex_1()
@@ -529,6 +532,7 @@ mod tests {
 
     #[derive(Default)]
     struct ShelfGeometry {
+        intrinsic: BTreeSet<NodeId>,
         parents: BTreeMap<NodeId, NodeId>,
         stems: BTreeMap<NodeId, &'static str>,
         scrolls: BTreeSet<NodeId>,
@@ -553,10 +557,14 @@ mod tests {
                 MountItem::Delete { id } => {
                     self.parents.remove(id);
                     self.stems.remove(id);
+                    self.intrinsic.remove(id);
                     self.scrolls.remove(id);
                     self.selected.remove(id);
                 }
                 MountItem::ViewProps { id, props } => {
+                    if props.test_id.as_deref() == Some("texzi.tab.intrinsic") {
+                        self.intrinsic.insert(*id);
+                    }
                     if props.accessibility.state.selected {
                         self.selected.insert(*id);
                     } else {
@@ -590,7 +598,9 @@ mod tests {
 
         fn text_in_button(&self, button: NodeId, stem: &str) -> NodeId {
             let matching = |(&node, &name): (&NodeId, &&str)| {
-                name == stem && self.ancestors(node).any(|parent| parent == button)
+                name == stem
+                    && !self.ancestors(node).any(|p| self.intrinsic.contains(&p))
+                    && self.ancestors(node).any(|parent| parent == button)
             };
             let mut matches = self.stems.iter().filter(|entry| matching(*entry));
             let (&node, _) = matches
@@ -604,8 +614,8 @@ mod tests {
         }
     }
 
-    fn settle_geometry(
-        core: &mut Core<ApproxTextEngine>,
+    fn settle_geometry<E: nsh_core::TextEngine>(
+        core: &mut Core<E>,
         labels: &mut BTreeMap<String, NodeId>,
         mut geometry: Option<&mut ShelfGeometry>,
     ) {
@@ -650,6 +660,7 @@ mod tests {
 
     #[test]
     fn paired_labels_strip_only_the_final_extension() {
+        use tab_actions::tab_stem as file_stem;
         assert_eq!(
             file_stem(Path::new("report.v2.md")).as_deref(),
             Some("report.v2")
@@ -709,6 +720,19 @@ mod tests {
 
     #[test]
     fn bookshelf_pair_and_its_controls_stay_inside_the_live_sidebar_scroll_slot() {
+        check_shelf_geometry(|| ApproxTextEngine, 14.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bookshelf_pair_titles_remain_readable_with_directwrite() {
+        check_shelf_geometry(nsh_platform_windows::DWriteTextEngine::default, 24.0);
+    }
+
+    fn check_shelf_geometry<E: nsh_core::TextEngine + 'static>(
+        engine: impl Fn() -> E,
+        short_width: f32,
+    ) {
         fn contains(container: nsh_core::Measurement, item: nsh_core::Measurement) -> bool {
             let tolerance = px(1.0);
             item.frame.size.width.0 > 0.0
@@ -724,7 +748,7 @@ mod tests {
         for down in [false, true] {
             SHELF_DOWN.set(down);
             let size = Size::new(px(960.0), px(640.0));
-            let mut core = Core::new(ApproxTextEngine, size);
+            let mut core = Core::new(engine(), size);
             core.set_environment(nsh_core::element::Environment {
                 os: Os::Windows,
                 window: size,
@@ -789,6 +813,18 @@ mod tests {
                         contains(button, text),
                         "axis={down} client={width} stem={stem:?} button={button:?} text={text:?}"
                     );
+                    eprintln!(
+                        "{case} group={i} title={} button={} slot={}",
+                        text.frame.size.width.0, button.frame.size.width.0, slot.frame.size.width.0
+                    );
+                    // ApproxTextEngine assigns 7 DIP per character to the
+                    // complete two-character short title. DirectWrite uses CJK advances.
+                    let minimum = if stem == SHORT_STEM {
+                        short_width
+                    } else {
+                        24.0
+                    };
+                    assert!(text.frame.size.width.0 >= minimum, "{case} {stem} {text:?}");
                     halves[i] = button;
                 }
                 if down {
@@ -801,8 +837,18 @@ mod tests {
                         halves[0].page.x + halves[0].frame.size.width <= halves[1].page.x + px(1.0)
                     );
                 }
+                // Even when scrolled under a floating corner, both halves
+                // and their close buttons stay before its left edge.
+                let corner_left = slot.page.x + slot.frame.size.width - px(16.0 + 28.0);
+                for half in halves {
+                    assert!(half.page.x + half.frame.size.width < corner_left, "{case}");
+                }
                 for close in ["关闭编辑组 1 的标签", "关闭编辑组 2"] {
                     let button = core.measure(labels[close]).unwrap();
+                    assert!(
+                        button.page.x + button.frame.size.width < corner_left,
+                        "{case}"
+                    );
                     assert!(
                         contains(pair, button),
                         "axis={down} client={width} close={close}"

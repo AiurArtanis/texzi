@@ -1,5 +1,6 @@
 //! A Windows hot key binds to the source observed by the native dispatch.
 
+mod migration;
 use super::{probe, trace};
 use std::{
     future::Future,
@@ -29,6 +30,7 @@ pub(super) fn install(
     retry: bool,
     still_current: impl Fn() -> bool + 'static,
 ) {
+    let default_key = keystroke == super::DEFAULT_SHORTCUT;
     let parsed = Shortcut::parse(keystroke, false).ok();
     let owner = Arc::new(NativeShortcutOwner::default());
     let open = blitz.draft_open.clone();
@@ -52,6 +54,7 @@ pub(super) fn install(
         let active = || owner.is_active() && untracked(&still_current);
         let Some((registration, mut queued)) = acquire_registration(
             retry,
+            default_key.then_some(|| migration::after_exit(&active)),
             &active,
             |available| blitz.registration.try_set(available),
             || {
@@ -112,6 +115,12 @@ pub(super) fn install(
                 Capture::Bound(source) if !draft_open => super::placement::sample(&source.identity),
                 _ => None,
             };
+            // Keep the pinned foreground only for a one-shot opening request.
+            // This is independent of adapter eligibility and never issues a permit.
+            let opening = match &notice.source {
+                Capture::Bound(source) if !draft_open => Some(source.identity.clone()),
+                _ => None,
+            };
             let action = notice.consume(
                 &owner,
                 registration,
@@ -124,26 +133,32 @@ pub(super) fn install(
             }
             match action {
                 Some(Action::Local(serial, input, until)) => {
+                    let generation = blitz.generation.get();
                     if run_on_main_thread(move || registration.foreground_input())
                         .await
                         .ok()
                         == Some(Some(input))
                         && active()
+                        && generation == blitz.generation.get()
                         && Instant::now() < until
                     {
                         blitz.open(blitz.local_invocation(serial, input));
                     }
                 }
                 Some(Action::FocusDraft) => blitz.focus_window(),
-                Some(Action::Open(invocation)) => blitz.open_at(invocation, anchor),
+                Some(Action::Open(invocation)) => {
+                    blitz.opening_source.replace(opening);
+                    blitz.open_at(invocation, anchor);
+                }
                 None => {}
             }
         }
     });
 }
 
-async fn acquire_registration<R, F>(
+async fn acquire_registration<R, F, H: Future<Output = bool>>(
     retry: bool,
+    mut handoff: Option<impl FnOnce() -> H>,
     active: impl Fn() -> bool,
     publish: impl Fn(Option<ShortcutRegistration>) -> bool,
     mut register: impl FnMut() -> F,
@@ -171,8 +186,17 @@ where
         if !active() || !publish(Some(state)) {
             return None;
         }
-        if registration.is_ok() || !retry {
+        if registration.is_ok() {
             return registration.ok();
+        }
+        if !retry {
+            if state != ShortcutRegistration::Failed(Some(0x8007_0581)) || !handoff.take()?().await
+            {
+                return None;
+            }
+            // Re-enter the ordinary registration path once. It rechecks both
+            // the binding owner and the current preference before dispatch.
+            continue;
         }
         timer(RETRY_SHORTCUT_INTERVAL).await;
     }
@@ -672,6 +696,61 @@ mod tests {
 
     const CONFLICT: u32 = 0x8007_0581;
 
+    #[test]
+    fn portable_handoff_retries_once_only_after_verified_exit_while_still_bound() {
+        use std::cell::Cell;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (failure, exited, bound, succeeds, retries) in [
+            (CONFLICT, true, true, true, 1),
+            (CONFLICT, true, true, false, 1),
+            (CONFLICT, false, true, false, 0),
+            (CONFLICT, true, false, false, 0),
+            (0x8007_0005, true, true, false, 0),
+        ] {
+            let active = Cell::new(true);
+            let mut attempts = 0;
+            let states = RefCell::new(Vec::new());
+            let result = rt.block_on(acquire_registration(
+                false,
+                Some(|| {
+                    assert_eq!(failure, CONFLICT);
+                    active.set(bound);
+                    std::future::ready(exited)
+                }),
+                || active.get(),
+                |state| {
+                    states.borrow_mut().push(state);
+                    true
+                },
+                || {
+                    attempts += 1;
+                    std::future::ready(if attempts == 2 && succeeds {
+                        Ok(())
+                    } else {
+                        Err(NativeShortcutError::Windows(failure as i32))
+                    })
+                },
+            ));
+            assert_eq!(attempts, 1 + retries);
+            assert_eq!(result.is_some(), succeeds);
+            let refused = Some(ShortcutRegistration::Failed(Some(failure)));
+            let mut expected = vec![None, refused];
+            if retries == 1 {
+                expected.extend([
+                    None,
+                    if succeeds {
+                        Some(ShortcutRegistration::Registered)
+                    } else {
+                        refused
+                    },
+                ]);
+            }
+            assert_eq!(states.into_inner(), expected);
+        }
+    }
+
     thread_local! {
         static REGISTRATIONS: RefCell<Option<(Publications, Publications)>> = const { RefCell::new(None) };
     }
@@ -690,6 +769,7 @@ mod tests {
                 let mut attempts = 0;
                 let _ = acquire_registration(
                     retry,
+                    None::<fn() -> std::future::Ready<bool>>,
                     || true,
                     |available| {
                         publications.borrow_mut().push(available);

@@ -24,6 +24,7 @@
 //! text that only differs in its colors
 //! (`TextEngine::draws_colors_from_text`).
 
+mod cluster_fallback;
 #[cfg(test)]
 mod mixed_font_tests;
 mod source_ink;
@@ -755,6 +756,8 @@ struct Stop {
 /// A final layout: plain data, drawn on the main thread.
 #[derive(Default)]
 pub(crate) struct WinLayout {
+    // Maximum distance of ink or a line edge from the baseline, in DIPs.
+    ink_radius: Option<f32>,
     runs: Vec<Run>,
     lines: Vec<Line>,
     attachments: Vec<Option<(f32, f32)>>,
@@ -1086,19 +1089,23 @@ fn is_break(unit: Option<&u16>) -> bool {
 }
 
 /// The line metrics of a configured layout.
-fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) {
+fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) -> bool {
     if buf.is_empty() {
         buf.resize(4, DWRITE_LINE_METRICS::default());
     }
     let mut count = 0u32;
     // SAFETY: COM calls with a buffer of the length passed.
-    unsafe {
-        if layout.GetLineMetrics(Some(buf), &mut count).is_err() && count as usize > buf.len() {
+    let ok = unsafe {
+        let first = layout.GetLineMetrics(Some(buf), &mut count);
+        if first.is_err() && count as usize > buf.len() {
             buf.resize(count as usize, DWRITE_LINE_METRICS::default());
-            let _ = layout.GetLineMetrics(Some(buf), &mut count);
+            layout.GetLineMetrics(Some(buf), &mut count).is_ok()
+        } else {
+            first.is_ok()
         }
-    }
+    };
     buf.truncate(count as usize);
+    ok && buf.len() == count as usize && !buf.is_empty()
 }
 
 /// What [`DWriteTextEngine::prepare`] makes.
@@ -1123,6 +1130,7 @@ pub struct Prepared {
     attributed: Option<Box<AttributedText>>,
     /// Line metrics of the last configuration (a reused buffer).
     lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
+    configured_width: Cell<Option<f32>>,
     /// The base style's size (lines without runs).
     base_size: f32,
     /// The width of an ellipsis at the end of a paragraph (0: none).
@@ -1481,6 +1489,9 @@ impl DWriteTextEngine {
             if let Some((at, style)) = ellipsis {
                 apply(range(at, at + 1), &style);
             }
+            if ellipsis.is_none() && t.attachments.is_empty() {
+                cluster_fallback::apply(self, &layout, format, text, t, pieces);
+            }
             for (a, object) in t.attachments.iter().zip(placeholders) {
                 if let Some(at) = to_cut(pieces, a.index) {
                     let _ = layout.SetInlineObject(object, range(at, at + 1));
@@ -1494,16 +1505,26 @@ impl DWriteTextEngine {
     /// how many of its lines show; their metrics are in `p.lines`.
     fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
         let Some(layout) = &p.layout else { return 0 };
+        let requested = width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0));
         let mut lines = p.lines.borrow_mut();
-        // SAFETY: COM calls on the engine thread's layout.
-        unsafe {
-            let _ = layout.SetMaxWidth(width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0)));
-            let _ = layout.SetMaxHeight(match p.max_lines {
-                0 => UNBOUNDED,
-                n => n as f32 * PITCH,
-            });
+        // Prepared owns one native layout. Only configure mutates its size;
+        // trimmed variants own separate layouts. Never reuse a failed call.
+        if p.configured_width.get() != Some(requested) {
+            p.configured_width.set(None);
+            // SAFETY: COM calls on the engine thread's layout.
+            let (w, h) = unsafe {
+                (
+                    layout.SetMaxWidth(requested),
+                    layout.SetMaxHeight(match p.max_lines {
+                        0 => UNBOUNDED,
+                        n => n as f32 * PITCH,
+                    }),
+                )
+            };
+            if line_metrics(layout, &mut lines) && w.is_ok() && h.is_ok() {
+                p.configured_width.set(Some(requested));
+            }
         }
-        line_metrics(layout, &mut lines);
         match p.max_lines {
             0 => lines.len(),
             n => lines.len().min(n as usize),
@@ -1739,6 +1760,9 @@ impl DWriteTextEngine {
 
     /// Draws `layout` into a recorder.
     fn record(layout: &IDWriteTextLayout, placeholders: &[IDWriteInlineObject]) -> Recording {
+        #[cfg(test)]
+        RECORDINGS.with(|count| count.set(count.get() + 1));
+        let _sample = nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Record, 1);
         let recorder = windows_core::ComObject::new(Recorder {
             placeholders: placeholders.iter().map(|p| p.as_raw() as usize).collect(),
             out: RefCell::default(),
@@ -1911,6 +1935,8 @@ impl TextEngine for DWriteTextEngine {
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Prepare, t.text.len());
         let text: Vec<u16> = t.text.encode_utf16().collect();
         let rtl = t
             .writing_direction
@@ -2011,12 +2037,15 @@ impl TextEngine for DWriteTextEngine {
             cut,
             attributed: (cut || ellipsis && paragraphs).then(|| Box::new(t.clone())),
             lines: RefCell::default(),
+            configured_width: Cell::new(None),
             base_size: base_style.font_size.0,
             ellipsis_width,
         }
     }
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Measure, p.text.len());
         let max_width = max_width.map(|m| m.0);
         let shown = self.configure(p, max_width);
         let Some(layout) = &p.layout else {
@@ -2055,17 +2084,25 @@ impl TextEngine for DWriteTextEngine {
     }
 
     fn first_baseline(&self, p: &Prepared, width: Points) -> Option<Points> {
-        // Typeset at the size it measures `width` wide, as the text is laid
-        // out: the baseline of its first line (a run's is the same `top +
-        // ascent`; the line, as a line of only a break or an attachment has
-        // no runs).
-        let layout = self.layout(p, self.measure(p, Some(width)));
-        let layout = layout.downcast::<WinLayout>()?;
-        let first = &layout.lines.first()?.info;
-        Some(first.y + first.ascender)
+        let _sample = nsh_base::synthetic_cost::enter(
+            nsh_base::synthetic_cost::Phase::Baseline,
+            p.text.len(),
+        );
+        // Match layout's second width and first stack entry exactly. The
+        // first top is zero; clipping, trimming and glyph painting do not
+        // feed back into the span/attachment extents. Do not record every
+        // glyph in the paragraph just to discard all its runs here.
+        let size = self.measure(p, Some(width));
+        if self.configure(p, Some(size.width.0)) == 0 {
+            return None;
+        }
+        let end = p.lines.borrow().first()?.length;
+        Some(Points(Self::line_box(p, 0, end).0))
     }
 
     fn layout(&self, p: &Prepared, size: Size<Points>) -> TextLayout {
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Layout, p.text.len());
         let shown = self.configure(p, Some(size.width.0));
         let Some(layout) = &p.layout else {
             return TextLayout(Arc::new(WinLayout::default()));
@@ -2103,10 +2140,15 @@ impl TextEngine for DWriteTextEngine {
         };
         // Where each line's trailing whitespace and line break start, in
         // the drawn layout's text (a cut one has its own).
-        let mut ends = Vec::new();
-        line_metrics(drawn, &mut ends);
+        let mut extra = Vec::new();
+        let line_ends = if cut.is_some() || p.configured_width.get().is_none() {
+            line_metrics(drawn, &mut extra);
+            &extra
+        } else {
+            &metrics
+        };
         let mut at = 0;
-        let ends: Vec<(u32, u32)> = ends
+        let ends: Vec<(u32, u32)> = line_ends
             .iter()
             .map(|l| {
                 at += l.length;
@@ -2269,6 +2311,9 @@ impl TextEngine for DWriteTextEngine {
                 },
                 runs: first..out.runs.len(),
             });
+        }
+        if out.lines.len() >= 256 {
+            out.ink_radius = out.measure_ink_radius();
         }
         TextLayout(Arc::new(out))
     }
@@ -2719,19 +2764,21 @@ impl Painter<'_> {
     fn paint(
         &self,
         text: &AttributedText,
-        layout: &WinLayout,
+        runs: &[Run],
         ox: f32,
         oy: f32,
         over: Option<Color>,
         source: Option<&source_ink::Foreground<'_>>,
     ) {
+        let _sample =
+            nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Paint, runs.len());
         let default = ResolvedTextStyle::default();
         let style = |index: u32| {
             text.spans
                 .get(span_at(&text.spans, index))
                 .map_or(&default, |s| &s.style)
         };
-        for run in &layout.runs {
+        for run in runs {
             let baseline = self.snap_y(oy + run.baseline);
             let rtl = run.rtl();
             let n = run.glyphs.len();
@@ -3009,7 +3056,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
         if shadow.radius <= Points::ZERO {
             painter.paint(
                 &drawn.text,
-                layout,
+                &layout.runs,
                 ox + shadow.offset_x.0,
                 oy + shadow.offset_y.0,
                 Some(shadow.color),
@@ -3026,7 +3073,55 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
         .color
         .or_else(|| state.live.as_ref()?.text_color());
     let source = source_ink::Foreground::for_row(&painter, state, drawn, layout);
-    painter.paint(&drawn.text, layout, ox, oy, color, source.as_ref());
+    let m = &painter.transform;
+    let runs = if layout.ink_radius.is_some()
+        && !cx.offscreen
+        && m.M12 == 0.0
+        && m.M21 == 0.0
+        && m.M22 == 1.0
+        && m.M11 == 1.0
+        && let Some(clip) = cx.visible()
+        && !drawn
+            .text
+            .spans
+            .iter()
+            .any(|s| s.style.decoration.underline || s.style.decoration.line_through)
+    {
+        let origin = m.M32 + oy;
+        layout.visible_runs(clip.top - origin, clip.bottom - origin, painter.px)
+    } else {
+        &layout.runs
+    };
+    painter.paint(&drawn.text, runs, ox, oy, color, source.as_ref());
+    if let Some(frame) = &cx.performance
+        && let Some(index) = frame.observed_column(
+            view,
+            &drawn.text.text,
+            source_ink::document_row(state.props.native_id.as_deref()),
+        )
+        && let Some(bounds) = range_bounds(state, index, index + 1)
+        && let Some(clip) = cx.visible()
+        && cx.alpha > 0.0
+        && !cx.offscreen
+    {
+        let local = rect_f(
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+        );
+        let world = crate::compose::map_bounds(&cx.transform.to_3x2(), &local);
+        if let Some(visible) = crate::render::intersection(&clip, &world)
+            && cx.damage.as_ref().is_none_or(|areas| {
+                areas
+                    .iter()
+                    .any(|a| crate::render::intersection(a, &visible).is_some())
+            })
+            && let Some(frame) = &mut cx.performance
+        {
+            frame.glyph_painted(view, &drawn.text.text);
+        }
+    }
     if let Some(frame) = &mut cx.performance {
         frame.painted(
             &drawn.text.text,
@@ -3097,7 +3192,7 @@ fn draw_shadow(
                 res.recorder.SetTransform(&Matrix3x2::identity());
                 painter.paint(
                     &drawn.text,
-                    layout,
+                    &layout.runs,
                     drawn.content.origin.x.0,
                     drawn.content.origin.y.0,
                     Some(Color::BLACK),
@@ -3640,6 +3735,65 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
 }
 
 impl WinLayout {
+    // Use actual fallback faces, including every translated color layer.
+    // Never infer ink bounds just from the nominal line height.
+    fn measure_ink_radius(&self) -> Option<f32> {
+        use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_METRICS1, IDWriteFontFace1};
+        let mut bounds = FxHashMap::default();
+        let mut extent =
+            |face: &IDWriteFontFace, size: f32, offsets: &[DWRITE_GLYPH_OFFSET]| -> Option<f32> {
+                let ratio = *bounds.entry(face.as_raw()).or_insert_with(|| {
+                    let font = face.cast::<IDWriteFontFace1>().ok()?;
+                    let mut metrics = DWRITE_FONT_METRICS1::default();
+                    // SAFETY: the run keeps the face alive, and metrics is writable.
+                    unsafe { font.GetMetrics(&mut metrics) };
+                    let em = metrics.Base.designUnitsPerEm;
+                    let height = f32::from(metrics.glyphBoxTop)
+                        .abs()
+                        .max(f32::from(metrics.glyphBoxBottom).abs());
+                    (em > 0 && height > 0.).then(|| height / f32::from(em))
+                });
+                let offset = offsets
+                    .iter()
+                    .map(|o| o.ascenderOffset.abs())
+                    .fold(0.0, f32::max);
+                Some(ratio? * size + offset)
+            };
+        let mut radius = 0.0_f32;
+        for line in &self.lines {
+            radius = radius
+                .max(line.info.ascender.0.abs())
+                .max(line.info.descender.0.abs());
+        }
+        let mut last = f32::NEG_INFINITY;
+        for run in &self.runs {
+            if !run.baseline.is_finite() || run.baseline < last {
+                return None;
+            }
+            last = run.baseline;
+            radius = radius.max(extent(&run.font.face.0, run.font.size, &run.offsets)?);
+            for layer in run.layers.as_deref().unwrap_or_default() {
+                radius =
+                    radius.max(layer.dy.abs() + extent(&layer.face.0, layer.size, &layer.offsets)?);
+            }
+        }
+        radius.is_finite().then_some(radius)
+    }
+
+    fn visible_runs(&self, top: f32, bottom: f32, pixel: f32) -> &[Run] {
+        let Some(radius) = self.ink_radius else {
+            return &self.runs;
+        };
+        if !top.is_finite() || !bottom.is_finite() || bottom < top {
+            return &self.runs;
+        }
+        // Include baseline snapping and antialiasing at the clip edges.
+        let guard = radius + 2.0 * pixel;
+        let first = self.runs.partition_point(|r| r.baseline < top - guard);
+        let end = self.runs.partition_point(|r| r.baseline <= bottom + guard);
+        &self.runs[first..end]
+    }
+
     /// The glyphs of `line` with their left edge and advance (content
     /// coordinates), cluster offset and whether their run is right to
     /// left.
@@ -3918,6 +4072,11 @@ impl WinLayout {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static RECORDINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4089,6 +4248,54 @@ mod tests {
     }
 
     #[test]
+    fn tall_layout_keeps_visible_glyphs_and_can_fall_back_to_all_runs() {
+        let engine = engine();
+        let value = "中文 abc 😀 אבג e\u{301} ".repeat(1200);
+        let t = text(&[(&value, plain(16.0))]);
+        let prepared = engine.prepare(&t);
+        let size = engine.measure(&prepared, Some(px(128.0)));
+        let layout = engine.layout(&prepared, size);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        assert!(l.lines.len() >= 256 && l.ink_radius.is_some());
+        for k in [0, l.lines.len() / 2, l.lines.len() - 1] {
+            let line = &l.lines[k];
+            let y = line.info.y.0;
+            let runs = l.visible_runs(y, y + line.info.height.0, 0.8);
+            assert!(runs.len() < l.runs.len() / 2);
+            assert!(!line.runs.is_empty());
+            for run in &l.runs[line.runs.clone()] {
+                assert!(runs.iter().any(|r| std::ptr::eq(r, run)));
+            }
+        }
+        assert_eq!(l.visible_runs(f32::NAN, 0., 1.).len(), l.runs.len());
+    }
+
+    #[test]
+    fn configured_width_follows_wrap_changes_and_return_to_previous_width() {
+        let engine = engine();
+        let sample = "中 English 😀 word ".repeat(120);
+        let t = text(&[(&sample, plain(16.0))]);
+        let p = engine.prepare(&t);
+        for width in [
+            None,
+            Some(px(121.5)),
+            Some(px(121.5)),
+            Some(px(342.0)),
+            Some(px(121.5)),
+        ] {
+            let size = engine.measure(&p, width);
+            let fresh = engine.prepare(&t);
+            assert_eq!(size, engine.measure(&fresh, width));
+            assert_eq!(
+                p.configured_width.get(),
+                Some(width.map_or(UNBOUNDED_WIDTH, |w| w.0))
+            );
+            let lines = engine.lines(&engine.layout(&p, size));
+            assert_eq!(lines, engine.lines(&engine.layout(&fresh, size)));
+        }
+    }
+
+    #[test]
     fn wrapping_widths() {
         let engine = engine();
         let t = text(&[("The quick brown fox jumps over the lazy dog", plain(15.0))]);
@@ -4227,6 +4434,25 @@ mod tests {
     /// A text's first baseline (what `align-items: baseline` lines it up
     /// by) is where its first line is drawn, wrapped or not, and grows
     /// with the font.
+    #[test]
+    fn first_baseline_matches_full_layout_without_recording_wrapped_runs() {
+        let engine = engine();
+        let tail = "中文 English 😀 | 0123456789 xxxxxxxxxxxxxxxxxxxxxxxx  ".repeat(256);
+        let t = text(&[("中", plain(23.)), (&tail, plain(16.))]);
+        let p = engine.prepare(&t);
+        for width in [px(317.25), px(710.)] {
+            let before = RECORDINGS.with(|c| c.get());
+            let actual = engine.first_baseline(&p, width);
+            assert_eq!(RECORDINGS.with(|c| c.get()), before);
+            let size = engine.measure(&p, Some(width));
+            let layout = engine.layout(&p, size);
+            let lines = engine.lines(&layout);
+            assert!(lines.len() > 100);
+            assert_eq!(actual, Some(lines[0].y + lines[0].ascender));
+            assert!(RECORDINGS.with(|c| c.get()) > before);
+        }
+    }
+
     #[test]
     fn the_first_baseline_is_the_first_lines() {
         let engine = engine();
@@ -4934,7 +5160,7 @@ mod tests {
                         scale,
                         px: 1.0 / scale,
                     };
-                    painter.paint(&t, l, 0.0, 0.0, None, None);
+                    painter.paint(&t, &l.runs, 0.0, 0.0, None, None);
                     gfx.dc.EndDraw(None, None).unwrap();
                     gfx.dc.SetTarget(None);
                     let read = gfx

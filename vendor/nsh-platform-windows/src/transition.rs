@@ -130,6 +130,21 @@ pub(crate) fn removing(
     let Some(t) = animation.and_then(|a| a.delete) else {
         return false;
     };
+    // configureNext covers a complete commit. A Spotlight dismissal may
+    // also replace editor/settings nodes; never retain those in its fade.
+    if t == nsh_core::LayoutTransition::new(
+        nsh_core::LayoutCurve::bezier(0.4, 0.0, 1.0, 1.0),
+        120.0,
+    ) {
+        let mut node = Some(view.clone());
+        loop {
+            let Some(current) = node else { return false };
+            if current.state().props.test_id.as_deref() == Some("texzi.spotlight.sheet") {
+                break;
+            }
+            node = current.parent_view();
+        }
+    }
     if view.parent_view().is_none() || reduce_motion(surface) || navigated(view) {
         return false;
     }

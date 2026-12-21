@@ -73,18 +73,65 @@ fn container_word(text: &str) -> bool {
     chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) && chars.all(diacritic)
 }
 
-// An isolated single line cannot gain a GFM delimiter row from an insertion
-// inside a word. Require the pipes and both flanking spaces to survive verbatim.
-fn literal_pipe_insert(raw: &str, left: &str, right: &str, inserted: &str) -> bool {
-    container_word(inserted)
-        && left
-            .trim_end_matches(diacritic)
-            .ends_with(char::is_alphanumeric)
-        && right.starts_with(char::is_alphanumeric)
+// An isolated line cannot gain a delimiter row from a word-interior edit.
+// For erasure, keep a letter on both sides and never remove a delimiter,
+// whitespace or part of an unverified non-ASCII cluster.
+fn literal_pipe_edit(raw: &str, left: &str, removed: &str, right: &str, inserted: &str) -> bool {
+    let inside_word = if removed.is_empty() {
+        container_word(inserted)
+            && left
+                .trim_end_matches(diacritic)
+                .ends_with(char::is_alphanumeric)
+            && right.starts_with(char::is_alphanumeric)
+    } else {
+        inserted.is_empty()
+            && matches!(removed.as_bytes(), [c] if c.is_ascii_alphabetic())
+            && left.as_bytes().last().is_some_and(u8::is_ascii_alphabetic)
+            && right
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+    };
+    inside_word
         && raw.contains(" | ")
         && raw.split(" | ").all(|part| {
             !part.trim().is_empty() && part.chars().all(|ch| BlockKind::Paragraph.allows(ch))
         })
+}
+
+/// Prove a word edit in the only visible line, without reparsing the line.
+/// The adapter must validate the paragraph, the immutable source including
+/// any trailing spaces/EOL, both grapheme seams and the actual rich target.
+/// No punctuation that can introduce Markdown is admitted. A literal pipe
+/// cannot introduce a table without a second line.
+pub fn literal_line_edit(
+    previous: &str,
+    range: Range<usize>,
+    inserted: &str,
+    target: &std::sync::Arc<str>,
+) -> Option<crate::mapping::SharedUnits> {
+    let left = previous.get(..range.start)?;
+    let right = previous.get(range.end..)?;
+    let removed = previous.get(range)?;
+    if removed.is_empty() == inserted.is_empty()
+        || !left
+            .trim_end_matches(diacritic)
+            .ends_with(char::is_alphabetic)
+        || !right.starts_with(char::is_alphabetic)
+        || !container_word(inserted)
+        || !container_word(removed)
+        || target.strip_prefix(left)?.strip_prefix(inserted)? != right
+    {
+        return None;
+    }
+    if previous.contains('|') {
+        if !literal_pipe_edit(previous, left, removed, right, inserted) {
+            return None;
+        }
+    } else if !previous.chars().all(|c| BlockKind::Paragraph.allows(c)) {
+        return None;
+    }
+    Some(crate::mapping::SharedUnits::literal_line(target.clone()))
 }
 
 impl<'a> BlockEdit<'a> {
@@ -130,8 +177,7 @@ impl<'a> BlockEdit<'a> {
         });
         if !ordinary
             && (kind != BlockKind::Paragraph
-                || !removed.is_empty()
-                || !literal_pipe_insert(raw, left, right, inserted)
+                || !literal_pipe_edit(raw, left, removed, right, inserted)
                 // Projected blank paragraphs alone are no saving over a full import.
                 || (before.trim().is_empty() && after.trim().is_empty()))
         {
@@ -181,7 +227,7 @@ impl<'a> BlockEdit<'a> {
     }
 
     /// Require a single unmarked leaf matching the old source verbatim, and
-    /// grapheme boundaries at both the old and the new insertion seams.
+    /// grapheme boundaries at both the old and the new edit seams.
     pub fn requires_literal_paragraph(&self) -> bool {
         self.literal_paragraph
     }
@@ -383,4 +429,32 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn literal_word_proof_excludes_structure_and_nonlocal_changes() {
+    let prove = |s: &str, range: Range<usize>, text: &str, target: &str| {
+        literal_line_edit(s, range, text, &target.into()).is_some()
+    };
+    assert!(prove("中文", 3..3, "𠀀", "中𠀀文"));
+    assert!(prove("甲𠀀乙", 3..7, "", "甲乙"));
+    assert!(prove("ab | cd", 1..1, "e\u{301}", "ae\u{301}b | cd"));
+    for s in [
+        "ab|cd",
+        "ab | cd\n",
+        "ab\\*",
+        "ab &amp;",
+        "ab __cd__",
+        "ab | [id]",
+        "ab $x$",
+        "ab🙂\t",
+    ] {
+        assert!(!prove(s, 1..1, "Z", &s.replacen("ab", "aZb", 1)), "{s:?}");
+    }
+    for inserted in ["", " ", "|", ">", "?", "\n", "[link]", "\u{301}"] {
+        assert!(!prove("ab", 1..1, inserted, &format!("a{inserted}b")));
+    }
+    assert!(!prove("aKb", 1..2, "X", "aXb"));
+    assert!(!prove("ab | cd", 1..1, "K", "aKb | cx"));
+    assert!(!prove("a中b | cd", 1..4, "", "ab | cd"));
 }

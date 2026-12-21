@@ -1387,7 +1387,7 @@ pub(crate) fn client_point_is_content(hwnd: HWND, lparam: LPARAM) -> bool {
 /// there, when it is over the app's content in window `hwnd`: not over
 /// another window, a border, the system's title bar or a drawn caption
 /// button.
-fn content_under_pointer(surface: &Surface, hwnd: HWND) -> Option<((f32, f32), u32)> {
+pub(crate) fn content_under_pointer(surface: &Surface, hwnd: HWND) -> Option<((f32, f32), u32)> {
     let mut p = POINT::default();
     // SAFETY: a query with a local out value.
     unsafe { GetCursorPos(&mut p) }.ok()?;
@@ -2514,7 +2514,10 @@ pub(crate) fn may_return_from_draft(
     surface: &Surface,
     (hwnd, id): (usize, nsh_core::NodeId),
 ) -> bool {
-    if crate::keyboard::focused_in(surface, nsh_core::ROOT_ID).is_some() {
+    let Some((main, _)) = crate::app_window::workbench(surface) else {
+        return false;
+    };
+    if crate::keyboard::focused_in(surface, main).is_some() {
         return false;
     }
     let Some(field) = crate::text_input::focused(surface) else {
@@ -2531,17 +2534,18 @@ impl TextMenuTarget {
     /// Resolve only an attached input inside the original main-window editor.
     pub fn editor_window(body: nsh_core::NodeId, input: nsh_core::NodeId) -> Option<usize> {
         let surface = crate::surface::task_surface()?;
+        let (main, hwnd) = crate::app_window::workbench(&surface)?;
         let leaf = surface.view(input)?;
         if !leaf.attached()
             || leaf.kind() != nsh_core::ViewKind::Input
-            || crate::app_window::window_of(&surface, &leaf) != nsh_core::ROOT_ID
+            || crate::app_window::window_of(&surface, &leaf) != main
         {
             return None;
         }
         let mut node = Some(leaf);
         while let Some(view) = node {
             if view.id() == body {
-                return Some(surface.hwnd().0 as usize);
+                return Some(hwnd.0 as usize);
             }
             node = view.parent_view();
         }

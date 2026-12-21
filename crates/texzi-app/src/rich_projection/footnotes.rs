@@ -5,8 +5,8 @@ use nsh_base::rich_editor::model::Node;
 
 pub(super) const NODE: &str = "footnoteReference";
 
-/// GFM leaves references without a definition as text. Quiet still draws
-/// them as references; clicking one simply has no destination.
+/// Recognize the same candidate spans in a live transaction and on import.
+/// A reference in plain paragraph text only binds to an exact destination.
 pub(super) fn recognize_unresolved(node: &mut mdast::Node, source: &str) {
     if matches!(
         node,
@@ -215,6 +215,39 @@ pub(crate) fn id_of_reference(node: &Node) -> Option<&str> {
     (len == raw.len()).then_some(id)
 }
 
+/// A missing or differently cased definition must not turn an editable
+/// spelling into one atomic Backspace target when the document is reopened.
+/// Use only exposed top-level paragraphs, as in footnote_destination. Leave
+/// container and marked inline content to their own importers.
+pub(super) fn unbound_in_paragraphs(tree: &mdast::Node, source: &str) -> Vec<usize> {
+    let Some(children) = tree.children() else {
+        return Vec::new();
+    };
+    let paragraphs = children.iter().filter_map(|child| match child {
+        mdast::Node::Paragraph(p) => Some(p),
+        _ => None,
+    });
+    let definitions = paragraphs
+        .clone()
+        .filter_map(|p| {
+            let span = p.position.as_ref()?;
+            quiet_core::paste::footnote_def(source.get(span.start.offset..span.end.offset)?)
+        })
+        .collect::<std::collections::HashSet<_>>();
+    paragraphs
+        .flat_map(|p| &p.children)
+        .filter_map(|child| {
+            let mdast::Node::FootnoteReference(note) = child else {
+                return None;
+            };
+            let span = note.position.as_ref()?;
+            let raw = source.get(span.start.offset..span.end.offset)?;
+            let (id, len) = quiet_core::paste::footnote_ref(raw)?;
+            (len == raw.len() && !definitions.contains(id)).then_some(span.start.offset)
+        })
+        .collect()
+}
+
 pub(super) fn keep_literal(node: &mut mdast::Node, source: &str, starts: &[usize]) {
     if let mdast::Node::FootnoteReference(r) = node
         && let Some(span) = &r.position
@@ -233,12 +266,13 @@ pub(super) fn keep_literal(node: &mut mdast::Node, source: &str, starts: &[usize
 }
 
 impl super::Projection {
-    /// Check both representations of an authored note: opening the document
-    /// creates an object. First verify newly entered brackets as editable text.
-    /// The owner can then resolve a completed reference to an existing definition.
-    /// Every other node and mark must still match the edit.
+    /// Match the actual input steps before normalizing the display. Typing
+    /// creates text, while deleting a definition leaves the old atoms in
+    /// place. The owner verifies both transitions before committing any bytes.
     pub(crate) fn parse_live(next: &Node, raw: String) -> Result<Self, String> {
-        let parsed = Self::parse(next.ty().schema(), raw)?;
+        #[cfg(test)]
+        super::FULL_PARSE_COUNT.set(super::FULL_PARSE_COUNT.get() + 1);
+        let parsed = Self::parse_notes(next.ty().schema(), raw, Vec::new(), true, None)?;
         if &parsed.doc == next || !parsed.source.contains("[^") {
             return Ok(parsed);
         }
@@ -272,7 +306,7 @@ impl super::Projection {
         if literal.is_empty() {
             return Ok(parsed);
         }
-        Self::parse_with_literal_notes(next.ty().schema(), parsed.source, literal)
+        Self::parse_notes(next.ty().schema(), parsed.source, literal, true, None)
     }
 
     /// Source-driven commands (for example a link properties form) construct
@@ -337,42 +371,37 @@ pub(crate) mod tests {
     use crate::quiet_input_tests::run_case;
     use serde_json::json;
 
-    pub(crate) fn typed_and_reopened(saved: &serde_json::Value, note: &serde_json::Value) -> bool {
-        let Some(spelling) = note.as_str() else {
+    pub(crate) fn typed_and_reopened(
+        saved: &serde_json::Value,
+        spelling: &str,
+        count: usize,
+    ) -> bool {
+        let Some((id, len)) = quiet_core::paste::footnote_ref(spelling) else {
             return false;
         };
-        fn as_typed(node: &mut serde_json::Value, spelling: &str) -> usize {
-            let Some(children) = node.get_mut("content").and_then(|c| c.as_array_mut()) else {
-                return 0;
-            };
-            let mut converted = 0;
-            let mut joined: Vec<serde_json::Value> = Vec::new();
-            for mut child in std::mem::take(children) {
-                if child["type"] == super::NODE && child["attrs"]["source"] == spelling {
-                    child = json!({"type":"text","text":spelling});
-                    converted += 1;
-                } else {
-                    converted += as_typed(&mut child, spelling);
-                }
-                if child["type"] == "text"
-                    && let Some(previous) = joined.last_mut()
-                    && previous["type"] == "text"
-                    && previous["marks"] == child["marks"]
-                {
-                    previous["text"] = json!(format!(
-                        "{}{}",
-                        previous["text"].as_str().unwrap(),
-                        child["text"].as_str().unwrap()
-                    ));
-                } else {
-                    joined.push(child);
-                }
-            }
-            *children = joined;
-            converted
+        let schema = super::super::manager();
+        let saved_source = saved["raw"].as_str().unwrap().to_owned();
+        let p = super::super::Projection::parse(schema.schema(), saved_source).unwrap();
+        if count == 0 || len != spelling.len() || p.footnote_destination(id).is_some() {
+            return false;
         }
-        let mut expected = saved["reopened"].clone();
-        as_typed(&mut expected, spelling) == 1 && saved["model"] == expected
+        // No normalization of the fresh model is permitted. Pending notes
+        // have to be editable text in both states, at actual mapped spans.
+        saved["model"] == saved["reopened"]
+            && saved["model"] == p.doc.to_json()
+            && p.literal_footnotes
+                .iter()
+                .filter(|&&start| {
+                    p.source[start..].starts_with(spelling)
+                        && p.rich_position(start)
+                            .zip(p.rich_position(start + len))
+                            .is_some_and(|(a, b)| {
+                                b == a + spelling.encode_utf16().count()
+                                    && p.doc.text_between(a, b, None, None) == spelling
+                            })
+                })
+                .count()
+                == count
     }
     #[test]
     fn existing_reference_and_marked_definition_keep_their_authored_source() {
@@ -409,15 +438,27 @@ pub(crate) mod tests {
             "A &amp; [^first] with \\[^escaped] and `[^orphan]`, plus [^last] and [^ unfinished"
                 .to_owned();
         let m = super::super::manager();
-        let p = super::super::Projection::parse(m.schema(), raw.clone()).unwrap();
+        // The importer still recognizes these two genuine spans (and no
+        // escaped or code spelling) before resolving their editability.
+        let recognized =
+            super::super::Projection::parse_notes(m.schema(), raw.clone(), Vec::new(), true, None)
+                .unwrap();
         let mut ids = Vec::new();
-        p.doc.descendants(&mut |n, _, _, _| {
+        recognized.doc.descendants(&mut |n, _, _, _| {
             if let Some(id) = id_of_reference(n) {
                 ids.push(id.to_owned());
             }
             true
         });
         assert_eq!(ids, ["first", "last"]);
+        let p = super::super::Projection::parse(m.schema(), raw.clone()).unwrap();
+        assert_eq!(recognized.unbound_atoms, p.literal_footnotes);
+        assert_eq!(
+            p.literal_footnotes,
+            [raw.find("[^first]").unwrap(), raw.find("[^last]").unwrap()]
+        );
+        assert!(p.doc.text_content().contains("[^first]"));
+        assert!(p.doc.text_content().contains("[^last]"));
         assert!(p.footnote_destination("first").is_none());
         assert!(p.doc.text_content().contains("[^escaped]"));
         assert!(p.doc.text_content().contains("[^orphan]"));
@@ -440,6 +481,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn typing_the_definition_later_resolves_matching_notes_in_the_same_history_entry() {
+        for (start, typed, id, matches, target) in [
+            ("", "AB[^1]", "1", 1, 8),
+            ("A", "[^q]B[^q]", "q", 2, 9),
+            ("前𠀀", "[^甲]", "甲", 1, 9),
+        ] {
+            let token = format!("[^{id}]");
+            let mut steps: Vec<_> = typed.chars().map(|c| json!({"text": c})).collect();
+            steps.extend([json!({"key":"enter"}), json!({"key":"enter"})]);
+            steps.extend(token.chars().map(|c| json!({"text": c})));
+            steps.extend([
+                json!({"text":":","selection":[target+5,target+5],"save":true}),
+                json!({"text":" "}),
+                json!({"text":"C"}),
+                json!({"text":"D","save":true}),
+                json!({"footnote":id,"selection":[target,target],"offset":0,"unpublished":true}),
+            ]);
+            let mut pending = json!({});
+            for op in ["undo", "redo"] {
+                for depth in 1..=3 {
+                    pending[format!("{op}-{depth}")] = json!({"token":token, "count":matches});
+                }
+            }
+            // Empty documents use the Windows default EOL. The seeded
+            // documents retain their BOM, EOL and unrelated final paragraph.
+            let suffix = if start.is_empty() {
+                ""
+            } else {
+                "\n\n__尾__ &amp;\n"
+            };
+            let case = json!({
+                "id":format!("late-note-{id}"), "source":format!("{start}|{suffix}"),
+                "steps":steps, "requiresEdit":true, "pendingNotes":pending, "bom":!start.is_empty(),
+                "final":format!("{start}{typed}\n\n\n\n{token}:&#32;CD{suffix}"),
+            });
+            run_case(&case, "\r\n");
+            if !start.is_empty() {
+                run_case(&case, "\n");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_definition_invalidates_the_jump_without_removing_the_reference() {
+        let raw = "AB[^1]\n\n‹[^1]: CD›\n\nTail __keep__\n";
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({
+                    "id":"note-remove-target","source":raw,"bom":true,"requiresEdit":true,
+                    "steps":[
+                        {"key":"delete","ownUndo":true,"selection":[9,9],"save":true},
+                        {"footnote":"1","selection":[9,9],"unpublished":true},
+                        {"undo":true}, {"footnote":"1","selection":[6,6],"offset":0,"unpublished":true},
+                        {"undo":false}, {"footnote":"1","selection":[9,9],"unpublished":true}
+                    ],
+                    "final":"AB[^1]\n\n\n\nTail __keep__\n"
+                }),
+                eol,
+            );
+        }
+    }
+
+    #[test]
     fn typing_a_new_reference_keeps_every_key_and_reopens_as_a_note() {
         for eol in ["\n", "\r\n"] {
             run_case(
@@ -450,8 +554,63 @@ pub(crate) mod tests {
             );
         }
         let m = super::super::manager();
-        let p = super::super::Projection::parse(m.schema(), "QA [^qa]tail".to_owned()).unwrap();
+        let unbound =
+            super::super::Projection::parse(m.schema(), "QA [^qa]tail".to_owned()).unwrap();
+        assert_eq!(unbound.doc.text_content(), "QA [^qa]tail");
+        assert_eq!(unbound.rich_position(8), Some(9));
+        let p =
+            super::super::Projection::parse(m.schema(), "QA [^qa]tail\n\n[^qa]: exact".to_owned())
+                .unwrap();
         assert_eq!(id_of_reference(&p.blocks[0].node.child(1)), Some("qa"));
+    }
+
+    #[test]
+    fn pending_text_and_bound_notes_have_the_same_keyboard_edges_after_reopen() {
+        for (suffix, bound) in [
+            ("\n\nTail __keep__ &amp;\n", false),
+            ("\n\n[^QA]: different\n", false),
+            ("\n\n[^qa]: exact\n", true),
+        ] {
+            for opened in [false, true] {
+                let src = if opened { "QA [^qa]|tail" } else { "QA |tail" };
+                let mut steps = Vec::new();
+                if !opened {
+                    let at = if bound { 5 } else { 9 };
+                    steps.extend("[^qa".chars().map(|c| json!({"text":c})));
+                    steps.push(json!({"text":"]","save":true,"selection":[at,at],
+                        "raw":format!("QA [^qa]tail{suffix}")}));
+                }
+                for (backspace, expected) in [
+                    (true, if bound { "QA tail" } else { "QA [^qatail" }),
+                    (
+                        false,
+                        if bound {
+                            "QA Ω[^qa]tail"
+                        } else {
+                            "QA [^qaΩ]tail"
+                        },
+                    ),
+                ] {
+                    let mut actions = steps.clone();
+                    let at = if bound { 4 } else { 8 };
+                    if backspace {
+                        actions.push(json!({"key":"backspace","ownUndo":true,"selection":[at,at]}));
+                    } else {
+                        actions.push(json!({"key":"left","selection":[at,at]}));
+                        actions.push(json!({"text":"Ω","ownUndo":true,"selection":[at+1,at+1]}));
+                    }
+                    for eol in ["\n", "\r\n"] {
+                        run_case(
+                            &json!({
+                                "id":"note-keyboard-pair","source":format!("{src}{suffix}"),
+                                "bom":true,"steps":actions,"final":format!("{expected}{suffix}")
+                            }),
+                            eol,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

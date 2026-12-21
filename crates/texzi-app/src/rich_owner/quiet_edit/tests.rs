@@ -7,6 +7,166 @@ fn replay(case: serde_json::Value) {
 }
 
 #[test]
+fn empty_document_atom_rules_keep_literal_undo_and_reopen() {
+    for (id, input, result) in [
+        ("Q-RULE-DASH", "---", "---\n\n"),
+        ("Q-RULE-IMAGE", "![AB](missing.png)", "![AB](missing.png)"),
+        ("Q-RULE-UNDERLINE", "~AB~", "<u>AB</u>"),
+    ] {
+        let mut steps: Vec<_> = input
+            .chars()
+            .map(|ch| json!({"text":ch.to_string()}))
+            .collect();
+        steps.last_mut().unwrap()["ruleText"] = json!(input);
+        // Empty files have no author EOL and start with the Windows default.
+        crate::quiet_input_tests::run_case(
+            &json!({
+                "id":id,"source":"|","steps":steps,"final":result
+            }),
+            "\r\n",
+        );
+    }
+}
+
+#[test]
+fn two_quote_markers_keep_the_inner_blank_and_typed_history() {
+    replay(json!({
+        "id":"Q-QUOTE-INNER-MARKER","source":"|\n\n__尾__\n",
+        "steps":[{"text":">"},{"text":" "},{"text":">"},
+              {"text":" ","path":"doc/blockquote/blockquote/paragraph","offset":0,
+               "raw":"> > \n\n__尾__\n","save":true},
+              {"undo":true,"path":"doc/blockquote/paragraph","textContent":"> "},
+              {"undo":false,"path":"doc/blockquote/blockquote/paragraph","offset":0},
+              {"text":"AB","textContent":"AB"}],
+        "untouchedSuffix":"\n\n__尾__\n","final":"> > AB\n\n__尾__\n"
+    }));
+}
+
+#[test]
+fn pending_stars_before_text_preserve_the_unselected_suffix() {
+    for (source, head, tail) in [("|tail", "", "tail"), ("A |中", "A ", "中")] {
+        replay(json!({
+            "id":"Q-STRONG-BEFORE-WORD","source":source,
+            "steps":[{"text":"*"},{"text":"*"},{"text":"A"},{"text":"B"},
+                {"text":"*"},{"text":"*","ruleText":format!("{head}**AB**{tail}"),
+                 "textContent":format!("{head}AB{tail}")}],
+            "untouchedSuffix":tail,"final":format!("{head}**AB**{tail}")
+        }));
+    }
+}
+
+#[test]
+fn leading_angle_bracket_keeps_the_following_literal_keystrokes() {
+    for literal in ["<div>AB</div>", "<https://example.invalid/AB>"] {
+        let mut steps: Vec<_> = literal
+            .chars()
+            .map(|ch| json!({"text":ch.to_string()}))
+            .collect();
+        steps.last_mut().unwrap()["textContent"] = json!(literal);
+        replay(json!({"id":"Q-LEADING-ANGLE","source":"|","steps":steps,
+                      "requiresEdit":true,"exactKeySequence":true}));
+    }
+}
+
+#[test]
+fn unsupported_highlight_keeps_the_last_equal_as_text() {
+    replay(json!({"id":"Q-DOUBLE-EQUAL","source":"|\n\n__Keep__\n",
+        "steps":[{"text":"="},{"text":"="},{"text":"A"},{"text":"B"},{"text":"="},
+            {"text":"=","textContent":"==AB==","offset":6}],
+        "untouchedSuffix":"\n\n__Keep__\n","final":"==AB==\n\n__Keep__\n"}));
+}
+
+#[test]
+fn clearing_visible_text_preserves_authored_padding_and_code_fences() {
+    for (source, expected, path) in [
+        ("  ‹AB›  ", "    ", "doc/paragraph"),
+        ("\t‹AB›", "\t", "doc/paragraph"),
+        ("    ‹字𠀀›\n", "    \n", "doc/paragraph"),
+        ("```js\n‹AB›\n```", "```js\n\n```", "doc/codeBlock"),
+        ("~~~\n‹AB›\n~~~", "~~~\n\n~~~", "doc/codeBlock"),
+        ("```\n‹AB›", "```\n", "doc/codeBlock"),
+        ("```\n‹AB›\n", "```\n\n", "doc/codeBlock"),
+    ] {
+        for reverse in [false, true] {
+            replay(json!({
+                "id":"Q-DELETE-BODY", "source":source, "bom":true, "reverseSelection":reverse,
+                "steps":[{"key":"delete","raw":expected,"path":path,"textContent":"","offset":0,"ownUndo":true}],
+                "final":expected
+            }));
+        }
+    }
+    // Unescaped spellings would lose a hardBreak or the visible trailing space.
+    for (source, expected) in [("‹AB›  \nCD", "\\\nCD"), ("####### ‹AB›", "#######&#32;")] {
+        replay(json!({"id":"Q-DELETE-STRUCTURE","source":source,
+            "steps":[{"key":"delete","ownUndo":true}],"final":expected}));
+    }
+}
+
+#[test]
+fn selected_line_deletion_preserves_the_soft_eol_and_one_undo() {
+    for (source, expected, text, offset) in [
+        ("‹AB›\nCD", "\nCD", "CD", 0),
+        ("CD\n‹AB›", "CD\n", "CD", 2),
+        ("‹字𠀀›\nCD\nEF", "\nCD\nEF", "CD\nEF", 0),
+        ("‹AB›\n__CD__", "\n__CD__", "CD", 0),
+        ("  ‹AB›\nCD", "  \nCD", "CD", 0),
+        ("> ‹AB›\nCD", "> \n> CD", "CD", 0),
+        ("  > ‹AB›\nCD\n", "  > \n  > CD\n", "CD", 0),
+        ("> > ‹AB›\nCD", "> > \n> > CD", "CD", 0),
+        ("> ‹AB›\n> CD", "> \n> CD", "CD", 0),
+        (
+            "> ‹AB›\n__CD__\n\n尾 &amp;\n",
+            "> \n> __CD__\n\n尾 &amp;\n",
+            "CD",
+            0,
+        ),
+    ] {
+        for reverse in [false, true] {
+            replay(json!({
+                "id":"Q-DELETE-SOFT-EDGE","source":source,"bom":true,"reverseSelection":reverse,
+                "steps":[{"key":"delete","raw":expected,"textContent":text,"offset":offset,"ownUndo":true}],
+                "final":expected
+            }));
+        }
+    }
+    replay(
+        json!({"id":"Q-DELETE-SOFT-GUARD","source":"原 __拼写__\n\n‹AB›\nCD\n\n尾 &amp;\n",
+        "steps":[{"key":"backspace","textContent":"CD","offset":0,"ownUndo":true}],
+        "final":"原 __拼写__\n\n\nCD\n\n尾 &amp;\n"}),
+    );
+    replay(json!({"id":"Q-REPLACE-SOFT-EDGE","source":"‹AB›\nCD",
+        "steps":[{"text":"Ω","textContent":"Ω\nCD","ownUndo":true}],
+        "final":"Ω\nCD"}));
+}
+
+#[test]
+fn typing_a_reference_shaped_line_cannot_bind_an_earlier_label() {
+    replay(json!({
+        "id":"Q-LITERAL-REFERENCE","source":"[AB][x]\n\n|","bom":true,
+        "steps":[{"text":"["},{"text":"x"},{"text":"]"},{"text":":"},
+            {"text":" ","textContent":"[x]: "},{"text":"#"},{"text":"x","textContent":"[x]: #x"}],
+        "final":"[AB][x]\n\n[x]\\:&#32;#x"
+    }));
+}
+
+#[test]
+fn code_trigger_cannot_reinterpret_or_discard_a_literal_space_entity() {
+    for text in ["`C `", "`` AB`C ``"] {
+        let mut steps: Vec<_> = text
+            .chars()
+            .map(|ch| json!({"text":ch.to_string()}))
+            .collect();
+        steps.last_mut().unwrap()["textContent"] = json!(text);
+        replay(
+            json!({"id":"Q-LITERAL-CODE-SPACE","source":"|","steps":steps,
+            "requiresEdit":true,"exactKeySequence":true}),
+        );
+    }
+    replay(json!({"id":"Q-CODE-INNER-CONTROL","source":"``test`C|",
+        "steps":[{"text":"`","textContent":"``testC","ruleText":"``test`C`"}],"final":"``test`C`"}));
+}
+
+#[test]
 fn mixed_tab_code_enter_keeps_the_source_prefix_and_literal_tab() {
     for (spaces, prefix) in ["\t", " \t", "  \t", "   \t", "    "]
         .into_iter()
@@ -88,6 +248,54 @@ fn nested_lists_preserve_authored_markers_and_have_one_history_step() {
             json!({"id":id,"source":source,"steps":[{"key":key,"ownUndo":true}],"final":expected}),
         );
     }
+}
+
+#[test]
+fn empty_paragraph_inline_delimiters_preserve_the_literal_undo() {
+    for marker in ["*", "**", "`", "~~"] {
+        let typed = format!("{marker}AB{marker}");
+        for separate in [true, false] {
+            let mut steps: Vec<_> = if separate {
+                typed.chars().map(|c| json!({"text":c})).collect()
+            } else {
+                vec![json!({"text":typed})]
+            };
+            let close = steps.last_mut().unwrap();
+            close["textContent"] = json!("AB");
+            close["ruleText"] = json!(typed);
+            replay(json!({"id":format!("Q-INLINE-EMPTY-{marker}-{separate}"),
+                "source":"|", "steps":steps, "requiresEdit":true, "final":typed}));
+        }
+    }
+}
+
+#[test]
+fn escaped_leading_punctuation_has_one_indivisible_source_span() {
+    use crate::rich_projection::{Projection, manager};
+    let m = manager();
+    for (raw, visible) in [(r"\*AB", "*AB"), (r"\\*", r"\*"), (r"\[^a]", "[^a]")] {
+        let p = Projection::parse(m.schema(), raw.to_owned()).unwrap();
+        assert_eq!(p.doc.child(0).text_content(), visible);
+        assert_eq!(p.source_position(1), Some(0), "{raw}");
+        assert_eq!(p.rich_position(0), Some(1), "{raw}");
+        assert_eq!(p.rich_position(1), None, "{raw}");
+        assert_eq!(p.source_position(2), Some(2), "{raw}");
+    }
+    replay(json!({"id":"Q-INLINE-ESCAPE","source":"|",
+        "steps":[{"text":"\\"},{"text":"*","textContent":r"\*"}],
+        "final":r"\\*"}));
+    replay(json!({"id":"Q-INLINE-PAIRED-ESCAPE","source":"|",
+        "steps":[{"text":r"\*AB\*","textContent":r"\*AB\*"}],
+        "requiresEdit":true}));
+}
+
+#[test]
+fn code_shortcut_preserves_adjacent_authored_text_and_undo() {
+    replay(
+        json!({"id":"Q-INLINE-CODE-NEIGHBOR","source":"中 &amp; |邻\n\n__原__",
+        "bom":true, "steps":[{"text":"`猫`","textContent":"中 & 猫邻","ruleText":"中 & `猫`邻"}],
+        "final":"中 &amp; `猫`邻\n\n__原__"}),
+    );
 }
 
 #[test]

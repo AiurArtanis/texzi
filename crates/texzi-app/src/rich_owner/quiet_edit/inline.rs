@@ -158,6 +158,23 @@ pub(super) fn shortcut(state: &EditorState, from: usize, typed: &str) -> Option<
     let close = byte.checked_sub(width - 1)?;
     let marker = typed.repeat(width);
     let open = before_text.get(..close)?.rfind(&marker)?;
+    // A visible escape is user text. Do not let either shortcut engine
+    // consume a protected asterisk or format across the backslash.
+    let escaped = |at: usize| {
+        before_text[..at]
+            .bytes()
+            .rev()
+            .take_while(|b| *b == b'\\')
+            .count()
+            % 2
+            == 1
+    };
+    if typed == "*" && (escaped(open) || escaped(close)) {
+        let mut literal = state.tr();
+        literal.insert_text(typed, Some(from), Some(from));
+        literal.set_origin(TransactionOrigin::Input);
+        return Some(literal);
+    }
     if before_text.get(close..byte)? != typed.repeat(width - 1)
         || !after.text.starts_with(&before_text[..open])
     {

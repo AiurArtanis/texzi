@@ -267,6 +267,10 @@ pub(super) fn sidebar(shell: Rc<Shell>, compact: bool) -> impl IntoElement {
     )
 }
 
+// Keep the scroll slot and tab outlines full width. Only inset row contents
+// clear of the two floating controls, including when a row is partly scrolled.
+pub(super) const CORNER_GUTTER: f32 = 16.0 + 28.0 + 4.0 - 1.0;
+
 fn desk(shell: Rc<Shell>, compact: bool) -> View {
     let docs = shell.docs;
     let create = shell.clone();
@@ -285,6 +289,9 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         .overflow_hidden()
         .rounded(px(9.0))
         .p(px(6.0))
+        // Align the scrollbar to the desk edge. The two independent corner
+        // controls occupy only their own bounds, even at a partial row.
+        .pr(px(0.0))
         .gap(px(4.0))
         .bg(|| color("paper-subtle"))
         .border(border_width)
@@ -300,6 +307,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         ))
         .child(
             scroll()
+                .test_id("texzi.bookshelf.tabs")
                 .element_ref(&shell.tab_drag.strip)
                 .flex_1()
                 .min_h(px(0.0))
@@ -308,6 +316,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .p(px(1.0))
+                        .pb(px(44.0))
                         .gap(px(4.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
                         .child(workbench_tabs(shell, true)),
@@ -315,11 +324,13 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         )
         .child(
             view()
+                .absolute()
+                .right(px(16.0))
+                .bottom(px(8.0))
                 .flex_row()
-                .h(px(24.0))
-                .flex_shrink_0()
+                .gap(px(4.0))
                 .items_center()
-                .justify_end()
+                .pointer_events(PointerEvents::BoxNone)
                 .child(when(
                     move || docs.with(Vec::is_empty),
                     || {
@@ -333,22 +344,33 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                     },
                 ))
                 .child(
-                    icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 24.0, 14.0)
-                        .on_press(move |_: &()| create.run("texzi.file.new")),
-                )
-                .child(compact.then(|| {
-                    icon_button(
-                        CLOSE_ICON,
-                        crate::i18n::text("shell.closeExplorer"),
-                        24.0,
-                        12.0,
-                    )
-                    .on_press(move |_: &()| {
-                        close.close_navigation_drawer();
-                        close.restore_editor_focus();
-                    })
-                })),
+                    view()
+                        .test_id("texzi.bookshelf.add")
+                        .rounded(px(8.0))
+                        .bg(spotlight::card_paper)
+                        .style_when(spotlight::frosted_backdrop, |style| {
+                            style.backdrop_blur(px(14.0))
+                        })
+                        .child(
+                            icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 28.0, 14.0)
+                                .on_press(move |_: &()| create.run("texzi.file.new")),
+                        ),
+                ),
         )
+        .child(compact.then(|| {
+            view().absolute().right(px(18.0)).top(px(8.0)).child(
+                icon_button(
+                    CLOSE_ICON,
+                    crate::i18n::text("shell.closeExplorer"),
+                    24.0,
+                    12.0,
+                )
+                .on_press(move |_: &()| {
+                    close.close_navigation_drawer();
+                    close.restore_editor_focus();
+                }),
+            )
+        }))
 }
 
 fn library(shell: Rc<Shell>) -> View {
@@ -419,6 +441,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
         .w_full()
         .min_w(px(0.0))
         .h(px(42.0))
+        .pr(px(CORNER_GUTTER))
         .flex_shrink_0()
         .flex_row()
         .items_center()

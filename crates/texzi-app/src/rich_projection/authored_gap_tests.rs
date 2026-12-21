@@ -119,6 +119,66 @@ fn empty_caret_anchors_map_to_physical_lines_between_the_two_headings() {
 }
 
 #[test]
+fn deleting_padded_text_leaves_the_empty_paragraph_editable() {
+    for source in [
+        "  ‹AB›\n\n__尾__",
+        "  ‹AB›  \n\n__尾__ &amp;\n",
+        "__前__ &amp;\n\n  ‹AB›  \n\n__尾__ &amp;\n",
+        "__前__ &amp;\n\n  ‹AB›  ",
+        "  ‹AB›\t\n\t\n尾\n",
+        "  ‹AB›  \n\n\n尾\n",
+        "__前__ &amp;\n\n  ‹AB›  \n",
+        "  ‹AB›  \n\n\n\n尾\n",
+    ] {
+        let cleared = source.replace("‹AB›", "");
+        let at = source.find("  ‹AB›").unwrap();
+        let mut resumed = cleared.clone();
+        resumed.insert(at, 'Ω');
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({
+                    "id":"delete-padded-and-resume", "source":source, "bom":true,
+                    "exactKeySequence":true, "reverseSelection":eol == "\r\n",
+                    "steps":[
+                        {"key":"delete","ownUndo":true,"save":true,"raw":cleared,
+                         "path":"doc/paragraph","offset":0,"textContent":""},
+                        {"text":"Ω","ownUndo":true,"save":true,"raw":resumed,
+                         "path":"doc/paragraph","offset":1,"textContent":"Ω"}
+                    ],
+                    "final":resumed
+                }),
+                eol,
+            );
+        }
+    }
+}
+
+#[test]
+fn ordinary_padded_separators_are_still_layout_only() {
+    let editor = manager();
+    for gap in ["\n  \n", "\n\t\n", "\n  \n\t\n", "\n\t\n  \n\t\n", "\n\n  "] {
+        let raw = format!("前{gap}后");
+        let projection = Projection::parse(editor.schema(), raw).unwrap();
+        assert_eq!(projection.blocks.len(), 2, "{gap:?}");
+        assert_eq!(projection.doc.text_content(), "前后");
+    }
+}
+
+#[test]
+fn selected_first_line_keeps_the_two_original_different_line_endings() {
+    run_case(
+        &json!({
+            "id":"S141-mixed-delete", "source":"‹AB›\nCD\nEF",
+            "originalDisk":"AB\r\nCD\nEF", "finalDisk":"\r\nCD\nEF",
+            "exactKeySequence":true,
+            "steps":[{"key":"delete","raw":"\nCD\nEF","ownUndo":true,
+                "offset":0,"textContent":"CD\nEF","selection":[1,1]}]
+        }),
+        "mixed",
+    );
+}
+
+#[test]
 fn layout_only_separators_preserve_the_two_real_blocks() {
     let editor = manager();
     for (before, kind) in [(HEADING, "heading"), ("普通正文", "paragraph")] {
@@ -283,5 +343,83 @@ fn editing_one_empty_paragraph_preserves_other_line_ending_origins() {
                 "steps":steps,"finalDisk":final_disk,"stageDisks":stages}),
             "mixed",
         );
+    }
+}
+
+#[test]
+fn select_all_clears_one_soft_paragraph_and_can_resume_after_save() {
+    for eol in ["\n", "\r\n"] {
+        run_case(
+            &json!({
+                "id":"sole-soft-delete", "source":"L|M\nNR", "requiresEdit":true,
+                "steps":[
+                    {"key":"ctrl+a","selection":[1,6],"unpublished":true},
+                    {"key":"delete","raw":"","selection":[1,1],"ownUndo":true,"save":true},
+                    {"text":"Ω","raw":"Ω","selection":[2,2],"ownUndo":true,"save":true}
+                ],"final":"Ω"
+            }),
+            eol,
+        );
+        for reverse in [false, true] {
+            run_case(
+                &json!({
+                    "id":"selected-soft-delete", "source":"‹中𠀀\ne\u{301}乙›\n",
+                    "reverseSelection":reverse,"exactKeySequence":true,"bom":true,
+                    "steps":[{"key":"delete","raw":"\n","textContent":"","ownUndo":true,"save":true}],
+                    "final":"\n"
+                }),
+                eol,
+            );
+        }
+        run_case(
+            &json!({
+                "id":"selected-soft-neighbors","source":"__prev__\n\nL|M\nNR\n\nTail &amp;\n",
+                "bom":true,"steps":[
+                    {"key":"ctrl+a","selection":[7,12],"unpublished":true},
+                    {"key":"delete","raw":"__prev__\n\n\n\nTail &amp;\n","ownUndo":true,"save":true},
+                    {"text":"Ω","ownUndo":true}
+                ],"final":"__prev__\n\nΩ\n\nTail &amp;\n"
+            }),
+            eol,
+        );
+    }
+}
+
+#[test]
+fn a_soft_paragraph_clear_requires_exact_literal_text_selection() {
+    use nsh_base::rich_editor::state::{EditorState, EditorStateConfig, TextSelection};
+
+    let schema = manager().schema().clone();
+    for (raw, authorized) in [
+        ("LM\nNR", true),
+        ("LM  \nNR", false),
+        ("LM\\\nNR", false),
+        ("LM &amp;\nNR", false),
+        ("**LM\nNR**", false),
+        ("LM\nNR\n====", false),
+        ("```\nLM\nNR\n```", false),
+    ] {
+        let p = Projection::parse(&schema, raw.to_owned()).unwrap();
+        let end = p.doc.child(0).node_size() - 1;
+        let selection = TextSelection::create(&p.doc, 1, Some(end));
+        let old = EditorState::create(
+            EditorStateConfig::new(schema.clone())
+                .doc(p.doc.clone())
+                .selection(selection),
+        )
+        .unwrap();
+        let mut deletion = old.tr();
+        deletion.delete_selection();
+        let owned = p.selected_body(&old, &mut deletion);
+        if authorized {
+            assert_eq!(owned, Some(0..raw.len()));
+            let mut partial = old.tr();
+            partial.delete(1, end - 1).unwrap();
+            assert!(p.selected_body(&old, &mut partial).is_none());
+            deletion.set_meta("composition", true.into());
+            assert!(p.selected_body(&old, &mut deletion).is_none());
+        } else {
+            assert!(owned.is_none(), "{raw:?}");
+        }
     }
 }

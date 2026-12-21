@@ -149,6 +149,108 @@ fn is_paste(applied: &[Transaction]) -> bool {
     })
 }
 
+/// Splice only the incoming content at a collapsed caret. In particular the
+/// two open ends of a paste are not two new list items. Paragraph-edge spaces
+/// are real text in the incoming model and would be trimmed by GFM.
+pub(super) fn caret_insert(
+    p: &Projection,
+    next: &Node,
+    applied: &[Transaction],
+) -> Option<(SourceEdit, Projection)> {
+    let [tr] = applied else { return None };
+    if !is_paste(applied) || tr.docs.first()? != &p.doc {
+        return None;
+    }
+    let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>()?;
+    if step.from != step.to || step.structure {
+        return None;
+    }
+    let caret = p.doc.resolve(step.from).ok()?;
+    if caret.depth == 0 || !is_paragraph(caret.parent()) || p.blocks.get(caret.index(0))?.opaque {
+        return None;
+    }
+    let at = p.source_position(step.from)?;
+    let content = &step.slice.content;
+    let format = import_format();
+    let inserted = match (step.slice.open_start, step.slice.open_end) {
+        (1, 1) if content.child_count() > 1 => {
+            let indent = if caret.depth == 1 {
+                0
+            } else {
+                super::list_items::paste_column(p, &caret, at)?
+            };
+            let mut parts = Vec::new();
+            let mut guarded = false;
+            for (index, block) in content.iter().enumerate() {
+                if !is_paragraph(block)
+                    || block.child_count() == 0
+                    || !block
+                        .content()
+                        .iter()
+                        .all(|n| n.is_text() && n.marks().is_empty())
+                {
+                    return None;
+                }
+                let mut line = format.serialize_fragment(block.content());
+                if line.contains(['\n', '\r']) {
+                    return None;
+                }
+                if index + 1 < content.child_count() && line.ends_with(' ') {
+                    let len = line.trim_end_matches(' ').len();
+                    let spaces = line.len() - len;
+                    line.truncate(len);
+                    line.push_str(&"&#32;".repeat(spaces));
+                    guarded = true;
+                }
+                parts.push(line);
+            }
+            if !guarded && indent == 0 {
+                return None;
+            }
+            parts.join(&format!("\n\n{}", " ".repeat(indent)))
+        }
+        (0, 0) if content.iter().all(Node::is_text) => {
+            if caret.depth == 4
+                && caret.node(1).ty().name() == "table"
+                && content.iter().any(|n| !n.marks().is_empty())
+            {
+                let text = format.serialize_fragment(content);
+                if text.contains(['\n', '\r']) {
+                    return None;
+                }
+                text
+            } else if caret.depth == 1 && content.child_count() == 1 {
+                let n = content.child(0);
+                let url = n.text()?;
+                let [mark] = n.marks() else { return None };
+                if mark.ty.name() != "link"
+                    || mark.attrs.get("href")?.as_str()? != url
+                    || url.contains(['<', '>', '\n', '\r'])
+                {
+                    return None;
+                }
+                // Insert just the marked leaf. Re-serializing its paragraph
+                // discards source-only trailing spaces and changes breaks.
+                if url.contains(['(', ')']) {
+                    format!("[{url}](<{}>)", super::resources::destination(url))
+                } else if caret.parent().content().size() == 0 && url.contains('&') {
+                    format!("<{url}>")
+                } else {
+                    format.serialize_fragment(content)
+                }
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    super::table_inline::protect_html_pairs(&p.doc, step).ok()?;
+    let mut raw = p.source.clone();
+    raw.insert_str(at, &inserted);
+    let parsed = Projection::parse_live(next, raw).ok()?;
+    (&parsed.doc == next).then_some(((at..at, inserted), parsed))
+}
+
 /// The fitter moves the right paragraph's unselected inline tail into the
 /// last quoted paragraph. The paste ends at gap_from, before that tail.
 pub(super) fn edit_from_quote(

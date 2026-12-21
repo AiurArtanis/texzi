@@ -105,6 +105,20 @@ class Contract(unittest.TestCase):
                                 [(kind, 0), ("motion", 2), ("scroll", 10), ("motion", 12), ("scroll", 26)]]
             self.assertEqual(report(t)["scroll"]["n"], 4 if delta == 249 else 3)
 
+    def test_input_stops_at_eight_seconds_but_pending_paints_still_count(self):
+        for offset, count in ((7999, 3), (8000, 0), (9000, 0)):
+            t = self.manual()
+            t["events"][14:] = [
+                f"TEXZI_PERF1 {kind} 0 {t['wheelStart'] + offset + gap}"
+                for kind, gap in (("wheel", 0), ("motion", 2), ("scroll", 10),
+                                  ("motion", 12), ("scroll", 26))]
+            self.assertEqual(report(t)["scroll"]["n"], count)
+        t = self.manual()
+        t["events"][14:] = ["TEXZI_PERF1 wheel 0 9399", "TEXZI_PERF1 motion 0 9400",
+                            "TEXZI_PERF1 scroll 0 9410", "TEXZI_PERF1 notch 0 9411",
+                            "TEXZI_PERF1 motion 0 9412", "TEXZI_PERF1 scroll 0 9430"]
+        self.assertEqual(report(t)["scroll"]["n"], 0)
+
     def test_manual_sequence_and_final_record(self):
         t = self.manual()
         t["events"].insert(10, "TEXZI_PERF1 scroll_more 0 1522")

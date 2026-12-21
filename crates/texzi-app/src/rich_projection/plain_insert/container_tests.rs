@@ -3,8 +3,11 @@ use crate::rich_projection::{FULL_PARSE_COUNT, manager};
 use nsh_base::rich_editor::state::{EditorState, EditorStateConfig, TransactionOrigin};
 
 mod literal_pipe;
+mod pipe_backspace;
 mod seeded;
+mod table_open;
 mod table_word;
+mod verbatim_line;
 
 const CASES: &[(&str, &str, &str)] = &[
     (

@@ -187,12 +187,28 @@ fn blank_tail_blocks_do_not_turn_a_full_line_import_into_a_local_hit() {
             let rev = source.snapshot().unwrap().revision;
             gate.with_visible_projection(rev, |p| {
                 assert_eq!(p.blocks[0].source, 0..7);
-                assert!(project(p, tr.doc(), step).is_none());
+                // A one-line text proof must never be reported as a smaller
+                // block reimport. Additional blank nodes remain structural.
+                assert!(
+                    BlockEdit::plan(
+                        BlockKind::Paragraph,
+                        &p.source,
+                        p.blocks[0].source.clone(),
+                        1..1,
+                        "X",
+                    )
+                    .is_err()
+                );
+                assert_eq!(project(p, tr.doc(), step).is_some(), terminal < 2);
             })
             .unwrap();
             let count = FULL_PARSE_COUNT.get();
             session.dispatch(tr).unwrap();
-            assert!(FULL_PARSE_COUNT.get() > count, "{raw:?}");
+            assert_eq!(
+                FULL_PARSE_COUNT.get() - count,
+                usize::from(terminal >= 2),
+                "{raw:?}"
+            );
             seeded::check(&gate, &raw.replace("ab", "aXb"), (2, 2));
         }
     }

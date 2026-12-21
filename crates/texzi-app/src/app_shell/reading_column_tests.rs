@@ -7,8 +7,10 @@ use nsh_core::{
 use std::{collections::HashMap, time::Instant};
 
 mod image_rhythm;
+mod table_500;
 
 thread_local! {
+    pub(super) static NO_TABLE_HINT: Cell<bool> = const { Cell::new(false) };
     static START_RICH: Cell<bool> = const { Cell::new(true) };
     static MOUNTED: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
 }
@@ -559,7 +561,7 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
             "nested list left indent",
         ]
         .into_iter()
-        .zip(actual.into_iter().zip([3.0, 6.0, 3.0, 2.0, 6.0, 20.0]))
+        .zip(actual.into_iter().zip([3.0, 10.0, 3.0, 0.0, 10.0, 20.0]))
         {
             assert!(
                 (actual - expected * scale).abs() <= 0.5,
@@ -590,3 +592,70 @@ fn rich_column_honors_the_persisted_width_and_source_remains_full_width() {
 }
 
 mod source_layout;
+
+#[test]
+fn editor_status_stays_clear_of_first_line_and_releases_its_space() {
+    const MESSAGE: &str = "选区暂不能保真映射，请切换到纯文本后编辑此范围";
+    for width in [960., 335.] {
+        let size = Size::new(px(width), px(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        core.set_task_runtime(rt.handle().clone());
+        core.mount_root(&Root::new::<StickyToolbarFixture>(|| ()));
+        let mut first = None;
+        let mut toolbar = None;
+        let mut scroll = None;
+        settle_layout(&mut core, |item| match item {
+            MountItem::Text { id, text, .. } if text.text == TOOLBAR_SCROLL_MARKER => {
+                first = Some(id)
+            }
+            MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                Some("texzi.rich.sticky-toolbar") => toolbar = Some(id),
+                Some("rich-editor-document-scroll") => scroll = Some(id),
+                _ => {}
+            },
+            _ => {}
+        });
+        let first = first.unwrap();
+        let original = core.measure(first).unwrap().page.y;
+        let (_, doc) = MOUNTED.with(|m| m.take().unwrap());
+        let target = doc.clone();
+        inspect(&mut core, move || target.gate.status.set(MESSAGE.into()));
+        let mut notice = None;
+        settle_layout(&mut core, |item| {
+            if let MountItem::Text { id, text, .. } = item
+                && text.text == MESSAGE
+            {
+                notice = Some(id);
+            }
+        });
+        let notice = core.measure(notice.unwrap()).unwrap();
+        let line = core.measure(first).unwrap();
+        let bar = core.measure(toolbar.unwrap()).unwrap();
+        let viewport = core.measure(scroll.unwrap()).unwrap();
+        let bottom = notice.page.y + notice.frame.size.height;
+        eprintln!(
+            "width={width} status={:?}..{bottom:?} first={:?} scroll={:?}",
+            notice.page.y, line.page.y, viewport.page.y
+        );
+        assert!(
+            notice.frame.size.height.0 > 0. && notice.page.y >= bar.page.y + bar.frame.size.height
+        );
+        assert!(bottom <= line.page.y && bottom <= viewport.page.y);
+        inspect(&mut core, move || doc.gate.status.set(String::new()));
+        settle_layout(&mut core, |_| {});
+        assert_eq!(core.measure(first).unwrap().page.y, original);
+    }
+}
+
+#[cfg(windows)]
+mod first_width;

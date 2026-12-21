@@ -446,3 +446,114 @@ fn custom_shortcuts_frame_menu_reads_remapped_and_cleared_labels() {
     assert!(!shown("Ctrl+N"));
     assert!(!shown("Ctrl+K"));
 }
+
+#[test]
+fn title_typewriter_resumes_the_original_source_for_both_toggle_directions() {
+    title_typewriter(true, false);
+}
+
+#[test]
+fn title_typewriter_yields_to_another_group_and_requires_a_captured_editor() {
+    title_typewriter(true, true);
+    title_typewriter(false, false);
+}
+
+fn title_typewriter(captured: bool, switch_group: bool) {
+    use super::rich_origin::checked;
+    use crate::app_shell::{title_menu, writing_modes::Mode};
+    use crate::native_menu::MenuGroup;
+    use nsh_base::editor::ExternalDocument;
+    let (mut h, left) = scene(true);
+    let rt = h._runtime.handle().clone();
+    let _guard = rt.enter();
+    for enabled in [true, false] {
+        h.core.set_states(left, nsh_core::tailwind::state::FOCUSED);
+        h.core
+            .component_event(left, EventKind::Focus, &EventPayload::None);
+        h.settle();
+        checked(&mut h, move |s| {
+            let doc = s.current().unwrap();
+            assert!(!doc.displayed_rich());
+            assert_eq!(doc.editing_focus.get(), Some(false));
+            // Substitute only the opaque HWND capture in this windowless Core.
+            title_menu::TEST_SAVE_BODY.set(captured.then(|| doc.body.node().unwrap()));
+            s.open_title_menu
+                .set(Some(title_menu::Selection::Group(MenuGroup::Mode)));
+        });
+        advance_frame(&mut h);
+        let item = h
+            .menu_nodes
+            .iter()
+            .find_map(|(&id, item)| (item.label.as_deref() == Some("打字机模式")).then_some(id))
+            .expect("mounted typewriter menu item");
+        let rect = h.core.measure(item).unwrap();
+        h.core.set_states(left, 0);
+        h.core
+            .component_event(left, EventKind::Blur, &EventPayload::None);
+        h.core.set_states(item, nsh_core::tailwind::state::FOCUSED);
+        h.core
+            .component_event(item, EventKind::Focus, &EventPayload::None);
+        h.settle();
+        assert!(h.core.component_event(
+            item,
+            EventKind::Press,
+            &EventPayload::Press(PressEvent {
+                position: Point::default(),
+                page_position: rect.page,
+                modifiers: Modifiers::default(),
+                clicks: 1,
+            })
+        ));
+        h.settle();
+        title_menu::TEST_SAVE_BODY.set(None);
+        checked(&mut h, move |s| {
+            assert!(s.open_title_menu.get().is_none());
+            assert_eq!(s.writing_mode_active(Mode::Typewriter), enabled);
+        });
+        if switch_group {
+            h.focus_request = None;
+            assert!(h.press("ctrl+2").consumed());
+            assert_ne!(h.focus_request.unwrap(), left);
+            assert!(h.state().current_path.unwrap().ends_with("east/同名.md"));
+        }
+        h.focus_log.clear();
+        h.focus_request = None;
+        advance_frame(&mut h);
+        if !captured || switch_group {
+            assert!(!h.focus_log.contains(&left));
+            return;
+        }
+        assert_eq!(h.focus_request, Some(left), "toggle={enabled}");
+        // Deliver the requested focus, then route keys through the mounted keymap.
+        h.core.set_states(left, nsh_core::tailwind::state::FOCUSED);
+        h.core
+            .component_event(left, EventKind::Focus, &EventPayload::None);
+        h.settle();
+        for (key, col) in [("right", 1), ("left", 0)] {
+            assert!(h.press(key).consumed());
+            checked(&mut h, move |s| {
+                let doc = s.current().unwrap();
+                assert_eq!(
+                    doc.gate
+                        .selection_view()
+                        .snapshot()
+                        .unwrap()
+                        .selections
+                        .ranges,
+                    [(col, col)]
+                );
+                assert_eq!(
+                    s.visible_split()
+                        .unwrap()
+                        .gate
+                        .selection_view()
+                        .snapshot()
+                        .unwrap()
+                        .selections
+                        .ranges,
+                    [(0, 0)]
+                );
+            });
+        }
+    }
+}

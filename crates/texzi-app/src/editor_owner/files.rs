@@ -684,6 +684,7 @@ impl NativeView {
                 .set_serialization(id, snapshot.revision, profile, Some(ending))
                 .map_err(err)?;
             self.carry_serialized_spaces(&store, snapshot.token, &receipt);
+            self.carry_serialized_break(&store, snapshot.token, &receipt);
             receipt
         };
         if receipt.changed {

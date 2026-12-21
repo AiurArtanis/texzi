@@ -129,6 +129,7 @@ impl WorkAreaTracker {
 
 /// A window of the app's own.
 pub(crate) struct AppWindow {
+    role: EditorWindow,
     /// The dialog root it shows.
     id: NodeId,
     hwnd: HWND,
@@ -178,6 +179,85 @@ pub(crate) struct AppWindow {
     /// The state last reported.
     state: Cell<Option<WindowState>>,
     work_area: Option<WorkAreaTracker>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorWindow {
+    Workbench,
+    Draft,
+    Other,
+}
+
+impl EditorWindow {
+    fn declared(id: &str) -> Self {
+        match id {
+            "main" => Self::Workbench,
+            "texzi-blitz" => Self::Draft,
+            _ => Self::Other,
+        }
+    }
+}
+
+// The registration HWND hosts the Surface, not Texzi's declared main window.
+// Never fall back to that hidden host for a detached or ambiguous editor.
+pub(crate) fn workbench(surface: &Surface) -> Option<(NodeId, HWND)> {
+    unique_workbench(surface.windows.borrow().iter().map(|w| {
+        (
+            w.role,
+            w.opened.get() && !w.closed.get() && !w.hidden.get(),
+            (w.id, w.hwnd),
+        )
+    }))
+}
+
+fn unique_workbench<T>(windows: impl IntoIterator<Item = (EditorWindow, bool, T)>) -> Option<T> {
+    let mut active = windows.into_iter().filter_map(|(role, live, identity)| {
+        (role == EditorWindow::Workbench && live).then_some(identity)
+    });
+    let main = active.next()?;
+    active.next().is_none().then_some(main)
+}
+
+fn draft_can_receive(
+    role: EditorWindow,
+    foreground: bool,
+    busy: bool,
+    previous: Option<EditorWindow>,
+) -> bool {
+    role == EditorWindow::Draft
+        && foreground
+        && !busy
+        && matches!(previous, None | Some(EditorWindow::Workbench))
+}
+
+// auto_focus can run before the draft owns keyboard focus. Only complete the
+// handoff on first show or an explicit Focus request, never on later paints.
+fn focus_draft_input(surface: &Rc<Surface>, window: &AppWindow) {
+    if window.role != EditorWindow::Draft || window.hidden.get() || window.closed.get() {
+        return;
+    }
+    let previous = crate::text_input::focused(surface)
+        .map(|v| get(surface, window_of(surface, &v)).map_or(EditorWindow::Other, |w| w.role));
+    if !draft_can_receive(
+        window.role,
+        crate::window::foreground() == window.hwnd,
+        crate::system::dialog_shown(surface)
+            || crate::keyboard::focused_in(surface, window.id).is_some(),
+        previous,
+    ) {
+        return;
+    }
+    let Some(field) = control_with_id(&window.view, "texzi.blitz.keyboard-input") else {
+        return;
+    };
+    if field.kind() == nsh_core::ViewKind::Input
+        && field.attached()
+        && window_of(surface, &field) == window.id
+        && crate::window::foreground() == window.hwnd
+    {
+        let _root = enter(surface, window.id);
+        crate::text_input::restore_menu_focus(surface, &field);
+    }
 }
 
 /// The window showing dialog root `id`.
@@ -439,6 +519,9 @@ pub(crate) fn command(
                 window.hidden.set(false);
                 hold_owner(&window);
                 crate::shell::request(hwnd, request);
+                if matches!(request, WindowRequest::Focus) {
+                    focus_draft_input(surface, &window);
+                }
                 crate::file_drop::sync(surface);
             }
             request @ (WindowRequest::SetBounds(_)
@@ -477,6 +560,24 @@ pub(crate) fn command(
     }
 }
 
+fn opening_style(
+    kind: WindowKind,
+    attributes: &mut nsh_core::desktop::WindowAttributes,
+    clipped_blitz: bool,
+) -> crate::shell::Attrs {
+    if clipped_blitz {
+        // The region clips the client, not the compositor-owned rectangular
+        // shadow or backdrop. Let the existing rounded sheet supply the edge.
+        // Keep WS_THICKFRAME for sizing and the custom header for dragging.
+        attributes.transparent = Some(true);
+        attributes.shadow = Some(false);
+        attributes.backdrop = Some(Backdrop::None);
+    }
+    let mut attrs = crate::shell::Attrs::of_kind(kind);
+    attrs.merge(attributes);
+    attrs
+}
+
 /// Shows dialog root `view` in a new window.
 fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let id = view.id();
@@ -491,11 +592,12 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if attributes.title.is_none() {
         attributes.title = Some(main_title(surface));
     }
-    let resolved = {
-        let mut attrs = crate::shell::Attrs::of_kind(options.kind);
-        attrs.merge(&attributes);
-        attrs
-    };
+    let work_area = WorkAreaTracker::for_window(surface.work_area_window.get(), &options.id);
+    let resolved = opening_style(
+        options.kind,
+        &mut attributes,
+        work_area.as_ref().is_some_and(|w| w.win10_blitz),
+    );
     let owner = open.parent.and_then(|parent| window_hwnd(surface, parent));
     let composed =
         resolved.transparent || resolved.backdrop != Backdrop::None || resolved.click_through;
@@ -522,6 +624,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         None
     };
     let window = Rc::new(AppWindow {
+        role: EditorWindow::declared(&options.id),
         id,
         hwnd,
         view: view.clone(),
@@ -546,7 +649,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
-        work_area: WorkAreaTracker::for_window(surface.work_area_window.get(), &options.id),
+        work_area,
     });
     let weak = Rc::downgrade(&window);
     view.set_invalidate(Rc::new(move |_, _| {
@@ -660,6 +763,10 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
     surface.drain();
     paint(surface, window);
     crate::window::show(window.hwnd);
+    focus_draft_input(surface, window);
+    if let Some(trace) = &surface.performance {
+        trace.display_begin(&window.view, window.hwnd);
+    }
     report_now(surface, window);
 }
 
@@ -762,7 +869,7 @@ pub(crate) fn uses_blitz_region(surface: &Surface, hwnd: HWND) -> bool {
         .is_ok_and(|windows| windows.iter().any(|w| w.hwnd == hwnd && clipped_blitz(w)))
 }
 
-// The hidden title retains a non-client frame on three sides. Window
+// Account for any non-client insets reported during transitions. Window
 // regions use window coordinates, while the paper fills the client rect.
 fn blitz_region(
     origin: (i32, i32),
@@ -959,6 +1066,9 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     };
     if window.closed.replace(true) {
         return;
+    }
+    if let Some(trace) = &surface.performance {
+        trace.display_end(&window.view, window.hwnd);
     }
     if let Some(tracking) = &window.work_area {
         tracking.layout.borrow_mut().cancel_dpi_drag();
@@ -1501,6 +1611,12 @@ pub(crate) fn handle(
     lparam: LPARAM,
 ) -> Option<Option<LRESULT>> {
     let window = get(surface, id);
+    if matches!(msg, WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED)
+        && let Some(trace) = &surface.performance
+        && let Some(window) = &window
+    {
+        trace.display_change(&window.view, hwnd, msg != WM_WINDOWPOSCHANGED);
+    }
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1668,6 +1784,9 @@ pub(crate) fn close_all(surface: &Surface) {
 }
 
 fn destroy(surface: &Surface, window: &AppWindow) {
+    if let Some(trace) = &surface.performance {
+        trace.display_end(&window.view, window.hwnd);
+    }
     crate::file_drop::window_closing(surface, window.id);
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);
@@ -1698,6 +1817,86 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn blitz_capture_resolves_only_the_unique_live_declared_main() {
+        let main = (EditorWindow::declared("main"), true, (7, 71));
+        let hidden = (EditorWindow::declared("main"), false, (9, 91));
+        let host = (EditorWindow::declared(""), true, (0, 21));
+        let draft = (EditorWindow::declared("texzi-blitz"), true, (8, 81));
+        assert_eq!(unique_workbench([host, hidden, draft]), None);
+        assert_eq!(unique_workbench([host, hidden, draft, main]), Some((7, 71)));
+        assert_eq!(unique_workbench([main, (main.0, true, (10, 101))]), None);
+    }
+
+    #[test]
+    fn blitz_focus_only_hands_the_main_receiver_to_a_foreground_draft() {
+        let main = EditorWindow::declared("main");
+        let draft = EditorWindow::declared("texzi-blitz");
+        let other = EditorWindow::declared("other");
+        assert!(draft_can_receive(draft, true, false, Some(main)));
+        assert!(draft_can_receive(draft, true, false, None));
+        for prior in [draft, other] {
+            assert!(!draft_can_receive(draft, true, false, Some(prior)));
+        }
+        assert!(!draft_can_receive(draft, false, false, Some(main)));
+        assert!(!draft_can_receive(draft, true, true, None));
+        assert!(!draft_can_receive(main, true, false, None));
+        assert!(!draft_can_receive(other, true, false, None));
+    }
+
+    #[test]
+    fn win10_blitz_region_has_no_rectangular_caption_backdrop_or_shadow() {
+        for (id, build, clipped) in [
+            ("texzi-blitz", 19045, true),
+            ("texzi-blitz", 22000, false),
+            ("main", 19045, false),
+            ("texzi-blitz", 0, false),
+        ] {
+            let mut attrs = WindowAttributes::default();
+            let mut title = TitleBarOptions::default();
+            title.style = TitleBarStyle::Hidden;
+            title.height = Some(Points(36.));
+            attrs.title_bar = Some(title);
+            attrs.backdrop = Some(Backdrop::Sidebar);
+            attrs.maximizable = Some(false);
+            attrs.minimizable = Some(false);
+            attrs.min_size = Some(Some(size(Points(360.), Points(214.))));
+            let mut original = crate::shell::Attrs::of_kind(WindowKind::Normal);
+            original.merge(&attrs);
+            let resolved = opening_style(
+                WindowKind::Normal,
+                &mut attrs,
+                needs_blitz_region(id, build),
+            );
+            let mut native = crate::shell::Attrs::of_kind(WindowKind::Normal);
+            native.merge(&attrs);
+            assert_eq!(native, resolved);
+            if !clipped {
+                assert_eq!(native, original);
+                continue;
+            }
+            let (style, ex) = crate::shell::styles(WindowKind::Normal, &native, false);
+            assert_eq!(
+                style & WS_CAPTION.0,
+                0,
+                "the system frame would surround the rounded sheet"
+            );
+            assert_ne!(style & WS_THICKFRAME.0, 0);
+            assert_eq!(ex & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0), 0);
+            assert!(native.frameless() && native.transparent && !native.shadow);
+            assert_eq!(native.backdrop, Backdrop::None);
+            assert_eq!(
+                native,
+                crate::shell::Attrs {
+                    transparent: true,
+                    shadow: false,
+                    backdrop: Backdrop::None,
+                    ..original
+                }
+            );
+        }
+    }
 
     #[test]
     fn win10_blitz_region_tracks_client_corners_and_dpi() {
@@ -1839,6 +2038,7 @@ mod tests {
         )
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
+            role: EditorWindow::Other,
             id,
             hwnd,
             view,
@@ -1898,6 +2098,7 @@ mod tests {
         )
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
+            role: EditorWindow::Other,
             id,
             hwnd,
             view: view.clone(),

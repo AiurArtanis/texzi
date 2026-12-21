@@ -37,10 +37,11 @@ fn near(actual: f32, expected: f32) {
 
 #[test]
 fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
-    const SLOTS: [&str; 3] = [
+    const SLOTS: [&str; 4] = [
         "texzi.bookshelf.desk",
         "texzi.bookshelf.divider",
         "texzi.bookshelf.library",
+        "texzi.bookshelf.add",
     ];
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -89,7 +90,7 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         });
         (SLOTS.map(|slot| slots[slot]), parents.clone(), settings_tab)
     };
-    let ([desk, grip, library], parent_of, _) = settle(&mut core);
+    let ([desk, grip, library, add], parent_of, _) = settle(&mut core);
     let shell = WORKBENCH.take().unwrap();
     let doc = inspect(&mut core, {
         let shell = shell.clone();
@@ -101,6 +102,12 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         core.measure(desk).unwrap().page.y.0 - core.measure(outer).unwrap().page.y.0,
         8.0,
     );
+    let button = core.measure(add).unwrap();
+    let panel = core.measure(desk).unwrap();
+    near(button.frame.size.width.0, 28.0);
+    near(button.frame.size.height.0, 28.0);
+    assert!(panel.page.x.0 + panel.frame.size.width.0 - button.page.x.0 >= 44.0);
+    assert!(panel.page.y.0 + panel.frame.size.height.0 - button.page.y.0 >= 36.0);
     let upper = height(&core, desk);
     let total = upper + height(&core, library);
     near(height(&core, grip), HANDLE);
@@ -140,7 +147,7 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
                 activated: None,
             })),
         );
-        assert_eq!(settle(&mut core).0, [desk, grip, library]);
+        assert_eq!(settle(&mut core).0, [desk, grip, library, add]);
         near(height(&core, desk), upper + delta);
         let saved = inspect(&mut core, {
             let shell = shell.clone();
@@ -166,7 +173,7 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         move || shell.show_settings()
     });
     let (nodes, _, settings) = settle(&mut core);
-    assert_eq!(nodes, [desk, grip, library]);
+    assert_eq!(nodes, [desk, grip, library, add]);
     assert!(settings.is_some());
     near(height(&core, desk), resized);
     inspect(&mut core, move || {
@@ -508,4 +515,100 @@ fn answer_create_request(
             opened.id, receipt.saved_revision
         );
     });
+}
+
+#[component]
+fn CompactDesk() -> impl IntoElement {
+    let shell = Shell::new();
+    shell
+        .settings
+        .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()));
+    // Replace the startup scratch tab with exactly the four restored documents.
+    shell.docs.update(|docs| docs.clear());
+    shell.compact_drawer.set(true);
+    for name in ["first.md", "A/纪要.md", "B/纪要.md", "纪要.txt"] {
+        shell.add_with_mode(NativeView::fixture("稿"), Some(name.into()), Some(false));
+    }
+    WORKBENCH.set(Some(shell.clone()));
+    desk(shell, true).w(px(222.)).h(px(194.))
+}
+
+#[test]
+fn compact_bookshelf_keeps_four_card_targets_clear_at_open_and_scroll_end() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let size = Size::new(px(588.), px(642.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(rt.handle().clone());
+    core.mount_root(&Root::new::<CompactDesk>(|| ()).tokens(crate::origami::initial_tokens()));
+    let mut slots = BTreeMap::new();
+    let mut tabs = Vec::new();
+    let mut extents = BTreeMap::new();
+    settle_layout(&mut core, |item| match item {
+        MountItem::ViewProps { id, props } => {
+            if let Some(slot) = &props.test_id {
+                slots.insert(slot.to_string(), id);
+            }
+            if let Some(label) = props.accessibility.label.as_deref() {
+                if label == crate::i18n::text("shelf.closeTab") {
+                    tabs.push(id);
+                }
+                if label == crate::i18n::text("shell.closeExplorer") {
+                    slots.insert("close".into(), id);
+                }
+                if label == crate::i18n::text("shell.newTab") {
+                    slots.insert("new".into(), id);
+                }
+            }
+        }
+        MountItem::ScrollContent { id, size } => {
+            extents.insert(id, size);
+        }
+        _ => {}
+    });
+    tabs.sort();
+    tabs.dedup();
+    assert_eq!(tabs.len(), 4);
+    let scroll = slots["texzi.bookshelf.tabs"];
+    let strip = core.measure(scroll).unwrap();
+    let add = core.measure(slots["texzi.bookshelf.add"]).unwrap();
+    let dismiss = core.measure(slots["close"]).unwrap();
+    near(
+        strip.page.x.0 + strip.frame.size.width.0 - add.page.x.0 - 28.,
+        16.,
+    );
+    near(add.frame.size.width.0, 28.);
+    near(add.frame.size.height.0, 28.);
+    assert!(dismiss.page.y.0 + dismiss.frame.size.height.0 <= add.page.y.0);
+    let max = extents[&scroll].height.0 - strip.frame.size.height.0;
+    assert!(max > 0.);
+    for y in [0., max] {
+        core.set_scroll_offset(scroll, point(px(0.), px(y)), u32::MAX);
+        let mut bottom = f32::NEG_INFINITY;
+        for &id in &tabs {
+            let m = core.measure(id).unwrap();
+            let right = m.page.x.0 + m.frame.size.width.0;
+            assert!(right < add.page.x.0 && right < dismiss.page.x.0);
+            bottom = bottom.max(m.page.y.0 + m.frame.size.height.0);
+        }
+        if y > 0. {
+            assert!(bottom < add.page.y.0);
+        }
+    }
+    let shell = WORKBENCH.take().unwrap();
+    assert!(core.component_event(slots["new"], EventKind::Press, &EventPayload::None));
+    settle_layout(&mut core, |_| {});
+    let copy = shell.clone();
+    assert_eq!(inspect(&mut core, move || copy.docs.with(Vec::len)), 5);
+    assert!(core.component_event(slots["close"], EventKind::Press, &EventPayload::None));
+    assert!(!inspect(&mut core, move || shell.compact_drawer.get()));
 }

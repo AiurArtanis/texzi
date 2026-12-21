@@ -151,6 +151,24 @@ fn track_px(value: Points) -> String {
 // Includes horizontal cell padding and the border around a 64 DIP text box.
 const MARKDOWN_MIN_AUTO_TRACK: Points = px(94.0);
 
+// When no cell specifies widths, only the map width matters. Resolving
+// every cell from the table root would scan every preceding row again.
+fn measured_widths(table: &Node) -> Vec<Option<Points>> {
+    if table.child_count() >= 128
+        && table.content().iter().all(|row| {
+            row.content()
+                .iter()
+                .all(|cell| cell.attrs().get("colwidth").is_none_or(Value::is_null))
+        })
+    {
+        let map = TableMap::get(table);
+        if map.problems.is_empty() {
+            return vec![None; map.width];
+        }
+    }
+    column_widths(table)
+}
+
 /// Saved or dragged widths take precedence. A preferred display width is
 /// divided among automatic tracks, which can overflow the table viewport
 /// when their minimum widths no longer fit.
@@ -161,7 +179,7 @@ pub(crate) fn column_tracks(
     markdown: bool,
 ) -> String {
     let (min, _, _) = options(table);
-    let widths = column_widths(table)
+    let widths = measured_widths(table)
         .into_iter()
         .enumerate()
         .map(|(i, width)| {
@@ -225,13 +243,98 @@ pub(crate) fn placement(doc: &Node, cell_pos: usize) -> Option<(i16, i16, i16, i
     let table = at.node(depth);
     let map = TableMap::get(table);
     let rect = map.try_find_cell(cell_pos - at.start(depth))?;
+    Some(grid_lines(rect))
+}
+
+fn grid_lines(rect: crate::rich_editor::tables::Rect) -> (i16, i16, i16, i16) {
     let line = |n: usize| i16::try_from(n + 1).unwrap_or(i16::MAX);
-    Some((
+    (
         line(rect.left),
         line(rect.right),
         line(rect.top),
         line(rect.bottom),
-    ))
+    )
+}
+
+/// A regular top-level table's existing TableMap already is a sorted
+/// offset index. Validate once per walk, rather than resolving each row
+/// and searching every preceding slot separately for every cell.
+pub(super) struct RegularGrid {
+    doc: Node,
+    table: Node,
+    start: usize,
+    map: std::sync::Arc<TableMap>,
+}
+impl RegularGrid {
+    pub(super) fn index(
+        doc: &Node,
+        table: &Node,
+        start: usize,
+        tree: &Tree,
+        id: u64,
+    ) -> Option<Self> {
+        let cells = tree.children.get(&id)?;
+        if cells.len() < 256 {
+            return None;
+        }
+        let map = TableMap::get(table);
+        if map.width == 0
+            || !map.problems.is_empty()
+            || map.map.len() != cells.len()
+            || map.width.checked_mul(map.height) != Some(cells.len())
+            || !map.map.windows(2).all(|pair| pair[0] < pair[1])
+            || !cells
+                .iter()
+                .zip(&map.map)
+                .all(|(c, &offset)| c.parent == id && tree.pos(c.id) == start.checked_add(offset))
+        {
+            return None;
+        }
+        Some(Self {
+            doc: doc.clone(),
+            table: table.clone(),
+            start,
+            map,
+        })
+    }
+
+    /// Resolve a mounted cell or its first block via the existing validated
+    /// table offsets. Row boundaries and other descendants use the normal path.
+    pub(super) fn marker_node(&self, doc: &Node, pos: usize) -> Option<Node> {
+        if !self.doc.ptr_eq(doc) {
+            return None;
+        }
+        let offset = pos.checked_sub(self.start)?;
+        let i = self
+            .map
+            .map
+            .partition_point(|&p| p <= offset)
+            .checked_sub(1)?;
+        let row = self.table.maybe_child(i / self.map.width)?;
+        let cell = row.maybe_child(i % self.map.width)?;
+        match offset - self.map.map[i] {
+            0 => Some(cell.clone()),
+            1 => cell.first_child().cloned(),
+            _ => None,
+        }
+    }
+
+    fn rect(&self, i: usize) -> crate::rich_editor::tables::Rect {
+        let (x, y) = (i % self.map.width, i / self.map.width);
+        crate::rich_editor::tables::Rect::new(x, y, x + 1, y + 1)
+    }
+
+    pub(super) fn at(&self, doc: &Node, pos: usize) -> Option<(i16, i16, i16, i16)> {
+        if !self.doc.ptr_eq(doc) {
+            return None;
+        }
+        let i = self
+            .map
+            .map
+            .binary_search(&pos.checked_sub(self.start)?)
+            .ok()?;
+        Some(grid_lines(self.rect(i)))
+    }
 }
 
 /// A table's block: a grid, its top and left borders the theme's (every
@@ -317,7 +420,14 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
             return (1, 2, 1, 2);
         };
         let state = place_rv.st.borrow();
-        placement(state.doc(), pos).unwrap_or((1, 2, 1, 2))
+        place_rv
+            .tree
+            .borrow()
+            .regular_tables
+            .get(&it.parent)
+            .and_then(|grid| grid.at(state.doc(), pos))
+            .or_else(|| placement(state.doc(), pos))
+            .unwrap_or((1, 2, 1, 2))
     });
     let header_rv = rv.clone();
     let has_header = computed(move || {
@@ -524,6 +634,46 @@ pub(crate) fn drop_line(rv: Rv) -> impl IntoElement {
     })
 }
 
+// Layout events arrive one block at a time. Keep the per-block geometry
+// current for hit testing, but publish the revision for expensive, purely
+// visual overlays once after the layout callbacks for a large grid.
+pub(super) fn overlay_revision(
+    rv: &Rv,
+    source: ReadSignal<u64>,
+    table: Option<u64>,
+) -> ReadSignal<u64> {
+    let output = signal(source.get_untracked());
+    let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+    let owner = Owner::current();
+    let tree = rv.tree.clone();
+    effect(move || {
+        let value = source.get();
+        if value == output.get_untracked() || pending.get() {
+            return;
+        }
+        let large = {
+            let tree = tree.borrow();
+            table.map_or_else(
+                || !tree.regular_tables.is_empty(),
+                |id| tree.regular_tables.contains_key(&id),
+            )
+        };
+        if large {
+            pending.set(true);
+            let queued = pending.clone();
+            owner.run(|| {
+                after_answer(move || {
+                    queued.set(false);
+                    output.set(source.get_untracked());
+                })
+            });
+        } else {
+            output.set(value);
+        }
+    });
+    output.read_only()
+}
+
 /// A table's resize handles (desktops) and its current cell's grips,
 /// placed from its layout: they follow its frame, its cells'
 /// and the boxes around it ([`Rv::watch_table`]), not every block's.
@@ -533,7 +683,7 @@ fn table_controls(
     active: Memo<Option<ActiveGrips>>,
 ) -> impl IntoElement {
     let id = item.get_untracked().id;
-    let moved = rv.watch_table(id);
+    let moved = overlay_revision(&rv, rv.watch_table(id), Some(id));
     let grips = computed(move || active.get().filter(|g| g.table == id));
     // Its own resize's preview: another table's resize does not wake it.
     let preview_rv = rv.clone();
@@ -1283,11 +1433,25 @@ fn layout_of(tree: &Tree, geo: &Geometry, table_id: u64, table_node: &Node) -> O
     let mut rights = vec![None; map.width];
     let mut tops = vec![None; map.height];
     let mut bottoms = vec![None; map.height];
-    for cell in tree.children.get(&table_id).into_iter().flatten() {
+    let grid = tree
+        .regular_tables
+        .get(&table_id)
+        .filter(|g| g.table.ptr_eq(table_node) && g.start == start);
+    for (i, cell) in tree
+        .children
+        .get(&table_id)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         let Some(rect) = tree
             .pos(cell.id)
             .and_then(|p| p.checked_sub(start))
-            .and_then(|p| map.try_find_cell(p))
+            .and_then(|p| {
+                grid.filter(|g| g.map.map.get(i) == Some(&p))
+                    .map(|g| g.rect(i))
+                    .or_else(|| map.try_find_cell(p))
+            })
         else {
             continue;
         };
@@ -1369,6 +1533,61 @@ mod tests {
         model::{Attrs, Fragment},
         tables::test_util::{cell_pos, doc, p, schema, table, td, tds, tr},
     };
+
+    #[test]
+    fn marker_lookup_preserves_table_and_document_boundaries() {
+        let t = table((0..256).map(|_| tr(vec![td("a"), td("b")])).collect());
+        let before = p("prefix");
+        let start = before.node_size() + 1;
+        let d = doc(vec![before, t.clone(), p("after")]);
+        let grid = RegularGrid {
+            doc: d.clone(),
+            table: t.clone(),
+            start,
+            map: TableMap::get(&t),
+        };
+        let other = doc(vec![p("prefix"), t.clone(), p("after")]);
+        for &offset in &grid.map.map {
+            let pos = start + offset;
+            for at in [pos, pos + 1] {
+                let found = grid.marker_node(&d, at).unwrap();
+                assert!(found.ptr_eq(&d.node_at(at).unwrap()));
+                assert!(grid.marker_node(&other, at).is_none());
+            }
+            assert!(grid.marker_node(&d, pos + 2).is_none());
+        }
+        for pos in [0, start - 1, start, start + t.node_size()] {
+            assert!(grid.marker_node(&d, pos).is_none());
+        }
+    }
+
+    #[test]
+    fn large_grid_tracks_keep_explicit_widths_and_spans() {
+        let mut attrs = Attrs::new();
+        attrs.insert("colwidth".into(), serde_json::json!([120]));
+        let wide = schema()
+            .node(
+                "tableCell",
+                Some(attrs),
+                Fragment::from(vec![p("a")]),
+                vec![],
+            )
+            .unwrap();
+        for last in [
+            tr(vec![wide, td("y")]),
+            tr(vec![td("x"), td("y")]),
+            tr(vec![tds("both", 2, 1)]),
+            tr(vec![td("ragged")]),
+        ] {
+            let t = table(
+                (0..127)
+                    .map(|_| tr(vec![td("a"), td("b")]))
+                    .chain([last])
+                    .collect(),
+            );
+            assert_eq!(measured_widths(&t), column_widths(&t));
+        }
+    }
 
     #[test]
     fn tracks_follow_widths_and_heights() {

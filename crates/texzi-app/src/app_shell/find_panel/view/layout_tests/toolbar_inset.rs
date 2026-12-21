@@ -232,3 +232,88 @@ fn find_inset_stays_ten_dip_in_zen_or_documents_without_toolbar() {
     check_pane(900.0, 1, true, false, false);
     check_pane(460.0, 1, false, true, false);
 }
+
+#[test]
+fn matching_lines_toggle_off_before_count_preserves_caret_and_replacement_guard() {
+    PLAIN.set(true);
+    let window = Size::new(px(900.), px(600.));
+    let mut core = Core::new(ApproxTextEngine, window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        reduce_motion: true,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(
+        &Root::new::<FindPaneWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
+    );
+    settle_layout(&mut core, |_| {});
+    let shell = MOUNTED.with(|slot| slot.take().unwrap());
+    let action = shell.clone();
+    let before = inspect(&mut core, move || {
+        action.run("texzi.find.open");
+        action.find_panel.query.set("needle".into());
+        let doc = action.current().unwrap();
+        let snap = doc.source.search_snapshot().unwrap().0;
+        (
+            snap.revision,
+            snap.token,
+            doc.source.snapshot().unwrap().selections.ranges,
+        )
+    });
+    let mut chip = None;
+    settle_layout(&mut core, |item| {
+        if let MountItem::ViewProps { id, props } = item
+            && props.accessibility.label.as_deref() == Some("仅匹配行")
+        {
+            chip = Some(id);
+        }
+    });
+    let chip = chip.unwrap();
+    assert!(core.component_event(chip, EventKind::Press, &EventPayload::None));
+    let action = shell.clone();
+    inspect(&mut core, move || {
+        assert!(action.find_panel.filtered.get());
+        for command in ["texzi.find.replaceOne", "texzi.find.replaceAll"] {
+            action.find_panel.status.set(String::new());
+            action.run(command);
+            assert_eq!(
+                action.find_panel.status.get(),
+                crate::i18n::text("find.linesGuard")
+            );
+        }
+    });
+    // No pump between presses. The asynchronous count belongs to the
+    // projection, even if its result arrives after the overlay is gone.
+    assert!(core.component_event(chip, EventKind::Press, &EventPayload::None));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        settle_layout(&mut core, |_| {});
+        let action = shell.clone();
+        if inspect(&mut core, move || action.find_panel.index_ready.get()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "waiting for count");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    inspect(&mut core, move || {
+        assert!(!shell.find_panel.filtered.get());
+        assert_eq!(match_count(&shell.find_panel.status.get()), "1 / 2");
+        let doc = shell.current().unwrap();
+        let snap = doc.source.search_snapshot().unwrap().0;
+        assert_eq!(
+            (
+                snap.revision,
+                snap.token,
+                doc.source.snapshot().unwrap().selections.ranges
+            ),
+            before
+        );
+        assert_eq!(snap.body.to_utf8(), BODY.as_bytes());
+    });
+}

@@ -1,3 +1,4 @@
+pub(super) mod drafts;
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,8 +10,9 @@ use texzi_document::{
 };
 use texzi_search::pcre::Piece;
 
-const MAX_FILE_OUTPUT: usize = 2 * FOLDER_SEARCH_BYTES;
-const MAX_PREVIEW_BYTES: usize = 24 * FOLDER_SEARCH_BYTES;
+const DISK_REPLACE_BYTES: usize = 1024 * 1024;
+const MAX_FILE_OUTPUT: usize = 2 * DISK_REPLACE_BYTES;
+const MAX_PREVIEW_BYTES: usize = 24 * DISK_REPLACE_BYTES;
 const MAX_UNDO_BYTES: usize = 2 * MAX_PREVIEW_BYTES;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -163,6 +165,8 @@ struct AppliedFile {
 }
 
 struct Preview {
+    drafts: Vec<drafts::Plan>,
+    rejected: Vec<PathBuf>,
     root: PathBuf,
     files: Vec<PreparedFile>,
     hits: usize,
@@ -603,7 +607,9 @@ impl Controller {
                                 "replaceFiles.picked",
                                 &[("picked", &picked)],
                             )))
-                            .child(receipt.map(label))
+                            .child(
+                                receipt.map(|report| scroll().max_h(px(100.)).child(label(report))),
+                            )
                             .child(
                                 action(crate::i18n::text(
                                     "replaceFiles.previewSelectedReplacements",
@@ -891,6 +897,7 @@ impl Controller {
         self.reset();
         let generation = self.generation.get_untracked();
         let template = self.template.get_untracked();
+        let sources = drafts::capture(shell, &root);
         let open = open_paths(shell);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel.replace(Some(cancel.clone()));
@@ -901,7 +908,51 @@ impl Controller {
         owner.run(|| {
             spawn(async move {
                 let preview = blocking(move || {
-                    prepare(root, query, flags, template, selected, open, &cancel)
+                    let (memory, disk): (Vec<_>, Vec<_>) = selected
+                        .into_iter()
+                        .partition(|h| h.stamp.as_ref().is_some_and(|s| s.draft.is_some()));
+                    let mut preview = prepare(
+                        root,
+                        query.clone(),
+                        flags,
+                        template.clone(),
+                        disk,
+                        open,
+                        &cancel,
+                    );
+                    let mut groups: BTreeMap<u64, Vec<SearchHit>> = BTreeMap::new();
+                    for hit in memory {
+                        let id = hit.stamp.as_ref().unwrap().draft.unwrap().0;
+                        groups.entry(id).or_default().push(hit);
+                    }
+                    for (id, hits) in groups {
+                        match sources
+                            .iter()
+                            .find(|d| d.id == id)
+                            .cloned()
+                            .ok_or(Skip::Stale)
+                            .and_then(|d| {
+                                drafts::plan(
+                                    &preview.root,
+                                    d,
+                                    &hits,
+                                    &query,
+                                    flags,
+                                    &template,
+                                    cancel.clone(),
+                                )
+                            }) {
+                            Ok(plan) => {
+                                preview.hits += plan.hits;
+                                preview.drafts.push(plan)
+                            }
+                            Err(reason) => {
+                                preview.skipped.record(reason, hits.len());
+                                preview.rejected.push(hits[0].path.clone());
+                            }
+                        }
+                    }
+                    preview
                 })
                 .await;
                 let Some(sh) = shell.upgrade() else { return };
@@ -922,15 +973,41 @@ impl Controller {
                     .iter()
                     .map(|file| {
                         (
-                            display_path(
-                                file.path.strip_prefix(&preview.root).unwrap_or(&file.path),
+                            format!(
+                                "{} · {}",
+                                display_path(
+                                    file.path.strip_prefix(&preview.root).unwrap_or(&file.path)
+                                ),
+                                crate::i18n::text("replaceFiles.disk")
                             ),
                             file.hits,
                         )
                     })
+                    .chain(preview.drafts.iter().map(|p| {
+                        (
+                            format!(
+                                "{} · {}",
+                                display_path(
+                                    p.draft
+                                        .path
+                                        .strip_prefix(&preview.root)
+                                        .unwrap_or(&p.draft.path)
+                                ),
+                                crate::i18n::text("replaceFiles.draft")
+                            ),
+                            p.hits,
+                        )
+                    }))
                     .collect::<Vec<_>>();
                 let hits = preview.hits;
-                let skipped = preview.skipped.summary();
+                let mut skipped = preview.skipped.summary();
+                for path in &preview.rejected {
+                    skipped.push_str(&format!(
+                        "\n{} · {}",
+                        display_path(path),
+                        crate::i18n::text("replaceFiles.expired")
+                    ));
+                }
                 if hits == 0 {
                     state.update_feedback(&search.root, |feedback| {
                         feedback.apply = Some(crate::i18n::format(
@@ -989,6 +1066,37 @@ impl Controller {
                     mut skipped,
                     ..
                 } = preview;
+                let mut outcomes = preview
+                    .rejected
+                    .iter()
+                    .map(|path| {
+                        format!(
+                            "{} · {}",
+                            display_path(path),
+                            crate::i18n::text("replaceFiles.expired")
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut drafted = 0;
+                let mut draft_matches = 0;
+                for plan in preview.drafts {
+                    let Some(shell) = weak.upgrade() else { return };
+                    let name = display_path(&plan.draft.path);
+                    let count = plan.hits;
+                    let result = plan.apply(&shell, &search).await;
+                    let label = match result {
+                        Ok(()) => {
+                            drafted += 1;
+                            draft_matches += count;
+                            "replaceFiles.draftDone"
+                        }
+                        Err(reason) => {
+                            skipped.record(reason, count);
+                            "replaceFiles.expired"
+                        }
+                    };
+                    outcomes.push(format!("{} · {}", name, crate::i18n::text(label)));
+                }
                 let mut written = 0;
                 let mut matches = 0;
                 let mut unverified = 0;
@@ -998,6 +1106,11 @@ impl Controller {
                     let Some(shell) = weak.upgrade() else { return };
                     if !search.current(&shell) {
                         skipped.record(Skip::Stale, file.hits);
+                        outcomes.push(format!(
+                            "{} · {}",
+                            display_path(&file.path),
+                            crate::i18n::text("replaceFiles.expired")
+                        ));
                         continue;
                     }
                     let open = open_paths(&shell);
@@ -1010,6 +1123,11 @@ impl Controller {
                     {
                         Ok(rollback) => {
                             state.record_publish(&target);
+                            outcomes.push(format!(
+                                "{} · {}",
+                                display_path(&target),
+                                crate::i18n::text("replaceFiles.diskDone")
+                            ));
                             written += 1;
                             matches += hits;
                             if let Some(rollback) = rollback {
@@ -1018,7 +1136,18 @@ impl Controller {
                                 unverified += 1;
                             }
                         }
-                        Err(MutationError::Skipped(reason)) => skipped.record(reason, hits),
+                        Err(MutationError::Skipped(reason)) => {
+                            outcomes.push(format!(
+                                "{} · {}",
+                                display_path(&target),
+                                crate::i18n::text(if matches!(reason, Skip::Unavailable) {
+                                    "replaceFiles.theFileIsNotWritable"
+                                } else {
+                                    "replaceFiles.expired"
+                                })
+                            ));
+                            skipped.record(reason, hits);
+                        }
                         Err(MutationError::Recovery(proof)) => {
                             state.record_publish(&target);
                             recovery.push(proof.render(crate::i18n::text("find.replace"), &target));
@@ -1029,11 +1158,15 @@ impl Controller {
                 let mut receipt = crate::i18n::format(
                     "replaceFiles.success",
                     &[
-                        ("written", &written),
-                        ("matches", &matches),
+                        ("written", &(written + drafted)),
+                        ("matches", &(matches + draft_matches)),
                         ("summary", &skipped.summary()),
                     ],
                 );
+                for outcome in outcomes {
+                    receipt.push('\n');
+                    receipt.push_str(&outcome);
+                }
                 if unverified > 0 {
                     receipt.push_str(&crate::i18n::format(
                         "replaceFiles.uncertain",
@@ -1056,7 +1189,7 @@ impl Controller {
                 }
                 drop(reservation);
                 state.stage.set(Stage::Select);
-                if (written > 0 || conflicted)
+                if (written > 0 || drafted > 0 || conflicted)
                     && shell.root.with(|path| {
                         path.as_deref()
                             .is_some_and(|active| same_target(active, &root))
@@ -1141,24 +1274,64 @@ fn prepare(
         paths.entry(hit.path.clone()).or_default().push(hit);
     }
     let mut preview = Preview {
+        drafts: vec![],
+        rejected: vec![],
         root,
         files: Vec::new(),
         hits: 0,
         skipped: Counts::default(),
     };
-    let mut remaining = MAX_PREVIEW_BYTES;
+    // A path is not an identity. Never plan two atomic replacements of the
+    // same file, or silently combine different checkboxes on hard links.
+    let mut groups = BTreeMap::new();
     for (path, hits) in paths {
+        let Some(id) = hits[0].stamp.as_ref().and_then(|s| s.disk_id) else {
+            preview.rejected.push(path);
+            preview.skipped.record(Skip::Unavailable, hits.len());
+            continue;
+        };
+        groups
+            .entry((id.volume, id.file))
+            .or_insert_with(Vec::new)
+            .push((path, hits));
+    }
+    let mut remaining = MAX_PREVIEW_BYTES;
+    // Preserve the existing path order, including which files fit the budget.
+    let mut groups = groups.into_values().collect::<Vec<_>>();
+    groups.sort_unstable_by(|a, b| a[0].0.cmp(&b[0].0));
+    for aliases in groups {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let (path, hits) = &aliases[0];
+        if aliases.iter().skip(1).any(|(alias, selected)| {
+            cancel.load(Ordering::Acquire)
+                || selected.len() != hits.len()
+                || selected
+                    .iter()
+                    .zip(hits)
+                    .any(|(a, b)| a.source_match != b.source_match || a.stamp != b.stamp)
+                || !below_root(&preview.root, alias)
+                || FileSource::open(alias).and_then(|f| f.save_identity()).ok()
+                    != hits[0].stamp.as_ref().and_then(|s| s.disk_id)
+        }) {
+            for (alias, selected) in aliases {
+                preview.rejected.push(alias);
+                preview.skipped.record(Skip::Stale, selected.len());
+            }
+            continue;
+        }
         if cancel.load(Ordering::Acquire) {
             break;
         }
         match plan_file(
             &preview.root,
-            path,
+            path.clone(),
             &open,
             &query,
             flags,
             &template,
-            &hits,
+            hits,
             remaining,
             cancel,
         ) {
@@ -1167,7 +1340,10 @@ fn prepare(
                 preview.hits += file.hits;
                 preview.files.push(file);
             }
-            Err(reason) => preview.skipped.record(reason, hits.len()),
+            Err(reason) => {
+                preview.rejected.push(hits[0].path.clone());
+                preview.skipped.record(reason, hits.len());
+            }
         }
     }
     preview
@@ -1188,14 +1364,21 @@ fn plan_file(
         return Err(Skip::Changed);
     }
     let identity = FileSource::open(&path).map_err(|_| Skip::Unavailable)?;
+    let disk_id = identity.save_identity().map_err(|_| Skip::Unavailable)?;
+    if hits
+        .iter()
+        .any(|h| h.stamp.as_ref().and_then(|s| s.disk_id) != Some(disk_id))
+    {
+        return Err(Skip::Changed);
+    }
     if is_open(&path, &identity, open) {
         return Err(Skip::Open);
     }
-    if identity.len as usize > FOLDER_SEARCH_BYTES || identity.len as usize > budget {
+    if identity.len as usize > DISK_REPLACE_BYTES || identity.len as usize > budget {
         return Err(Skip::Unavailable);
     }
     let original = identity
-        .complete_bytes(FOLDER_SEARCH_BYTES as u64, cancel)
+        .complete_bytes(DISK_REPLACE_BYTES as u64, cancel)
         .map_err(|_| Skip::Unavailable)?;
     identity.verify_path(&path).map_err(|_| Skip::Changed)?;
     if original.contains(&0) {
@@ -1452,6 +1635,52 @@ mod tests {
         fn drop(&mut self) {
             // This fixture owns only the freshly created direct temp child.
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn replace_preview_checks_search_identity_and_collapses_only_equal_alias_selections() {
+        let tree = Tree::new();
+        let root = &tree.0;
+        let first = root.join("a.md");
+        let alias = root.join("b.md");
+        let other = root.join("c.md");
+        let original = b"cat cat";
+        fs::write(&first, original).unwrap();
+        fs::hard_link(&first, &alias).unwrap();
+        fs::write(&other, original).unwrap();
+        let hits = scan_folder(
+            root.clone(),
+            "cat".into(),
+            Flags::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .hits;
+        let preview = |hits| {
+            prepare(
+                root.clone(),
+                "cat".into(),
+                Flags::default(),
+                "new".into(),
+                hits,
+                vec![],
+                &AtomicBool::new(false),
+            )
+        };
+        let all = preview(hits.clone());
+        assert_eq!((all.files.len(), all.hits), (2, 4));
+        let mut subset = hits.clone();
+        subset.retain(|h| h.path != alias || h.source_match.start == 4);
+        let partial = preview(subset);
+        assert_eq!((partial.files.len(), partial.skipped.stale), (1, 3));
+        assert_eq!(partial.files[0].path, other);
+        fs::rename(&other, root.join("old.md")).unwrap();
+        fs::write(&other, original).unwrap();
+        let changed = preview(hits);
+        assert_eq!((changed.files.len(), changed.skipped.changed), (1, 2));
+        assert_eq!(changed.files[0].path, first);
+        for path in [first, alias, other] {
+            assert_eq!(fs::read(path).unwrap(), original);
         }
     }
 
@@ -1806,5 +2035,52 @@ mod tests {
         }
         assert!(visible(&text, "from-parent.txt"));
         assert!(!visible(&text, "from-child.txt"));
+    }
+}
+#[cfg(test)]
+impl Shell {
+    pub(in crate::app_shell) fn replace_named_test_draft(self: &Rc<Self>) {
+        let doc = self.current().unwrap();
+        let root = doc.path.get().unwrap().parent().unwrap().to_owned();
+        self.root.set(Some(root.clone()));
+        self.panel.set("folder".into());
+        self.search_scope.set(SearchScope::Folder);
+        self.search_query.set("original".into());
+        self.search_rules.set(self.settings.folder_rules(&root));
+        self.search_origin.set(Some((
+            root.clone(),
+            "original".into(),
+            self.search_flags.get(),
+        )));
+        let ticket = SearchTicket::capture(self).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let draft = drafts::capture(self, &root)
+            .into_iter()
+            .find(|d| d.id == doc.id)
+            .unwrap();
+        let result = scan_documents(
+            root.clone(),
+            ticket.query.clone(),
+            ticket.flags,
+            cancel.clone(),
+            Default::default(),
+            None,
+            vec![draft.clone()],
+        );
+        assert_eq!(result.hits.len(), 1);
+        let prepared = drafts::plan(
+            &root,
+            draft,
+            &result.hits,
+            &ticket.query,
+            ticket.flags,
+            "draft",
+            cancel,
+        )
+        .unwrap();
+        let shell = self.clone();
+        spawn(async move {
+            prepared.apply(&shell, &ticket).await.unwrap();
+        });
     }
 }

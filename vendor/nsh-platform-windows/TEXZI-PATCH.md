@@ -131,6 +131,33 @@ requests. Unmatched offsets, interrupted bursts and known competing scroll
 routes reject the trial. The active sample uses the edited fixture digest.
 The trace cannot establish exclusive physical input or continuous focus.
 
+For isolated launchers without a stderr pipe, the additional opt-in file
+mirror in `src/performance/file_sink.rs` pins the directory chain and creates
+only a fresh events.txt under the guarded test root. A separate single-CJK
+fixture pairs the original input view and its editor scope with the exact
+updated document row. See `scripts/windows-performance.md` for validation,
+including the terminal count and checksum. Run the platform `performance::`
+tests for directory, control, scope and frame rejection cases.
+
+The separate PERF3 sequential-edit fixture requires the same isolated
+environment and opt-in file sink. It observes a single editor, application
+revision receipts and updated text mounts, and checks the changed glyph
+against the current frame clip and damage before counting a main-window
+Present. For both editor modes it verifies a single expected append between
+successive sink values, allowing a reset between keys. Source Backspace
+can leave the previous insertion in the sink. The probe checks that exact
+prefix against the fixed insertion sequence and retained length separately
+from the document selection, revision and paint. Only the key path
+can begin a deletion. It never dispatches input or stores text. See the protocol and
+exclusions in `scripts/windows-performance.md` and the offline controls in
+`scripts/test_windows_edit_trace.py`.
+
+A separate opt-in diagnostic run checks the complete fixed fixture before
+observing the main window. It writes only categorical thread layout and IMM
+state, composition/commit presence, or vertical wheel receipt, bound routing
+and motion to a new diagnostics.txt. No input text, keys or identifiers are
+recorded. It does not activate an input service or qualify a timing sample.
+
 ## Workbench tab middle click (#180)
 
 Only views opting in with `texzi.tab.middle-close` and a native listener receive
@@ -143,7 +170,11 @@ policy for the captured document, secondary view or settings tab.
 ## Win10 Blitz outline (#189)
 
 Only the opted-in `texzi-blitz` AppWindow on builds 10240–21999 uses a
-window region matching its resting 12-DIP paper radius. The region follows
+transparent frameless composition without the rectangular DWM shadow or
+system backdrop. The client sheet supplies its border. The native style keeps
+resizing, activation and the custom draggable title. See
+`win10_blitz_region_has_no_rectangular_caption_backdrop_or_shadow`.
+The window region matches its resting 12-DIP paper radius and follows
 the client origin, size and monitor DPI. Windows owns it after a successful
 transfer. A failed resize clears the stale clip. An inner 3-DIP rim keeps
 the sides and bottom resizable when the invisible frame is clipped.
@@ -169,3 +200,121 @@ the Windows modal move loop, snapping or a physical double click.
 The checked Shell action also accepts a pinned file. PreDeleteItem refuses a
 transfer lacking TSF_DELETE_RECYCLE_IF_POSSIBLE. The original identity and
 post-operation Recycle Bin item requirements still apply.
+
+UI Automation exposes dismissible single-default-button Core alerts without input as a same-window notice and acknowledgement button. Cached background providers are unavailable until dismissal. The Core still owns the reply, including window closure. Test: ordinary_acknowledgement_shields_the_window_until_the_core_answer.
+
+## Isolated calibration (#226)
+
+Only the declared synthetic 20 MiB launch with explicit load-v1 or wheel-v1
+can emit TEXZI_CAL1 to a new calibration.txt. The app reports the first
+preview read, page installation and full document replacement. Only the
+background page worker waits for a successful placeholder Present. A separate
+wheel run delays one matched moving frame before Present. Both keep actual
+QPC samples and never emit normal benchmark records. See
+scripts/windows-performance.md and performance::calibration::tests.
+
+PERF3 joins post-Store Text mounts, including newly virtualized rows, to
+their source display range or rich selection coordinates after attachment.
+The same live input owner, synthetic glyph in the damaged clip and successful
+main-window Present remain mandatory. See performance::edits::tests.
+
+PERF3 ten-step diagnostic only: opt-in inclusive work counters from Store
+receipt to settlement. No text or paths are recorded. Extra COST1 records
+exclude the run from the ordinary percentile report.
+
+DirectWrite first_baseline computes the original first line ascent from
+the same measured width and configured metrics without recording glyphs.
+The layout and drawing paths still record runs. See the first_baseline tests.
+
+### Tall DirectWrite layouts (#129)
+
+Keep complete shaping, hit-testing and line boxes. For a translated window
+paint of a tall text block, bound the submitted run slice using the visible
+clip and conservative font, layer and glyph offset extents. Retain full
+painting for decorations, shadow passes, transforms, offscreen rendering
+and uncertain bounds. Exercise tall_layout_keeps_visible_glyphs_and_can_fall_back_to_all_runs
+and the existing source-ink and selection suites.
+
+Reuse line metrics only within the same Prepared DirectWrite layout after
+successful size and metrics calls at the identical effective width. Cuts
+retain separate metrics. See configured_width_follows_wrap_changes_and_return_to_previous_width.
+
+### Synthetic wheel preflight (#226)
+
+Optional pointer.txt is gated by the existing manual-wheel diagnostic
+fixture, explicit pointer opt-in and bound main window. Uses the real client
+hit test and downward scroll target on activation, paint and mouse events.
+No timers, injection, coordinates or window identifiers. Stops on first wheel.
+See pointer_receipts_stop_at_wheel_and_never_replace_a_leaf.
+
+### Synthetic display metadata (#226)
+
+With the synthetic file trace and TEXZI_SYNTHETIC_DISPLAY both enabled,
+sample the original main window after show and on close. Compare monitor
+identity in memory only. A topology, DPI or monitor transition invalidates
+the sample. Report display mode separately in display.txt without changing
+the trace protocol. See performance::display::tests and file_sink::tests.
+
+### Manual wheel decision diagnostics (#226)
+
+The optional wheel-verdicts sidecar requires the validated manual fixture,
+diagnostics, the file mirror, a bound source body and an explicit opt-in.
+It buffers fixed verdicts by PERF2 sequence and writes once on teardown.
+The recorder retains exact-first, unique-pixel and rejection rules. Tests
+cover ambiguous candidates, rejected requests, disabled modes and ledger
+alignment. The standalone recorder test remains independent of Win32.
+
+### System UI combining marks
+
+The DirectWrite layout uses one covering fallback family for an ASCII
+Latin base plus combining diacritics (U+0300..036F) when the system UI
+face lacks a mark. Limit the override to a complete, uniformly styled
+grapheme on an LTR, attachment-free, uncut layout. Retain native handling
+for covered, custom, differently styled or unresolved ranges. No text
+normalization or manual glyph positioning. See mixed_font_tests for
+UTF-16 caret and selection edges, adjacent CJK, marks, and style boundaries.
+
+### Workbench Open owner (#228)
+
+The open-file and open-folder requests use the same live AppWindow check
+as Save As on the dedicated COM apartment. Revalidate the owner after
+dialog configuration and cancel on detachment. Generic Surface requests
+keep their previous owner. See file_requests::tests for both picker types.
+
+## Spotlight dismissal (#238)
+
+The workbench requests a 120 ms ease-in delete. `transition.rs` confines that commit's removal animation to the marked sheet. Its live opacity also drives the exit transform in `view.rs`. The departing sheet is hidden in `access.rs` while the existing dying-view guards exclude it from pointer and keyboard routing. Reopening mounts independent IDs. Verify with the Spotlight scrim and immediate reopen tests, then check Windows UIA and reduced motion.
+
+## Blitz foreground and input ownership (#164, v0.7.1)
+
+The global hotkey is registered on the Surface host. The workbench lives
+in the separately declared `main` AppWindow. Capture and resume now require
+the unique live main HWND and the original attached receiver. On first show
+or explicit focus, only a foreground `texzi-blitz` can receive the marked
+keyboard Input from main or an empty focus slot. Other controls, dialogs
+and background windows are excluded. This adds no permission or write path.
+See `blitz_focus_only_hands_the_main_receiver_to_a_foreground_draft` and
+the application's queued notice and mounted origin tests.
+
+## Disabled image properties (#230)
+
+Windows pointer-down keeps the current field when the non-focusable hit
+belongs to the disabled `texzi.rich.image-properties` button. Normal
+buttons and blank space keep their existing focus behavior. Covered by
+`disabled_image_hit_keeps_the_field_only_inside_its_button` and the
+workbench's `disabled_image_is_pickable_but_not_a_keyboard_stop`.
+
+## Synthetic wheel attribution (#226)
+
+The opt-in manual probe carries the editor paint offset on the matching engine batch. Only the bound scroll and a frame for its own paint layer can attest which queued request supplied a rounded pixel. Present, activity, direction and final queue checks stay in force. Test rounded_neighbours and only_the_bound_scroll.
+
+## Synthetic rich edit phase boundaries (#129, #226)
+
+On the existing ten-edit rich COST1 gate only, carry an in-process batch stamp
+from Surface submission through the Text mount on the witnessed row. Time
+window_frame readiness, drawing and presentation on the original main pass.
+Only a successful PERF3 edit emits numeric FLOW1 boundaries. Missing or
+reentrant points are not estimated. No external identifiers, document text,
+extra frame requests or callbacks are exported. No dependency or upstream
+manifest change. Check edits::flow plus scripts/test_windows_edit_trace.py,
+including stale packets, missing markers, overlap and ordinary-stream rejection.

@@ -30,6 +30,8 @@ pub const WRAP_MARKDOWN: &str = "editor.wordWrap.markdown";
 pub const WRAP_CODE: &str = "editor.wordWrap.code";
 pub const DEFAULT_ENCODING: &str = "files.defaultEncoding";
 pub const DEFAULT_EOL: &str = "files.defaultEol";
+pub const LIST_SPACING: &str = "markdown.richListSpacing";
+pub const ORDERED_STYLE: &str = "markdown.orderedListStyle";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
 pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
 pub const MARKDOWN_COMMAND_TRIGGER: &str = "markdown.commandTrigger";
@@ -65,6 +67,8 @@ pub const ENABLED: &[&str] = &[
     DEFAULT_ENCODING,
     DEFAULT_EOL,
     MARKDOWN_VIEW,
+    LIST_SPACING,
+    ORDERED_STYLE,
     MARKDOWN_AUTO_CJK_SPACING,
     MARKDOWN_COMMAND_TRIGGER,
     MARKDOWN_CONTENT_WIDTH,
@@ -144,6 +148,13 @@ pub fn definition(id: &str) -> &'static Value {
             })
         });
         return &definitions[id];
+    }
+    if matches!(id, LIST_SPACING | ORDERED_STYLE) {
+        static LISTS: OnceLock<Value> = OnceLock::new();
+        return &LISTS.get_or_init(||json!({
+            LIST_SPACING:{"id":LIST_SPACING,"category":"Markdown","type":"enum","name":"列表间距","description":"仅改变富文本列表的垂直间距，不增删 Markdown 原文空行，纯文本模式不受影响。","scope":["user"],"default":"compact","apply":"立即生效","options":[{"value":"compact","label":"紧凑（默认）"},{"value":"loose","label":"松散"}]},
+            ORDERED_STYLE:{"id":ORDERED_STYLE,"category":"Markdown","type":"enum","name":"有序列表编号样式","description":"仅改变富文本显示，不改写 Markdown 源码（复制带 Markdown 标记、撤销与导出照常）。","scope":["user"],"default":"cycle","apply":"立即生效","options":[{"value":"cycle","label":"按深度轮换（默认）"},{"value":"path","label":"层级路径"},{"value":"numeric","label":"各级数字"}]}
+        }))[id];
     }
     if id == TAB_DISPLAY_WIDTH {
         static STOPS: OnceLock<Value> = OnceLock::new();
@@ -832,6 +843,20 @@ mod tests {
             Some(folder),
             Some(json!(DOT_OR_BACKTICK))
         ));
+        for (id, default, changed) in [
+            (LIST_SPACING, "compact", "loose"),
+            (ORDERED_STYLE, "cycle", "path"),
+        ] {
+            assert_eq!(prefs.effective(id, None).0, json!(default));
+            assert!(prefs.apply(id, None, Some(json!(changed))));
+            assert!(!prefs.apply(id, None, Some(json!("invalid"))));
+            assert_eq!(
+                Settings::with_path(Some(path.clone()))
+                    .effective(id, None)
+                    .0,
+                json!(changed)
+            );
+        }
         assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!(DOT_OR_BACKTICK))));
         assert!(!prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("other"))));
         assert!(prefs.apply(MARKDOWN_CONTENT_WIDTH, Some(folder), Some(json!(640))));

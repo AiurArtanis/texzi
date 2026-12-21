@@ -10,6 +10,7 @@ use texzi_search::Rope;
 
 #[cfg(test)]
 mod layout_tests;
+mod lines;
 
 fn input_foreground() -> Hsla {
     if tokens().number("workbench-high-contrast") == Some(1.0) {
@@ -289,6 +290,10 @@ pub(in crate::app_shell) fn overlay(
                 .gap(px(6.0))
                 .child(field)
                 .child(navigation);
+            let filtered = st.filtered;
+            let filtered_doc = doc.clone();
+            let rich_hint = doc.clone();
+            let filtered_shell = s.clone();
             let controls = view()
                 .relative()
                 .w(px(metric("findWidth")))
@@ -306,6 +311,10 @@ pub(in crate::app_shell) fn overlay(
                 })
                 .child(crate::origami::local_glass_surface(px(13.0)))
                 .child(input_row)
+                .child(when(
+                    move || rich_hint.displayed_rich(),
+                    || text(crate::i18n::text("find.linesHint")).text_size(px(11.0)),
+                ))
                 .child(when(
                     move || mode.get() == "replace",
                     move || {
@@ -378,6 +387,9 @@ pub(in crate::app_shell) fn overlay(
                         .pr(px(4.0))
                         .text_color(crate::origami::local_glass_description("muted-readable"))
                         .text_size(px(11.0))
+                        // Start the continuation row with the filter. Keeping the 404 DIP
+                        // card leaves no room beside all four flags and the query input.
+                        .child(lines::chip(&s, &doc))
                         .child(
                             text(move || {
                                 crate::i18n::format(
@@ -427,7 +439,20 @@ pub(in crate::app_shell) fn overlay(
                 .items_end()
                 .z_index(3)
                 .pointer_events(PointerEvents::BoxNone)
+                .style_when(
+                    move || filtered.get(),
+                    move |v| {
+                        v.left(px(0.))
+                            .right(px(0.))
+                            .bottom(px(0.))
+                            .top(move || toolbar_inset.get())
+                            .bg(|| color("paper"))
+                    },
+                )
                 .child(controls)
+                .child(when(filtered, move || {
+                    lines::projection(filtered_shell.clone(), filtered_doc.clone())
+                }))
         },
     )
 }

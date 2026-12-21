@@ -330,7 +330,14 @@ impl State {
                 }
                 self.folds_edited(span.first, span.old_count, span.new_count);
             }
-            None => self.relayout(),
+            None => {
+                self.relayout();
+                // Only a full buffer change invalidates every source token.
+                // Layout-only changes keep the same text and syntax.
+                if let Some(h) = &mut self.highlighter {
+                    h.reset(&self.buffer);
+                }
+            }
         }
         self.tag_reach = diagnostics::adjust(&mut self.diagnostics, self.tag_reach, changes);
         self.decoration_reach =
@@ -344,8 +351,7 @@ impl State {
         self.selections.clamp(len);
     }
 
-    /// Lays everything out and highlights again (a new text, font or
-    /// language).
+    /// Rebuilds display geometry and fold metadata without changing syntax.
     pub(crate) fn relayout(&mut self) {
         // The folds past the text's lines (a new text) go.
         let lines = self.buffer.line_count();
@@ -357,9 +363,6 @@ impl State {
             *ranges = fold_set::normalize(std::mem::take(ranges), lines);
         }
         self.display.rebuild(&self.buffer);
-        if let Some(h) = &mut self.highlighter {
-            h.reset(&self.buffer);
-        }
         self.fold_candidates = None;
     }
 

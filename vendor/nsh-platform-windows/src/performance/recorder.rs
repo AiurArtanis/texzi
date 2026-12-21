@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(crate) struct Recorder {
+    cjk: bool,
     readable: bool,
     pending: Option<(i64, &'static str)>,
     sequence: u64,
@@ -11,6 +12,7 @@ pub(crate) struct Recorder {
 
 #[derive(Default)]
 pub(crate) struct Frame {
+    cjk: bool,
     body: bool,
     row: Option<&'static str>,
     sequence: u64,
@@ -22,6 +24,13 @@ impl Frame {
             return;
         }
         let text = text.trim_matches('\u{200b}');
+        if self.cjk {
+            self.body |= text == "TEXZI-CJK-BODY";
+            if text == "中TEXZI-CJK-BODY" {
+                self.row = Some("present");
+            }
+            return;
+        }
         self.body |= text == "TEXZI-STARTUP-BODY";
         match text {
             "~# TEXZI-STARTUP-HEADING" => self.row = Some("source"),
@@ -33,6 +42,13 @@ impl Frame {
 }
 
 impl Recorder {
+    pub(crate) fn cjk() -> Self {
+        Self {
+            cjk: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn input(
         &mut self,
         text: &str,
@@ -44,7 +60,15 @@ impl Recorder {
         if let Some((before, _)) = self.pending.take() {
             emit("superseded", before, start);
         }
-        if text == "~" {
+        if self.cjk {
+            if text == "中" && self.sequence == 1 && self.readable {
+                let kind = if ime { "cjk_ime" } else { "cjk_change" };
+                self.pending = Some((start, kind));
+                emit(kind, start, start);
+            } else {
+                emit("foreign", 0, start);
+            }
+        } else if text == "~" {
             let kind = if ime { "ime" } else { "change" };
             self.pending = Some((start, kind));
             emit(kind, start, start);
@@ -53,6 +77,7 @@ impl Recorder {
 
     pub(crate) fn frame(&self) -> Frame {
         Frame {
+            cjk: self.cjk,
             sequence: self.sequence,
             ..Frame::default()
         }
@@ -66,29 +91,52 @@ impl Recorder {
     ) {
         if frame.body && !self.readable {
             self.readable = true;
-            emit("body", 0, end);
+            emit(if self.cjk { "cjk_body" } else { "body" }, 0, end);
         }
         if frame.sequence == self.sequence
             && let Some(row) = frame.row
             && let Some((start, kind)) = self.pending.take()
         {
-            emit(&format!("{kind}_{row}"), start, end);
+            if kind == "cjk_change" {
+                emit("cjk_present", start, end);
+            } else {
+                emit(&format!("{kind}_{row}"), start, end);
+            }
         }
     }
 }
 
 /// Pending host offsets in one direction. The editor can paint an older
 /// offset after the hit layer has moved again, or coalesce several requests.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Motion {
     last: Option<i64>,
     pending: VecDeque<f32>,
+    committed: Option<(f32, f32)>,
     shown: f32,
     scale: f32,
     requested: f32,
 }
 
 impl Motion {
+    pub(crate) fn commit(&mut self, raw: Option<f32>, painted: f32) {
+        self.committed = raw.map(|y| {
+            // A later request must not retroactively authenticate this batch.
+            (
+                if self.pending.contains(&y) {
+                    y
+                } else {
+                    f32::NAN
+                },
+                painted,
+            )
+        });
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn bind_scale(&mut self, scale: f32) -> bool {
         self.scale = scale;
         scale.is_finite() && scale > 0.
@@ -126,13 +174,28 @@ impl Motion {
         if continuing { "notch" } else { "wheel" }
     }
 
-    pub(crate) fn moved(&mut self, y: f32, tick: i64, frequency: i64) -> Option<&'static str> {
-        if !self.active(tick, frequency)
-            || !y.is_finite()
-            || y <= self.requested
-            || self.pending.len() >= 256
-        {
-            return Some("foreign");
+    #[cfg(test)]
+    fn moved(&mut self, y: f32, tick: i64, frequency: i64) -> Option<&'static str> {
+        self.request(y, tick, frequency).map(|(kind, _)| kind)
+    }
+
+    pub(crate) fn request(
+        &mut self,
+        y: f32,
+        tick: i64,
+        frequency: i64,
+    ) -> Option<(&'static str, &'static str)> {
+        if !self.active(tick, frequency) {
+            return Some(("foreign", "expired"));
+        }
+        if !y.is_finite() {
+            return Some(("foreign", "invalid"));
+        }
+        if y <= self.requested {
+            return Some(("foreign", "non_forward"));
+        }
+        if self.pending.len() >= 256 {
+            return Some(("foreign", "queue_full"));
         }
         self.requested = y;
         // Forward requests between a submitted fractional offset and its
@@ -143,7 +206,7 @@ impl Motion {
             return None;
         }
         self.pending.push_back(y);
-        (self.pending.len() == 1).then_some("motion")
+        (self.pending.len() == 1).then_some(("motion", "pending"))
     }
 
     pub(crate) fn submit(
@@ -152,33 +215,64 @@ impl Motion {
         tick: i64,
         frequency: i64,
     ) -> Option<&'static str> {
+        self.decide(painted, tick, frequency).map(|(kind, _)| kind)
+    }
+
+    pub(crate) fn decide(
+        &mut self,
+        painted: f32,
+        tick: i64,
+        frequency: i64,
+    ) -> Option<(&'static str, &'static str)> {
         if painted == self.shown {
             return None; // A repaint cannot consume a pending move.
         }
-        if !self.active(tick, frequency) || !painted.is_finite() || painted < self.shown {
-            return Some("unmatched");
+        if !self.active(tick, frequency) {
+            return Some(("unmatched", "expired"));
         }
-        // A layout is rounded to device pixels. Prefer an exact match;
-        // refuse ambiguous neighbours instead of guessing which was drawn.
-        let index = self.pending.iter().position(|&v| v == painted).or_else(|| {
+        if !painted.is_finite() {
+            return Some(("unmatched", "invalid"));
+        }
+        if painted < self.shown {
+            return Some(("unmatched", "reverse"));
+        }
+        // The same commit must identify an actual queued request and its
+        // rounded frame. Without this witness retain the original rejection.
+        let (index, reason) = if let Some((raw, frame)) = self.committed {
+            if frame != painted || !self.matches_pixel(raw, painted) {
+                return Some(("unmatched", "frame"));
+            }
+            let Some(i) = self.pending.iter().position(|&v| v == raw) else {
+                return Some(("unmatched", "no_candidate"));
+            };
+            (i, if raw == painted { "exact" } else { "pixel" })
+        } else if let Some(i) = self.pending.iter().position(|&v| v == painted) {
+            (i, "exact")
+        } else {
             let mut near = self
                 .pending
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| self.matches_pixel(**v, painted));
-            let (i, _) = near.next()?;
-            near.next().is_none().then_some(i)
-        });
-        let Some(index) = index else {
-            return Some("unmatched");
+            let Some((i, _)) = near.next() else {
+                return Some(("unmatched", "no_candidate"));
+            };
+            if near.next().is_some() {
+                return Some(("unmatched", "ambiguous"));
+            }
+            (i, "pixel")
         };
+        self.committed = None;
         self.pending.drain(..=index);
         self.shown = painted;
-        Some(if self.pending.is_empty() {
-            "scroll"
-        } else {
-            "scroll_more"
-        })
+        Some((
+            if self.pending.is_empty() {
+                "scroll"
+            } else {
+                "scroll_more"
+            },
+            reason,
+        ))
     }
 }
 
@@ -287,6 +381,91 @@ mod tests {
     }
 
     #[test]
+    fn verdicts_preserve_all_rejected_offsets_until_a_proven_present() {
+        let mut m = Motion::default();
+        assert!(m.bind_scale(1.));
+        assert_eq!(m.notch(0, 1000), "wheel");
+        assert_eq!(m.moved(4.1, 1, 1000), Some("motion"));
+        assert_eq!(m.moved(4.8, 2, 1000), None);
+        for (y, why) in [
+            (f32::NAN, "invalid"),
+            (-1., "reverse"),
+            (7., "no_candidate"),
+            (5., "ambiguous"),
+        ] {
+            assert_eq!(m.decide(y, 3, 1000), Some(("unmatched", why)));
+            assert!(!m.settled());
+        }
+        assert_eq!(
+            m.clone().decide(5., 250, 1000),
+            Some(("unmatched", "expired"))
+        );
+        assert_eq!(m.moved(5., 4, 1000), None);
+        assert_eq!(m.decide(5., 5, 1000), Some(("scroll", "exact")));
+        assert_eq!(m.decide(5., 6, 1000), None);
+        assert!(m.settled());
+        assert_eq!(m.moved(8.1, 7, 1000), Some("motion"));
+        assert_eq!(m.moved(12., 8, 1000), None);
+        assert_eq!(m.decide(8., 9, 1000), Some(("scroll_more", "pixel")));
+        assert_eq!(m.decide(12., 10, 1000), Some(("scroll", "exact")));
+    }
+
+    #[test]
+    fn rounded_neighbours_require_the_same_batch_and_exact_queued_offset() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut m = Motion::default();
+            m.bind_scale(scale);
+            m.notch(0, 1000);
+            let first = 4.1 / scale;
+            let second = 4.8 / scale;
+            let pixel = 5. / scale;
+            assert_eq!(m.moved(first, 1, 1000), Some("motion"));
+            assert_eq!(m.moved(second, 2, 1000), None);
+            assert_eq!(m.decide(pixel, 3, 1000), Some(("unmatched", "ambiguous")));
+            let mut delayed = m.clone();
+            delayed.commit(Some(first), pixel);
+            assert_eq!(delayed.submit(pixel, 4, 1000), Some("scroll_more"));
+            assert!(!delayed.settled());
+            assert_eq!(delayed.submit(pixel, 5, 1000), None);
+            delayed.commit(Some(first), 6. / scale);
+            assert_eq!(delayed.submit(6. / scale, 6, 1000), Some("unmatched"));
+            assert!(!delayed.settled());
+
+            let mut late = m.clone();
+            late.commit(Some(pixel), pixel);
+            late.moved(pixel, 4, 1000);
+            assert_eq!(late.submit(pixel, 5, 1000), Some("unmatched"));
+            assert!(!late.settled());
+            m.commit(Some(second), pixel);
+            assert_eq!(m.clone().submit(6. / scale, 6, 1000), Some("unmatched"));
+            assert_eq!(m.clone().submit(pixel, 250, 1000), Some("unmatched"));
+            assert_eq!(m.submit(pixel, 7, 1000), Some("scroll"));
+            assert!(m.settled());
+            assert_eq!(m.submit(pixel, 8, 1000), None);
+        }
+    }
+
+    #[test]
+    fn request_failures_do_not_enqueue_foreign_offsets() {
+        let mut m = Motion::default();
+        assert_eq!(m.request(1., 0, 1000), Some(("foreign", "expired")));
+        m.notch(1, 1000);
+        assert_eq!(
+            m.request(f32::INFINITY, 2, 1000),
+            Some(("foreign", "invalid"))
+        );
+        assert_eq!(m.request(0., 2, 1000), Some(("foreign", "non_forward")));
+        for i in 1..=256 {
+            assert_eq!(
+                m.request(i as f32, 3, 1000),
+                (i == 1).then_some(("motion", "pending"))
+            );
+        }
+        assert_eq!(m.request(257., 3, 1000), Some(("foreign", "queue_full")));
+        assert_eq!(m.requested(), 256.);
+    }
+
+    #[test]
     fn reject_unarmed_reverse_stale_or_ambiguous_offsets() {
         let mut m = Motion::default();
         assert!(m.bind_scale(1.));
@@ -338,4 +517,59 @@ mod tests {
             assert_eq!(m.notch(20, 1000), "interrupted");
         }
     }
+}
+
+#[test]
+fn cjk_requires_initial_body_single_commit_and_current_whole_row() {
+    for ime in [false, true] {
+        let mut r = Recorder::cjk();
+        let mut v = Vec::new();
+        let mut record = |kind: &str, a, b| v.push((kind.to_owned(), a, b));
+        let mut first = r.frame();
+        first.painted("TEXZI-CJK-BODY");
+        r.presented(first, 1, &mut record);
+        let mut stale = r.frame();
+        stale.painted("中TEXZI-CJK-BODY");
+        r.input("中", ime, 2, &mut record);
+        r.presented(stale, 3, &mut record);
+        for text in [
+            "~# TEXZI-STARTUP-HEADING",
+            "中",
+            "TEXZI-中CJK-BODY",
+            "中TEXZI-CJK-BODY!",
+        ] {
+            let mut f = r.frame();
+            f.painted(text);
+            r.presented(f, 4, &mut record);
+        }
+        let mut correct = r.frame();
+        correct.painted("中TEXZI-CJK-BODY");
+        r.presented(correct, 5, &mut record);
+        r.input("中", ime, 6, &mut record);
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[0], ("cjk_body".into(), 0, 1));
+        assert_eq!(
+            v[1],
+            (if ime { "cjk_ime" } else { "cjk_change" }.into(), 2, 2)
+        );
+        assert_eq!(
+            v[2],
+            (
+                if ime {
+                    "cjk_ime_present"
+                } else {
+                    "cjk_present"
+                }
+                .into(),
+                2,
+                5
+            )
+        );
+        assert_eq!(v[3], ("foreign".into(), 0, 6));
+    }
+    let mut normal = Recorder::default();
+    normal.input("中", false, 10, |_, _, _| panic!());
+    let mut f = normal.frame();
+    f.painted("中TEXZI-CJK-BODY");
+    normal.presented(f, 11, |_, _, _| panic!());
 }

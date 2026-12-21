@@ -472,7 +472,7 @@ impl EditorHandoff {
             }
         }
         self.view.restore_view(&doc);
-        doc.auto_save.ignore_restored(doc.source.dirty_revision());
+        doc.auto_save.protect_revision(doc.source.dirty_revision());
         Ok(doc)
     }
 }
@@ -1878,7 +1878,7 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab, defer_rich: bool) -> Result<bool, S
         shell.add_with_mode(source, path, Some(tab.view.rich && !detached));
         if let Some(doc) = shell.primary() {
             tab.view.restore_view(&doc);
-            doc.auto_save.ignore_restored(doc.source.dirty_revision());
+            doc.auto_save.protect_revision(doc.source.dirty_revision());
         }
         Ok(!detached)
     } else if let Some(path) = path {

@@ -27,6 +27,7 @@ pub(crate) mod mark_preview;
 mod reading_marks;
 mod selection_history;
 mod slash;
+mod source_handoff;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
     markdown_adapter::InputBasis,
@@ -76,6 +77,7 @@ pub struct RichOwner {
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
+    source_rule: Cell<Option<(texzi_document::StateToken, usize)>>,
     selection_history: RefCell<HashMap<texzi_document::StateToken, selection_history::Witness>>,
     note_history: RefCell<HashMap<texzi_document::StateToken, Vec<usize>>>,
     slash: Signal<Option<SlashMenu>>,
@@ -111,7 +113,11 @@ impl RichOwner {
         let m = manager();
         crate::rich_projection::wiki_images::bind(m.schema(), images);
         let s = native.snapshot()?;
-        let p = Projection::parse(m.schema(), s.rope.to_string())?;
+        let p = Projection::parse_for_view(
+            m.schema(),
+            s.rope.to_string(),
+            native.pending_break(s.revision),
+        )?;
         Self::from_projection(native, status, s, m, p)
     }
 
@@ -241,6 +247,7 @@ impl RichOwner {
             native,
             projection: RefCell::new(p),
             selection_history: Default::default(),
+            source_rule: Cell::new(None),
             note_history: Default::default(),
             slash: signal(None),
             slash_serial: Cell::new(0),
@@ -313,6 +320,7 @@ impl RichOwner {
         let previous = self.session.state();
         let source = current.rope.to_string();
         let notes = self.history_literal_notes();
+        let pending = self.native.pending_break(current.revision);
         let spaces = self.native.generated_heading_spaces(current.revision);
         let mapped = |p: &Projection| {
             // A peer can rebase all positions without changing which view
@@ -333,7 +341,12 @@ impl RichOwner {
             )
             .or_else(|| mode_selection(p, &current.selections))
         };
-        let local = if can_follow && !changed_image_base && notes.is_empty() && spaces.is_empty() {
+        let local = if can_follow
+            && !changed_image_base
+            && notes.is_empty()
+            && spaces.is_empty()
+            && pending.is_none()
+        {
             self.native
                 .following_offset(self.revision.get_untracked(), current.revision)
                 .and_then(|at| {
@@ -348,7 +361,7 @@ impl RichOwner {
         let (projected, selection) = if let Some(pair) = local {
             pair
         } else {
-            let mut p = Projection::parse_with_literal_notes(previous.schema(), source, notes)?;
+            let mut p = Projection::parse_session(previous.schema(), source, notes, pending)?;
             p.generated_spaces = spaces;
             let selection =
                 mapped(&p).ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
@@ -374,6 +387,7 @@ impl RichOwner {
     fn keep_projection(&self, current: &nsh_base::editor::ExternalSnapshot) -> bool {
         let projection = self.projection.borrow();
         if current.rope != projection.source.as_str()
+            || self.native.pending_break(current.revision) != projection.pending_break
             || !selection_matches(&projection, &self.session.state(), &current.selections)
         {
             return false;
@@ -540,6 +554,9 @@ impl RichOwner {
         if let Some(conversion) = equations::typed::on_leave(self, &old, &tr) {
             tr = conversion;
         }
+        if let Some(literal) = quiet_edit::unrepresentable_trigger(self, &old, &tr) {
+            tr = literal;
+        }
         let arm = tr
             .get_meta(equations::typed::ARM)
             .and_then(|v| usize::try_from(v.as_u64()?).ok());
@@ -561,6 +578,8 @@ impl RichOwner {
         } else {
             None
         };
+        let erased_rule = self.erase_source_rule(&old, &mut tr)?;
+        let selected_body = self.projection.borrow().selected_body(&old, &mut tr);
         let (mut next, mut applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         if self.commit_paragraph_drop(&current, &old, &next, &applied)? {
             return Ok(());
@@ -580,6 +599,38 @@ impl RichOwner {
                 let plan = parallel::prepare(&p, &old, &next, &applied)?;
                 multi_scope = Some(plan.scopes);
                 (plan.edits, Some(plan.projection))
+            } else if let Some((range, verified)) = erased_rule {
+                multi_scope = Some(vec![range.clone()]);
+                (vec![(range, String::new())], Some(verified))
+            } else if rule_input.is_none()
+                && let Some((aligned, normalization)) = p.ordered_remainder(&old, &next, &applied)
+            {
+                // Verify through the same structural and whole-tree guards.
+                // No replacement is authorized for the following marker.
+                let verified = p.transaction_edits_with_projection(aligned.doc(), &applied)?;
+                next = aligned;
+                applied.push(normalization);
+                verified
+            } else if rule_input.is_none()
+                && let Some((edit, verified)) = p.terminal_edit(&old, &next, &applied)
+            {
+                multi_scope = Some(vec![edit.0.clone()]);
+                (vec![edit], Some(verified))
+            } else if let Some(range) = selected_body
+                && let Some((edit, verified)) = p.clear_body(&next, range)
+            {
+                multi_scope = Some(vec![edit.0.clone()]);
+                (vec![edit], Some(verified))
+            } else if rule_input.is_none()
+                && let Some((edits, verified, aligned, normalization)) =
+                    p.selected_soft_edge(&old, &next, &applied)
+            {
+                // The second transaction is projection-only. Authorize the
+                // exact deletion and, for lazy quotes, the prefix insertion.
+                multi_scope = Some(edits.iter().map(|edit| edit.0.clone()).collect());
+                next = aligned;
+                applied.push(normalization);
+                (edits, Some(verified))
             } else {
                 match soft_join
                     .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())
@@ -638,13 +689,24 @@ impl RichOwner {
                 next = state;
                 applied.push(conversion);
             }
+            if !projected.unbound_atoms.is_empty() {
+                let (literal, state, conversion) = footnotes::release_unbound(&projected, &next)
+                    .ok_or_else(|| {
+                        "该富文本操作不能保真往返；请在纯文本视图编辑此结构".to_owned()
+                    })?;
+                projected = literal;
+                next = state;
+                applied.push(conversion);
+            }
             projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
             let mut after = source_selection(&projected, next.selection(), |pos| {
                 input_caret.or_else(|| projected.source_position(pos))
             })
             .ok_or("选区暂不能保真映射，请切换到纯文本后编辑此范围")?;
-            let kind = if applied.iter().any(|t| t.get_meta("composition").is_some()) {
+            let kind = if projected.pending_break.is_some() && p.pending_break.is_none() {
+                texzi_document::InputKind::Structural
+            } else if applied.iter().any(|t| t.get_meta("composition").is_some()) {
                 texzi_document::InputKind::ImeCommit
             } else if applied
                 .iter()
@@ -681,13 +743,23 @@ impl RichOwner {
                 let (typed_state, typed_applied) =
                     old.apply_transaction(typed).map_err(|e| e.to_string())?;
                 if typed_state.doc() != next.doc() {
-                    let input_edits = p.transaction_edits(typed_state.doc(), &typed_applied)?;
-                    let mut typed_raw = p.source.clone();
-                    for (range, text) in input_edits.iter().rev() {
-                        typed_raw.replace_range(range.clone(), text);
-                    }
-                    let mut typed_projection =
-                        Projection::parse_live(typed_state.doc(), typed_raw)?;
+                    let (input_edits, mut typed_projection) = if text == "`"
+                        && from == to
+                        && self.slash_trigger.get() != SlashTrigger::DotOrBacktick
+                        && let Some(literal) = p.literal_code_close(typed_state.doc(), &meta, from)
+                    {
+                        literal
+                    } else {
+                        let input_edits = p.transaction_edits(typed_state.doc(), &typed_applied)?;
+                        let mut typed_raw = p.source.clone();
+                        for (range, text) in input_edits.iter().rev() {
+                            typed_raw.replace_range(range.clone(), text);
+                        }
+                        (
+                            input_edits,
+                            Projection::parse_live(typed_state.doc(), typed_raw)?,
+                        )
+                    };
                     typed_projection.carry_generated_spaces(&p, &input_edits);
                     // Typing the closing backtick can already produce the final
                     // code span on disk. Only persist the typed edit in that case.
@@ -862,6 +934,9 @@ impl RichOwner {
                 self.record_selection(token, witness);
             }
             self.record_literal_notes(&projected.literal_footnotes);
+            if let Some(edge) = projected.pending_break {
+                self.native.remember_break(update.snapshot.revision, edge);
+            }
             self.native
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
             let insert = if ordinary {
@@ -947,10 +1022,11 @@ impl RichOwner {
                     return;
                 }
                 let state = self.session.state();
-                match Projection::parse_with_literal_notes(
+                match Projection::parse_session(
                     state.schema(),
                     u.snapshot.rope.to_string(),
                     self.history_literal_notes(),
+                    self.native.pending_break(u.snapshot.revision),
                 )
                 .and_then(|mut p| {
                     p.generated_spaces = self.native.generated_heading_spaces(u.snapshot.revision);
@@ -1839,7 +1915,10 @@ impl ModeGate {
         next.slash_trigger.set(self.slash_trigger.get());
         let origin = self.source.snapshot()?;
         let state = next.session.state();
-        let destination = {
+        let rule = source_handoff::selected_rule(&next.projection.borrow(), &origin.selections)?;
+        let destination = if let Some(at) = rule {
+            NodeSelection::create(state.doc(), at)
+        } else {
             let projection = next.projection.borrow();
             let pending = self.implicit_table_roundtrip.borrow();
             let cell = pending.as_ref().filter(|saved| {
@@ -1869,6 +1948,17 @@ impl ModeGate {
         let mut tr = state.tr();
         tr.set_selection(destination);
         let restored = state.apply(tr).map_err(|e| e.to_string())?;
+        source_handoff::check_cells(
+            &next.projection.borrow(),
+            &origin.selections,
+            restored.selection(),
+        )?;
+        if let Some(at) = rule {
+            next.source_rule.set(
+                next.selection_checkpoint(restored.selection())
+                    .map(|(token, _)| (token, at)),
+            );
+        }
         next.session.update_state(restored);
         next.activate()?;
         self.source.fence();
@@ -1928,13 +2018,15 @@ impl ModeGate {
             }
             let snapshot = self.rich.snapshot()?;
             let revision = snapshot.revision;
+            let pending = self.rich.pending_break(revision);
             let rope = snapshot.rope;
             let images = self.wiki_images.borrow().clone();
             let expected_images = images.clone();
             let prepared = blocking(move || {
                 let manager = manager();
                 crate::rich_projection::wiki_images::bind(manager.schema(), images);
-                let projection = Projection::parse(manager.schema(), rope.to_string())?;
+                let projection =
+                    Projection::parse_for_view(manager.schema(), rope.to_string(), pending)?;
                 Ok::<_, String>((manager, projection))
             })
             .await;
@@ -2125,6 +2217,7 @@ mod tests {
     use super::*;
     use nsh_base::editor::ExternalEditKind;
     use nsh_base::rich_editor::state::TextSelection;
+    mod terminal_break;
     fn run(f: impl FnOnce()) {
         let runtime = nsh_core::element::Runtime::default();
         let _entered = runtime.enter();

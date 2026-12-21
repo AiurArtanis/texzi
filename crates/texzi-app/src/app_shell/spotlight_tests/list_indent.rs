@@ -1,6 +1,4 @@
-use super::{
-    EventKind, EventPayload, Harness, MenuItem, PayloadValue, ROOT_ID, rich_origin::checked,
-};
+use super::{EventKind, EventPayload, Harness, rich_origin::checked};
 use crate::{app_shell::Document, editor_owner::NativeView, rich_projection::Projection};
 use nsh_base::{editor::ExternalDocument, rich_editor::view::RichEditorApi};
 use std::{fs, path::PathBuf, rc::Rc, time::SystemTime};
@@ -223,14 +221,20 @@ fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
             .component_event(button, EventKind::Press, &EventPayload::None)
     );
     harness.settle();
-    let actual: Vec<_> = harness
-        .popup_items
+    let mut entries: Vec<_> = harness
+        .menu_nodes
         .iter()
-        .filter_map(|item| match item {
-            MenuItem::Action(action) => Some(action.label.split(" · ").next().unwrap()),
-            _ => None,
+        .filter_map(|(&id, item)| {
+            matches!(
+                item.role,
+                nsh_core::AccessibilityRole::Menuitem
+                    | nsh_core::AccessibilityRole::MenuItemCheckbox
+            )
+            .then_some((id, item.label.as_deref()?, item.state.disabled))
         })
         .collect();
+    entries.sort_by_key(|(id, _, _)| harness.core.measure(*id).map(|m| m.page.y.0 as i32));
+    let actual: Vec<_> = entries.iter().map(|(_, label, _)| *label).collect();
     assert_eq!(
         actual,
         [
@@ -253,29 +257,21 @@ fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
             "复制为 Markdown（未选文字时复制整篇）",
         ]
     );
-    let action = harness
-        .popup_items
+    let action = entries
         .iter()
-        .find_map(|item| match item {
-            MenuItem::Action(action) if action.label == "缩进" && action.enabled => {
-                Some(action.id)
-            }
-            _ => None,
-        })
-        .expect("enabled list indent in the actual popup");
+        .find(|(_, label, disabled)| *label == "缩进" && !*disabled)
+        .expect("enabled list indent in the actual popup")
+        .0;
     assert!(harness.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(action)))])
+        action,
+        EventKind::Press,
+        &EventPayload::Press(nsh_core::PressEvent {
+            position: Default::default(),
+            page_position: Default::default(),
+            modifiers: Default::default(),
+            clicks: 1
+        })
     ));
-    harness.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![
-            ("id", PayloadValue::Number(0.0)),
-            ("closed", PayloadValue::Bool(true)),
-        ]),
-    );
     harness.settle();
     checked(&mut harness, |shell| {
         let doc = shell.current().unwrap();
@@ -354,14 +350,12 @@ fn delayed_format_menu_yields_to_the_mounted_source_editor() {
     );
     h.settle();
     let action = h
-        .popup_items
+        .menu_nodes
         .iter()
-        .find_map(|item| match item {
-            MenuItem::Action(a) if a.enabled && a.label == "粗体" => Some(a.id),
-            _ => None,
+        .find_map(|(&id, item)| {
+            (item.label.as_deref() == Some("粗体") && !item.state.disabled).then_some(id)
         })
         .expect("enabled Bold from the right format menu");
-
     // A queued command can reach the engine before the native popup result.
     // Ctrl+D transfers the same document to Source and selects the current word.
     h.pump_editor_layout = true;
@@ -384,19 +378,17 @@ fn delayed_format_menu_yields_to_the_mounted_source_editor() {
         .component_event(sink, EventKind::Focus, &EventPayload::None);
     h.settle();
     h.focus_log.clear();
-    assert!(h.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(action)))])
+    // The retired row no longer accepts late presses after unmount.
+    assert!(!h.core.component_event(
+        action,
+        EventKind::Press,
+        &EventPayload::Press(nsh_core::PressEvent {
+            position: Default::default(),
+            page_position: Default::default(),
+            modifiers: Default::default(),
+            clicks: 1
+        })
     ));
-    h.core.component_event(
-        ROOT_ID,
-        EventKind::Menu,
-        &EventPayload::Map(vec![
-            ("id", PayloadValue::Number(0.0)),
-            ("closed", PayloadValue::Bool(true)),
-        ]),
-    );
     h.settle();
     h.core.run_frame(Instant::now());
     h.settle();
@@ -417,4 +409,240 @@ fn delayed_format_menu_yields_to_the_mounted_source_editor() {
         assert!(!target.still_matches(&d));
     });
     assert_eq!(fs::read(&file.0).unwrap(), RAW.as_bytes());
+}
+
+#[test]
+fn toolbar_dropdowns_keep_block_requests_inside_the_workbench() {
+    for (trigger, expected) in [("段落样式", "标题 6"), ("当前块操作", "有序列表")] {
+        let mut h = Harness::new();
+        h.pump_editor_layout = true;
+        assert!(h.press("escape").consumed());
+        checked(&mut h, |shell| {
+            shell.add_with_mode(
+                NativeView::fixture("before\n\nbody\n"),
+                Some("format-toolbar.md".into()),
+                Some(true),
+            );
+        });
+        checked(&mut h, |shell| caret(&shell.current().unwrap(), "body"));
+        let button = h
+            .control_labels
+            .iter()
+            .find_map(|(&id, label)| (label == trigger).then_some(id))
+            .expect("mounted toolbar trigger");
+        assert!(
+            h.core
+                .component_event(button, EventKind::Press, &EventPayload::None)
+        );
+        h.settle();
+        h.core.run_frame(std::time::Instant::now());
+        h.settle();
+        assert!(h.popup_items.is_empty());
+        assert!(
+            h.menu_nodes
+                .values()
+                .any(|item| item.label.as_deref() == Some(expected) && !item.state.disabled),
+            "{trigger}: {expected}"
+        );
+        let (&popup_id, _) = h
+            .menu_nodes
+            .iter()
+            .find(|(_, item)| item.role == nsh_core::AccessibilityRole::Menu)
+            .expect("menu");
+        let popup = h.core.measure(popup_id).expect("menu bounds");
+        let anchor = h.core.measure(button).unwrap();
+        assert!(
+            (popup.page.x.0 - anchor.page.x.0).abs() <= 1.,
+            "{trigger} left alignment"
+        );
+        assert!(
+            (popup.page.y.0 - anchor.page.y.0 - anchor.frame.size.height.0 - 4.).abs() <= 1.,
+            "{trigger} vertical anchor"
+        );
+        if trigger == "当前块操作" {
+            let mut labels = h
+                .menu_nodes
+                .iter()
+                .filter_map(|(&id, item)| {
+                    if !h.is_exposed_within(id, popup_id) {
+                        return None;
+                    }
+                    let y = h.core.measure(id)?.page.y.0;
+                    Some((y, item.label.as_deref()?))
+                })
+                .collect::<Vec<_>>();
+            labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(
+                labels.iter().map(|v| v.1).collect::<Vec<_>>(),
+                [
+                    "有序列表",
+                    "无序列表",
+                    "任务列表",
+                    "引用",
+                    "代码块",
+                    "上移 Markdown 块",
+                    "下移 Markdown 块"
+                ]
+            );
+        }
+        checked(&mut h, |shell| {
+            assert_eq!(
+                shell
+                    .current()
+                    .unwrap()
+                    .source
+                    .snapshot()
+                    .unwrap()
+                    .rope
+                    .to_string(),
+                "before\n\nbody\n"
+            )
+        });
+    }
+}
+
+// A menu button is a keyboard stop, unlike the text receiver for Harness::press.
+fn toolbar_key(h: &mut Harness, key: &str) {
+    let stroke = super::Keystroke::parse_with(key, false).unwrap();
+    let id = h
+        .keys
+        .as_ref()
+        .unwrap()
+        .find_at(nsh_core::ROOT_ID, stroke, false, true, false)
+        .fired()
+        .unwrap_or_else(|| panic!("no toolbar binding for {key}"));
+    assert!(h.core.component_event(
+        nsh_core::ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(nsh_core::PayloadValue::Number(id as f64))
+    ));
+    h.settle();
+    h.core.run_frame(std::time::Instant::now());
+    h.settle();
+}
+
+#[test]
+fn toolbar_keyboard_opens_at_its_trigger_and_applies_the_local_heading() {
+    use nsh_core::{AccessibilityRole, Checked};
+    let mut h = Harness::new();
+    h.pump_editor_layout = true;
+    assert!(h.press("escape").consumed());
+    checked(&mut h, |shell| {
+        shell.add_with_mode(
+            NativeView::fixture("before\n\nbody\n"),
+            Some("heading-menu.md".into()),
+            Some(true),
+        );
+    });
+    checked(&mut h, |shell| caret(&shell.current().unwrap(), "body"));
+    let button = h
+        .control_labels
+        .iter()
+        .find_map(|(&id, label)| (label == "段落样式").then_some(id))
+        .unwrap();
+    h.core
+        .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+    h.core
+        .set_states(button, nsh_core::tailwind::state::FOCUSED);
+    assert!(
+        h.core
+            .component_event(button, EventKind::Focus, &EventPayload::None)
+    );
+    h.settle();
+    toolbar_key(&mut h, "down");
+    let first = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.label.as_deref() == Some("正文") && item.state.checked == Some(Checked::True))
+                .then_some(id)
+        })
+        .expect("checked body paragraph");
+    let menu = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.role == AccessibilityRole::Menu && h.is_exposed_within(first, id)).then_some(id)
+        })
+        .unwrap();
+    let trigger = h.core.measure(button).unwrap();
+    let popup = h.core.measure(menu).unwrap();
+    assert!((popup.page.x.0 - trigger.page.x.0).abs() <= 1.);
+    assert!((popup.page.y.0 - trigger.page.y.0 - trigger.frame.size.height.0 - 4.).abs() <= 1.);
+    toolbar_key(&mut h, "ctrl+2");
+    checked(&mut h, |shell| {
+        let d = shell.current().unwrap();
+        assert!(!shell.second_active.get());
+        assert_eq!(
+            d.source.snapshot().unwrap().rope.to_string(),
+            "before\n\n## body\n"
+        );
+        assert_eq!(d.source.can_history(), (true, false));
+    });
+}
+
+#[test]
+fn narrow_more_format_menu_is_bounded_and_cancel_keeps_source() {
+    use nsh_core::{AccessibilityRole, Size, prelude::px};
+    let mut h = Harness::new_at(Size::new(px(335.), px(390.)));
+    h.pump_editor_layout = true;
+    assert!(h.press("escape").consumed());
+    checked(&mut h, |s| {
+        s.add_with_mode(
+            NativeView::fixture("body\n"),
+            Some("narrow-toolbar.md".into()),
+            Some(true),
+        );
+    });
+    checked(&mut h, |shell| caret(&shell.current().unwrap(), "body"));
+    let button = h
+        .format_buttons
+        .iter()
+        .copied()
+        .find(|id| h.core.measure(*id).is_some())
+        .expect("visible overflow");
+    assert!(
+        h.core
+            .component_event(button, EventKind::Press, &EventPayload::None)
+    );
+    h.settle();
+    h.core.run_frame(std::time::Instant::now());
+    h.settle();
+    let image = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.label.as_deref() == Some("图片属性") && item.state.disabled).then_some(id)
+        })
+        .expect("disabled image row");
+    let menu = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| {
+            (item.role == AccessibilityRole::Menu && h.is_exposed_within(image, id)).then_some(id)
+        })
+        .unwrap();
+    let popup = h.core.measure(menu).unwrap();
+    let right = popup.page.x.0 + popup.frame.size.width.0;
+    let bottom = popup.page.y.0 + popup.frame.size.height.0;
+    assert!(popup.page.x.0 >= 0. && right <= 335. && popup.frame.size.width.0 > 200.);
+    assert!(
+        popup.page.y.0 >= 0. && bottom <= 390. && popup.frame.size.height.0 > 0.,
+        "popup top={} bottom={bottom}, trigger={:?}",
+        popup.page.y.0,
+        h.core
+            .measure(button)
+            .map(|m| (m.page.y.0, m.frame.size.height.0))
+    );
+    assert!(
+        h.core
+            .component_event(menu, EventKind::Cancel, &EventPayload::None)
+    );
+    h.settle();
+    assert!(!h.is_exposed_within(image, menu));
+    checked(&mut h, |s| {
+        let doc = s.current().unwrap();
+        assert_eq!(doc.source.snapshot().unwrap().rope.to_string(), "body\n");
+        assert_eq!(doc.source.can_history(), (false, false));
+    });
 }

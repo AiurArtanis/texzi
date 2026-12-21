@@ -20,7 +20,7 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::Value;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
@@ -76,6 +76,8 @@ pub(crate) struct BlockItem {
     pub(crate) id: u64,
     pub(crate) node: Node,
     pub(crate) context: super::parts::BlockContext,
+    /// From the document parent, which need not be the rendering box.
+    pub(super) marked: bool,
     /// The id of the box its frame is measured in.
     pub(crate) parent: u64,
 }
@@ -85,6 +87,7 @@ impl PartialEq for BlockItem {
         self.id == other.id
             && self.parent == other.parent
             && self.context == other.context
+            && self.marked == other.marked
             && self.node.ptr_eq(&other.node)
     }
 }
@@ -97,6 +100,7 @@ pub(crate) struct Tree {
     pub(crate) positions: rustc_hash::FxHashMap<u64, usize>,
     pub(crate) by_pos: rustc_hash::FxHashMap<usize, u64>,
     pub(crate) tables: Vec<(u64, Node)>,
+    pub(super) regular_tables: rustc_hash::FxHashMap<u64, super::table::RegularGrid>,
     /// The tables in each box around a table (the blocks and node views'
     /// slots it is in, and the document's box, [`DOC`]): what a move of
     /// the box moves.
@@ -109,6 +113,90 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
+    /// A single replacement in a flat paragraph document keeps the same
+    /// block ids and contexts as walk(). Validate the complete shape before
+    /// mutating anything; in particular a moved pointer wins over slot reuse.
+    fn patch_paragraph(&mut self, geo: &mut Geometry, views: &NodeViews, doc: &Node) -> bool {
+        let n = doc.child_count();
+        if n < 2
+            || !self.folds.is_open()
+            || views.get("paragraph").is_some()
+            || self.children.len() != 1
+            || self.positions.len() != n
+            || self.by_pos.len() != n
+            || geo.text_order.len() != n
+            || geo.texts.len() != n
+            || !geo.atoms.is_empty()
+        {
+            return false;
+        }
+        let Some(items) = self.children.get_mut(&DOC) else {
+            return false;
+        };
+        if items.len() != n {
+            return false;
+        }
+        let mut changed = None;
+        for (i, (item, node)) in items.iter().zip(doc.content().iter()).enumerate() {
+            if item.parent != DOC
+                || node.ty().name() != "paragraph"
+                || geo.text_order[i].1 != item.id
+            {
+                return false;
+            }
+            if item.node.ptr_eq(node) {
+                continue;
+            }
+            if changed.is_some()
+                || item.node.ty() != node.ty()
+                || item.context.image_paragraph
+                || super::parts::RichEditorClasses::is_standalone_image_paragraph(node)
+                || !node.is_textblock()
+                || node.is_leaf()
+            {
+                return false;
+            }
+            changed = Some(i);
+        }
+        let Some(i) = changed else {
+            return false;
+        };
+        let new = doc.child(i);
+        if items[i + 1..].iter().any(|b| b.node.ptr_eq(new)) {
+            return false;
+        }
+        let id = items[i].id;
+        let old_size = items[i].node.node_size();
+        let new_size = new.node_size();
+        items[i].node = new.clone();
+        self.changed_roots.clear();
+        self.changed_roots.push(id);
+        if old_size != new_size {
+            // Remove the entire old suffix first: even an ordinary paste
+            // can move a start exactly onto another block's former start.
+            let (prefix, tail) = geo.text_order.split_at_mut(i + 1);
+            if prefix.len() < tail.len() {
+                self.by_pos.clear();
+                for &(start, id) in prefix.iter() {
+                    self.by_pos.insert(start - 1, id);
+                }
+            } else {
+                for &(start, _) in tail.iter() {
+                    self.by_pos.remove(&(start - 1));
+                }
+            }
+            // All subsequent paragraphs are unchanged, so their starts
+            // move by the exact same amount in document coordinates.
+            for (start, id) in tail.iter_mut() {
+                *start = *start - old_size + new_size;
+                *self.positions.get_mut(id).unwrap() = *start - 1;
+                self.by_pos.insert(*start - 1, *id);
+                geo.texts.get_mut(id).unwrap().start = *start;
+            }
+        }
+        true
+    }
+
     pub(crate) fn pos(&self, id: u64) -> Option<usize> {
         self.positions.get(&id).copied()
     }
@@ -791,12 +879,19 @@ impl Rv {
         let mut geo = self.geo.borrow_mut();
         let views = self.node_views.borrow();
         let prev_blocks = tree.positions.len();
+        let _sample =
+            crate::synthetic_cost::enter(crate::synthetic_cost::Phase::SyncTree, prev_blocks);
+        if tree.patch_paragraph(&mut geo, &views, state.doc()) {
+            self.invalidate_changed_roots(&tree, &mut geo);
+            return;
+        }
         let tree_ref = &mut *tree;
         tree_ref.folds.restore(&mut tree_ref.children);
         let prev_texts = geo.texts.len();
         tree.positions.clear();
         tree.by_pos.clear();
         tree.tables.clear();
+        tree.regular_tables.clear();
         tree.table_holders.clear();
         tree.path.clear();
         tree.path.push(DOC);
@@ -840,6 +935,11 @@ impl Rv {
             geo.texts.insert(id, entry);
         }
         geo.atoms = atoms;
+        self.invalidate_changed_roots(&tree, &mut geo);
+        self.sync_block_heights(&tree);
+    }
+
+    fn invalidate_changed_roots(&self, tree: &Tree, geo: &mut Geometry) {
         for id in &tree.changed_roots {
             let mut heights = self.block_heights.borrow_mut();
             if heights.index(*id).is_some() {
@@ -847,7 +947,6 @@ impl Rv {
                 geo.frames.remove(id);
             }
         }
-        self.sync_block_heights(&tree);
     }
 
     pub(crate) fn block_pos(&self, id: u64) -> Option<usize> {
@@ -1928,14 +2027,7 @@ impl Rv {
         let p = doc.resolve(head).ok()?;
         if p.parent().inline_content() {
             let start = p.start(p.depth);
-            let text = inline_text(p.parent());
-            let off = head - start;
-            let next = if dir > 0 {
-                next_boundary(&text, off)
-            } else {
-                prev_boundary(&text, off)
-            };
-            if let Some(next) = next {
+            if let Some(next) = char_boundary(p.parent(), head - start, dir > 0) {
                 let at = doc.resolve(start + next).ok()?;
                 return Some(TextSelection::new(at.clone(), at).into());
             }
@@ -3658,26 +3750,29 @@ fn walk(
     let mut by_ptr: Option<rustc_hash::FxHashMap<usize, VecDeque<usize>>> = None;
     // A table's children are its cells, row after row: rows have no view,
     // the table is the grid its cells are placed in.
-    let children: Vec<(Node, usize)> = if is_table(node) {
+    let children: Vec<(Node, usize, bool)> = if is_table(node) {
         let mut cells = Vec::new();
         let mut row_pos = start;
         for row in node.content().iter() {
+            // Rows have no box but their spec still governs cell markers.
+            let marked = super::render::marks_children(row);
             let mut cell_pos = row_pos + 1;
             for cell in row.content().iter() {
-                cells.push((cell.clone(), cell_pos));
+                cells.push((cell.clone(), cell_pos, marked));
                 cell_pos += cell.node_size();
             }
             row_pos += row.node_size();
         }
         cells
     } else {
+        let marked = super::render::marks_children(node);
         let mut pos = start;
         node.content()
             .iter()
             .map(|child| {
                 let at = pos;
                 pos += child.node_size();
-                (child.clone(), at)
+                (child.clone(), at, marked)
             })
             .collect()
     };
@@ -3685,7 +3780,7 @@ fn walk(
     let in_list_item = matches!(node.ty().name(), "listItem" | "taskItem");
     let mut previous_was_h1 = false;
     let mut previous_was_paragraph = false;
-    for (index, (child, pos)) in children.iter().enumerate() {
+    for (index, (child, pos, marked)) in children.iter().enumerate() {
         let (child, pos) = (child, *pos);
         let kind = child.ty().name();
         let paragraph = kind == "paragraph";
@@ -3759,6 +3854,7 @@ fn walk(
         items.push(BlockItem {
             id: child_id,
             node: child.clone(),
+            marked: *marked,
             context,
             parent,
         });
@@ -3807,6 +3903,14 @@ fn walk(
                 atoms,
             );
             tree.path.truncate(depth);
+            if id == DOC
+                && view.is_none()
+                && is_table(child)
+                && let Some(grid) =
+                    super::table::RegularGrid::index(node, child, pos + 1, tree, child_id)
+            {
+                tree.regular_tables.insert(child_id, grid);
+            }
         }
     }
     tree.children.insert(id, items);
@@ -4033,6 +4137,58 @@ pub(crate) fn inline_text(block: &Node) -> String {
     out
 }
 
+fn char_boundary(block: &Node, off: usize, forward: bool) -> Option<usize> {
+    if let [leaf] = block.content().children()
+        && let Some(text) = leaf.text()
+    {
+        let len = leaf.utf16_len();
+        if (forward && off == len) || (!forward && off == 0) {
+            return None;
+        }
+        if let Some(target) = adjacent_grapheme(text, len, off, forward) {
+            return Some(target);
+        }
+    }
+    // A cluster can span marks. Keep the original flattened text and atomic
+    // placeholders for mixed runs and the strict < / > rules for interior offsets.
+    let text = inline_text(block);
+    if forward {
+        next_boundary(&text, off)
+    } else {
+        prev_boundary(&text, off)
+    }
+}
+
+/// Borrow the only run. Seek from the nearer end using its cached UTF-16
+/// length, then let the cursor inspect the full string for Unicode context.
+fn adjacent_grapheme(text: &str, len: usize, off: usize, forward: bool) -> Option<usize> {
+    let byte = if off <= len / 2 {
+        utf16_to_byte(text, off)?
+    } else {
+        let mut at = len;
+        let mut byte = text.len();
+        for ch in text.chars().rev() {
+            if at <= off {
+                break;
+            }
+            at = at.checked_sub(ch.len_utf16())?;
+            byte -= ch.len_utf8();
+        }
+        (at == off).then_some(byte)?
+    };
+    let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+    if !cursor.is_boundary(text, 0).ok()? {
+        return None;
+    }
+    if forward {
+        let end = cursor.next_boundary(text, 0).ok()??;
+        Some(off + utf16_len(&text[byte..end]))
+    } else {
+        let start = cursor.prev_boundary(text, 0).ok()??;
+        Some(off - utf16_len(&text[start..byte]))
+    }
+}
+
 /// The grapheme boundaries of `text` as UTF-16 offsets.
 fn boundaries(text: &str) -> Vec<usize> {
     let mut out = vec![0];
@@ -4155,6 +4311,59 @@ mod tests {
 
     fn para(t: &str) -> serde_json::Value {
         serde_json::json!({"type": "paragraph", "content": [{"type": "text", "text": t}]})
+    }
+
+    #[test]
+    fn character_steps_match_full_segmentation_at_every_utf16_offset() {
+        let long_cluster = format!("A中e{}👩🏽‍💻Z", "\u{301}".repeat(257));
+        for text in [
+            "a\r\nb𠀀e\u{301}👍🏽c",
+            "👨‍👩‍👧‍👦🏳️‍🌈🇨🇳🇺🇸🇦",
+            "aש\u{5b8}לוםعَرَبِيّ\u{200f}b",
+            "क्षि한\u{600}2क्‍ष",
+            &long_cluster,
+        ] {
+            let state = state_of(serde_json::json!({"type":"doc","content":[para(text)]}));
+            let block = state.doc().child(0);
+            let len = utf16_len(text);
+            let edges = boundaries(text);
+            for off in 0..=len {
+                let left = edges.iter().rev().copied().find(|&x| x < off);
+                let right = edges.iter().copied().find(|&x| x > off);
+                for (forward, expected) in [(false, left), (true, right)] {
+                    assert_eq!(char_boundary(block, off, forward), expected, "{off}");
+                    // At a valid caret the borrowed run itself must suffice.
+                    if edges.contains(&off) {
+                        assert_eq!(
+                            adjacent_grapheme(text, len, off, forward),
+                            expected,
+                            "{off}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn character_steps_preserve_clusters_across_marks_and_inline_placeholders() {
+        let state = state_of(serde_json::json!({"type":"doc","content":[
+            {"type":"paragraph","content":[
+                {"type":"text","text":"e"},
+                {"type":"text","text":"\u{301}","marks":[{"type":"bold"}]},
+                {"type":"hardBreak"},
+                {"type":"text","text":"𠀀"}
+            ]},
+            {"type":"paragraph"}
+        ]}));
+        let block = state.doc().child(0);
+        for (left, right) in [(0, 2), (2, 3), (3, 5)] {
+            assert_eq!(char_boundary(block, left, true), Some(right));
+            assert_eq!(char_boundary(block, right, false), Some(left));
+        }
+        for forward in [false, true] {
+            assert_eq!(char_boundary(state.doc().child(1), 0, forward), None);
+        }
     }
 
     #[test]
@@ -4393,6 +4602,222 @@ mod tests {
             Point::new(px(39.), px(24.)),
         ] {
             assert!(!bounds.iter().any(|r| r.contains(&point)));
+        }
+    }
+
+    #[test]
+    fn flat_paragraph_patch_matches_full_walk_and_rejects_moves() {
+        use crate::rich_editor::tables::test_util::{doc, p, table, td, tr};
+        let views = NodeViews::default();
+        let full = |tree: &mut Tree, d: &Node| {
+            let mut geo = Geometry::default();
+            let mut texts = HashMap::new();
+            tree.positions.clear();
+            tree.by_pos.clear();
+            tree.changed_roots.clear();
+            walk(
+                tree,
+                &views,
+                DOC,
+                DOC,
+                d,
+                0,
+                &mut HashSet::new(),
+                &mut texts,
+                &mut geo.text_order,
+                &mut geo.atoms,
+            );
+            for (id, start) in texts {
+                geo.texts.entry(id).or_default().start = start;
+            }
+            geo
+        };
+        let mut blocks = vec![p("a"), p("b"), p("c"), p("d"), p("中"), p("😀")];
+        let mut tree = Tree::default();
+        let mut reference = Tree::default();
+        let d = doc(blocks.clone());
+        let mut geo = full(&mut tree, &d);
+        full(&mut reference, &d);
+        let original = blocks[1].clone();
+        let edited = p("中😀e\u{301}");
+        // Prefix reconstruction with a nonzero prefix, then undo and redo
+        // with the identical nodes. Exercise suffix removal at the midpoint.
+        for (i, replacement) in [
+            (0, p("abcd")),
+            (1, edited.clone()),
+            (1, original),
+            (1, edited),
+            (2, p("中😀")),
+            (3, p("e")),
+            (5, p("")),
+            (0, p("")),
+            (1, p("XY")),
+        ] {
+            blocks[i] = replacement;
+            let next = doc(blocks.clone());
+            assert!(tree.patch_paragraph(&mut geo, &views, &next));
+            let expected = full(&mut reference, &next);
+            assert_eq!(tree.children, reference.children);
+            assert_eq!(tree.positions, reference.positions);
+            assert_eq!(tree.by_pos, reference.by_pos);
+            assert_eq!(tree.changed_roots, reference.changed_roots);
+            assert_eq!(geo.text_order, expected.text_order);
+            for (&id, t) in &geo.texts {
+                assert_eq!(t.start, expected.texts[&id].start);
+            }
+        }
+        let mut mixed = blocks.clone();
+        mixed[0] = p("longer");
+        mixed[4] = table(vec![tr(vec![td("nested")])]);
+        let mut inserted = blocks.clone();
+        inserted.insert(1, p("extra"));
+        for invalid in [blocks.clone(), mixed, inserted] {
+            assert!(!tree.patch_paragraph(&mut geo, &views, &doc(invalid)));
+            assert_eq!(tree.positions, reference.positions);
+            assert_eq!(tree.by_pos, reference.by_pos);
+            assert_eq!(tree.children, reference.children);
+        }
+        let mut duplicate = blocks.clone();
+        duplicate[0] = blocks[2].clone();
+        assert!(!tree.patch_paragraph(&mut geo, &views, &doc(duplicate)));
+        blocks.swap(0, 1);
+        assert!(!tree.patch_paragraph(&mut geo, &views, &doc(blocks.clone())));
+        blocks.pop();
+        assert!(!tree.patch_paragraph(&mut geo, &views, &doc(blocks)));
+        assert_eq!(tree.children, reference.children);
+    }
+
+    #[test]
+    fn regular_table_lookup_agrees_with_resolution_and_skips_spans() {
+        use crate::rich_editor::tables::test_util::{doc, p, table, td, tds, tr};
+        let row = || tr(vec![td("a"), td("b")]);
+        let make = |first| {
+            table(
+                std::iter::once(first)
+                    .chain((0..255).map(|_| row()))
+                    .collect(),
+            )
+        };
+        let d = doc(vec![
+            p("before"),
+            make(row()),
+            make(tr(vec![tds("merged", 2, 1)])),
+            make(tr(vec![td("ragged")])),
+        ]);
+        let mut tree = Tree::default();
+        walk(
+            &mut tree,
+            &NodeViews::default(),
+            DOC,
+            DOC,
+            &d,
+            0,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            &mut Vec::new(),
+            &mut HashMap::new(),
+        );
+        let id = tree.children[&DOC][1].id;
+        assert_eq!(tree.regular_tables.len(), 1);
+        let grid = &tree.regular_tables[&id];
+        let other = doc(vec![p("after")]);
+        for cell in &tree.children[&id] {
+            let pos = tree.pos(cell.id).unwrap();
+            assert_eq!(grid.at(&d, pos), super::super::table::placement(&d, pos));
+            assert!(grid.at(&other, pos).is_none());
+            assert!(grid.at(&d, pos + 1).is_none());
+        }
+    }
+
+    #[test]
+    fn marker_presence_matches_document_parents_including_flattened_rows() {
+        use crate::rich_editor::{
+            model::Schema,
+            tables::test_util::{doc, grid, p, schema, table, td, tds, tr},
+        };
+        let build = |d: &Node| {
+            let mut tree = Tree::default();
+            walk(
+                &mut tree,
+                &NodeViews::default(),
+                DOC,
+                DOC,
+                d,
+                0,
+                &mut HashSet::new(),
+                &mut HashMap::new(),
+                &mut Vec::new(),
+                &mut HashMap::new(),
+            );
+            tree
+        };
+        let compare = |d: &Node| {
+            let tree = build(d);
+            let mut marked = 0;
+            for block in tree.children.values().flatten() {
+                // Reference path before the walk carried the marker bit.
+                let at = d.resolve(tree.pos(block.id).unwrap()).unwrap();
+                assert_eq!(
+                    block.marked,
+                    super::super::render::marks_children(at.parent())
+                );
+                marked += usize::from(block.marked);
+            }
+            marked
+        };
+        let wrap = |name, children: Vec<Node>| {
+            schema()
+                .node(name, None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let nested = wrap("orderedList", vec![wrap("listItem", vec![p("nested")])]);
+        let list = wrap(
+            "bulletList",
+            vec![wrap("listItem", vec![p("item"), nested])],
+        );
+        let cell = wrap("tableCell", vec![list, grid(&[&["inner"]])]);
+        let sample = doc(vec![
+            p("before"),
+            table(vec![
+                tr(vec![cell, td("right")]),
+                tr(vec![tds("merged", 2, 1)]),
+            ]),
+        ]);
+        assert_eq!(compare(&sample), 2);
+        // A custom row marks its cells. The table itself does not.
+        let mut spec = schema().spec();
+        let row = spec
+            .nodes
+            .iter_mut()
+            .find(|(name, _)| name == "tableRow")
+            .unwrap();
+        row.1
+            .extra
+            .insert("listMarker".into(), Value::from("bullet"));
+        let custom = Schema::new(spec)
+            .unwrap()
+            .node_from_json(&sample.to_json())
+            .unwrap();
+        assert_eq!(compare(&custom), 6);
+
+        let large = doc(vec![table(
+            (0..20_001).map(|_| tr(vec![td("a"), td("b")])).collect(),
+        )]);
+        let tree = build(&large);
+        let cells = &tree.children[&tree.children[&DOC][0].id];
+        assert_eq!(cells.len(), 40_002);
+        assert!(
+            cells
+                .iter()
+                .all(|cell| !cell.marked && !tree.children[&cell.id][0].marked)
+        );
+        // Exercise the old resolution at both ends and in the middle only.
+        for index in [0, 1, 20_000, 20_001, 40_000, 40_001] {
+            let cell = &cells[index];
+            for item in [cell, &tree.children[&cell.id][0]] {
+                let parent = large.resolve(tree.pos(item.id).unwrap()).unwrap();
+                assert!(!super::super::render::marks_children(parent.parent()));
+            }
         }
     }
 

@@ -80,19 +80,43 @@ fn pick_window_save_path(
     request: SaveDialog,
     confirm_in_picker: bool,
 ) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    window_picker(host, move |owner| {
+        pick_save_path_using(&request, confirm_in_picker, owner)
+    })
+}
+
+/// The background surface is not the visible workbench. Bind Open to the
+/// same live AppWindow as Save As so shell subdialogs have a modal owner.
+pub fn pick_workbench_paths(
+    host: &ElementRef,
+    request: OpenDialog,
+) -> impl Future<Output = Result<Option<Vec<PathBuf>>, String>> + use<> {
+    window_picker(host, move |owner| {
+        pick_paths_using(&request, owner).map(|paths| (!paths.is_empty()).then_some(paths))
+    })
+}
+
+fn window_picker<T, F>(
+    host: &ElementRef,
+    choose: F,
+) -> impl Future<Output = Result<Option<T>, String>> + use<T, F>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn Fn() -> Option<HWND>) -> windows::core::Result<Option<T>> + Send + 'static,
+{
     let (reply, result) = oneshot::channel();
     let start = host.node().map(|host| {
         run_on_main_thread(move || {
             let owner = crate::surface::task_surface()
-                .and_then(|surface| WindowSaveOwner::resolve(&surface, host));
+                .and_then(|surface| WindowPickerOwner::resolve(&surface, host));
             let Some(owner) = owner.filter(|_| !reply.is_closed()) else {
                 return Ok(false);
             };
             std::thread::Builder::new()
-                .name("nsh-window-save".into())
+                .name("nsh-window-picker".into())
                 .spawn(move || {
                     let chosen = with_com(|| {
-                        pick_save_path_using(&request, confirm_in_picker, || {
+                        choose(&|| {
                             if reply.is_closed() {
                                 return None;
                             }
@@ -113,7 +137,7 @@ fn pick_window_save_path(
             Ok(Ok(false)) | Err(MainThreadError::Dropped) => Ok(None),
             Ok(Ok(true)) => result
                 .await
-                .map_err(|_| "The save picker stopped before answering.".to_string())?,
+                .map_err(|_| "The file picker stopped before answering.".to_string())?,
             Ok(Err(error)) => Err(error),
             Err(error) => Err(error.to_string()),
         }
@@ -121,7 +145,7 @@ fn pick_window_save_path(
 }
 
 #[derive(Clone, Copy)]
-struct WindowSaveOwner {
+struct WindowPickerOwner {
     surface: u64,
     host: NodeId,
     window: NodeId,
@@ -129,7 +153,7 @@ struct WindowSaveOwner {
     ui: UiThread,
 }
 
-impl WindowSaveOwner {
+impl WindowPickerOwner {
     fn resolve(surface: &Surface, host: NodeId) -> Option<Self> {
         let (window, _) = recovery_window(surface, host)?;
         let hwnd = app_window::hwnd_of(surface, window)?;
@@ -340,6 +364,13 @@ pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickReque
 /// shell's dialog picks files or folders, not both: files and folders pick
 /// files.
 fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<PathBuf>> {
+    pick_paths_using(request, || Some(owner))
+}
+
+fn pick_paths_using(
+    request: &OpenDialog,
+    owner: impl FnOnce() -> Option<HWND>,
+) -> windows::core::Result<Vec<PathBuf>> {
     // SAFETY: COM calls on a dialog this thread owns until it returns.
     unsafe {
         let dialog: IFileOpenDialog =
@@ -364,6 +395,9 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
             filters,
             first_extension(filters),
         )?;
+        let Some(owner) = owner() else {
+            return Ok(Vec::new());
+        };
         if !show(&dialog, owner)? {
             return Ok(Vec::new());
         }
@@ -513,6 +547,27 @@ fn trash(path: &Path) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbench_open_revalidates_its_owner_before_showing_files_or_folders() {
+        std::thread::spawn(|| {
+            with_com(|| {
+                for request in [OpenDialog::files().multiple(true), OpenDialog::folders()] {
+                    let checked = std::cell::Cell::new(false);
+                    let result = pick_paths_using(&request, || {
+                        checked.set(true);
+                        None
+                    })
+                    .unwrap();
+                    assert!(checked.get());
+                    assert!(result.is_empty());
+                }
+            })
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn recovery_picker_cancels_when_the_owner_is_lost_after_com_setup() {

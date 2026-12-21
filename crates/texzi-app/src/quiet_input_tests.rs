@@ -1,8 +1,10 @@
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
 pub(crate) mod clipboard;
+mod feedback;
 mod parity;
 mod reference_syntax;
 mod replace_paste;
+mod source_fidelity;
 mod syntax_matrix;
 use nsh_base::{
     editor::ExternalDocument,
@@ -29,6 +31,7 @@ use std::{
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
+    static INITIAL_RANGE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     static FILE: RefCell<PathBuf> = RefCell::default();
     static ACTION: RefCell<Option<Box<dyn FnOnce(&NativeView, &ModeGate)>>> = RefCell::default();
 }
@@ -45,6 +48,19 @@ impl Drop for FixtureFile {
 fn QuietWorkbench() -> impl IntoElement {
     let source = FILE.with(|p| NativeView::open_file(&p.borrow()).unwrap());
     let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    if let Some(range) = INITIAL_RANGE.take() {
+        let snap = source.snapshot().unwrap();
+        source
+            .select(
+                snap.revision,
+                snap.view_epoch,
+                nsh_base::editor::ExternalSelections {
+                    primary: 0,
+                    ranges: vec![range],
+                },
+            )
+            .unwrap();
+    }
     gate.to_rich();
     assert!(gate.rich_mode.get(), "{}", gate.status.get());
     let editor = rich_editor().editor(gate.session());
@@ -144,6 +160,13 @@ pub(crate) fn run_observed_case(
             .unwrap(),
     );
     let _runtime = rt.enter();
+    let switch = case["switchFromSource"] == true;
+    let reverse_selection = case["reverseSelection"] == true;
+    INITIAL_RANGE.set(switch.then_some(if reverse_selection {
+        (end, byte)
+    } else {
+        (byte, end)
+    }));
     let mut core = Core::new(ApproxTextEngine, Size::new(px(800.), px(600.)));
     let mut env = Environment::default();
     env.os = os;
@@ -206,7 +229,6 @@ pub(crate) fn run_observed_case(
         .or_else(|| case.get("tableRectangle"))
         .cloned();
     let copy_node = case.get("copyNode").cloned();
-    let reverse_selection = case["reverseSelection"] == true;
     let spacing = case["autoCjkSpacing"].as_bool();
     let trigger = case["slashTrigger"]
         .as_str()
@@ -220,6 +242,10 @@ pub(crate) fn run_observed_case(
         }
         let session = gate.session();
         let state = session.state();
+        if switch {
+            // Keep the actual view handoff, including table and object normalization.
+            return (session.clone(), state, source.snapshot().unwrap().revision);
+        }
         let raw = source.snapshot().unwrap().rope.to_string();
         let projection = Projection::parse(state.schema(), raw).unwrap();
         let pos = projection.rich_position(byte).expect("exact source caret");

@@ -392,6 +392,34 @@ fn field(s: Rc<Shell>, r: Request) -> View {
         ))
         .child(text(tr("files.enter")).text_size(px(11.0)))
 }
+/// Keep the target captured by the result, even if the active tab changes.
+pub(super) fn spotlight_file(
+    s: &Rc<Shell>,
+    path: PathBuf,
+    tab: Option<Target>,
+    root: Option<PathBuf>,
+    key: &str,
+) {
+    let hit = Hit {
+        path: Some(path),
+        tab,
+        root,
+    };
+    let action = match key {
+        "full" => Full,
+        "relative" => Relative,
+        "reveal" => Reveal,
+        "trash" => Trash,
+        "rename" => Rename,
+        _ => return,
+    };
+    if allowed(s, &hit, action) {
+        start(s, &hit, action);
+    } else {
+        s.explain(tr("files.error"), &changed());
+    }
+}
+
 fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
     if !allowed(s, h, action) {
         return;
@@ -435,10 +463,11 @@ fn run(s: &Rc<Shell>, r: Request, name: String) {
     let shell = s.clone();
     s.owner.run(move || {
         spawn(async move {
-            let result = execute(&shell, r, name).await;
+            let mut title = "files.error";
+            let result = execute(&shell, r, name, &mut title).await;
             shell.saving_explicitly.set(false);
             if let Err(e) = result {
-                shell.explain(tr("files.error"), &e)
+                shell.explain(tr(title), &e)
             } else {
                 shell.restore_editor_focus()
             }
@@ -615,7 +644,31 @@ fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
     });
     session_recovery::checkpoint(s, true);
 }
-async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> {
+fn paste_problem(kind: std::io::ErrorKind, dest: &Path) -> Option<(&'static str, String)> {
+    let (title, key) = match kind {
+        std::io::ErrorKind::AlreadyExists => {
+            ("files.pasteConflictTitle", "files.pasteConflictBody")
+        }
+        std::io::ErrorKind::PermissionDenied => ("files.pasteDeniedTitle", "files.pasteDeniedBody"),
+        _ => return None,
+    };
+    Some((
+        title,
+        crate::i18n::format(
+            key,
+            &[
+                ("dest", &display_path(dest.parent()?)),
+                ("name", &dest.file_name()?.to_string_lossy()),
+            ],
+        ),
+    ))
+}
+async fn execute(
+    s: &Rc<Shell>,
+    r: Request,
+    name: String,
+    title: &mut &'static str,
+) -> Result<(), String> {
     let Request { entry, hit, action } = r;
     match action {
         NewFile => {
@@ -700,6 +753,20 @@ async fn execute(s: &Rc<Shell>, r: Request, name: String) -> Result<(), String> 
                     .map(PathBuf::as_path),
             );
             let target = result.map_err(|e| e.to_string())?.map_err(|e| {
+                if action == Paste
+                    && original.folder
+                    && let Some((key, mut message)) = paste_problem(e.kind(), &dest)
+                {
+                    *title = key;
+                    if !moving && e.kind() != std::io::ErrorKind::AlreadyExists && dest.exists() {
+                        s.expanded.update(|_| {});
+                        message = crate::i18n::format(
+                            "files.partial",
+                            &[("path", &display_path(&dest)), ("error", &message)],
+                        );
+                    }
+                    return message;
+                }
                 if moving || e.kind() == std::io::ErrorKind::AlreadyExists {
                     return e.to_string();
                 }

@@ -124,3 +124,33 @@ function Confirm-WindowsCandidate {
         CliExeSha256 = $hashes['texzi.exe']
     }
 }
+
+function New-WindowsCandidateZip([string] $Package, [string] $Destination) {
+    $root = (Get-Item -LiteralPath $Package).FullName
+    # Preserve Compress-Archive's directory traversal, explicit empty entries
+    # and top-level file order. Only the standard Deflate effort changes.
+    $archive = [IO.Compression.ZipFile]::Open(
+        [IO.Path]::GetFullPath($Destination, $PWD.Path), [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $items = @(
+            foreach ($directory in Get-ChildItem -LiteralPath $root -Directory) {
+                Get-ChildItem -LiteralPath $directory.FullName -Recurse
+            }
+            Get-ChildItem -LiteralPath $root -File
+        )
+        foreach ($item in $items) {
+            $name = [IO.Path]::GetRelativePath($root, $item.FullName).Replace('\', '/')
+            if ($item.PSIsContainer) {
+                if (!$item.GetFiles().Count) {
+                    $entry = $archive.CreateEntry("$name/")
+                    $entry.LastWriteTime = $item.LastWriteTime
+                }
+            } else {
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, $item.FullName, $name, [IO.Compression.CompressionLevel]::SmallestSize)
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}

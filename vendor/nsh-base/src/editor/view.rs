@@ -160,7 +160,12 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                         .absolute()
                         .left_0()
                         .right_0()
-                        .top(move || Length::from(-paint_ed.scroll_y.get()))
+                        .top(move || {
+                            let offset = paint_ed.scroll_y.get();
+                            #[cfg(windows)]
+                            super::wheel_sample::observe(|| paint_ed.vscroll.node(), offset.0);
+                            Length::from(-offset)
+                        })
                         .flex_row()
                         .items_stretch()
                         .child(gutter(ed.clone(), Layer::Paint, pointer))
@@ -1269,6 +1274,16 @@ fn row_view(
 ) -> impl IntoElement {
     let props = ed.props;
     let row = move || slot.get().1;
+    let mut row_text = text("");
+    let row_id = if props.preserve_small_han_strokes.get_untracked() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ROW: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ROW.fetch_add(1, Ordering::Relaxed);
+        row_text = row_text.native_id(&format!("{}{id}", super::DOCUMENT_ROW_NATIVE_PREFIX));
+        Some(id)
+    } else {
+        None
+    };
     let content = {
         let ed = ed.clone();
         computed(move || {
@@ -1281,9 +1296,21 @@ fn row_view(
             if selected_keyword_ink {
                 ed.sel_rev.get();
             }
-            ed.st
-                .borrow()
-                .row_content_for_palette(row(), selected_keyword_ink)
+            let row = row();
+            let st = ed.st.borrow();
+            if let (Some(id), Some(observe)) = (row_id, crate::synthetic_rows::OBSERVER.get()) {
+                observe(
+                    id,
+                    (row < st.display.row_count()).then(|| {
+                        let range = &st.display.row(row).range;
+                        crate::synthetic_rows::Location::Source {
+                            start: range.start,
+                            end: range.end,
+                        }
+                    }),
+                );
+            }
+            st.row_content_for_palette(row, selected_keyword_ink)
         })
     };
     let indent = {
@@ -1345,13 +1372,6 @@ fn row_view(
             }
         });
     let span_ed = ed.clone();
-    let mut row_text = text("");
-    if props.preserve_small_han_strokes.get_untracked() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ROW: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ROW.fetch_add(1, Ordering::Relaxed);
-        row_text = row_text.native_id(&format!("{}{id}", super::DOCUMENT_ROW_NATIVE_PREFIX));
-    }
     line.child(
         row_text
             // Padding attachments are silent. Keep the original expanded row

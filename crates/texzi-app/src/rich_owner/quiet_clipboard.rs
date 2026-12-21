@@ -244,6 +244,9 @@ impl PluginSpec for QuietClipboard {
         let native_target = !text_target || table_cell(from) || table_cell(last);
         let compare_text = !html.is_empty() && !text.is_empty();
         if native_target && !compare_text {
+            if html.is_empty() && text_target && selection.empty() && table_cell(from) {
+                return cell_link_slice(state, text);
+            }
             return None;
         }
         let blocks = if html.is_empty() {
@@ -278,6 +281,37 @@ impl PluginSpec for QuietClipboard {
                 .any(|link| link.value == text)
         {
             return None;
+        }
+        // Quiet's inline reader discards a final ')' even when it
+        // belongs to the URL. Bind one full token to one native link;
+        // never pass a changed label or destination through its writer.
+        if selection.empty()
+            && html.is_empty()
+            && from.depth == 1
+            && parent.ty().name() == "paragraph"
+            && text.contains(['(', ')'])
+            && text.split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+            })
+            && !text.chars().any(char::is_whitespace)
+        {
+            use nsh_base::rich_editor::{extensions::link, model::Attrs};
+            if link::find_links(text, "https", &[])
+                .iter()
+                .any(|link| link.value == text && link.href == text)
+                && link::is_allowed_uri(text, &[])
+                && link::link_options(state)
+                    .is_none_or(|options| options.allows(text) && options.auto_links(text))
+                && let Some(ty) = state.schema().mark_type("link")
+            {
+                let mut attrs = Attrs::new();
+                attrs.insert("href".into(), text.into());
+                if let Ok(mark) = ty.create(Some(attrs)) {
+                    let node = state.schema().text(text, vec![mark]);
+                    return Some(Slice::new(vec![node].into(), 0, 0));
+                }
+            }
+            return Some(slice_from_text(state.schema(), text, from));
         }
         let mut core = clipboard_core(vec![Block::text("")]);
         let use_html = !blocks.is_empty() && !html_restates_text(&blocks, text);
@@ -436,6 +470,41 @@ impl PasteDestination {
         }
         super::owner(self.owner).is_some_and(|owner| owner.session.paste_text(text))
     }
+}
+
+/// Native paste rules can turn bold into a mark yet leave relative Markdown
+/// links in the same line as literal text. Accept a single inline paragraph
+/// only when the native Markdown writer can reproduce it byte for byte.
+/// TSV, private/HTML slices and literal paste keep their own dispatch paths.
+fn cell_link_slice(state: &EditorState, text: &str) -> Option<Slice> {
+    use nsh_base::rich_editor::extensions::link;
+
+    if !text.contains("](") || text.contains(['\t', '\r', '\n', '|']) {
+        return None;
+    }
+    let format = MarkdownFormat::default().keep_bare_web_urls_as_text();
+    let blocks = format.parse_fragment(state.schema(), text).ok()?;
+    let [paragraph] = blocks.children() else {
+        return None;
+    };
+    if paragraph.ty().name() != "paragraph" || !paragraph.content().iter().all(Node::is_text) {
+        return None;
+    }
+    let mut relative = false;
+    for mark in paragraph.content().iter().flat_map(Node::marks) {
+        if mark.ty.name() == "link" {
+            let href = mark.attrs.get("href")?.as_str()?;
+            if !quiet_core::paste::relative_link(href)
+                || !link::is_allowed_uri(href, &[])
+                || link::link_options(state).is_some_and(|options| !options.allows(href))
+            {
+                return None;
+            }
+            relative = true;
+        }
+    }
+    (relative && format.serialize_fragment(paragraph.content()) == text)
+        .then(|| Slice::new(paragraph.content().clone(), 0, 0))
 }
 
 fn clipboard_core(blocks: Vec<Block>) -> Core {

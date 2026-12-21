@@ -208,6 +208,7 @@ fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls
         );
     }
 
+    let line_chip = names["仅匹配行"];
     let query = names["查找文字"];
     let replacement = names["替换为"];
     core.set_viewport(size(325.0)); // 160 + 5 + 160 DIP
@@ -220,7 +221,8 @@ fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls
     assert!(measured(&core, &names, "查找文字").frame.size.width.0 >= 64.0);
     assert!(measured(&core, &names, "替换为").frame.size.width.0 >= 80.0);
     let mut placed = Vec::new();
-    for name in FIRST_ROW.into_iter().chain(SECOND_ROW) {
+    assert_eq!(names["仅匹配行"], line_chip);
+    for name in FIRST_ROW.into_iter().chain(SECOND_ROW).chain(["仅匹配行"]) {
         let rect = measured(&core, &names, name);
         let (x, y) = (rect.page.x.0, rect.page.y.0);
         let (w, h) = (rect.frame.size.width.0, rect.frame.size.height.0);

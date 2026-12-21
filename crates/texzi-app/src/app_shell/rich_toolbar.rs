@@ -4,6 +4,7 @@ use nsh_base::rich_editor::{state::Selection, view::EditorSession};
 use nsh_core::{color::rgb, element::tokens};
 use std::{cell::RefCell, collections::BTreeMap};
 
+mod menus;
 #[cfg(test)]
 mod press_tests;
 
@@ -193,13 +194,24 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                                                     .bg(divider)
                                                     .accessible(false)
                                             }))
-                                            .child(toolbar_action(
-                                                owner.clone(),
-                                                document.clone(),
-                                                second,
-                                                tool,
-                                                availability,
-                                            ))
+                                            .child(match tool.action {
+                                                FormatAction::Paragraph
+                                                | FormatAction::BlockActions => menus::dropdown(
+                                                    owner.clone(),
+                                                    document.clone(),
+                                                    second,
+                                                    tool,
+                                                )
+                                                .into_element(),
+                                                _ => toolbar_action(
+                                                    owner.clone(),
+                                                    document.clone(),
+                                                    second,
+                                                    tool,
+                                                    availability,
+                                                )
+                                                .into_element(),
+                                            })
                                     },
                                 )
                             }))
@@ -216,7 +228,7 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                         view()
                             .element_ref(&focus)
                             .flex_shrink_0()
-                            .child(format_button(
+                            .child(menus::more(
                                 format_shell.clone(),
                                 format_doc.clone(),
                                 second,
@@ -300,12 +312,16 @@ fn toolbar_icon_button(
 ) -> nsh_base::ButtonElement {
     let selected = active.clone();
     let unavailable = disabled.clone();
+    let hint_disabled = disabled.clone();
     let label = move || crate::i18n::text(tool.label);
     let dropdown = matches!(
         tool.action,
         FormatAction::Paragraph | FormatAction::BlockActions
     );
     icon_button_base(29.0)
+        .when(matches!(tool.action, FormatAction::Image), |button| {
+            button.test_id("texzi.rich.image-properties")
+        })
         .w(px(if dropdown { 35.0 } else { 29.0 }))
         .disabled(disabled)
         .app_class("group")
@@ -315,7 +331,7 @@ fn toolbar_icon_button(
             tool.glyph,
             label,
             tool.command().unwrap_or(""),
-            || true,
+            move || !matches!(tool.action, FormatAction::Image) || !hint_disabled(),
         ))
         .selected(active.clone())
         .child(
@@ -348,6 +364,9 @@ fn toolbar_icon_button(
                 )
                 // Tint the animated SVG through its inherited currentColor.
                 .style_with(move |style| {
+                    if matches!(tool.action, FormatAction::Image) && unavailable() {
+                        return style.opacity(0.34);
+                    }
                     if tool.glyph == LINK_GLYPH || unavailable() {
                         return style;
                     }
@@ -430,6 +449,8 @@ fn toolbar_action(
     let enabled_shell = shell.clone();
     let disabled = move || {
         unavailable.get().is_some()
+            || (matches!(tool.action, FormatAction::Image)
+                && !enabled_doc.controls.resources.image_target())
             || enabled_shell.modal.get()
             || enabled_shell.handoff_pending.get()
             || enabled_shell.panel_composing()

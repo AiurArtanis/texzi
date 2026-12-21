@@ -29,7 +29,7 @@ pub(super) struct State {
     focused_control: RefCell<Option<Rc<()>>>,
     blurred: Signal<bool>,
     paused: Signal<bool>,
-    restored_revision: Cell<Option<u64>>,
+    manual_revision: Cell<Option<u64>>,
     generation: Cell<u64>,
     pending: RefCell<Option<Target>>,
 }
@@ -41,7 +41,7 @@ impl State {
             focused_control: RefCell::new(None),
             blurred: signal(false),
             paused: signal(false),
-            restored_revision: Cell::new(None),
+            manual_revision: Cell::new(None),
             generation: Cell::new(0),
             pending: RefCell::new(None),
         }
@@ -107,8 +107,11 @@ impl State {
         self.paused.set(false);
     }
 
-    pub(super) fn ignore_restored(&self, revision: Option<u64>) {
-        self.restored_revision.set(revision);
+    // A recovery or a draft-only folder replacement must stay in memory.
+    // Invalidate any earlier timer, but let the next ordinary edit schedule its own.
+    pub(super) fn protect_revision(&self, revision: Option<u64>) {
+        self.manual_revision.set(revision);
+        self.change_target(None);
     }
 
     fn change_target(&self, target: Option<Target>) -> Option<(u64, Mode)> {
@@ -161,7 +164,7 @@ fn target(shell: &Shell, doc: &Document, mode: Option<Mode>) -> Option<Target> {
             return None;
         }
     };
-    if state.restored_revision.get() == Some(revision) {
+    if state.manual_revision.get() == Some(revision) {
         return None;
     }
     Some(Target {

@@ -78,7 +78,7 @@ fn wavy_and_dashed_decoration_pixels_keep_their_phase_across_han_clusters() {
                 dc.Clear(Some(&crate::render::color_f(Color::rgba(
                     255, 255, 255, 255,
                 ))));
-                painter.paint(spans, layout, 7.3, 5., None, active);
+                painter.paint(spans, &layout.runs, 7.3, 5., None, active);
                 dc.EndDraw(None, None).unwrap();
                 dc.SetTarget(None);
                 crate::render::read_back(

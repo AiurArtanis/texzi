@@ -44,6 +44,50 @@ mod touch;
 mod types;
 mod view;
 
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod wheel_sample {
+    use nsh_core::NodeId;
+    use std::{
+        cell::RefCell,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+    };
+
+    // One engine thread per surface. The host arms exactly the source scroll
+    // node after its synthetic marker reached Present. No editor content.
+    thread_local! {
+        static BATCH: RefCell<Option<(Arc<AtomicU32>, Option<(NodeId, f32)>)>> = const { RefCell::new(None) };
+    }
+    pub(super) fn observe(node: impl FnOnce() -> Option<NodeId>, offset: f32) {
+        BATCH.with(|slot| {
+            let mut state = slot.borrow_mut();
+            if let Some((bound, current)) = state.as_mut() {
+                let id = bound.load(Ordering::Acquire);
+                if id != 0 && node() == Some(id) {
+                    *current = Some((id, offset));
+                }
+            }
+        });
+    }
+
+    /// Called only by the synthetic Windows mount sink, once per commit.
+    pub fn take(bound: &Arc<AtomicU32>) -> Option<(NodeId, f32)> {
+        BATCH.with(|slot| {
+            let mut state = slot.borrow_mut();
+            if let Some((owner, current)) = state.as_mut()
+                && Arc::ptr_eq(owner, bound)
+            {
+                return current.take();
+            }
+            *state = Some((bound.clone(), None));
+            None
+        })
+    }
+}
+
 pub use completion::{
     EditorCompletionAcceptEvent, EditorCompletionItem, EditorCompletionKind,
     EditorCompletionRequest, EditorCompletionTrigger, EditorInlineCompletionRequest,

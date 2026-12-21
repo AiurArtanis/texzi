@@ -523,3 +523,107 @@ fn mode_picker_reverses_from_the_visible_thumb_without_delaying_the_checked_mode
     assert_eq!(tick(&mut core, &mut m, 118), 28.);
     TEST_SHELL.take();
 }
+
+const BATCH: [&str; 9] = [
+    "reopen", "em", "strong", "code", "h1", "quote", "ul", "ol", "para",
+];
+
+fn batch_root() -> PathBuf {
+    std::env::temp_dir().join(format!("texzi-cold-tabs-{}", std::process::id()))
+}
+
+#[component]
+fn ColdTabs() -> impl IntoElement {
+    let shell = Shell::new();
+    shell
+        .settings
+        .apply(settings::WORKBENCH_LAYOUT, None, Some("modern".into()));
+    shell.open_launch_request(&StartupLaunchRequest {
+        files: BATCH
+            .map(|stem| batch_root().join(format!("{stem}.md")))
+            .into(),
+        ..Default::default()
+    });
+    TEST_SHELL.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+#[test]
+fn cold_batch_keeps_selected_tab_visible_when_title_space_settles() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let dir = batch_root();
+    std::fs::create_dir(&dir).unwrap();
+    for stem in BATCH {
+        std::fs::write(dir.join(format!("{stem}.md")), "ab").unwrap();
+    }
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_task_runtime(rt.handle().clone());
+    let mut m = Mounts {
+        apply_initial: true,
+        ..Default::default()
+    };
+    let mut previous = None;
+    for inset in [0., 138.] {
+        let mut env = Environment {
+            os: Os::Windows,
+            window: size,
+            reduce_motion: true,
+            ..Default::default()
+        };
+        env.title_bar.right = px(inset);
+        core.set_environment(env);
+        if previous.is_none() {
+            core.mount_root(&Root::new::<ColdTabs>(|| ()));
+        }
+        m.pump(&mut core);
+        let ids = inspect(&mut core, |s| {
+            assert_eq!(s.docs.with(|docs| docs.len()), BATCH.len());
+            let doc = s.current().unwrap();
+            assert_eq!(doc.name(), "para.md");
+            (
+                s.tab_drag.strip.node().unwrap(),
+                tab_drag::mounted_anchor(&s, tab_actions::Target::Document(doc.id))
+                    .node()
+                    .unwrap(),
+            )
+        });
+        if let Some(old) = previous {
+            assert_eq!(old, ids);
+        }
+        previous = Some(ids);
+        let (strip, target) = ids;
+        let mut commands = Vec::new();
+        for _ in 0..3 {
+            for &(id, offset) in &m.scrolls {
+                if id == strip {
+                    commands.push(offset.x.0);
+                    core.set_scroll_offset(id, offset, u32::MAX);
+                }
+            }
+            core.run_frame(std::time::Instant::now());
+            m.pump(&mut core);
+        }
+        let track = core.measure(strip).unwrap();
+        let tab = core.measure(target).unwrap();
+        let start = (tab.page.x - track.page.x).0;
+        let end = start + tab.frame.size.width.0;
+        eprintln!(
+            "inset={inset} tab={start}..{end} width={} commands={commands:?}",
+            track.frame.size.width.0
+        );
+        assert!(
+            tab.frame.size.width.0 > 40. && start >= -1. && end <= track.frame.size.width.0 + 1.
+        );
+    }
+    TEST_SHELL.take();
+    drop(core);
+    for stem in BATCH {
+        std::fs::remove_file(dir.join(format!("{stem}.md"))).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}

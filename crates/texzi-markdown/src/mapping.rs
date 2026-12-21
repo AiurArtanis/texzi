@@ -3,6 +3,7 @@
 //! These coordinates belong to the snapshot used to construct the leaves.
 use std::{borrow::Cow, ops::Range};
 
+mod line;
 mod shared;
 pub use shared::SharedUnits;
 
@@ -93,6 +94,12 @@ fn decoded_atom(
             units.push((b..b + value.len(), start + a..start + a + length));
             b += value.len();
             a += length;
+            continue;
+        }
+        // A single trailing space is discarded by mdast before a soft
+        // line ending. The next LF still owns only its original byte.
+        if !code && tail.starts_with(" \n") && expected[b..].starts_with('\n') {
+            a += 1;
             continue;
         }
         // mdast removes quote/list continuation prefixes. Map each remaining
@@ -319,6 +326,47 @@ impl DecodedLeaf {
     }
 }
 
+/// Bind a single parser text span to one verbatim prose run. The caller
+/// supplies its view start, including the opening node. No source bytes
+/// outside the parser's span (e.g. trailing spaces) acquire a text position.
+/// Any possible decoding or split needs the general decoder and `bind_text`.
+pub fn bind_verbatim_prose(
+    source: &str,
+    span: Range<usize>,
+    parsed: &str,
+    (rich, visible): (usize, &str),
+) -> Option<Vec<Unit>> {
+    let raw = source.get(span.clone())?;
+    if raw.is_empty()
+        || raw != parsed
+        || parsed != visible
+        // A parser span can start immediately after an escape marker.
+        || source[..span.start].ends_with('\\')
+        || raw.bytes().any(|b| matches!(b, b'\\' | b'&' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    // UTF-8 byte length bounds the number of UTF-16 code units. Build only
+    // the final units, without an intermediate pair of ranges per scalar.
+    rich.checked_add(raw.len())?;
+    let mut units = Vec::with_capacity(raw.chars().count());
+    units.extend(verbatim_units(raw, span.start, rich));
+    Some(units)
+}
+
+fn verbatim_units(text: &str, byte: usize, mut rich: usize) -> impl Iterator<Item = Unit> + '_ {
+    text.char_indices().map(move |(offset, ch)| {
+        let start = byte + offset;
+        let end = rich + ch.len_utf16();
+        let unit = Unit {
+            rich: rich..end,
+            source: start..start + ch.len_utf8(),
+        };
+        rich = end;
+        unit
+    })
+}
+
 /// Bind parser-owned leaves to view leaves in document order. Each view
 /// leaf supplies its starting UTF-16 position, including gaps for nodes.
 /// An entity split across view leaves grants no interior offset.
@@ -519,6 +567,31 @@ impl<'a> UnitEdges<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prose_matches_decoded_units_at_every_scalar() {
+        for text in ["été 中𠀀 e\u{301} 👩‍💻", "same | same", "a\tb", "字。"] {
+            let prefix = "甲\n\n";
+            let source = format!("{prefix}{text}  \r\n");
+            let span = prefix.len()..prefix.len() + text.len();
+            let decoded = DecodedLeaf::prose(text, text, span.start).unwrap();
+            let reference = bind_text(&[(7, text)], vec![decoded]).unwrap();
+            let units = bind_verbatim_prose(&source, span, text, (7, text)).unwrap();
+            assert_eq!(units, reference);
+        }
+    }
+
+    #[test]
+    fn verbatim_prose_never_guesses_at_decoding_or_view_identity() {
+        for raw in ["", "\\*", "&amp;", "raw &", "a\r\nb", "a\nb"] {
+            assert!(bind_verbatim_prose(raw, 0..raw.len(), raw, (1, raw)).is_none());
+        }
+        assert!(bind_verbatim_prose("\\*", 1..2, "*", (1, "*")).is_none());
+        assert!(bind_verbatim_prose("A", 0..1, "B", (1, "B")).is_none());
+        assert!(bind_verbatim_prose("A", 0..1, "A", (1, "B")).is_none());
+        assert!(bind_verbatim_prose("字", 1..3, "字", (1, "字")).is_none());
+        assert!(bind_verbatim_prose("A", 0..1, "A", (usize::MAX, "A")).is_none());
+    }
 
     #[test]
     fn indented_code_maps_literal_whitespace_after_the_fourth_column() {

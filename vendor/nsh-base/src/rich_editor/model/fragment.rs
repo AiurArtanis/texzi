@@ -234,12 +234,7 @@ impl Fragment {
         let last = content.last().unwrap();
         let first = &other.nodes[0];
         if last.is_text() && last.same_markup(first) {
-            let text = format!(
-                "{}{}",
-                last.text().unwrap_or(""),
-                first.text().unwrap_or("")
-            );
-            let joined = last.with_text(text);
+            let joined = last.with_joined_text(last, first);
             *content.last_mut().unwrap() = joined;
             rest = &rest[1..];
         }

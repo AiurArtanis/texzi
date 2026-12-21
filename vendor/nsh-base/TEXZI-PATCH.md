@@ -52,6 +52,26 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Rich editor
 
+- At equal-mark text seams, `Fragment::append` keeps the left markup and
+  `add_node` keeps the right. Both reuse the checked sum of the two
+  immutable UTF-16 lengths for nonempty runs. Empty pieces retain the
+  existing identity check. See `rich_text_joins_keep_link_targets_and_utf16_coordinates`
+  and `empty_surrogate_prefix_keeps_the_original_right_run_on_delete`.
+
+- Text prefixes and suffixes in `rich_editor/model/node.rs` seek the cut
+  point from the nearer end of the immutable run. An exact scalar boundary
+  lets the slice inherit its UTF-16 length by subtraction. Cuts inside a
+  surrogate pair retain the original rounding rule. See the application
+  test `rich_text_cuts_match_utf16_slices_and_keep_marked_run_identity`.
+
+- Character steps in `rich_editor/view/controller.rs` borrow a textblock's
+  single text run and use its cached UTF-16 length to seek from the nearer
+  end. The Unicode grapheme cursor can inspect the entire string. Mixed
+  inline content and offsets inside a scalar or cluster retain the original
+  boundary search. Word movement and input rules are unchanged. See
+  `character_steps_match_full_segmentation_at_every_utf16_offset` and the
+  mounted `mounted_long_paragraph_deletes_one_grapheme_from_either_edge`.
+
 - The hidden input in `rich_editor/view/controller.rs` routes a single
   ordinary text change by extended grapheme. Replacing a selection cannot
   leave part of a combined character in the first undo entry. Separate
@@ -144,3 +164,87 @@ The rich editor can reserve a leading folding and line-number gutter. An optiona
 The opt-in rich code viewport keeps authored lines unwrapped inside the existing code card. Code text geometry follows its local horizontal offset for hit testing, the caret, selection and the native input anchor. Revealing a caret scrolls only that code block and never edits the document.
 
 When list Delete joins adjacent items of the same type in a top-level list, at the end of the left item's only nonempty paragraph, it keeps soft line breaks already in the right paragraph as inline text. Existing hard-break nodes and other join commands retain their original behavior. The Markdown owner still verifies the full projected document before saving.
+
+The editor keeps lexical tokens across layout-only changes to font, indentation and folding. A full buffer replacement still resets the highlighter in State::changed, and switching syntax still installs a new highlighter. The mounted java_token_ink_survives_settings_font_change_and_reset regression checks keyword, comment, string and number colors before and after changing and resetting the source font.
+
+PERF3 only: a process-local observer reports display-map byte intervals or
+selected rich block/cell and model offsets to the Windows synthetic recorder.
+No text crosses this interface. Normal rendering retains its original ids.
+
+PERF3 ten-step diagnostic only: opt-in inclusive work counters from Store
+receipt to settlement. No text or paths are recorded. Extra COST1 records
+exclude the run from the ordinary percentile report.
+
+### Flat rich text sync (#129)
+
+For one changed paragraph in an otherwise pointer-identical flat paragraph
+sequence, keep block identity, geometry and height caches, moving suffix
+offsets in place. All structural edits and ambiguous matches retain the full
+walk. Compare both paths in flat_paragraph_patch_matches_full_walk_and_rejects_moves.
+
+### Regular table placement (#129)
+
+On a top-level table of 256 or more cells, verify that the immutable TableMap
+matches every rendered cell in strictly increasing order. Reuse the same
+map for binary search in placement and direct slot lookup in layout_of.
+Stale documents, nested, merged or irregular grids retain the previous paths.
+See regular_table_lookup_agrees_with_resolution_and_skips_spans.
+
+### Block marker lookup (#129)
+
+The block walk records whether the document parent marks its children.
+For table cells this is the actual row, even though the rendered parent is
+the grid. Building an unmarked block no longer resolves its position from
+the document root. Actual markers still compute their label, numbering,
+depth and terminal width through the existing live selection-independent
+path. See marker_presence_matches_document_parents_including_flattened_rows.
+
+### Large table layout notifications (#129)
+
+For large tables without saved column widths, the view can use the
+validated map width without resolving every cell from the first row.
+Explicit widths and malformed maps retain the original width lookup.
+The gutter can use the existing current-document RegularGrid for an
+exact cell or first block, with ordinary lookup elsewhere. Large grids
+publish decoration revisions after the event batch under the original
+owner. Frame, line and hit-test geometry still updates immediately.
+See marker_lookup_preserves_table_and_document_boundaries and
+large_grid_tracks_keep_explicit_widths_and_spans.
+
+### System UI combining marks
+
+Expose the existing extended-grapheme iterator as a hidden text helper
+for the Windows adapter. It uses the editor's locked unicode-segmentation
+dependency. No editor model, history, or offset conversion changes.
+
+## Rich list presentation (#114, #236)
+
+The optional RichEditorClasses fields ordered_list_style and loose_list_items
+affect only the view. An ordered marker can cycle, show the numeric ancestor
+path, or use decimal digits at each depth. Unordered ancestors are skipped.
+The application supplies sorted item positions from the visible projection
+for extra spacing after authored blank lines. No transaction, import, or
+serialization code changes. Check numbered_marker_preserves_ordered_ancestors,
+blank_list_gaps and rich_editor_trigger_and_reading_width on updates.
+
+## Spotlight horizontal navigation (#235)
+
+`command.rs` reports explicit vertical result navigation, binds non-repeating Right only when requested outside IME composition, and routes nested sheet keys while retaining the parent list and query. While a child is active the bound field stays read-only and ignores delayed edits, so returning keeps the original query, highlight and scroll position. See `spotlight_horizontal_*` and `spotlight_applies_arrow_and_enter_to_real_scoped_results`.
+
+## Synthetic wheel attribution (#226)
+
+On Windows the synthetic wheel sink can arm one bound scroll node. The source paint layer reports the exact offset consumed by its top expression to engine-thread state for that mount batch. No text, input, layout or event changes. See the Windows bound-scroll batch test.
+
+## Markdown source delimiters
+
+The source editor extends an adjacent backtick run without auto-inserting another closer. The mounted markdown_source_double_ticks tests cover typing, caret positions, history and persisted bytes. Selection wrapping and stepping over an existing closer retain precedence.
+
+## Flat paragraph position updates (#129)
+
+After the existing single-paragraph identity and shape checks, shift the
+unchanged suffix by the exact node-size delta. When the prefix is shorter,
+clear the reverse index and restore the prefix before adding the suffix.
+This avoids one removal and one size query per trailing block on early edits.
+No model, layout, selection or public API changes. Compare against full walk
+with flat_paragraph_patch_matches_full_walk_and_rejects_moves and exercise
+mounted RichEditor edits on a long document.

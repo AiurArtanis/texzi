@@ -9,8 +9,17 @@ impl Block {
         if position == self.node.node_size() {
             return Some(self.source.end);
         }
-        self.text_map
-            .source_positions(position)
+        let edges = self.text_map.source_positions(position);
+        // A rendered soft LF can start one discarded space after the
+        // visible text. Inserting at the later edge would expose that
+        // space as ordinary text, or make a block writer strip it.
+        if let [left, right] = edges.as_slice()
+            && left.checked_add(1) == Some(*right)
+            && source.get(*left..).is_some_and(|s| s.starts_with(" \n"))
+        {
+            return Some(*left);
+        }
+        edges
             .last()
             .copied()
             .or_else(|| {
