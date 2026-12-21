@@ -116,6 +116,7 @@ fn short_first_mounted_edit_cycle() {
             expected.insert_str(BYTE, word);
             assert!(view.current_body().unwrap().to_utf8() == expected.as_bytes());
             assert_eq!(snap.revision, step as u64);
+            gate.compare_short_rows(snap.revision, step != 0);
             if let Some(next) = WORDS.get(step + 1) {
                 gate.with_visible_projection(snap.revision, |p| {
                     let to = p.rich_position(at).unwrap();
@@ -338,6 +339,9 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
     session.dispatch(select).unwrap();
     drop(state);
     check_large(&gate, &original, at, (0, 0));
+    if blocks > 1 {
+        gate.compare_short_rows(view.snapshot().unwrap().revision, false);
+    }
     let mut imports = Vec::new();
     for (range, text, expected, caret, depth) in [
         (at..at, "X", &typed, at + 1, (1, 0)),
@@ -395,6 +399,9 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
             );
         }
         check_large(&gate, expected, caret, depth);
+        if blocks > 1 {
+            gate.compare_short_rows(rev + 1, true);
+        }
         eprintln!(
             "PIPE_EDIT range={range:?} input={text:?} planned={plan:?} full={full} depth={depth:?}"
         );
@@ -414,6 +421,9 @@ fn insert_and_erase(raw: String, at: usize, blocks: usize) -> Vec<(Option<usize>
     ] {
         gate.shell_history(undo).unwrap();
         check_large(&gate, expected, caret, depth);
+        if blocks > 1 {
+            gate.compare_short_rows(view.snapshot().unwrap().revision, false);
+        }
     }
     eprintln!("PIPE_PROOF complete bytes, maps, model, selection and history");
     imports

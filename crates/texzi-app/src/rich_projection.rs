@@ -155,6 +155,9 @@ pub struct Projection {
     pub source: String,
     pub doc: Node,
     pub blocks: Vec<Block>,
+    // Only physical line numbers, by paragraph ordinal. Never retain old
+    // projections, source bytes, model positions or a view's selection.
+    pub(crate) paragraph_lines: OnceCell<Arc<[u32]>>,
     handle_siblings: block_handles::HandleSiblings,
     footnote_index: OnceCell<texzi_markdown::references::FootnoteIndex>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
@@ -724,7 +727,20 @@ impl Projection {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
                     }
-                    if let Some((edit, updated)) = plain_insert::project(self, next, step) {
+                    if let Some((edit, mut updated)) = plain_insert::project(self, next, step) {
+                        // The isolated reimport kept the paragraph and all its
+                        // siblings. Its start is unchanged; later blocks move by
+                        // the byte delta only. Peer refreshes bypass this seam.
+                        if let Some(lines) = self.paragraph_lines.get()
+                            && lines.len() == updated.blocks.len()
+                            && !edit.1.contains(['\r', '\n'])
+                            && self
+                                .source
+                                .get(edit.0.clone())
+                                .is_some_and(|s| !s.contains(['\r', '\n']))
+                        {
+                            updated.paragraph_lines = OnceCell::from(Arc::clone(lines));
+                        }
                         *projection = Some(updated);
                         return Ok(vec![edit]);
                     }
@@ -1252,6 +1268,7 @@ impl Projection {
             source,
             doc,
             blocks,
+            paragraph_lines: Default::default(),
             handle_siblings: Default::default(),
             footnote_index: Default::default(),
             resources: OnceCell::new(),

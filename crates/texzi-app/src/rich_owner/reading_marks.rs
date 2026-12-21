@@ -15,6 +15,69 @@ impl ModeGate {
 }
 
 fn marks(projection: &Projection) -> (u32, Vec<RichEditorLineNumber>) {
+    if projection.blocks.len() > 1 {
+        let lines = projection.paragraph_lines.get();
+        if let Some(rows) = paragraph_rows(projection, lines.map(AsRef::as_ref)) {
+            if lines.is_none() {
+                let _ = projection
+                    .paragraph_lines
+                    .set(rows.iter().map(|row| row.line).collect());
+            }
+            return (rows.len() as u32, rows);
+        }
+    }
+    general_marks(projection)
+}
+
+// A flat document has exactly one numbered row per paragraph, including
+// projected blank paragraphs. Scan ordered source anchors once on first use.
+// Even on a hit, derive positions from *this* model's UTF-16 sizes.
+fn paragraph_rows(
+    projection: &Projection,
+    cached: Option<&[u32]>,
+) -> Option<Vec<RichEditorLineNumber>> {
+    let blocks = &projection.blocks;
+    u32::try_from(blocks.len()).ok()?;
+    if let Some(lines) = cached {
+        if lines.len() != blocks.len() {
+            return None;
+        }
+    } else if !blocks
+        .iter()
+        .all(|b| !b.opaque && b.node.is_textblock() && b.node.ty().name() == "paragraph")
+    {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(blocks.len());
+    let mut newlines = projection.source.match_indices('\n').peekable();
+    let mut previous = 0;
+    let mut physical = 1u32;
+    let mut base = 0usize;
+    for (i, block) in blocks.iter().enumerate() {
+        let line = if let Some(lines) = cached {
+            lines[i]
+        } else {
+            let start = block.source.start;
+            if start < previous || start > projection.source.len() {
+                return None;
+            }
+            while newlines.peek().is_some_and(|&(at, _)| at < start) {
+                newlines.next();
+                physical = physical.checked_add(1)?;
+            }
+            previous = start;
+            physical
+        };
+        rows.push(RichEditorLineNumber {
+            position: base.try_into().ok()?,
+            line,
+        });
+        base = base.checked_add(block.node.node_size())?;
+    }
+    Some(rows)
+}
+
+fn general_marks(projection: &Projection) -> (u32, Vec<RichEditorLineNumber>) {
     let source = &projection.source;
     let line_breaks: Vec<_> = source.match_indices('\n').map(|(byte, _)| byte).collect();
     let mut positions = Vec::new();
@@ -81,6 +144,9 @@ fn list_item_offsets(source: &str) -> Option<Vec<usize>> {
         .map(|item| item.position().map(|position| position.start.offset))
         .collect()
 }
+
+#[cfg(test)]
+mod short_edits;
 
 #[cfg(test)]
 mod tests {

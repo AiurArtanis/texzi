@@ -215,6 +215,7 @@ fn rebuilt(
         source,
         doc: next.clone(),
         blocks,
+        paragraph_lines: Default::default(),
         handle_siblings: Default::default(),
         footnote_index: Default::default(),
         resources: Default::default(),
