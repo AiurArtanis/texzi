@@ -111,6 +111,11 @@ impl LanguageConfig {
         if !before_ok {
             return false;
         }
+        // A second Markdown backtick extends the delimiter already being typed.
+        // Stepping over a closer and wrapping a selection take precedence.
+        if self.syntax_hint == "md" && open == '`' && prev == Some('`') {
+            return false;
+        }
         // A quote right after a word is an apostrophe or a string prefix being closed, not a new string.
         open != close || !prev.is_some_and(|c| self.is_word_char(c))
     }

@@ -234,3 +234,7 @@ blank_list_gaps and rich_editor_trigger_and_reading_width on updates.
 ## Synthetic wheel attribution (#226)
 
 On Windows the synthetic wheel sink can arm one bound scroll node. The source paint layer reports the exact offset consumed by its top expression to engine-thread state for that mount batch. No text, input, layout or event changes. See the Windows bound-scroll batch test.
+
+## Markdown source delimiters
+
+The source editor extends an adjacent backtick run without auto-inserting another closer. The mounted markdown_source_double_ticks tests cover typing, caret positions, history and persisted bytes. Selection wrapping and stepping over an existing closer retain precedence.
