@@ -409,3 +409,52 @@ fn delayed_format_menu_yields_to_the_mounted_source_editor() {
     });
     assert_eq!(fs::read(&file.0).unwrap(), RAW.as_bytes());
 }
+
+#[test]
+fn toolbar_dropdowns_keep_block_requests_inside_the_workbench() {
+    for (trigger, expected) in [("段落样式", "标题 6"), ("当前块操作", "有序列表")] {
+        let mut h = Harness::new();
+        h.pump_editor_layout = true;
+        assert!(h.press("escape").consumed());
+        checked(&mut h, |shell| {
+            shell.add_with_mode(
+                NativeView::fixture("before\n\nbody\n"),
+                Some("format-toolbar.md".into()),
+                Some(true),
+            );
+        });
+        checked(&mut h, |shell| caret(&shell.current().unwrap(), "body"));
+        let button = h
+            .control_labels
+            .iter()
+            .find_map(|(&id, label)| (label == trigger).then_some(id))
+            .expect("mounted toolbar trigger");
+        assert!(
+            h.core
+                .component_event(button, EventKind::Press, &EventPayload::None)
+        );
+        h.settle();
+        h.core.run_frame(std::time::Instant::now());
+        h.settle();
+        assert!(h.popup_items.is_empty());
+        assert!(
+            h.menu_nodes
+                .values()
+                .any(|item| item.label.as_deref() == Some(expected) && !item.state.disabled),
+            "{trigger}: {expected}"
+        );
+        checked(&mut h, |shell| {
+            assert_eq!(
+                shell
+                    .current()
+                    .unwrap()
+                    .source
+                    .snapshot()
+                    .unwrap()
+                    .rope
+                    .to_string(),
+                "before\n\nbody\n"
+            )
+        });
+    }
+}

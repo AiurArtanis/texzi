@@ -173,11 +173,18 @@ impl Menu {
             self.request.set(None);
             self.doc.toolbar_request.set(Some(self.request));
             api.request_current_block_menu();
-            self.doc.toolbar_request.take();
-            if self.request.get_untracked().is_none() {
-                self.page.set(None);
-                return;
-            }
+            // Scope::emit queues the accepted node selection and request.
+            // Expire only our pending request when no block handle existed.
+            let doc = self.doc.clone();
+            let request = self.request;
+            let opened = self.page;
+            spawn(async move {
+                let _ = next_frame().await;
+                if doc.toolbar_request.get() == Some(request) {
+                    doc.toolbar_request.take();
+                    opened.try_set(None);
+                }
+            });
         }
         self.target
             .replace(Some(SelectionTarget::capture(&self.doc)));
