@@ -1152,6 +1152,50 @@ pub(super) fn delete_items(
     (&projected.doc == next).then_some(((range, String::new()), projected))
 }
 
+// A marker with no following text cannot interrupt its parent's paragraph.
+// Keep the actual marker and author indentation, introducing a separator
+// only for the first nested item and only when deletion alone does not work.
+fn clear_nested_text(p: &Projection, next: &Node, step: &ReplaceStep) -> Option<Vec<Edit>> {
+    if step.structure || step.slice.size() != 0 || step.from >= step.to {
+        return None;
+    }
+    let at = p.doc.resolve(step.from).ok()?;
+    if at.depth < 5
+        || at.parent_offset != 0
+        || step.to != at.end(at.depth)
+        || at.parent().ty().name() != "paragraph"
+        || !matches!(at.node(at.depth - 1).ty().name(), "listItem" | "taskItem")
+        || at.index(at.depth - 2) != 0
+    {
+        return None;
+    }
+    let block = p.blocks.get(at.index(0))?;
+    let (range, marked) = selected_break_source(p, block, &at, step.to)?;
+    if marked {
+        return None;
+    }
+    let items = item_sources(block, &p.source, LaterParagraphs::Reject)?;
+    let item = items
+        .iter()
+        .find(|it| it.paragraph.start + at.before(1) == step.from)?;
+    let parent = items.get(item.parent?)?;
+    if item.head.body != range
+        || item.previous.is_some()
+        || parent.paragraph.is_empty()
+        || p.source.get(parent.paragraph_source_end..item.span.start)? != "\n"
+    {
+        return None;
+    }
+    let delete = (range, String::new());
+    verified(p, next, vec![delete.clone()]).or_else(|| {
+        verified(
+            p,
+            next,
+            vec![(item.span.start..item.span.start, "\n".into()), delete],
+        )
+    })
+}
+
 pub(super) fn transaction_edits(
     projection: &Projection,
     next: &Node,
@@ -1215,6 +1259,11 @@ pub(super) fn transaction_edits(
                 || (0..s.slice.content.child_count()).any(|i| !s.slice.content.child(i).is_text())
         });
     if !structural {
+        if let Some(step) = replace
+            && let Some(edits) = clear_nested_text(projection, next, step)
+        {
+            return Ok(Some(edits));
+        }
         return Ok(None);
     }
     if let Some(step) = replace {

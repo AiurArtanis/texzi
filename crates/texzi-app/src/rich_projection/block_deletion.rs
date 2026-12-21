@@ -41,10 +41,7 @@ impl Projection {
         tr: &mut Transaction,
     ) -> Option<Range<usize>> {
         let selection = old.selection();
-        if selection.empty()
-            || selection.as_text().is_none()
-            || tr.get_meta("composition").is_some()
-        {
+        if selection.empty() || tr.get_meta("composition").is_some() {
             return None;
         }
         let [step] = tr.steps.as_slice() else {
@@ -52,7 +49,6 @@ impl Projection {
         };
         let step = step.as_any().downcast_ref::<ReplaceStep>()?;
         if step.structure
-            || step.slice.size() != 0
             || step.slice.open_start != 0
             || step.slice.open_end != 0
             || (step.from, step.to) != (selection.from(), selection.to())
@@ -60,14 +56,52 @@ impl Projection {
         {
             return None;
         }
+        // AllSelection replaces the top-level range with the schema's empty
+        // paragraph. Authorize the same checked block span as typing over it,
+        // including Cut, never infer this intent from the resulting tree.
+        if selection.is_all() {
+            if let [p] = step.slice.content.children()
+                && p.ty().name() == "paragraph"
+                && p.content().size() == 0
+            {
+                tr.set_meta(
+                    "texziQuietSelectedBlocks",
+                    serde_json::json!([selection.from(), selection.to(), ""]),
+                );
+            }
+            return None;
+        }
+        if selection.as_text().is_none() || step.slice.size() != 0 {
+            return None;
+        }
         let at = selection.resolved_from();
-        if at.depth != 1
+        if at.depth == 0
             || !at.same_parent(selection.resolved_to())
-            || (step.from, step.to) != (at.start(1), at.end(1))
+            || (step.from, step.to) != (at.start(at.depth), at.end(at.depth))
         {
             return None;
         }
         let block = self.blocks.get(at.index(0))?;
+        // Selecting all visible text inside a single item or a Setext title
+        // does not select its marker. Let the regular one-step writer verify
+        // the emptied structure instead of appending NSH's clearDocument.
+        if !block.opaque
+            && ((at.depth == 1
+                && block.node.ty().name() == "heading"
+                && self.source.get(block.source.clone())?.contains('\n'))
+                || (at.depth >= 3
+                    && at.parent().ty().name() == "paragraph"
+                    && matches!(at.node(at.depth - 1).ty().name(), "listItem" | "taskItem")))
+        {
+            tr.set_meta(
+                nsh_base::rich_editor::extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
+                true.into(),
+            );
+            return None;
+        }
+        if at.depth != 1 {
+            return None;
+        }
         if block.opaque
             || block.node.child_count() != 1
             || !(block.node.ty().name() == "paragraph"
