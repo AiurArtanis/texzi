@@ -1280,3 +1280,44 @@ fn late_source_mount_retains_the_published_rich_session() {
         assert!(gate.active.borrow().is_none());
     });
 }
+
+#[test]
+fn source_cell_partial_ranges_cannot_expand_during_table_normalization() {
+    runtime(|| {
+        for row in ["LX | YR | W", "LX | T | W |\n| S | YR | Z"] {
+            let raw = format!("| A | B | C |\n| --- | --- | --- |\n| {row} |\n\nSAFE\n");
+            for eol in ["\n", "\r\n"] {
+                for reverse in [false, true] {
+                    let source = NativeView::fixture(&raw.replace('\n', eol));
+                    let rich = source.sibling().unwrap();
+                    let gate = ModeGate::new(source.clone(), rich.clone());
+                    let (lo, hi) = (raw.find('X').unwrap(), raw.find('Y').unwrap() + 1);
+                    let snap = source.snapshot().unwrap();
+                    let range = if reverse { (hi, lo) } else { (lo, hi) };
+                    source
+                        .select(
+                            snap.revision,
+                            snap.view_epoch,
+                            ExternalSelections {
+                                primary: 0,
+                                ranges: vec![range],
+                            },
+                        )
+                        .unwrap();
+                    let before = (body(&source), view_state(&source), view_state(&rich));
+                    gate.to_rich();
+                    assert!(
+                        !gate.rich_mode.get(),
+                        "partial selection widened to {:?}",
+                        rich.snapshot().unwrap().selections
+                    );
+                    assert!(!gate.status.get().is_empty());
+                    assert_eq!(
+                        (body(&source), view_state(&source), view_state(&rich)),
+                        before
+                    );
+                }
+            }
+        }
+    });
+}

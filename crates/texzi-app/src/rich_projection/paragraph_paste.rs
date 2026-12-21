@@ -219,21 +219,25 @@ pub(super) fn caret_insert(
                     return None;
                 }
                 text
-            } else if caret.depth == 1
-                && caret.parent().content().size() == 0
-                && content.child_count() == 1
-            {
+            } else if caret.depth == 1 && content.child_count() == 1 {
                 let n = content.child(0);
                 let url = n.text()?;
                 let [mark] = n.marks() else { return None };
                 if mark.ty.name() != "link"
                     || mark.attrs.get("href")?.as_str()? != url
-                    || !url.contains('&')
                     || url.contains(['<', '>', '\n', '\r'])
                 {
                     return None;
                 }
-                format!("<{url}>")
+                // Insert just the marked leaf. Re-serializing its paragraph
+                // discards source-only trailing spaces and changes breaks.
+                if url.contains(['(', ')']) {
+                    format!("[{url}](<{}>)", super::resources::destination(url))
+                } else if caret.parent().content().size() == 0 && url.contains('&') {
+                    format!("<{url}>")
+                } else {
+                    format.serialize_fragment(content)
+                }
             } else {
                 return None;
             }
