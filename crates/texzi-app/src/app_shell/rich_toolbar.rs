@@ -348,6 +348,9 @@ fn toolbar_icon_button(
                 )
                 // Tint the animated SVG through its inherited currentColor.
                 .style_with(move |style| {
+                    if matches!(tool.action, FormatAction::Image) && unavailable() {
+                        return style.opacity(0.34);
+                    }
                     if tool.glyph == LINK_GLYPH || unavailable() {
                         return style;
                     }
@@ -430,6 +433,8 @@ fn toolbar_action(
     let enabled_shell = shell.clone();
     let disabled = move || {
         unavailable.get().is_some()
+            || (matches!(tool.action, FormatAction::Image)
+                && !enabled_doc.controls.resources.image_target())
             || enabled_shell.modal.get()
             || enabled_shell.handoff_pending.get()
             || enabled_shell.panel_composing()
