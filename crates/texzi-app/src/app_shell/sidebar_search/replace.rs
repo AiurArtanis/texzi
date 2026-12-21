@@ -2037,3 +2037,50 @@ mod tests {
         assert!(!visible(&text, "from-child.txt"));
     }
 }
+#[cfg(test)]
+impl Shell {
+    pub(in crate::app_shell) fn replace_named_test_draft(self: &Rc<Self>) {
+        let doc = self.current().unwrap();
+        let root = doc.path.get().unwrap().parent().unwrap().to_owned();
+        self.root.set(Some(root.clone()));
+        self.panel.set("folder".into());
+        self.search_scope.set(SearchScope::Folder);
+        self.search_query.set("original".into());
+        self.search_rules.set(self.settings.folder_rules(&root));
+        self.search_origin.set(Some((
+            root.clone(),
+            "original".into(),
+            self.search_flags.get(),
+        )));
+        let ticket = SearchTicket::capture(self).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let draft = drafts::capture(self, &root)
+            .into_iter()
+            .find(|d| d.id == doc.id)
+            .unwrap();
+        let result = scan_documents(
+            root.clone(),
+            ticket.query.clone(),
+            ticket.flags,
+            cancel.clone(),
+            Default::default(),
+            None,
+            vec![draft.clone()],
+        );
+        assert_eq!(result.hits.len(), 1);
+        let prepared = drafts::plan(
+            &root,
+            draft,
+            &result.hits,
+            &ticket.query,
+            ticket.flags,
+            "draft",
+            cancel,
+        )
+        .unwrap();
+        let shell = self.clone();
+        spawn(async move {
+            prepared.apply(&shell, &ticket).await.unwrap();
+        });
+    }
+}

@@ -1739,3 +1739,86 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
         }
     }
 }
+#[test]
+fn sidebar_draft_delay_skips_pending_save() {
+    draft_revision("afterDelay");
+}
+#[test]
+fn sidebar_draft_focus_skips_pending_save() {
+    draft_revision("onFocusChange");
+}
+
+fn draft_revision(mode: &'static str) {
+    let root = std::env::temp_dir().join(format!("texzi-draft-auto-{}-{mode}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.canonicalize().unwrap().join("named.txt");
+    std::fs::write(&path, "original").unwrap();
+    let probe = Rc::new(Probe {
+        auto_save: Some((path.clone(), mode)),
+        configure: RefCell::new(Some(Box::new(|shell| {
+            let s = shell.clone();
+            on_key("f4", move |_| s.replace_named_test_draft());
+            let s = shell.clone();
+            on_key("f3", move |_| {
+                let d = s.current().unwrap();
+                let snapshot = d.source.snapshot().unwrap();
+                d.source
+                    .history(snapshot.revision, snapshot.view_epoch, true)
+                    .unwrap();
+            });
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    let input = harness.source_input.unwrap();
+    let event = |core: &mut Core<ApproxTextEngine>, h: &mut Harness, kind| {
+        core.component_event(input, kind, &EventPayload::None);
+        h.drain(core);
+    };
+    harness.change_input(&mut core, "!");
+    event(&mut core, &mut harness, EventKind::Blur);
+    harness.key(&mut core, "f4");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.sample(&mut core, &probe).bytes != b"!draft" {
+        assert!(Instant::now() < deadline, "draft did not apply");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    event(&mut core, &mut harness, EventKind::Focus);
+    event(&mut core, &mut harness, EventKind::Blur);
+    let until = Instant::now() + Duration::from_millis(1300);
+    while Instant::now() < until {
+        harness.drain(&mut core);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    assert!(harness.sample(&mut core, &probe).dirty);
+    harness.key(&mut core, "f3");
+    assert_eq!(harness.sample(&mut core, &probe).bytes, b"!original");
+    harness.key(&mut core, "f4");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.sample(&mut core, &probe).bytes != b"!draft" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    if mode == "afterDelay" {
+        harness.key(&mut core, "ctrl+s");
+    } else {
+        harness.source_input = Some(input);
+        event(&mut core, &mut harness, EventKind::Focus);
+        harness.change_input(&mut core, "?");
+        event(&mut core, &mut harness, EventKind::Blur);
+    }
+    let saved = harness
+        .wait_for_save(&mut core, &probe, &path)
+        .pop()
+        .unwrap();
+    assert!(!saved.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), saved.bytes);
+    if mode == "afterDelay" {
+        assert_eq!(saved.bytes, b"!draft");
+    } else {
+        assert!(saved.bytes.contains(&b'?'));
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
