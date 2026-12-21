@@ -49,6 +49,13 @@ var
 function FileAttrs(Path: String): Integer;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
+  MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := 'If portable Texzi is running, save your documents and exit it before opening the installed version. This releases the Blitz shortcut. Setup will not close it for you.' +
+    NewLine + NewLine + MemoDirInfo;
+end;
+
 function PlainDirectory(const Path: String): Boolean;
 begin
   Result := (FileAttrs(Path) and $410) = $10;
