@@ -248,7 +248,8 @@ pub(in crate::app_shell) fn overlay(
                             Toggle::Selection,
                             "selection-filter",
                             crate::i18n::text("find.findInSelection"),
-                        )),
+                        ))
+                        .child(lines::chip(&s, &doc)),
                 );
             let button_group = || {
                 view()
@@ -293,7 +294,6 @@ pub(in crate::app_shell) fn overlay(
             let filtered = st.filtered;
             let filtered_doc = doc.clone();
             let rich_hint = doc.clone();
-            let line_toggle = lines::chip(&s, &doc);
             let filtered_shell = s.clone();
             let controls = view()
                 .relative()
@@ -398,7 +398,6 @@ pub(in crate::app_shell) fn overlay(
                             .min_w(px(0.0))
                             .max_w(relative(1.0)),
                         )
-                        .child(line_toggle)
                         .child(text(crate::i18n::text("find.enterNext")).flex_shrink_0()),
                 )
                 .child(when(
