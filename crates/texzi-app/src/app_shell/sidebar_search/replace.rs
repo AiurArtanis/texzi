@@ -1281,19 +1281,57 @@ fn prepare(
         hits: 0,
         skipped: Counts::default(),
     };
-    let mut remaining = MAX_PREVIEW_BYTES;
+    // A path is not an identity. Never plan two atomic replacements of the
+    // same file, or silently combine different checkboxes on hard links.
+    let mut groups = BTreeMap::new();
     for (path, hits) in paths {
+        let Some(id) = hits[0].stamp.as_ref().and_then(|s| s.disk_id) else {
+            preview.rejected.push(path);
+            preview.skipped.record(Skip::Unavailable, hits.len());
+            continue;
+        };
+        groups
+            .entry((id.volume, id.file))
+            .or_insert_with(Vec::new)
+            .push((path, hits));
+    }
+    let mut remaining = MAX_PREVIEW_BYTES;
+    // Preserve the existing path order, including which files fit the budget.
+    let mut groups = groups.into_values().collect::<Vec<_>>();
+    groups.sort_unstable_by(|a, b| a[0].0.cmp(&b[0].0));
+    for aliases in groups {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let (path, hits) = &aliases[0];
+        if aliases.iter().skip(1).any(|(alias, selected)| {
+            cancel.load(Ordering::Acquire)
+                || selected.len() != hits.len()
+                || selected
+                    .iter()
+                    .zip(hits)
+                    .any(|(a, b)| a.source_match != b.source_match || a.stamp != b.stamp)
+                || !below_root(&preview.root, alias)
+                || FileSource::open(alias).and_then(|f| f.save_identity()).ok()
+                    != hits[0].stamp.as_ref().and_then(|s| s.disk_id)
+        }) {
+            for (alias, selected) in aliases {
+                preview.rejected.push(alias);
+                preview.skipped.record(Skip::Stale, selected.len());
+            }
+            continue;
+        }
         if cancel.load(Ordering::Acquire) {
             break;
         }
         match plan_file(
             &preview.root,
-            path,
+            path.clone(),
             &open,
             &query,
             flags,
             &template,
-            &hits,
+            hits,
             remaining,
             cancel,
         ) {
@@ -1326,6 +1364,13 @@ fn plan_file(
         return Err(Skip::Changed);
     }
     let identity = FileSource::open(&path).map_err(|_| Skip::Unavailable)?;
+    let disk_id = identity.save_identity().map_err(|_| Skip::Unavailable)?;
+    if hits
+        .iter()
+        .any(|h| h.stamp.as_ref().and_then(|s| s.disk_id) != Some(disk_id))
+    {
+        return Err(Skip::Changed);
+    }
     if is_open(&path, &identity, open) {
         return Err(Skip::Open);
     }
@@ -1590,6 +1635,52 @@ mod tests {
         fn drop(&mut self) {
             // This fixture owns only the freshly created direct temp child.
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn replace_preview_checks_search_identity_and_collapses_only_equal_alias_selections() {
+        let tree = Tree::new();
+        let root = &tree.0;
+        let first = root.join("a.md");
+        let alias = root.join("b.md");
+        let other = root.join("c.md");
+        let original = b"cat cat";
+        fs::write(&first, original).unwrap();
+        fs::hard_link(&first, &alias).unwrap();
+        fs::write(&other, original).unwrap();
+        let hits = scan_folder(
+            root.clone(),
+            "cat".into(),
+            Flags::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .hits;
+        let preview = |hits| {
+            prepare(
+                root.clone(),
+                "cat".into(),
+                Flags::default(),
+                "new".into(),
+                hits,
+                vec![],
+                &AtomicBool::new(false),
+            )
+        };
+        let all = preview(hits.clone());
+        assert_eq!((all.files.len(), all.hits), (2, 4));
+        let mut subset = hits.clone();
+        subset.retain(|h| h.path != alias || h.source_match.start == 4);
+        let partial = preview(subset);
+        assert_eq!((partial.files.len(), partial.skipped.stale), (1, 3));
+        assert_eq!(partial.files[0].path, other);
+        fs::rename(&other, root.join("old.md")).unwrap();
+        fs::write(&other, original).unwrap();
+        let changed = preview(hits);
+        assert_eq!((changed.files.len(), changed.skipped.changed), (1, 2));
+        assert_eq!(changed.files[0].path, first);
+        for path in [first, alias, other] {
+            assert_eq!(fs::read(path).unwrap(), original);
         }
     }
 

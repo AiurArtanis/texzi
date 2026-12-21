@@ -221,6 +221,7 @@ pub(super) struct FileStamp {
     pub(super) draft: Option<(u64, u64)>,
     pub(super) gbk: bool,
     raw_digest: Option<[u8; 32]>,
+    disk_id: Option<texzi_document::files::save::SaveFileIdentity>,
 }
 
 impl FileStamp {
@@ -235,6 +236,7 @@ impl FileStamp {
             draft: None,
             gbk: false,
             raw_digest: None,
+            disk_id: None,
         }
     }
 
@@ -775,6 +777,7 @@ fn scan_documents(
                 if let Some(subject) = subject {
                     stamp = stamp.include_original(&subject.bytes);
                     stamp.gbk = subject.gbk;
+                    stamp.disk_id = subject.identity;
                 }
                 stamp.draft = draft.map(|d| (d.id, d.snapshot.revision.0));
                 let stamp = Arc::new(stamp);

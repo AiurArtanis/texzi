@@ -25,6 +25,7 @@ pub struct Subject {
     pub text: String,
     pub bytes: Arc<[u8]>,
     pub gbk: bool,
+    pub identity: Option<texzi_document::files::save::SaveFileIdentity>,
 }
 pub fn read(path: &Path, cancel: &AtomicBool) -> Result<Subject, Skip> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -40,7 +41,11 @@ pub fn read(path: &Path, cancel: &AtomicBool) -> Result<Subject, Skip> {
     if meta.len() > LIMIT as u64 {
         return Err(Skip::Large);
     }
-    read_chunks(&mut file, CHUNK, cancel)
+    let mut subject = read_chunks(&mut file, CHUNK, cancel)?;
+    // The handle that supplied the bytes is authoritative, even if its name
+    // was replaced during the read. Missing identity permits search only.
+    subject.identity = texzi_document::files::save::SaveFileIdentity::of(&file).ok();
+    Ok(subject)
 }
 fn read_chunks(input: &mut impl Read, chunk: usize, cancel: &AtomicBool) -> Result<Subject, Skip> {
     let stopped = || cancel.load(Ordering::Acquire);
@@ -99,6 +104,7 @@ fn read_chunks(input: &mut impl Read, chunk: usize, cancel: &AtomicBool) -> Resu
     Ok(Subject {
         text,
         bytes,
+        identity: None,
         gbk: loaded.format().encoding == Encoding::GbkWebEncodingRs0844,
     })
 }
