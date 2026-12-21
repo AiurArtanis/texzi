@@ -117,7 +117,7 @@ $windowsPackageExecutables | ForEach-Object {
 $zipName = Get-WindowsCandidateZipName $commit $Target
 $zipPath = Join-Path $OutputDirectory $zipName
 $compression = [Diagnostics.Stopwatch]::StartNew()
-Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zipPath
+New-WindowsCandidateZip -Package $package -Destination $zipPath
 $compression.Stop()
 # A build-log measurement only. The candidate and its file list stay unchanged.
 python scripts/windows_size.py $zipPath --compression-ms $compression.ElapsedMilliseconds
