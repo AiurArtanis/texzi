@@ -285,6 +285,9 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         .overflow_hidden()
         .rounded(px(9.0))
         .p(px(6.0))
+        // Align the scrollbar to the desk edge. The two independent corner
+        // controls occupy only their own bounds, even at a partial row.
+        .pr(px(0.0))
         .gap(px(4.0))
         .bg(|| color("paper-subtle"))
         .border(border_width)
@@ -300,6 +303,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         ))
         .child(
             scroll()
+                .test_id("texzi.bookshelf.tabs")
                 .element_ref(&shell.tab_drag.strip)
                 .flex_1()
                 .min_h(px(0.0))
@@ -308,6 +312,8 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .p(px(1.0))
+                        // Leave the corner targets clear without an opaque footer.
+                        .pr(px(16.0 + 28.0 + 4.0))
                         .pb(px(44.0))
                         .gap(px(4.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
@@ -347,20 +353,22 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                             icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 28.0, 14.0)
                                 .on_press(move |_: &()| create.run("texzi.file.new")),
                         ),
-                )
-                .child(compact.then(|| {
-                    icon_button(
-                        CLOSE_ICON,
-                        crate::i18n::text("shell.closeExplorer"),
-                        24.0,
-                        12.0,
-                    )
-                    .on_press(move |_: &()| {
-                        close.close_navigation_drawer();
-                        close.restore_editor_focus();
-                    })
-                })),
+                ),
         )
+        .child(compact.then(|| {
+            view().absolute().right(px(18.0)).top(px(8.0)).child(
+                icon_button(
+                    CLOSE_ICON,
+                    crate::i18n::text("shell.closeExplorer"),
+                    24.0,
+                    12.0,
+                )
+                .on_press(move |_: &()| {
+                    close.close_navigation_drawer();
+                    close.restore_editor_focus();
+                }),
+            )
+        }))
 }
 
 fn library(shell: Rc<Shell>) -> View {
