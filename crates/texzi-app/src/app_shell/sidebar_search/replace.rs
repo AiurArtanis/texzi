@@ -1,3 +1,4 @@
+pub(super) mod drafts;
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -164,6 +165,8 @@ struct AppliedFile {
 }
 
 struct Preview {
+    drafts: Vec<drafts::Plan>,
+    rejected: Vec<PathBuf>,
     root: PathBuf,
     files: Vec<PreparedFile>,
     hits: usize,
@@ -892,6 +895,7 @@ impl Controller {
         self.reset();
         let generation = self.generation.get_untracked();
         let template = self.template.get_untracked();
+        let sources = drafts::capture(shell, &root);
         let open = open_paths(shell);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel.replace(Some(cancel.clone()));
@@ -902,7 +906,51 @@ impl Controller {
         owner.run(|| {
             spawn(async move {
                 let preview = blocking(move || {
-                    prepare(root, query, flags, template, selected, open, &cancel)
+                    let (memory, disk): (Vec<_>, Vec<_>) = selected
+                        .into_iter()
+                        .partition(|h| h.stamp.as_ref().is_some_and(|s| s.draft.is_some()));
+                    let mut preview = prepare(
+                        root,
+                        query.clone(),
+                        flags,
+                        template.clone(),
+                        disk,
+                        open,
+                        &cancel,
+                    );
+                    let mut groups: BTreeMap<u64, Vec<SearchHit>> = BTreeMap::new();
+                    for hit in memory {
+                        let id = hit.stamp.as_ref().unwrap().draft.unwrap().0;
+                        groups.entry(id).or_default().push(hit);
+                    }
+                    for (id, hits) in groups {
+                        match sources
+                            .iter()
+                            .find(|d| d.id == id)
+                            .cloned()
+                            .ok_or(Skip::Stale)
+                            .and_then(|d| {
+                                drafts::plan(
+                                    &preview.root,
+                                    d,
+                                    &hits,
+                                    &query,
+                                    flags,
+                                    &template,
+                                    cancel.clone(),
+                                )
+                            }) {
+                            Ok(plan) => {
+                                preview.hits += plan.hits;
+                                preview.drafts.push(plan)
+                            }
+                            Err(reason) => {
+                                preview.skipped.record(reason, hits.len());
+                                preview.rejected.push(hits[0].path.clone());
+                            }
+                        }
+                    }
+                    preview
                 })
                 .await;
                 let Some(sh) = shell.upgrade() else { return };
@@ -923,15 +971,41 @@ impl Controller {
                     .iter()
                     .map(|file| {
                         (
-                            display_path(
-                                file.path.strip_prefix(&preview.root).unwrap_or(&file.path),
+                            format!(
+                                "{} · {}",
+                                display_path(
+                                    file.path.strip_prefix(&preview.root).unwrap_or(&file.path)
+                                ),
+                                crate::i18n::text("replaceFiles.disk")
                             ),
                             file.hits,
                         )
                     })
+                    .chain(preview.drafts.iter().map(|p| {
+                        (
+                            format!(
+                                "{} · {}",
+                                display_path(
+                                    p.draft
+                                        .path
+                                        .strip_prefix(&preview.root)
+                                        .unwrap_or(&p.draft.path)
+                                ),
+                                crate::i18n::text("replaceFiles.draft")
+                            ),
+                            p.hits,
+                        )
+                    }))
                     .collect::<Vec<_>>();
                 let hits = preview.hits;
-                let skipped = preview.skipped.summary();
+                let mut skipped = preview.skipped.summary();
+                for path in &preview.rejected {
+                    skipped.push_str(&format!(
+                        "\n{} · {}",
+                        display_path(path),
+                        crate::i18n::text("replaceFiles.expired")
+                    ));
+                }
                 if hits == 0 {
                     state.update_feedback(&search.root, |feedback| {
                         feedback.apply = Some(crate::i18n::format(
@@ -990,6 +1064,25 @@ impl Controller {
                     mut skipped,
                     ..
                 } = preview;
+                let mut outcomes = Vec::new();
+                let mut drafted = 0;
+                for plan in preview.drafts {
+                    let Some(shell) = weak.upgrade() else { return };
+                    let name = display_path(&plan.draft.path);
+                    let count = plan.hits;
+                    let result = plan.apply(&shell, &search).await;
+                    let label = match result {
+                        Ok(()) => {
+                            drafted += 1;
+                            "replaceFiles.draftDone"
+                        }
+                        Err(reason) => {
+                            skipped.record(reason, count);
+                            "replaceFiles.expired"
+                        }
+                    };
+                    outcomes.push(format!("{} · {}", name, crate::i18n::text(label)));
+                }
                 let mut written = 0;
                 let mut matches = 0;
                 let mut unverified = 0;
@@ -999,6 +1092,11 @@ impl Controller {
                     let Some(shell) = weak.upgrade() else { return };
                     if !search.current(&shell) {
                         skipped.record(Skip::Stale, file.hits);
+                        outcomes.push(format!(
+                            "{} · {}",
+                            display_path(&file.path),
+                            crate::i18n::text("replaceFiles.expired")
+                        ));
                         continue;
                     }
                     let open = open_paths(&shell);
@@ -1011,6 +1109,11 @@ impl Controller {
                     {
                         Ok(rollback) => {
                             state.record_publish(&target);
+                            outcomes.push(format!(
+                                "{} · {}",
+                                display_path(&target),
+                                crate::i18n::text("replaceFiles.diskDone")
+                            ));
                             written += 1;
                             matches += hits;
                             if let Some(rollback) = rollback {
@@ -1019,7 +1122,18 @@ impl Controller {
                                 unverified += 1;
                             }
                         }
-                        Err(MutationError::Skipped(reason)) => skipped.record(reason, hits),
+                        Err(MutationError::Skipped(reason)) => {
+                            outcomes.push(format!(
+                                "{} · {}",
+                                display_path(&target),
+                                crate::i18n::text(if matches!(reason, Skip::Unavailable) {
+                                    "replaceFiles.theFileIsNotWritable"
+                                } else {
+                                    "replaceFiles.expired"
+                                })
+                            ));
+                            skipped.record(reason, hits);
+                        }
                         Err(MutationError::Recovery(proof)) => {
                             state.record_publish(&target);
                             recovery.push(proof.render(crate::i18n::text("find.replace"), &target));
@@ -1035,6 +1149,10 @@ impl Controller {
                         ("summary", &skipped.summary()),
                     ],
                 );
+                for outcome in outcomes {
+                    receipt.push('\n');
+                    receipt.push_str(&outcome);
+                }
                 if unverified > 0 {
                     receipt.push_str(&crate::i18n::format(
                         "replaceFiles.uncertain",
@@ -1057,7 +1175,7 @@ impl Controller {
                 }
                 drop(reservation);
                 state.stage.set(Stage::Select);
-                if (written > 0 || conflicted)
+                if (written > 0 || drafted > 0 || conflicted)
                     && shell.root.with(|path| {
                         path.as_deref()
                             .is_some_and(|active| same_target(active, &root))
@@ -1142,6 +1260,8 @@ fn prepare(
         paths.entry(hit.path.clone()).or_default().push(hit);
     }
     let mut preview = Preview {
+        drafts: vec![],
+        rejected: vec![],
         root,
         files: Vec::new(),
         hits: 0,
@@ -1168,7 +1288,10 @@ fn prepare(
                 preview.hits += file.hits;
                 preview.files.push(file);
             }
-            Err(reason) => preview.skipped.record(reason, hits.len()),
+            Err(reason) => {
+                preview.rejected.push(hits[0].path.clone());
+                preview.skipped.record(reason, hits.len());
+            }
         }
     }
     preview
@@ -1471,7 +1594,7 @@ mod tests {
         fs::write(root.join("binary"), b"cat\0").unwrap();
         fs::File::create(root.join("large"))
             .unwrap()
-            .set_len((DISK_REPLACE_BYTES + 1) as u64)
+            .set_len((FOLDER_SEARCH_BYTES + 1) as u64)
             .unwrap();
         fs::create_dir(root.join(".git")).unwrap();
         fs::write(root.join(".git").join("ignored"), b"cat").unwrap();
