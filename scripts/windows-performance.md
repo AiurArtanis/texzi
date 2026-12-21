@@ -93,7 +93,7 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 
 ### 富文十笔分段（FLOW1）
 
-只在上述 COST1 已启用、单组富文且十笔的进程生效。启动方式、原稿与锚点验证不变。每笔成功的文件顺序为 FLOW1、COST1、PERF3 edit。三条记录共享序号和后修订，十笔加首行共 31 条，全流校验。缺行、错代、截尾或失败结尾均不准入。源模式 COST1 和普通 PERF3 不加此行。用 `python scripts/windows_edit_trace.py short-first-rich-10 events.txt --flow` 单独判读，另核同包身份、屏幕和存盘。只输出诊断，禁止纳入分位数。
+只在上述 COST1 已启用、单组富文且十笔的进程生效。启动方式、原稿与锚点验证不变。每笔成功的文件顺序为 FLOW1、COST1、PERF3 edit。三条记录共享序号和后修订，校验覆盖首行和十笔共 31 行，另有末尾 `TEXZI_PERF3 end 31 <checksum>` 一行，完整文件共 32 行。缺行、错代、截尾或失败结尾均不准入。源模式 COST1 和普通 PERF3 不加此行。用 `python scripts/windows_edit_trace.py short-first-rich-10 events.txt --flow` 单独判读，另核同包身份、屏幕和存盘。只输出诊断，禁止纳入分位数。
 
 `TEXZI_FLOW1 序号 后修订` 之后依次为下列十六个数字。除三个计数或序号外，均为原始 QPC，与 PERF3 同频。时间差换算成毫秒时乘 1000 再除首行频率。时间 0 表示缺点，不能补零耗时。无法绑定正文批或成功帧时保留原件，解析器拒收；可选点缺失时输出 null。
 
