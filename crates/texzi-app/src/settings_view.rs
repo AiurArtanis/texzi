@@ -1037,7 +1037,7 @@ fn dropdown_picker(
         )
 }
 
-fn setting_name(id: &str) -> &'static str {
+pub(super) fn setting_name(id: &str) -> &'static str {
     i18n::registry_text(
         &format!("setting.{id}.name"),
         settings::definition(id)["name"].as_str().unwrap(),
@@ -1051,7 +1051,7 @@ fn setting_description(id: &str) -> &'static str {
     )
 }
 
-fn option_label(id: &str, option: &'static serde_json::Value) -> &'static str {
+pub(super) fn option_label(id: &str, option: &'static serde_json::Value) -> &'static str {
     let fallback = match option["label"].as_str().unwrap() {
         "on" => i18n::text("common.enabled"),
         "off" => i18n::text("common.disabled"),

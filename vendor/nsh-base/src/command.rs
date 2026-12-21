@@ -1165,6 +1165,9 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     // The user typed `text`: the field's own query follows while the app
     // sets none, and the app hears of it.
     let edited = move |text: &str| {
+        if props.child_active.get_untracked() {
+            return;
+        }
         if props.query.get_untracked().is_none() {
             own_query.set(text.to_owned());
         }
@@ -1231,6 +1234,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                 .child(
                     input()
                         .element_ref(&field)
+                        .readonly(move || props.child_active.get())
                         .value(move || query_of(props.query, own_query))
                         .accessibility_active_descendant(move || {
                             palette.active_row.of(palette.highlight.get())
