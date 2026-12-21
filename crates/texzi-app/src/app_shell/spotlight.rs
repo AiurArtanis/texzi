@@ -34,7 +34,7 @@ pub(super) const SCRIM_ID: &str = "texzi.spotlight.scrim";
 pub(super) const CARD_ID: &str = "texzi.spotlight.card";
 const SCOPE_HELP: &str = "Tab / Shift+Tab 切换范围";
 
-fn frosted_backdrop() -> bool {
+pub(super) fn frosted_backdrop() -> bool {
     nsh_core::element::tokens().number("workbench-mica") == Some(1.0)
 }
 
@@ -50,7 +50,7 @@ fn card_border() -> Points {
     })
 }
 
-fn card_paper() -> AdaptiveColor {
+pub(super) fn card_paper() -> AdaptiveColor {
     let paper = color("paper");
     if opaque_card() {
         paper
