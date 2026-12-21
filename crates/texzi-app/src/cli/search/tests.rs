@@ -26,7 +26,7 @@ impl Fixture {
                         files: Vec::new(),
                     };
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => panic!("create fixture: {error}"),
             }
         }
