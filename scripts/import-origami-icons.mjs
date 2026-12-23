@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 
-const pin = 'f26f03cb4fe2400922248f01de8574c121b39675';
+const pin = 'ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe';
 const src = file => execFileSync('git', ['-C', process.argv[2], 'show', pin + ':' + file], { encoding: 'utf8', maxBuffer: 16777216 });
 const dest = file => new URL('../crates/texzi-app/assets/origami-icons/' + file, import.meta.url);
 const read = file => readFileSync(dest(file), 'utf8').replaceAll('\r\n', '\n');
@@ -13,9 +13,9 @@ const save = (file, data) => {
 };
 assert.equal(src('LICENSE'), read('LICENSE'));
 const manifest = JSON.parse(src('dist/manifest.json')).icons;
-assert.equal(manifest.length, 146);
+assert.equal(manifest.length, 149);
 const { icons, render } = await import('data:text/javascript;base64,' + Buffer.from(src('src/v2-art.mjs')).toString('base64'));
-assert.equal(icons.length, 27);
+assert.equal(icons.length, 29);
 const roles = JSON.parse(src('spec/resolved.json'));
 const colors = ['soft-ribbon', 'indigo-sea', 'autumn-glow', 'burgundy-amber', 'mist-white']
   .flatMap(key => [roles[key].light, roles[key].dark]);
@@ -149,15 +149,15 @@ for (const motion of [true, false]) {
     ': &[(&str, &str, &str)] = &[\n' + rows.join('\n') + '\n];\n');
 }
 const { commands } = JSON.parse(src('spec/command-icon-map.json'));
-assert.equal(new Set(commands.map(x => x.commandId)).size, 91);
-assert.equal(new Set(commands.map(x => x.iconId)).size, 88);
+assert.equal(new Set(commands.map(x => x.commandId)).size, 94);
+assert.equal(new Set(commands.map(x => x.iconId)).size, 91);
 commands.push({ commandId: 'texzi.tools.formatDocument', iconId: 'file-code' });
 const pairs = commands.map(({ commandId, iconId }) => {
   assert(ids.includes(iconId), iconId);
   return '    ("' + commandId + '", "' + iconId + '"),';
 });
 save('commands.rs', header + 'pub(super) const COMMANDS: &[(&str, &str)] = &[\n' + pairs.sort().join('\n') + '\n];\n');
-console.log('Verified 91 + 1 commands, 146 mappings, 27 reversible pilots, 119 line fallbacks.');
+console.log('Verified 94 + 1 commands, 149 mappings, 29 reversible pilots, 120 line fallbacks.');
 
 // #192: interpolate the two 16 DIP masters, keeping the back plate fixed.
 // Use the same palette tuple slots as the reversible Fluid catalog.

@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn palette_commands_resolve_native_art() {
-        assert_eq!(commands::COMMANDS.len(), 92);
+        assert_eq!(commands::COMMANDS.len(), 95);
         for &(command, icon) in commands::COMMANDS {
             assert_eq!(command_icon(command), Some(icon));
             assert!(catalog::ASSETS.iter().any(|item| item.0 == icon));
@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn all_origami_assets_draw_with_the_native_svg_renderer() {
-        assert_eq!(catalog::ASSETS.len(), 146);
+        assert_eq!(catalog::ASSETS.len(), 149);
         assert!(catalog::ASSETS.windows(2).all(|ids| ids[0].0 < ids[1].0));
         for (name, outline, duotone) in catalog::ASSETS {
             for asset in [outline, duotone] {

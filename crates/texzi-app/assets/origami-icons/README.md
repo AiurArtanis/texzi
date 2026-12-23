@@ -41,13 +41,13 @@ Color tuples in `motion/editions.rs` follow PaletteId order, light then dark.
 Fluid is the default. Line uses duotone, Outline uses monochrome, and Windows
 high contrast forces Outline. Reduced motion keeps the committed state.
 
-## 0.7.0 native catalog
+## 0.7.2 native catalog
 
-Pinned upstream f26f03cb4fe2400922248f01de8574c121b39675 supersedes the
-earlier export for Blitz, the 27 Fluid pilots and the 45 new command icons.
+Pinned upstream ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe supersedes the
+earlier export for Blitz, the 29 Fluid pilots and the 48 new command icons.
 Run `node scripts/import-origami-icons.mjs <origami-icon checkout> --check`.
 The importer checks the MIT license, reads Git objects, verifies the canonical
-24 DIP tracks, and generates all 146 rows. The 119 explicit Line fallbacks
+24 DIP tracks, and generates all 149 rows. The 120 explicit Line fallbacks
 are the None entries in motion/editions.rs. New Line animations sample
-src/motion.css into SVG strips at 60 Hz. commands.rs contains the 91 upstream
+src/motion.css into SVG strips at 60 Hz. commands.rs contains the 94 upstream
 commandId/iconId pairs and the local formatDocument reuse of file-code.
