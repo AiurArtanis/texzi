@@ -33,7 +33,7 @@ impl ModeGate {
             let lines = p.paragraph_lines.get().unwrap();
             assert_eq!(lines.len(), p.blocks.len());
             let (count, live) = self.source_line_marks();
-            assert_eq!(count as usize, lines.len());
+            assert_eq!(count, lines.iter().copied().max().unwrap_or(0));
             assert!(live == reference.unwrap());
             eprintln!(
                 "SHORT_ROWS rev={revision} local={local} bytes={} rows={} payload={} old_ns={} linear_ns={} live_ns={}",
