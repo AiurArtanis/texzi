@@ -318,6 +318,31 @@ pub(in crate::app_shell) fn sidebar_cancel(s: &Shell) {
 pub(in crate::app_shell) type ChooseHit = Rc<dyn Fn(&SearchHit)>;
 
 fn preview_rows(index: &Index, doc: &Document, path: &Path) -> Vec<SearchHit> {
+    mapped_rows(index, doc, path, false)
+}
+
+// Source anchors for exported rows must not change the index keys used by live find.
+pub(in crate::app_shell) fn snapshot_rows(
+    s: &Rc<Shell>,
+) -> Option<(Rc<Document>, Vec<SearchHit>, bool)> {
+    let st = &s.find_panel;
+    let doc = target(s)?;
+    if !showing(s)
+        || st.busy.get()
+        || !st.index_ready.get()
+        || !valid(s, &doc, st.generation.get())
+        || st.query.get() != s.search_query.get()
+    {
+        return None;
+    }
+    let index = st.index.borrow().clone()?;
+    let path = doc.path.get().unwrap_or_else(|| PathBuf::from(doc.name()));
+    let hits = mapped_rows(&index, &doc, &path, true);
+    let partial = hits.len() as u64 != index.results.total;
+    Some((doc, hits, partial))
+}
+
+fn mapped_rows(index: &Index, doc: &Document, path: &Path, export: bool) -> Vec<SearchHit> {
     let text = &index.subject.text;
     let mut rows: Vec<_> = index
         .results
@@ -334,7 +359,15 @@ fn preview_rows(index: &Index, doc: &Document, path: &Path) -> Vec<SearchHit> {
     let source = snapshot.body.source();
     let mut resolve = Vec::new();
     let mut indices = Vec::new();
+    if export {
+        for row in &mut rows {
+            row.line = 0;
+        }
+    }
     let set_location = |row: &mut SearchHit, byte| {
+        if export {
+            row.source_match = byte..byte;
+        }
         let pos = source_position(source, byte);
         row.line = pos.line as usize + 1;
         row.column = pos.column as usize + 1;
@@ -361,6 +394,9 @@ fn preview_rows(index: &Index, doc: &Document, path: &Path) -> Vec<SearchHit> {
                 set_location(&mut rows[i], byte);
             }
         }
+    }
+    if export {
+        rows.retain(|row| row.line > 0);
     }
     rows
 }

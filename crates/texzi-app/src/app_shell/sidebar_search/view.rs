@@ -755,6 +755,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         .child(scope_summary(&s))
         .child(query_field(&s, available, invalid, local))
         .child(operations(&s, busy, available))
+        .child(results::actions(s.clone()))
         .child(replace.view(&s))
         .child(
             view()

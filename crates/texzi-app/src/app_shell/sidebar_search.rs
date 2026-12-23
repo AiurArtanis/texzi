@@ -1,5 +1,6 @@
 //! The sidebar searches either one folder on disk or the active editor pane.
 mod replace;
+pub(super) mod results;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -216,6 +217,7 @@ fn run_folder_update(s: &Rc<Shell>, debounce: bool, delta: Option<Delta>) {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct FileStamp {
+    lines: BTreeMap<usize, (Range<usize>, Arc<str>)>,
     length: usize,
     digest: [u8; 32],
     pub(super) draft: Option<(u64, u64)>,
@@ -231,6 +233,7 @@ impl FileStamp {
             hash.update(chunk.as_bytes());
         }
         Self {
+            lines: BTreeMap::new(),
             length: rope.len_bytes(),
             digest: hash.finalize().into(),
             draft: None,
@@ -780,6 +783,7 @@ fn scan_documents(
                     stamp.disk_id = subject.identity;
                 }
                 stamp.draft = draft.map(|d| (d.id, d.snapshot.revision.0));
+                stamp.capture_lines(&rope, &ranges);
                 let stamp = Arc::new(stamp);
                 result.hits.extend(
                     ranges

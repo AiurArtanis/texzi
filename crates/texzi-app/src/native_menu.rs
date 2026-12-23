@@ -54,7 +54,13 @@ pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "文内查找替换",
-        &["texzi.find.open", "texzi.tools.formatDocument"],
+        &[
+            "texzi.find.open",
+            "texzi.compare.open",
+            "texzi.blitz.collect",
+            "texzi.find.openResultsAsDocument",
+            "texzi.tools.formatDocument",
+        ],
     ),
 ];
 pub(super) const ZEN_STROKE: &str = "f11";
@@ -201,6 +207,27 @@ fn bundled_commands() -> Vec<Command> {
         });
     }
     commands.extend([
+        Command {
+            id: "texzi.compare.open".into(),
+            name: "主动比较文稿".into(),
+            group: "文本处理".into(),
+            keywords: vec!["Compare documents".into()],
+            keys: vec![],
+        },
+        Command {
+            id: "texzi.blitz.collect".into(),
+            name: "整理到闪写".into(),
+            group: "文本处理".into(),
+            keywords: vec!["Collect in Blitz".into()],
+            keys: vec![],
+        },
+        Command {
+            id: "texzi.find.openResultsAsDocument".into(),
+            name: "将搜索结果打开为文档".into(),
+            group: "文本处理".into(),
+            keywords: vec!["Open search results as a document".into()],
+            keys: vec![],
+        },
         Command {
             id: "texzi.tools.formatDocument".into(),
             name: "格式化文档".into(),
@@ -602,6 +629,9 @@ mod tests {
                 "texzi.edit.paste",
                 "texzi.edit.selectAll",
                 "texzi.find.open",
+                "texzi.compare.open",
+                "texzi.blitz.collect",
+                "texzi.find.openResultsAsDocument",
                 "texzi.tools.formatDocument",
             ]
         );

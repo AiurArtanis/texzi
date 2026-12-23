@@ -1367,12 +1367,24 @@ mod tests {
         );
         focus.hwndCaret = other_child;
         focus.hwndFocus = window;
-        assert_eq!(classify_edit_focus(EditKind::Standard,window,edit,&focus,true),TargetFocus::Changed);
+        assert_eq!(
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
+            TargetFocus::Changed
+        );
         focus.hwndCaret = edit;
-        assert_eq!(classify_edit_focus(EditKind::Standard,window,edit,&focus,true),TargetFocus::Waiting);
-        assert_eq!(classify_edit_focus(EditKind::Standard,window,edit,&focus,false),TargetFocus::Changed);
-        assert_eq!(classify_edit_focus(EditKind::Rich,window,edit,&focus,true),TargetFocus::Changed);
-        focus.hwndFocus=edit;
+        assert_eq!(
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
+            TargetFocus::Waiting
+        );
+        assert_eq!(
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, false),
+            TargetFocus::Changed
+        );
+        assert_eq!(
+            classify_edit_focus(EditKind::Rich, window, edit, &focus, true),
+            TargetFocus::Changed
+        );
+        focus.hwndFocus = edit;
         for returning in [true, false] {
             assert_eq!(
                 classify_edit_focus(EditKind::Standard, window, edit, &focus, returning),
