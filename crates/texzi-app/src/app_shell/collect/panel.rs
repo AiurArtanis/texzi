@@ -4,11 +4,18 @@ use nsh_core::prelude::view as container;
 fn action(label: impl Into<String>, run: impl Fn() + 'static) -> nsh_base::ButtonElement {
     let label = label.into();
     center_action(nsh_base::button())
-        .h(px(28.0))
+        .accessibility_label(label.clone())
+        .min_h(px(28.0))
+        .max_w(relative(1.0))
         .px(px(8.0))
-        .rounded(px(6.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .border(border_width)
+        .border_color(|| color("seam"))
+        .bg(recessed_surface)
+        .text_color(|| color("ink-1"))
         .app_class(CONTROL_STATES)
-        .child(text(label).text_size(px(12.0)))
+        .child(text(label).min_w(px(0.)).text_size(px(12.0)))
         .on_press(move |_: &()| run())
 }
 fn row() -> View {
@@ -38,13 +45,23 @@ fn option(shell: &Rc<Shell>, label: &'static str, mode: Option<Format>) -> nsh_b
             state.feedback.set(String::new());
         })
     })
-    .bg(move || {
-        if selected {
-            color("iris-soft")
-        } else {
-            recessed_surface()
-        }
+    .test_id(match mode {
+        Some(Format::Links) => "texzi.collect.links",
+        Some(Format::Quote) => "texzi.collect.quote",
+        Some(Format::Full) => "texzi.collect.full",
+        None => "texzi.collect.hide",
     })
+    .selected(move || selected)
+    .style_when(
+        move || selected,
+        |style| {
+            style
+                .bg(|| color("selected-bg"))
+                .text_color(|| color("selected-text"))
+                .border_color(|| color("iris-border"))
+                .font_weight(FontWeight::SEMIBOLD)
+        },
+    )
 }
 
 fn edit(shell: &Rc<Shell>, data: &Rc<Preview>, index: usize, to: Option<usize>) {
@@ -85,13 +102,21 @@ fn item_row(shell: &Rc<Shell>, data: &Rc<Preview>, i: usize, item: &Item, hide: 
     let source = short_name(&item.label, hide);
     let (s, d) = (shell.clone(), data.clone());
     container()
-        .gap(px(4.0))
-        .rounded(px(6.0))
-        .bg(recessed_surface)
-        .p(px(6.0))
+        .gap(px(5.0))
+        .rounded(px(8.0))
+        .border(border_width)
+        .border_color(|| color("seam"))
+        .bg(|| color("paper-subtle"))
+        .px(px(10.0))
+        .py(px(7.0))
         .child(
             row()
-                .child(text(format!("{}. {source}", i + 1)).font_weight(FontWeight::SEMIBOLD))
+                .child(
+                    text(format!("{}. {source}", i + 1))
+                        .min_w(px(0.))
+                        .max_w(relative(1.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
                 .child(
                     text(tr(if dirty {
                         "collect.buffer"
@@ -228,7 +253,7 @@ fn preview_pages(s: &str) -> Vec<Range<usize>> {
 fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
     let state = &shell.collect;
     let hide = state.hide.get();
-    let mut body = container().gap(px(8.0));
+    let mut body = container().w_full().min_w(px(0.)).gap(px(8.0));
     let mut versions = Vec::new();
     let mut bytes = 0;
     for item in &data.items {
@@ -306,18 +331,34 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
     }
     body = body.child(heading).child(
         container()
+            .test_id("texzi.collect.preview")
             .p(px(8.0))
             .rounded(px(8.0))
-            .bg(recessed_surface)
-            .child(text(payload[ranges[page].clone()].to_owned()).text_size(px(12.0))),
+            .border(border_width)
+            .border_color(|| color("seam"))
+            .bg(|| color("paper-subtle"))
+            .child(
+                text(payload[ranges[page].clone()].to_owned())
+                    .text_size(px(12.0))
+                    .text_color(|| color("ink-1")),
+            ),
     );
     if payload.len() > scan::BYTES {
         return body.child(text(tr("collect.limit")).text_color(|| color("warning-fg")));
     }
+    let mut draft = container()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .border(border_width)
+        .border_color(|| color("iris-border"))
+        .bg(|| color("selected-bg"))
+        .text_color(|| color("selected-text"));
     let mut choices = row();
     if let Some(stamp) = shell.blitz.collection_stamp() {
         if stamp.1 {
-            body = body.child(text(tr("collect.existing")));
+            draft = draft.child(text(tr("collect.existing")).text_size(px(12.)));
         }
         choices = choices.child(
             output(
@@ -327,22 +368,37 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
                 &payload,
                 Output::Draft(stamp, false),
             )
-            .bg(|| color("iris-soft")),
+            .test_id("texzi.collect.new")
+            .bg(|| color("iris"))
+            .border_color(|| color("iris"))
+            .text_color(|| color("on-primary"))
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|s| {
+                s.bg(|| color("iris-hover"))
+                    .text_color(|| color("on-primary"))
+            }),
         );
         if stamp.1 {
-            choices = choices.child(output(
-                shell,
-                tr("collect.append"),
-                &data,
-                &payload,
-                Output::Draft(stamp, true),
-            ));
+            choices = choices.child(
+                output(
+                    shell,
+                    tr("collect.append"),
+                    &data,
+                    &payload,
+                    Output::Draft(stamp, true),
+                )
+                .test_id("texzi.collect.append"),
+            );
         }
     } else {
         body = body.child(text(tr("collect.blocked")));
     }
     let cancel_shell = shell.clone();
-    choices = choices.child(action(tr("collect.cancel"), move || cancel(&cancel_shell)));
+    choices = choices.child(
+        action(tr("collect.cancel"), move || cancel(&cancel_shell))
+            .test_id("texzi.collect.cancel")
+            .bg(|| color("paper")),
+    );
     let mut export = row()
         .child(output(
             shell,
@@ -367,7 +423,7 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
             Output::Insert,
         ));
     }
-    body.child(choices).child(export)
+    body.child(draft.child(choices)).child(export)
 }
 
 pub(super) fn overlay(shell: Rc<Shell>) -> impl IntoElement {
@@ -380,26 +436,53 @@ pub(super) fn overlay(shell: Rc<Shell>) -> impl IntoElement {
             let feedback = shell.collect.feedback;
             container()
                 .absolute()
-                .top(px(36.0))
-                .bottom(px(8.0))
-                .left(px(8.0))
-                .right(px(8.0))
+                .inset(px(0.0))
+                .pt(px(36.0))
+                .pb(px(8.0))
+                .px(px(8.0))
                 .items_center()
+                .window_drag(false)
                 .z_index(4)
-                .pointer_events(PointerEvents::BoxNone)
+                .child(
+                    container()
+                        .test_id("texzi.collect.scrim")
+                        .absolute()
+                        .inset(px(0.))
+                        .accessible(false)
+                        .bg(|| {
+                            let ink = color("ink-1");
+                            let paper = color("paper");
+                            AdaptiveColor::new(ink.light.alpha(0.16), paper.dark.alpha(0.56))
+                        })
+                        .on_press({
+                            let outside = shell.clone();
+                            move |_: &()| cancel(&outside)
+                        }),
+                )
                 .child(
                     container()
                         .relative()
                         .w(px(560.0))
                         .max_w(relative(1.0))
-                        .max_h(relative(1.0))
+                        .h_full()
+                        .max_h(px(640.))
                         .min_h(px(0.0))
-                        .role(AccessibilityRole::Group)
+                        .test_id("texzi.collect.paper")
+                        .role(AccessibilityRole::Dialog)
                         .label(tr("collect.title"))
-                        .child(local_glass_surface(px(13.0)))
+                        .rounded(px(13.))
+                        .overflow_hidden()
+                        .border(border_width)
+                        .border_color(|| color("seam-strong"))
+                        // Never sample the document behind a text preview.
+                        .bg(|| color("paper"))
+                        .text_color(|| color("ink-1"))
                         .child(
                             row()
                                 .p(px(10.0))
+                                .flex_shrink_0()
+                                .border_b(border_width)
+                                .border_color(|| color("seam"))
                                 .justify_between()
                                 .child(
                                     row()
@@ -411,22 +494,28 @@ pub(super) fn overlay(shell: Rc<Shell>) -> impl IntoElement {
                                 )
                                 .child(
                                     action(tr("collect.cancel"), move || cancel(&close))
+                                        .test_id("texzi.collect.close")
                                         .element_ref(&shell.collect.focus),
                                 ),
                         )
                         .child(
                             text(move || feedback.get())
+                                .px(px(10.))
                                 .text_color(|| color("warning-fg"))
                                 .accessibility_live_region(|| nsh_core::LiveRegion::Polite),
                         )
-                        .child(scroll().min_h(px(0.0)).max_h(relative(1.0)).child(
-                            container().p(px(10.0)).child(dynamic(
-                                move || match s.collect.data.get() {
-                                    Some(data) => preview(&s, data),
-                                    None => container().child(text(tr("collect.busy"))),
-                                },
-                            )),
-                        )),
+                        .child(
+                            scroll()
+                                .test_id("texzi.collect.scroll")
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .child(container().w_full().min_w(px(0.)).p(px(10.0)).child(
+                                    dynamic(move || match s.collect.data.get() {
+                                        Some(data) => preview(&s, data),
+                                        None => container().child(text(tr("collect.busy"))),
+                                    }),
+                                )),
+                        ),
                 )
         },
     )
