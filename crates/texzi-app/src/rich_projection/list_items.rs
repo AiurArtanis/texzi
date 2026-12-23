@@ -11,7 +11,7 @@ use nsh_base::rich_editor::{
 use std::ops::Range;
 
 type Edit = (Range<usize>, String);
-const EMPTY_TASK_IMPORT: &str = "\u{e000}";
+const EMPTY_ITEM_IMPORT: &str = "\u{e000}";
 
 // GFM requires non-whitespace after a checkbox. The editor also needs its
 // transient, source-spelled empty task item. Bind that extension to one AST
@@ -102,12 +102,38 @@ pub(super) fn align_list_families(node: &mut mdast::Node, source: &str) {
                 .any(|pair| is_task(&pair[0]) != is_task(&pair[1]))
     }
 
-    fn split(node: &mut mdast::Node) {
+    fn split(node: &mut mdast::Node, source: &str, nested: bool) {
+        let inside_item = matches!(node, mdast::Node::ListItem(_));
+        // A split at the end of an ordered item can leave its children
+        // under a new marker with an empty first line. GFM describes only
+        // the sublist, whereas the editor requires a paragraph before it.
+        if nested
+            && let mdast::Node::List(list) = node
+            && list.ordered
+        {
+            for child in &mut list.children {
+                if let mdast::Node::ListItem(item) = child
+                    && let [mdast::Node::List(sublist)] = item.children.as_slice()
+                    && let (Some(marker), Some(sub)) = (&item.position, &sublist.position)
+                    && marker.start.line + 1 == sub.start.line
+                    && let Some(head) = ItemHead::read(source, marker.start.offset, true, false)
+                    && head.body.is_empty()
+                {
+                    item.children.insert(
+                        0,
+                        mdast::Node::Paragraph(mdast::Paragraph {
+                            children: Vec::new(),
+                            position: None,
+                        }),
+                    );
+                }
+            }
+        }
         let Some(children) = node.children_mut() else {
             return;
         };
         for child in children.iter_mut() {
-            split(child);
+            split(child, source, inside_item);
         }
         if !children
             .iter()
@@ -142,30 +168,32 @@ pub(super) fn align_list_families(node: &mut mdast::Node, source: &str) {
     }
 
     recognize_empty_tasks(node, source);
-    split(node);
+    split(node, source, false);
 }
 
-pub(super) fn has_empty_tasks(node: &mdast::Node) -> bool {
-    matches!(node, mdast::Node::ListItem(item) if item.checked.is_some()
-        && matches!(item.children.as_slice(), [mdast::Node::Paragraph(p)] if p.children.is_empty()))
+fn empty_first_paragraph(item: &mdast::ListItem) -> bool {
+    matches!(item.children.first(), Some(mdast::Node::Paragraph(p))
+        if p.children.is_empty() && (item.checked.is_some() || p.position.is_none()))
+}
+
+pub(super) fn needs_empty_import(node: &mdast::Node) -> bool {
+    matches!(node, mdast::Node::ListItem(item) if empty_first_paragraph(item))
         || node
             .children()
-            .is_some_and(|children| children.iter().any(has_empty_tasks))
+            .is_some_and(|children| children.iter().any(needs_empty_import))
 }
 
 // The placeholder exists only in a disposable importer input. Remove it only
 // from the exact AST-empty paragraph at the same list-item path afterwards.
-pub(super) fn import_empty_tasks(
+pub(super) fn import_empty_paragraphs(
     schema: &Schema,
     ast: &mdast::Node,
     source: &str,
     definitions: &super::references::Definitions<'_>,
 ) -> Option<Node> {
-    const PLACEHOLDER: &str = "\u{e000}";
     fn positions(node: &mdast::Node, source: &str, out: &mut Vec<usize>) -> Option<()> {
         if let mdast::Node::ListItem(item) = node
-            && item.checked.is_some()
-            && matches!(item.children.as_slice(), [mdast::Node::Paragraph(p)] if p.children.is_empty())
+            && empty_first_paragraph(item)
         {
             let start = item.position.as_ref()?.start.offset;
             let tail = source.get(start..)?;
@@ -180,6 +208,10 @@ pub(super) fn import_empty_tasks(
     }
     fn restore(ast: &mdast::Node, node: &Node, removed: &mut usize) -> Option<Node> {
         match ast {
+            mdast::Node::ListItem(item) if item.children.is_empty() => (node.child_count() == 1
+                && node.child(0).ty().name() == "paragraph"
+                && node.child(0).child_count() == 0)
+                .then(|| node.clone()),
             mdast::Node::List(_) | mdast::Node::ListItem(_) => {
                 let children = ast.children()?;
                 if children.len() != node.child_count() {
@@ -195,7 +227,7 @@ pub(super) fn import_empty_tasks(
             mdast::Node::Paragraph(p) if p.children.is_empty() => {
                 if node.ty().name() != "paragraph"
                     || node.child_count() != 1
-                    || node.child(0).text() != Some(EMPTY_TASK_IMPORT)
+                    || node.child(0).text() != Some(EMPTY_ITEM_IMPORT)
                     || !node.child(0).marks().is_empty()
                 {
                     return None;
@@ -205,7 +237,7 @@ pub(super) fn import_empty_tasks(
             }
             // An unhandled container may contain an injected item. Refuse
             // the whole shim instead of cloning a derived placeholder out.
-            _ if has_empty_tasks(ast) => None,
+            _ if needs_empty_import(ast) => None,
             _ => Some(node.clone()),
         }
     }
@@ -225,7 +257,7 @@ pub(super) fn import_empty_tasks(
     for at in empty.into_iter().rev() {
         let relative = at.checked_sub(span.start.offset)?;
         input.get(relative..relative)?;
-        input.insert_str(relative, EMPTY_TASK_IMPORT);
+        input.insert_str(relative, EMPTY_ITEM_IMPORT);
     }
     let tree = super::import_format()
         .parse_mdast(&input, &super::parse_options())
@@ -725,8 +757,9 @@ fn paragraph_break(
     let base = caret.before(1);
     let position = positions.start - base;
     let end_position = positions.end - base;
-    let item = item_sources(block, &projection.source, LaterParagraphs::Allow)?
-        .into_iter()
+    let items = item_sources(block, &projection.source, LaterParagraphs::Allow)?;
+    let item = items
+        .iter()
         .find(|item| item.paragraph.start <= position && end_position <= item.paragraph.end)?;
     // A continued paragraph can span several source lines. Its end excludes
     // nested lists and other children of the same item.
@@ -766,7 +799,41 @@ fn paragraph_break(
         if selected_marked {
             return with_mark_edges(&insertion);
         }
-        return verify(insertion.clone()).or_else(|| with_mark_edges(&insertion));
+        if let Some(edit) = verify(insertion.clone()).or_else(|| with_mark_edges(&insertion)) {
+            return Some(edit);
+        }
+        // A blank marker cannot interrupt a paragraph. Only separate
+        // the first nested ordered item from its own adjacent parent.
+        if !positions.is_empty()
+            || position != item.paragraph.start
+            || item.previous.is_some()
+            || item.paragraph.is_empty()
+            || !projection
+                .source
+                .get(item.head.marker.clone())?
+                .as_bytes()
+                .first()?
+                .is_ascii_digit()
+        {
+            return None;
+        }
+        let parent = items.get(item.parent?)?;
+        let separator = projection
+            .source
+            .get(parent.paragraph_source_end..item.span.start)?;
+        if parent.paragraph.is_empty() || !matches!(separator, "\n" | "\r\n") {
+            return None;
+        }
+        let prefix = projection.source.get(item.head.prefix.clone())?;
+        return verified(
+            projection,
+            next,
+            vec![(
+                item.head.prefix.clone(),
+                format!("{separator}{prefix}{insertion}"),
+            )],
+        )?
+        .pop();
     }
     let at = range.end;
     let suffix = projection.source.get(at..)?;

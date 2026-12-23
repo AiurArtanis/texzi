@@ -1100,11 +1100,11 @@ impl Projection {
                 table_inline::import(schema, child, &source, &definitions, &table_inline_spans)
             } else if let Some(heading) = heading.as_ref() {
                 heading.import(schema, &source, &definitions)
-            } else if list_items::has_empty_tasks(child) {
-                // A recognized empty-task import must remove every owned
+            } else if list_items::needs_empty_import(child) {
+                // An authored empty item import must remove every owned
                 // placeholder by AST identity. Failure stays a complete raw
                 // block, with its original source map and local source entry.
-                list_items::import_empty_tasks(schema, child, &source, &definitions)
+                list_items::import_empty_paragraphs(schema, child, &source, &definitions)
             } else if children.len() == 1
                 && let Some(doc) = table_import::from_ast(schema, child, &source)
             {
