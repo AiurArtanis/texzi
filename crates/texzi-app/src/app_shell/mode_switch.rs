@@ -3,7 +3,9 @@ use nsh_core::element::{Easing, reduce_motion};
 
 pub(super) const WIDTH: f32 = 56.0;
 // Space on the split-button side is fixed even while the chip is closed.
-pub(super) const WING: f32 = 46.0;
+// 48 DIP per expanded caption keeps the 104 DIP path slot integral
+// at 100%, 125% and 150% without changing the 56 DIP anchor.
+pub(super) const WING: f32 = 48.0;
 pub(super) const SLOT: f32 = WIDTH + WING;
 const HEIGHT: f32 = 24.0;
 
