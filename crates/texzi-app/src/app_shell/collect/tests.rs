@@ -266,3 +266,161 @@ fn insert_checks_document_selection_revision_and_undo() {
     core.run_component_tasks();
     core.commit().expect("insert fixture mounts");
 }
+
+#[cfg(windows)]
+mod mounted {
+    use super::*;
+    use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+    use nsh_core::{
+        ApproxTextEngine, Color, Command, Core, MountItem, Size,
+        element::{Environment, Root},
+        platform::Os,
+    };
+
+    thread_local! {
+        static OWNER: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn CollectPreview() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.add_with_mode(NativeView::fixture("正文保持不变"), None, Some(false));
+        let stamp = shell.blitz.collection_stamp().unwrap();
+        shell
+            .blitz
+            .collect(&shell, stamp, "已有草稿", false)
+            .unwrap();
+        let mut preview = Preview::default();
+        for n in 1..=4 {
+            preview.items.push(Item {
+                label: format!("notes/稿件{n}.md"),
+                path: None,
+                version: Version::Buffer(n, 1),
+                dirty: n == 1,
+                range: 0..6,
+                text: "摘录".into(),
+            });
+        }
+        preview.skip("图.png".into(), "collect.binary");
+        shell.collect.data.set(Some(Rc::new(preview)));
+        shell.panel.set(PANEL.into());
+        OWNER.with(|store| store.replace(Some(shell.clone())));
+        nsh_core::prelude::view()
+            .relative()
+            .w_full()
+            .h_full()
+            .child(text("背景正文".repeat(64)))
+            .child(crate::app_shell::collect::view(shell))
+    }
+
+    #[test]
+    fn narrow_preview_is_opaque_and_all_three_actions_remain_reachable_without_copy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        for (dark, cancel_id) in [
+            (false, "texzi.collect.cancel"),
+            (true, "texzi.collect.close"),
+        ] {
+            let size = Size::new(px(335.), px(320.));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_task_runtime(runtime.handle().clone());
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: size,
+                dark,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            let mut tokens = nsh_base::tokens_of(None).unwrap();
+            let paper = Color(if dark { 0x101010ff } else { 0xfafafaff });
+            tokens.set_color("paper", paper.into());
+            tokens.set_color("iris", Color(0x4567abff).into());
+            tokens.set_color("selected-bg", Color(0x123456ff).into());
+            core.set_tokens(tokens);
+            core.mount_root(&Root::of::<CollectPreview>());
+            let mut names = HashMap::new();
+            let mut colors = HashMap::new();
+            let mut extents = HashMap::new();
+            let mut selected = HashMap::new();
+            settle_layout(&mut core, |item| match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(name) = props.test_id {
+                        names.insert(name.to_string(), id);
+                        selected.insert(id, props.accessibility.state.selected);
+                    }
+                }
+                MountItem::ViewStyle { id, style } => {
+                    colors.insert(id, style.background_color);
+                }
+                MountItem::ScrollContent { id, size } => {
+                    extents.insert(id, size);
+                }
+                MountItem::Command {
+                    command: Command::SetClipboard(_),
+                    ..
+                } => panic!("preview copied implicitly"),
+                _ => {}
+            });
+            assert_eq!(colors[&names["texzi.collect.paper"]], paper);
+            assert_ne!(colors[&names["texzi.collect.scrim"]].0 & 255, 0);
+            assert_eq!(colors[&names["texzi.collect.new"]], Color(0x4567abff));
+            assert!(selected[&names["texzi.collect.links"]]);
+            assert!(!selected[&names["texzi.collect.quote"]]);
+            let scroll = names["texzi.collect.scroll"];
+            let port = core.measure(scroll).unwrap();
+            let close = core.measure(names["texzi.collect.close"]).unwrap();
+            assert!(close.page.y.0 + close.frame.size.height.0 <= port.page.y.0);
+            let max = extents[&scroll].height.0 - port.frame.size.height.0;
+            assert!(max > 0.);
+            for key in [
+                "texzi.collect.preview",
+                "texzi.collect.new",
+                "texzi.collect.append",
+                "texzi.collect.cancel",
+            ] {
+                core.set_scroll_offset(scroll, point(px(0.), px(0.)), u32::MAX);
+                let id = names[key];
+                let top = core.measure(id).unwrap().page.y.0 - port.page.y.0;
+                core.set_scroll_offset(scroll, point(px(0.), px(top.clamp(0., max))), u32::MAX);
+                let item = core.measure(id).unwrap();
+                assert!(item.frame.size.width.0 > 0. && item.frame.size.height.0 > 0.);
+                assert!(
+                    item.page.x.0 >= port.page.x.0
+                        && item.page.x.0 + item.frame.size.width.0
+                            <= port.page.x.0 + port.frame.size.width.0,
+                    "{key} {item:?}"
+                );
+                assert!(
+                    item.page.y.0 >= port.page.y.0 - 1.
+                        && item.page.y.0 + item.frame.size.height.0
+                            <= port.page.y.0 + port.frame.size.height.0 + 1.,
+                    "{key} {item:?}"
+                );
+            }
+            let shell = OWNER.take().unwrap();
+            let owner = shell.clone();
+            let stamp = inspect(&mut core, move || owner.blitz.collection_stamp());
+            assert!(core.component_event(names[cancel_id], EventKind::Press, &EventPayload::None));
+            settle_layout(&mut core, |item| {
+                assert!(!matches!(
+                    item,
+                    MountItem::Command {
+                        command: Command::SetClipboard(_),
+                        ..
+                    }
+                ))
+            });
+            inspect(&mut core, move || {
+                assert!(shell.panel.get().is_empty());
+                assert_eq!(shell.blitz.collection_stamp(), stamp);
+                assert_eq!(
+                    shell.current().unwrap().source.text().unwrap(),
+                    "正文保持不变"
+                );
+            });
+        }
+    }
+}
