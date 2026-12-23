@@ -8,6 +8,7 @@ const BUTTON_STATES: &str = concat!(
 );
 
 const PAGE: usize = 18;
+const MONO: &str = "Cascadia Mono, Consolas, Microsoft YaHei UI, monospace";
 
 fn action(key: &'static str, f: impl Fn() + 'static) -> nsh_base::ButtonElement {
     button(tr(key).to_owned(), false, f)
@@ -29,11 +30,19 @@ fn button(label: String, active: bool, f: impl Fn() + 'static) -> nsh_base::Butt
                 "surface-recessed"
             })
         })
-        .text_color(move || color(if active { "selected-text" } else { "ink-1" }))
+        .text_color(move || {
+            color(if !active {
+                "ink-1"
+            } else if contrast() {
+                "selected-text"
+            } else {
+                "iris"
+            })
+        })
         .rounded(px(7.))
         .px(px(8.))
         .py(px(4.))
-        .child(text(label).text_size(px(12.)).font_weight(if active {
+        .child(text(label).text_size(px(11.)).font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
             FontWeight::NORMAL
@@ -57,9 +66,20 @@ pub(super) fn card(s: Rc<Shell>) -> View {
             focus.focus();
         }
     });
-    let header = row()
+    let compact = signal(false);
+    let header = box_view()
+        .flex_row()
+        .items_center()
+        .gap(px(7.))
+        .flex_shrink_0()
         .child(crate::origami_icons::glyph("compare-docs", 18.))
-        .child(text(tr("compare.title")).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(tr("compare.title"))
+                .min_w(px(0.))
+                .number_of_lines(1)
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
         .child(
             text(
                 target
@@ -69,7 +89,9 @@ pub(super) fn card(s: Rc<Shell>) -> View {
             )
             .flex_1()
             .min_w(px(0.))
-            .number_of_lines(1),
+            .text_size(px(12.))
+            .text_color(secondary_foreground)
+            .truncate(),
         )
         .child(action("compare.close", move || close.close_panel()).element_ref(&first));
     let body = s.clone();
@@ -84,40 +106,89 @@ pub(super) fn card(s: Rc<Shell>) -> View {
         .label(tr("compare.title"))
         .window_drag(false)
         .bg(|| color("paper"))
-        .p(px(9.))
-        .gap(px(7.))
-        .rounded(px(10.))
-        .overflow_hidden()
-        .child(header)
-        .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
-            let state = &body.compare;
-            let mut panel = box_view().w_full().gap(px(8.)).child(sources(body.clone()));
-            if state.tabs.get() {
-                let mut count = 0;
-                for doc in body.docs.get() {
-                    if state.document().is_some_and(|d| d.id == doc.id)
-                        || !doc.editable_body_ready()
-                    {
-                        continue;
-                    }
-                    let label = tab_actions::file_list_title(&body, &doc);
-                    let owner = body.clone();
-                    let peer = Rc::downgrade(&doc);
-                    panel = panel.child(
-                        button(label, state.result.get().is_some_and(|r| matches!(&r.request, Request::Peer(current) if current.ptr_eq(&peer))), move || start(&owner, Request::Peer(peer.clone()))),
-                    );
-                    count += 1;
-                }
-                if count == 0 {
-                    panel = panel.child(text(tr("compare.empty")));
-                }
-            } else if let Some(v) = state.result.get() {
-                panel = panel.child(results(body.clone(), v));
-            } else {
-                panel = panel.child(text(tr(state.status.get())));
+        .text_color(|| color("ink-1"))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let narrow = bounds.size.width.0 < 640. || bounds.size.height.0 < 480.;
+            if narrow != compact.get_untracked() {
+                compact.set(narrow);
             }
-            panel
-        })))
+        })
+        .border(border_width)
+        .border_color(|| color("seam"))
+        .rounded(px(14.))
+        .overflow_hidden()
+        .child(
+            box_view()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .px(move || px(if compact.get() { 10. } else { 18. }))
+                .py(move || px(if compact.get() { 8. } else { 12. }))
+                .gap(px(8.))
+                .child(header)
+                .child(dynamic(move || {
+                    let narrow = compact.get();
+                    if !body.compare.tabs.get()
+                        && let Some(v) = body.compare.result.get()
+                    {
+                        return results(body.clone(), v, narrow);
+                    }
+                    choose(body.clone())
+                })),
+        )
+}
+
+fn choose(s: Rc<Shell>) -> View {
+    let mut list = box_view()
+        .w_full()
+        .gap(px(8.))
+        .child(
+            text(tr("compare.hint"))
+                .text_size(px(12.))
+                .text_color(secondary_foreground),
+        )
+        .child(sources(s.clone()));
+    let state = &s.compare;
+    let mut choices = box_view()
+        .gap(px(6.))
+        .p(px(12.))
+        .rounded(px(10.))
+        .border(px(1.))
+        .border_color(|| color("seam-strong"))
+        .bg(|| color("paper-subtle"));
+    if state.tabs.get() {
+        choices = choices.child(text(tr("compare.tabs")).font_weight(FontWeight::SEMIBOLD));
+        let mut count = 0;
+        for doc in s.docs.get() {
+            if state.document().is_some_and(|d| d.id == doc.id) || !doc.editable_body_ready() {
+                continue;
+            }
+            let label = tab_actions::file_list_title(&s, &doc);
+            let owner = s.clone();
+            let peer = Rc::downgrade(&doc);
+            let active = state.result.get().is_some_and(
+                |r| matches!(&r.request, Request::Peer(current) if current.ptr_eq(&peer)),
+            );
+            choices = choices.child(
+                button(label, active, move || {
+                    start(&owner, Request::Peer(peer.clone()))
+                })
+                .items_start()
+                .min_w(px(0.)),
+            );
+            count += 1;
+        }
+        if count == 0 {
+            choices = choices.child(text(tr("compare.empty")));
+        }
+    } else {
+        choices = choices.child(text(tr(state.status.get())));
+    }
+    list = list.child(choices);
+    box_view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(scroll().flex_1().min_h(px(0.)).child(list))
 }
 
 fn sources(s: Rc<Shell>) -> View {
@@ -176,8 +247,17 @@ fn sources(s: Rc<Shell>) -> View {
         ))
 }
 
-fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
-    let mut container = box_view().gap(px(6.));
+fn results(s: Rc<Shell>, v: Rc<ResultView>, narrow: bool) -> View {
+    let mut container = box_view().flex_1().min_h(px(0.)).gap(px(8.));
+    let viewport = element_ref();
+    let mut tools = box_view().w_full().gap(px(6.));
+    if !narrow {
+        tools = tools.child(
+            text(tr("compare.hint"))
+                .text_size(px(12.))
+                .text_color(secondary_foreground),
+        );
+    }
     if s.compare.expired.get() {
         let refresh = s.clone();
         let request = v.request.clone();
@@ -187,11 +267,20 @@ fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
                 .border_color(|| color("warning-fg"))
                 .rounded(px(8.))
                 .bg(|| color("apricot-soft"))
-                .p(px(6.))
-                .child(text(tr("compare.stale")).text_color(|| color("warning-fg")))
-                .child(action("compare.refresh", move || {
-                    start(&refresh, request.clone())
-                })),
+                .justify_between()
+                .flex_shrink_0()
+                .px(px(12.))
+                .py(px(7.))
+                .child(
+                    text(format!("⚠  {}", tr("compare.stale")))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(|| color("warning-fg")),
+                )
+                .child(
+                    action("compare.refresh", move || start(&refresh, request.clone()))
+                        .bg(|| color("iris"))
+                        .text_color(|| color("on-primary")),
+                ),
         );
     }
     let spaces = s.compare.spaces;
@@ -202,48 +291,68 @@ fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
 
     let swap = s.clone();
     let sides = v.clone();
-    let mut controls = row();
+    let mut controls = sources(s.clone()).child(button(
+        tr(if spaces.get() {
+            "compare.hide"
+        } else {
+            "compare.spaces"
+        })
+        .to_owned(),
+        spaces.get(),
+        move || spaces.update(|v| *v = !*v),
+    ));
     for (key, choice) in [("compare.raw", false), ("compare.visible", true)] {
         let toggle = s.clone();
         let mode = v.clone();
-        controls = controls.child(button(tr(key).to_owned(), visible == choice, move || {
-            if visible != choice {
-                recompute(&toggle, &mode, Reuse::Toggle);
-            }
-        }));
-    }
-    controls = controls
-        .child(button(
-            tr(if spaces.get() {
-                "compare.hide"
-            } else {
-                "compare.spaces"
+        let label = if !choice {
+            format!("Markdown · {}", tr(key))
+        } else {
+            tr(key).to_owned()
+        };
+        controls = controls.child(
+            button(label, visible == choice, move || {
+                if visible != choice {
+                    recompute(&toggle, &mode, Reuse::Toggle);
+                }
             })
-            .to_owned(),
-            spaces.get(),
-            move || spaces.update(|v| *v = !*v),
-        ))
-        .child(action("compare.swap", move || {
-            recompute(&swap, &sides, Reuse::Swap)
-        }));
+            .accessibility_label(tr(key)),
+        );
+    }
+    tools = tools.child(controls.child(action("compare.swap", move || {
+        recompute(&swap, &sides, Reuse::Swap)
+    })));
+    let note = text(tr("compare.note"))
+        .text_size(px(11.5))
+        .text_color(secondary_foreground);
+    let mut controls = row();
+    if narrow {
+        tools = tools.child(note);
+    } else {
+        controls = controls.child(note.flex_1().min_w(px(0.)));
+    }
     if count > 0 {
         let navigate = |key, which: usize| {
             let position = s.compare.position;
-            let first = changes[which].start.saturating_sub(2);
+            let first = if v.diff.rows.len() <= PAGE {
+                0
+            } else {
+                changes[which].start.saturating_sub(2)
+            };
+            let top = viewport.clone();
             let arrow = if key == "compare.prev" { "↑" } else { "↓" };
             button(format!("{arrow} {}", tr(key)), false, move || {
+                top.scroll_to(point(px(0.), px(0.)), false);
                 position.set((which, first))
             })
             .accessibility_label(tr(key))
         };
         controls = controls
-            .child(navigate("compare.prev", (index + count - 1) % count))
             .child(
                 box_view()
                     .rounded(px(12.))
                     .px(px(8.))
                     .py(px(4.))
-                    .bg(|| color("selected-bg"))
+                    .bg(|| color("iris-soft"))
                     .child(
                         text(format!(
                             "{} {} / {}",
@@ -253,25 +362,44 @@ fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
                         ))
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(|| color("selected-text")),
+                        .text_color(|| color(if contrast() { "selected-text" } else { "iris" })),
                     ),
             )
+            .child(navigate("compare.prev", (index + count - 1) % count))
             .child(navigate("compare.next", (index + 1) % count));
     } else {
-        controls = controls.child(text(tr("compare.same")));
+        controls = controls.child(badge(tr("compare.same"), true));
     }
     let total = v.diff.rows.len();
     let end = (start + PAGE).min(total);
     let position = s.compare.position;
     if start > 0 {
+        let top = viewport.clone();
         controls = controls.child(action("compare.up", move || {
+            top.scroll_to(point(px(0.), px(0.)), false);
             position.set((index, start.saturating_sub(PAGE)))
         }));
     }
     if end < total {
-        controls = controls.child(action("compare.down", move || position.set((index, end))));
+        let top = viewport.clone();
+        controls = controls.child(action("compare.down", move || {
+            top.scroll_to(point(px(0.), px(0.)), false);
+            position.set((index, end))
+        }));
     }
+    container = if narrow {
+        container.child(scroll().max_h(px(132.)).min_h(px(0.)).child(tools))
+    } else {
+        container.child(tools.flex_shrink_0())
+    }
+    .child(controls.flex_shrink_0());
+    container.child(grid(&v, narrow, viewport, spaces.get(), index, start..end))
+}
+
+fn headings(v: &ResultView, narrow: bool) -> View {
     let mut labels = box_view()
+        .test_id("texzi.compare.headings")
+        .flex_shrink_0()
         .flex_row()
         .bg(|| color("paper-subtle"))
         .border_b(px(1.))
@@ -280,44 +408,137 @@ fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
         if i == 1 {
             labels = labels.child(divider());
         }
-        labels = labels.child(
-            box_view()
-                .flex_1()
-                .min_w(px(0.))
-                .px(px(9.))
-                .py(px(6.))
-                .child(text(tr(key)).font_weight(FontWeight::SEMIBOLD))
-                .child(text(v.pair[i].label.clone()).text_color(secondary_foreground)),
+        let mut title = box_view()
+            .test_id(if i == 0 {
+                "texzi.compare.base"
+            } else {
+                "texzi.compare.current"
+            })
+            .flex_1()
+            .min_h(px(38.))
+            .min_w(px(0.))
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(6.))
+            .when(!narrow, |v| v.flex_row().items_center())
+            .when(narrow, |v| v.items_start());
+        let label = if narrow {
+            v.pair[i].label.clone()
+        } else {
+            format!("{} · {}", tr(key), v.pair[i].label)
+        };
+        let name = text(label.clone())
+            .label(label)
+            .accessible(true)
+            .min_w(px(0.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .number_of_lines(1)
+            .text_overflow(EllipsizeMode::Middle)
+            .when(!narrow, |t| t.flex_1())
+            .when(narrow, |t| t.w_full());
+        title = title.child(name).child(
+            badge(
+                tr(if i == 0 {
+                    "compare.reference"
+                } else {
+                    "compare.current"
+                }),
+                i == 1,
+            )
+            .accessible(true)
+            .label(tr(key)),
         );
+        labels = labels.child(title);
     }
-    let mut grid = box_view()
+    labels
+}
+
+fn grid(
+    v: &ResultView,
+    narrow: bool,
+    viewport: ElementRef,
+    spaces: bool,
+    index: usize,
+    visible: Range<usize>,
+) -> View {
+    let grid = box_view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
         .border(px(1.))
         .border_color(|| color("seam-strong"))
         .rounded(px(10.))
         .overflow_hidden()
         .bg(|| color("paper"))
-        .child(labels);
-    let active = changes.get(index);
+        .child(headings(v, narrow));
+    let active = v.diff.changes.get(index);
+    let rows = rows(v, spaces, active, visible);
+    // Both columns share one scroll offset; keep the seam through the unused paper.
+    let paper = box_view()
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .child(
+            box_view()
+                .absolute()
+                .inset(px(0.))
+                .flex_row()
+                .pointer_events(PointerEvents::None)
+                .child(box_view().flex_1())
+                .child(divider())
+                .child(box_view().flex_1()),
+        )
+        .child(
+            scroll()
+                .element_ref(&viewport)
+                .flex_1()
+                .min_h(px(0.))
+                .child(rows),
+        );
+    grid.child(paper)
+}
+
+fn rows(
+    v: &ResultView,
+    spaces: bool,
+    active: Option<&Range<usize>>,
+    visible: Range<usize>,
+) -> View {
+    let (start, end) = (visible.start, visible.end);
+    let mut rows = box_view().w_full().min_w(px(0.));
     for n in start..end {
         let mut line = box_view().flex_row();
         let marked = active.is_some_and(|span| span.contains(&n));
+        if active.is_some_and(|span| span.start == n) {
+            let current = element_ref();
+            line = line.element_ref(&current);
+            spawn(async move {
+                let _ = next_frame().await;
+                if current.node().is_some() {
+                    current.reveal(nsh_core::RevealOptions::default().animated(false));
+                }
+            });
+        }
         let parts = v.diff.parts(n);
         let changed = parts.iter().flatten().any(|(_, changed)| *changed);
         for (i, side) in parts.into_iter().enumerate() {
             if i == 1 {
                 line = line.child(divider());
             }
-            let mut content = text("").text_size(px(12.));
+            let mut content = text("")
+                .font_family(MONO)
+                .text_size(px(12.))
+                .line_height(px(22.));
             for (part, different) in side {
-                let mut display = model::display(&part, spaces.get());
+                let mut display = model::display(&part, spaces);
                 if different && display.is_empty() {
                     display = "↵".into();
                 }
                 let mut run = text(display);
                 if different {
                     run = run
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .underline()
+                        .style_when(contrast, |style| style.underline())
                         .bg(move || diff_color(i, true))
                         .text_color(|| color(if contrast() { "selected-text" } else { "ink-1" }));
                 }
@@ -327,16 +548,22 @@ fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
                 .map(|r| (r + 1).to_string())
                 .unwrap_or_default();
             let actual_change = changed && !num.is_empty();
-            let sign = if actual_change {
-                if i == 0 { "−" } else { "+" }
-            } else {
-                ""
-            };
+            let sign = if i == 0 { "−" } else { "+" };
+            let label = format!("{sign}{num}");
             let mut cell = box_view()
+                .test_id(if actual_change {
+                    if i == 0 {
+                        "texzi.compare.deleted"
+                    } else {
+                        "texzi.compare.inserted"
+                    }
+                } else {
+                    "texzi.compare.neutral"
+                })
                 .flex_1()
                 .min_w(px(0.))
                 .flex_row()
-                .min_h(px(26.))
+                .min_h(px(22.))
                 .bg(move || {
                     if actual_change {
                         diff_color(i, false)
@@ -346,33 +573,36 @@ fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
                 })
                 .child(
                     box_view()
+                        .test_id("texzi.compare.gutter")
                         .min_w(px(34.))
                         .flex_shrink_0()
-                        .px(px(6.))
-                        .py(px(4.))
+                        .pr(px(8.))
+                        .pl(px(2.))
                         .items_end()
                         .border_r(px(1.))
                         .border_color(|| color("divider-hairline"))
                         .child(
-                            text(format!("{sign}{num}"))
-                                .text_size(px(12.))
-                                .text_color(secondary_foreground),
+                            text(move || {
+                                if actual_change && contrast() {
+                                    label.clone()
+                                } else {
+                                    num.clone()
+                                }
+                            })
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .line_height(px(22.))
+                            .text_color(secondary_foreground),
                         ),
                 )
-                .child(
-                    box_view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .px(px(8.))
-                        .py(px(4.))
-                        .child(content),
-                );
+                .child(box_view().flex_1().min_w(px(0.)).px(px(8.)).child(content));
             if marked {
                 // Keep the text measure unchanged when the active hunk moves.
                 let first = n == start || active.is_some_and(|h| h.start == n);
                 let last = n + 1 == end || active.is_some_and(|h| h.end == n + 1);
                 cell = cell.child(
                     box_view()
+                        .test_id("texzi.compare.active-hunk")
                         .absolute()
                         .inset(px(0.))
                         .pointer_events(PointerEvents::None)
@@ -385,9 +615,39 @@ fn results(s: Rc<Shell>, v: Rc<ResultView>) -> View {
             }
             line = line.child(cell);
         }
-        grid = grid.child(line);
+        rows = rows.child(line);
     }
-    container.child(controls).child(grid)
+    rows
+}
+
+fn badge(label: &'static str, positive: bool) -> View {
+    box_view()
+        .flex_shrink_0()
+        .rounded(px(13.))
+        .px(px(8.))
+        .py(px(2.))
+        .bg(move || {
+            if positive && !contrast() {
+                color("success-fg").opacity(0.10)
+            } else {
+                color("iris-soft")
+            }
+        })
+        .child(
+            text(label)
+                .text_size(px(11.))
+                .line_height(px(22.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    color(if contrast() {
+                        "selected-text"
+                    } else if positive {
+                        "success-fg"
+                    } else {
+                        "iris"
+                    })
+                }),
+        )
 }
 
 fn divider() -> View {
