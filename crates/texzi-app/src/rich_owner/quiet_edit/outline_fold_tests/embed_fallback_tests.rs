@@ -173,3 +173,66 @@ fn wiki_picture_preview_keeps_original_encoded_bytes_and_checks_link_targets() {
         );
     }
 }
+
+#[test]
+fn wiki_picture_uses_the_indented_text_column_with_workbench_styles() {
+    let fixture = Fixture::new();
+    let east = fixture.0.join("east/article.md");
+    let west = fixture.0.join("west/article.md");
+    let paragraph = "![[wide.svg]]\r\n";
+    let list = "- ![[wide.svg]]\r\n";
+    let svg=br#"<svg width="1200" height="600" xmlns="http://www.w3.org/2000/svg"><rect width="1200" height="600" fill="blue"/></svg>"#;
+    for file in [&east, &west] {
+        fs::write(file.parent().unwrap().join("wide.svg"), svg).unwrap();
+    }
+    fs::write(&west, paragraph).unwrap();
+    FILES.with_borrow_mut(|paths| *paths = Some((east, west.clone())));
+    LOADS.with_borrow_mut(Vec::clear);
+    WORKBENCH_COLUMN.set(true);
+    with_doc(list, |m| {
+        for _ in 0..200 {
+            m.settle();
+            if LOADS.with_borrow(Vec::len) >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        let ids = LOADS.with_borrow(Clone::clone);
+        let mut prior = None;
+        for total in [1080., 480., 1080.] {
+            m.core.set_viewport(Size::new(px(total), px(600.)));
+            m.settle();
+            let mut widths = Vec::new();
+            for (left, pane) in [(true, "fold-left"), (false, "fold-right")] {
+                let &(id, 1200, 600) = ids.iter().find(|&&(id, _, _)| m.left(id) == left).unwrap()
+                else {
+                    panic!("unexpected intrinsic size")
+                };
+                let pane = m.core.measure(m.named(pane)[0]).unwrap();
+                let image = m.core.measure(id).unwrap();
+                let left_gap = image.page.x - pane.page.x;
+                let right_gap = pane.frame.size.width - left_gap - image.frame.size.width;
+                eprintln!(
+                    "255 styled list={left} pane={pane:?} image={image:?} margins={left_gap:?}/{right_gap:?}"
+                );
+                assert!(left_gap >= px(if left { 37. } else { 15. }) && right_gap >= px(15.));
+                assert!((image.frame.size.width.0 - 2. * image.frame.size.height.0).abs() <= 2.);
+                assert!(image.frame.size.width > px(40.));
+                widths.push(image.frame.size.width);
+            }
+            assert!(widths[0] + px(21.) <= widths[1]);
+            if let Some(old) = prior {
+                if total < 1000. {
+                    assert!(widths[0] < old)
+                } else {
+                    assert_eq!(widths[0], old)
+                }
+            } else {
+                prior = Some(widths[0]);
+            }
+        }
+        assert_eq!(m.save(), list.as_bytes());
+        assert_eq!(fs::read(&west).unwrap(), paragraph.as_bytes());
+    });
+    WORKBENCH_COLUMN.set(false);
+}
