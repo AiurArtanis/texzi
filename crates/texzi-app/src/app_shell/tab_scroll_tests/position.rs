@@ -353,7 +353,7 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
             let split = (!shelf).then(|| id_for(&m, workbench_chrome::OMNIBAR_SPLIT_ID));
             let before = split.map(|id| bounds(&core, id));
             if let Some((x, y, _, _)) = before {
-                assert_eq!(x - start.0 - start.2, 6. + mode_switch::WING);
+                assert_eq!(x - start.0 - start.2, 6.);
                 assert!((y - start.1).abs() <= 1.);
             }
             let document = inspect(&mut core, |s| s.current().unwrap());
@@ -368,9 +368,15 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                     &EventPayload::Mouse(nsh_core::MouseEvent::default()),
                 );
                 m.pump(&mut core);
-                assert_eq!(start, bounds(&core, control));
+                assert_eq!(
+                    bounds(&core, control).0 + bounds(&core, control).2,
+                    start.0 + start.2
+                );
                 let pill = bounds(&core, id_for(&m, "texzi.editor.mode-pill"));
-                assert_eq!(pill.0 + pill.2 / 2., start.0 + 28.);
+                assert_eq!(pill.0 + pill.2, start.0 + 56.);
+                let thumb_now = bounds(&core, thumb);
+                assert_eq!(thumb_now.0 + thumb_now.2, start.0 + 56.);
+                assert_eq!(thumb_now.2, pill.2 * 0.5);
                 assert_eq!(
                     pill.2,
                     if matches!(event, EventKind::MouseEnter) {
@@ -401,7 +407,7 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                     core.set_states(node, nsh_core::tailwind::state::FOCUSED);
                     core.component_event(node, EventKind::Focus, &EventPayload::None);
                     m.pump(&mut core);
-                    assert_eq!(bounds(&core, control).2, 56., "focus within");
+                    assert_eq!(bounds(&core, control).2, 152., "focus within");
                     let stroke = nsh_core::keymap::Keystroke::parse_with(key, false).unwrap();
                     let command = m
                         .keys
@@ -476,6 +482,153 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
     }
 }
 
+#[test]
+fn mode_picker_keeps_the_right_edge_and_both_targets_through_hover() {
+    use nsh_core::time::{Clock, now};
+    use std::time::{Duration, SystemTime};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    for shelf in [false, true] {
+        let (mut core, mut m) = scene_with_motion(shelf, 960., 16, &rt, false);
+        inspect(&mut core, |s| {
+            s.settings
+                .apply(settings::UI_LANGUAGE, None, Some("en".into()));
+        });
+        m.pump(&mut core);
+        let id = |name: &str| *m.ids.iter().find(|(_, v)| v.as_str() == name).unwrap().0;
+        let group = id("texzi.editor.mode-toggle");
+        let column = id("texzi.editor.reading-column");
+        let label = |name: &str| {
+            *m.labels
+                .iter()
+                .find(|(_, v)| v.as_str() == name)
+                .unwrap_or_else(|| panic!("{name} {:?}", m.labels))
+                .0
+        };
+        let left = label("Switch to Rich Text");
+        let right = label("Plain Text Mode");
+        let initial = core.measure(group).unwrap();
+        let edge = initial.page.x.0 + 56.;
+        let body = core.measure(column).unwrap();
+        let check = |core: &Core<ApproxTextEngine>, phase: &str| {
+            let (g, l, r) = (
+                core.measure(group).unwrap(),
+                core.measure(left).unwrap(),
+                core.measure(right).unwrap(),
+            );
+            let pane = core.measure(column).unwrap();
+            assert_eq!((body.page, body.frame.size), (pane.page, pane.frame.size));
+            let end = |b: &nsh_core::Measurement| b.page.x.0 + b.frame.size.width.0;
+            eprintln!(
+                "mode shelf={shelf} {phase} [{},{},{}) body={:?}",
+                g.page.x.0,
+                r.page.x.0,
+                end(&g),
+                pane.page
+            );
+            assert_eq!(
+                (end(&g), l.page.x.0, end(&l), end(&r)),
+                (edge, g.page.x.0, r.page.x.0, edge)
+            );
+            assert!((l.frame.size.width.0 - r.frame.size.width.0).abs() <= 1.);
+            assert_eq!((l.frame.size.height.0, r.frame.size.height.0), (24., 24.));
+            g.frame.size.width.0
+        };
+        assert_eq!(check(&core, "closed"), 56.);
+        for (event, stage, goal) in [
+            (EventKind::MouseEnter, "open", 152.),
+            (EventKind::MouseLeave, "close", 56.),
+        ] {
+            assert!(core.component_event(
+                group,
+                event,
+                &EventPayload::Mouse(nsh_core::MouseEvent::default())
+            ));
+            m.pump(&mut core);
+            for ms in [32, 128] {
+                clock.advance_to(now() + Duration::from_millis(ms));
+                core.run_frame(now());
+                m.pump(&mut core);
+                let w = check(&core, stage);
+                if ms == 32 {
+                    assert!(w > 56. && w < 152.);
+                } else {
+                    assert_eq!(w, goal);
+                }
+            }
+            assert!(inspect(&mut core, |s| !s
+                .current()
+                .unwrap()
+                .displayed_rich()));
+        }
+        TEST_SHELL.take();
+    }
+}
+
+#[test]
+fn mode_picker_each_split_owns_its_reveal() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    for shelf in [false, true] {
+        TEST_RICH.set(false);
+        TEST_SPLIT.set(Some(shelf));
+        let size = Size::new(px(960.), px(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        core.set_task_runtime(rt.handle().clone());
+        core.mount_root(&Root::new::<TabScrollWorkbench>(|| ()));
+        let mut m = Mounts::default();
+        m.pump(&mut core);
+        let groups: Vec<_> = m
+            .ids
+            .iter()
+            .filter(|(_, v)| v.as_str() == "texzi.editor.mode-toggle")
+            .map(|(&id, _)| (id, core.measure(id).unwrap()))
+            .collect();
+        assert_eq!(groups.len(), 2);
+        for (id, start) in &groups {
+            for (event, open) in [
+                (EventKind::MouseEnter, true),
+                (EventKind::MouseLeave, false),
+            ] {
+                assert!(core.component_event(
+                    *id,
+                    event,
+                    &EventPayload::Mouse(nsh_core::MouseEvent::default())
+                ));
+                m.pump(&mut core);
+                let g = core.measure(*id).unwrap();
+                assert_eq!(
+                    g.page.x + g.frame.size.width,
+                    start.page.x + start.frame.size.width
+                );
+                assert_eq!(g.frame.size.width.0, if open { 152. } else { 56. });
+                let (other, prev) = groups.iter().find(|(n, _)| n != id).unwrap();
+                let neighbour = core.measure(*other).unwrap();
+                assert_eq!(
+                    (neighbour.page, neighbour.frame.size),
+                    (prev.page, prev.frame.size)
+                );
+                eprintln!("split shelf={shelf} id={id:?} open={open} {g:?} other={neighbour:?}");
+            }
+        }
+        TEST_SPLIT.set(None);
+        TEST_SHELL.take();
+    }
+}
 #[test]
 fn mode_picker_reverses_from_the_visible_thumb_without_delaying_the_checked_mode() {
     use nsh_core::time::{Clock, now};

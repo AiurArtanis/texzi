@@ -2,11 +2,8 @@ use super::*;
 use nsh_core::element::{Easing, reduce_motion};
 
 pub(super) const WIDTH: f32 = 56.0;
-// Space on the split-button side is fixed even while the chip is closed.
-// 48 DIP per expanded caption keeps the 104 DIP path slot integral
-// at 100%, 125% and 150% without changing the 56 DIP anchor.
+// Each radio owns its caption and icon. Only the outer right edge is fixed.
 pub(super) const WING: f32 = 48.0;
-pub(super) const SLOT: f32 = WIDTH + WING;
 const HEIGHT: f32 = 24.0;
 
 // Layout widths are not compositor properties. Keep each transition local
@@ -48,7 +45,25 @@ pub(super) fn progress(open: Memo<bool>, millis: u64) -> Signal<f32> {
     amount
 }
 
-pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
+// Only the neighbouring More button travels with the leading edge.
+// Keep the reveal alive when crossing the gap to that button, but don't
+// expand on a direct approach to More in the closed state.
+#[derive(Clone, Copy)]
+pub(super) struct Reveal {
+    pub offset: Signal<f32>,
+    pub over_more: Signal<bool>,
+}
+
+impl Reveal {
+    pub fn new() -> Self {
+        Self {
+            offset: signal(0.),
+            over_more: signal(false),
+        }
+    }
+}
+
+pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool, reveal: Reveal) -> View {
     let pending = doc.pending_mode;
     let control = doc
         .auto_save
@@ -61,8 +76,16 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View 
     let focus = element_ref();
     focus.on_focus_in(move || focused.set(true));
     focus.on_focus_out(move || focused.set(false));
-    let expand = progress(computed(move || hovered.get() || focused.get()), 160);
-    let wing = move || WING * expand.get();
+    let expand = progress(
+        computed(move || hovered.get() || focused.get() || reveal.over_more.get()),
+        160,
+    );
+    effect(move || reveal.offset.set(2. * WING * expand.get()));
+    cleanup(move || {
+        reveal.offset.set(0.);
+        reveal.over_more.set(false);
+    });
+    let wing = move || reveal.offset.get() * 0.5;
     let material = shell.clone();
     let options = [true, false].into_iter().map(|rich| {
         let owner = doc.clone();
@@ -136,7 +159,7 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View 
             .overflow_hidden()
             .rounded(px(7.0))
             .app_class("hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring")
-            .child(rich.then(label))
+            .child(label())
             .child(
                 crate::origami_icons::state_glyph(
                     if rich { "rich-mode" } else { "source-mode" },
@@ -152,12 +175,11 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View 
                     }
                 }),
             )
-            .child((!rich).then(label))
     });
     view()
         .element_ref(&control)
         .test_id("texzi.editor.mode-toggle")
-        .w(px(WIDTH))
+        .w(move || px(WIDTH + reveal.offset.get()))
         .h(px(HEIGHT))
         .flex_shrink_0()
         .relative()
@@ -169,8 +191,11 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View 
                 .test_id("texzi.editor.mode-pill")
                 .absolute()
                 .top(px(0.))
-                .left(move || px(-wing()))
-                .w(move || px(WIDTH + 2. * wing()))
+                .right(px(0.))
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(8.))
+                .style_when(move || expand.get() > 0., |v| v.bg(|| color("paper")))
                 .h(px(HEIGHT))
                 .child(local_glass_surface_when(px(8.0), move || {
                     material.mode_glass_allowed()
@@ -182,7 +207,7 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View 
                         .pointer_events(PointerEvents::None)
                         .accessible(false)
                         .top(px(0.0))
-                        .left(move || px((WIDTH * 0.5 + wing()) * slide.get()))
+                        .right(move || px((WIDTH * 0.5 + wing()) * (1. - slide.get())))
                         .w(move || px(WIDTH * 0.5 + wing()))
                         .h(px(HEIGHT))
                         .rounded(px(7.0))

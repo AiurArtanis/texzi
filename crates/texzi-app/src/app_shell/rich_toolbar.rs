@@ -57,7 +57,12 @@ impl Tool {
     }
 }
 
-pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+pub(super) fn toolbar(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    reveal: mode_switch::Reveal,
+) -> impl IntoElement {
     let visible = doc.clone();
     when(
         move || can_show_mode_button(&visible),
@@ -222,12 +227,27 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                     move || rich.get(),
                     move || {
                         let held = format_doc.clone();
+                        cleanup(move || reveal.over_more.set(false));
                         let focus = format_doc
                             .auto_save
                             .control_focus(move || held.controls.open());
                         view()
                             .element_ref(&focus)
                             .flex_shrink_0()
+                            .relative()
+                            .right(move || px(reveal.offset.get()))
+                            .pr(px(4.))
+                            .mr(px(-4.))
+                            .style_when(
+                                move || reveal.offset.get() > 0.,
+                                |v| v.bg(|| color("paper")),
+                            )
+                            .on_mouse_enter(move |_: &MouseEvent| {
+                                if reveal.offset.get_untracked() > 0. {
+                                    reveal.over_more.set(true);
+                                }
+                            })
+                            .on_mouse_leave(move |_: &MouseEvent| reveal.over_more.set(false))
                             .child(menus::more(
                                 format_shell.clone(),
                                 format_doc.clone(),
@@ -235,7 +255,7 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                             ))
                     },
                 ))
-                .child(view().w(px(mode_switch::SLOT)).flex_shrink_0())
+                .child(view().w(px(mode_switch::WIDTH)).flex_shrink_0())
         },
     )
 }

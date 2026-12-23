@@ -4872,6 +4872,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let show_switch = computed(move || !zen.get() && has_toolbar.get());
     let shelf_open = computed(move || shelf.get() && rich_mode.get() && show_switch.get());
     let shelf_progress = mode_switch::progress(shelf_open, 220);
+    let reveal = mode_switch::Reveal::new();
     let toolbar_visible =
         computed(move || show_switch.get() && (rich_mode.get() || shelf_progress.get() > 0.0));
     let toolbar_inset = computed(move || {
@@ -5517,6 +5518,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                 toolbar_shell.clone(),
                                 toolbar_doc.clone(),
                                 second,
+                                reveal,
                             ))
                     },
                 )),
@@ -5526,15 +5528,14 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             move || {
                 // Move the measured hit target with the icons, including UIA bounds.
                 let in_path = mode_switch::progress(path_mode, 180);
-                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second)
+                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, reveal)
                     .absolute()
                     .right(move || {
-                        px(mode_switch::WING
-                            + if shelf.get() {
-                                8.0
-                            } else {
-                                8.0 + 30.0 * in_path.get()
-                            })
+                        px(if shelf.get() {
+                            8.
+                        } else {
+                            8. + 30. * in_path.get()
+                        })
                     })
                     .top(move || {
                         px(if shelf.get() {
@@ -5576,7 +5577,7 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
             || {
                 view()
                     .test_id("texzi.path.mode-slot")
-                    .w(px(mode_switch::SLOT))
+                    .w(px(mode_switch::WIDTH))
                     .flex_shrink_0()
             },
         ))
