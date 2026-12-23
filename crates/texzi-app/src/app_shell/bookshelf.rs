@@ -485,7 +485,11 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
     let selected = computed({
         let shell = shell.clone();
         let id = doc.id;
-        move || shell.active.get() == id && !shell.settings_active()
+        move || {
+            shell.active.get() == id
+                && !shell.settings_active()
+                && shell.results.active.get().is_none()
+        }
     });
     let target = tab_actions::Target::Document(doc.id);
     let locked = computed({

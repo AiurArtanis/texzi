@@ -630,7 +630,7 @@ impl Listing {
             d.class =
                 Some("bg-(--apricot-soft) underline decoration-(--apricot) decoration-1".into());
             if start == end {
-                d.outline_color = Some(color("apricot"));
+                d.outline_color = Some(crate::origami::current_color("apricot"));
             }
             marks.push(d);
         }

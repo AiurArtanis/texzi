@@ -64,7 +64,7 @@ fn command_icon(id: &str) -> &'static str {
         "texzi.edit.selectAll" => "select-all",
         "texzi.tools.formatDocument" => "file-code",
         "texzi.find.open" => "search",
-        _ => unreachable!("toolbox command {id} has no icon"),
+        _ => crate::origami_icons::command_icon(id).expect("registered toolbox icon"),
     }
 }
 

@@ -117,6 +117,10 @@ impl MenuGroup {
                 "texzi.file.save",
                 "texzi.file.saveAs",
                 "texzi.tab.close",
+                "",
+                "texzi.compare.open",
+                "texzi.blitz.collect",
+                "texzi.find.openResultsAsDocument",
             ],
             Self::Appearance => &[
                 "texzi.sidebar.toggle",

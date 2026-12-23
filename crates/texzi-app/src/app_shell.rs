@@ -6766,6 +6766,7 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
 fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
     let tab_name_shell = s.clone();
     let active = s.active;
+    let result_active = s.results.active;
     let settings_tab = s.settings_tab;
     let tab = s.clone();
     let close = s.clone();
@@ -6783,7 +6784,10 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         .rounded(px(metric("tabRadius")))
         .border(shell_border)
         .border_color(move || {
-            if active.get() == id && settings_tab.get() != SettingsTab::Active {
+            if active.get() == id
+                && settings_tab.get() != SettingsTab::Active
+                && result_active.get().is_none()
+            {
                 shell_divider()
             } else {
                 rgba(0).into()
@@ -6795,7 +6799,10 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         .flex_row()
         .items_center()
         .bg(move || {
-            if active.get() == id && settings_tab.get() != SettingsTab::Active {
+            if active.get() == id
+                && settings_tab.get() != SettingsTab::Active
+                && result_active.get().is_none()
+            {
                 current_color("tab-active-bg")
             } else {
                 Hsla::from(rgba(0))
@@ -6815,7 +6822,10 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 .app_class(CONTROL_STATES)
                 .text_color(move || {
                     color(
-                        if active.get() == id && settings_tab.get() != SettingsTab::Active {
+                        if active.get() == id
+                            && settings_tab.get() != SettingsTab::Active
+                            && result_active.get().is_none()
+                        {
                             "selected-text"
                         } else {
                             "ink-1"
@@ -6828,7 +6838,11 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                         &tab_label,
                     )))
                 })
-                .selected(move || active.get() == id && settings_tab.get() != SettingsTab::Active)
+                .selected(move || {
+                    active.get() == id
+                        && settings_tab.get() != SettingsTab::Active
+                        && result_active.get().is_none()
+                })
                 .child(dynamic(move || {
                     let current = &tab_kind;
                     if current.large.is_some() || current.source.disk_len() >= LARGE_BYTES {
@@ -6866,13 +6880,19 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 tab_close_button(
                     close.clone(),
                     crate::i18n::text("shell.closeThisTab"),
-                    move || active.get() == id && settings_tab.get() != SettingsTab::Active,
+                    move || {
+                        active.get() == id
+                            && settings_tab.get() != SettingsTab::Active
+                            && result_active.get().is_none()
+                    },
                     move || tab_actions::request_close(&close, target),
                 )
             },
         ))
         .child(tab_ribbon(move || {
-            active.get() == id && settings_tab.get() != SettingsTab::Active
+            active.get() == id
+                && settings_tab.get() != SettingsTab::Active
+                && result_active.get().is_none()
         }))
 }
 
