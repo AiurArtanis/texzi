@@ -612,3 +612,12 @@ fn compact_bookshelf_keeps_four_card_targets_clear_at_open_and_scroll_end() {
     assert!(core.component_event(slots["close"], EventKind::Press, &EventPayload::None));
     assert!(!inspect(&mut core, move || shell.compact_drawer.get()));
 }
+
+#[test]
+fn only_rows_crossing_a_floating_control_reserve_its_width() {
+    assert_eq!(trailing_space(1., 33., 216., false), 8.);
+    assert_eq!(trailing_space(1., 33., 216., true), 47.);
+    assert_eq!(trailing_space(37., 69., 216., true), 8.);
+    assert_eq!(trailing_space(155., 187., 216., false), 47.);
+    assert_eq!(trailing_space(140., 172., 216., false), 8.);
+}

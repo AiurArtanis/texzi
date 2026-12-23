@@ -6656,12 +6656,13 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
     view()
         .relative()
         .group_named(TAB_CLOSE_GROUP)
-        .h(px(metric("tab")))
+        .h(px(if shelf { 32. } else { metric("tab") }))
         .rounded(px(if shelf { 7.0 } else { metric("tabRadius") }))
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .pr(px(6.0 + if shelf { bookshelf::CORNER_GUTTER } else { 0.0 }))
+        .pr(px(6.))
+        .when(shelf, bookshelf::clear_corners)
         .bg(move || {
             if settings_tab.get() == SettingsTab::Active {
                 current_color("tab-active-bg")
@@ -6673,6 +6674,7 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
         .duration(workbench_switch_motion::tab_duration)
         .child(
             nsh_base::button()
+                .when(shelf, |b| b.flex_1().min_w(px(0.)).justify_start())
                 .h_full()
                 .px(px(10.0))
                 .gap(px(5.0))
