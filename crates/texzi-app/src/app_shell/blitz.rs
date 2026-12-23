@@ -434,6 +434,73 @@ impl Blitz {
         self.open(Invocation::Internal);
     }
 
+    pub(super) fn collection_stamp(&self) -> Option<(u64, bool)> {
+        self.source.track();
+        let snap = self.source.snapshot().ok()?;
+        Some((snap.revision, snap.rope.len_bytes() != 0))
+    }
+
+    // No focus capture or Send route here. Freeze both the user's decision and the
+    // draft revision. A late IME edit or a closing/sending window invalidates it.
+    pub(super) fn collect(
+        self: &Rc<Self>,
+        shell: &super::Shell,
+        expected: (u64, bool),
+        text: &str,
+        append: bool,
+    ) -> Result<(), String> {
+        let blocked = crate::i18n::text("collect.blocked");
+        if text.is_empty()
+            || self.sending.get_untracked()
+            || self.gate.busy()
+            || self.motion.folding.get_untracked()
+            || self.collection_stamp() != Some(expected)
+            || append && !expected.1
+        {
+            return Err(blocked.into());
+        }
+        let backup = if !append && expected.1 {
+            Some(super::collect::independent(shell, &self.draft()?)?)
+        } else {
+            None
+        };
+        self.gate.to_source();
+        if self.gate.rich_mode.get_untracked()
+            || self.gate.busy()
+            || self.collection_stamp() != Some(expected)
+        {
+            return Err(blocked.into());
+        }
+        let snap = self.source.snapshot()?;
+        let end = snap.rope.len_bytes();
+        let (start, payload) = if append {
+            (end, format!("\n\n{text}"))
+        } else {
+            (0, text.to_owned())
+        };
+        let caret = start + payload.len();
+        #[cfg(windows)]
+        self.revoke();
+        self.invocation.set(Some(Invocation::Internal));
+        self.source.edit_scoped(
+            snap.revision,
+            snap.view_epoch,
+            vec![(start..end, payload)],
+            ExternalSelections {
+                ranges: vec![(caret, caret)],
+                primary: 0,
+            },
+            texzi_document::InputKind::Structural,
+        )?;
+        self.source.notify();
+        if let Some(previous) = backup {
+            let doc = shell.unlisted_document(previous, None, Some(false));
+            shell.docs.update(|docs| docs.push(doc));
+        }
+        self.open_internal();
+        self.editor_generation.update(|generation| *generation += 1);
+        Ok(())
+    }
     fn focus_window(&self) {
         if self.motion.folding.get_untracked() {
             return;
@@ -3455,6 +3522,65 @@ mod tests {
     #[cfg(windows)]
     pub(super) use writeback::{ProbeFocus, WritebackProbe};
 
+    #[component]
+    fn CollectionFixture() -> impl IntoElement {
+        use super::super::{Shell, collect};
+        let shell = Shell::new();
+        shell.add(NativeView::fixture("正文🌿"), None);
+        let blitz = &shell.blitz;
+        let stamp = blitz.collection_stamp().unwrap();
+        blitz.collect(&shell, stamp, "旧稿", false).unwrap();
+        let old = blitz.collection_stamp().unwrap();
+        assert!(blitz.collect(&shell, stamp, "拒绝", false).is_err());
+        assert_eq!(blitz.draft().unwrap(), "旧稿");
+        shell.panel.set(collect::PANEL.into());
+        collect::cancel(&shell);
+        assert_eq!(blitz.collection_stamp(), Some(old));
+        blitz.source.set_composing(true);
+        assert!(blitz.collect(&shell, old, "拒绝", true).is_err());
+        blitz.source.set_composing(false);
+        blitz.collect(&shell, old, "新稿\n🌟", true).unwrap();
+        assert_eq!(blitz.draft().unwrap(), "旧稿\n\n新稿\n🌟");
+        assert!(!blitz.show_insert());
+        blitz.gate.shell_history(true).unwrap();
+        assert_eq!(blitz.draft().unwrap(), "旧稿");
+        let n = shell.docs.with_untracked(Vec::len);
+        blitz
+            .collect(&shell, blitz.collection_stamp().unwrap(), "新稿", false)
+            .unwrap();
+        assert_eq!(blitz.draft().unwrap(), "新稿");
+        assert!(matches!(
+            blitz.invocation.get_untracked(),
+            Some(Invocation::Internal)
+        ));
+        assert!(!blitz.show_insert());
+        let docs = shell.docs.get_untracked();
+        assert_eq!(docs.len(), n + 1);
+        assert!(docs[n].path.get_untracked().is_none());
+        assert!(docs[n].source.is_dirty().unwrap());
+        assert_eq!(docs[n].source.text().unwrap(), "旧稿");
+        assert_eq!(shell.current().unwrap().source.text().unwrap(), "正文🌿");
+        view()
+    }
+
+    #[test]
+    fn collect_keeps_old_draft_append_undo_cancel_and_internal_isolation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let dimensions = size(px(800.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, dimensions);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: dimensions,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<CollectionFixture>());
+        core.run_component_tasks();
+        core.commit().expect("collection opens the internal draft");
+    }
     #[test]
     fn closing_blitz_keeps_the_isolated_source_and_clear_undo_restores_it() {
         let runtime = nsh_core::element::Runtime::default();
