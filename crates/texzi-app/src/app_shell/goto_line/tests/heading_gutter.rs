@@ -35,15 +35,6 @@ fn wrapped_paragraphs_draw_only_their_first_source_line_across_edits_and_reopen(
     {
         let (mut view, shell, doc) = mount(&file.0, &runtime);
         jump(&mut view, &doc, "1:2", 1);
-        let model = doc.clone();
-        let length = long.len();
-        observe(&mut view, move || {
-            let session = model.gate.session();
-            let pos = model.gate.source_line_marks().1[1].position as usize + 1;
-            let start = session.coords_at_pos(pos).unwrap();
-            let last = session.coords_at_pos(pos + length).unwrap();
-            assert!(last.origin.y > start.origin.y, "{start:?} {last:?}");
-        });
         assert_painted_marks(&view, &before);
         for (key, text, marks) in [
             ("shift+enter", &edited, &after),

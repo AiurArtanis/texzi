@@ -121,7 +121,7 @@ fn general_marks(projection: &Projection) -> (u32, Vec<RichEditorLineNumber>) {
             })
         })
         .collect();
-    (labels.last().map_or(0, |row| row.line), labels)
+    (labels.iter().map(|row| row.line).max().unwrap_or(0), labels)
 }
 
 fn has_text_row(node: &Node) -> bool {
