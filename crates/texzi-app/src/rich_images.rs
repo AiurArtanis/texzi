@@ -377,6 +377,24 @@ impl NodeView for ImageNodeView {
     }
 }
 
+fn embed_card(label: String, link: bool) -> impl IntoElement {
+    view()
+        .max_w(relative(1.))
+        .min_w(px(0.))
+        .rounded(px(8.))
+        .p(px(8.))
+        .app_class("border-dashed")
+        .border(border_width)
+        .border_color(move || color(if link { "chrome-edge" } else { "warning-fg" }))
+        .bg(move || color(if link { "paper-subtle" } else { "apricot-soft" }))
+        .child(
+            text(label)
+                .max_w(relative(1.))
+                .text_size(px(font_size("label")))
+                .text_color(move || color(if link { "foreground" } else { "warning-fg" })),
+        )
+}
+
 fn wiki_picture(
     cx: &NodeViewCx,
     node: &Node,
@@ -386,7 +404,44 @@ fn wiki_picture(
 ) -> AnyElement {
     let spelling = raw.to_owned();
     let Some((picture, width)) = crate::rich_projection::wiki_images::asset(node, document) else {
-        return text(spelling).into_element();
+        let name = node
+            .attrs()
+            .get("src")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let link = crate::rich_projection::wiki_images::picture_mime(Path::new(name)).is_none();
+        let label = crate::i18n::format(
+            if link {
+                "image.linkEmbed"
+            } else {
+                "image.missingEmbed"
+            },
+            &[("name", &raw)],
+        );
+        let at = cx.get_pos();
+        let session = cx.session.clone();
+        return view()
+            .max_w(relative(1.))
+            .min_w(px(0.))
+            .focusable(false)
+            .role(if link {
+                AccessibilityRole::Link
+            } else {
+                AccessibilityRole::Button
+            })
+            .label(label.clone())
+            .child(embed_card(label, link))
+            .on_press(move |_: &()| {
+                let Some(pos) = at() else { return };
+                if link {
+                    if let Some(id) = owner_id {
+                        let _ = crate::rich_owner::open_embed_link(id, pos, &spelling);
+                    }
+                } else {
+                    let _ = select_image(&session, pos);
+                }
+            })
+            .into_element();
     };
     let name = node
         .attrs()
@@ -403,6 +458,8 @@ fn wiki_picture(
     spawn(async move {
         if let Ok(Some(src)) = blocking(move || picture.load()).await {
             payload.set(Some(src));
+        } else {
+            failed.set(true);
         }
     });
     view()
@@ -424,7 +481,11 @@ fn wiki_picture(
             signal(None),
             dynamic(move || {
                 if failed.get() {
-                    return text(spelling.clone()).into_element();
+                    return embed_card(
+                        crate::i18n::format("image.missingEmbed", &[("name", &spelling)]),
+                        false,
+                    )
+                    .into_element();
                 }
                 let Some(uri) = payload.get() else {
                     return text(spelling.clone()).into_element();

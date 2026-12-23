@@ -1,4 +1,4 @@
-//! A named document can explicitly open one ordinary PDF below its own folder.
+//! Explicit attachments must be ordinary local files below the document directory.
 use super::{WikiError, local_page_name};
 use std::{
     borrow::Cow,
@@ -85,6 +85,41 @@ pub(crate) fn resolve_relative_pdf(
     if !valid_relative_path(authored) {
         return Err(WikiError::UnsupportedTarget);
     }
+    resolve_checked(current, authored, |path, file| {
+        let mut magic = [0u8; 5];
+        has_pdf_extension(path) && file.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
+    })
+}
+
+pub(super) fn resolve_relative_image(
+    current: Option<&Path>,
+    name: &str,
+    mime: &str,
+) -> Result<PathBuf, WikiError> {
+    if !name.split('/').all(local_page_name) {
+        return Err(WikiError::UnsupportedTarget);
+    }
+    resolve_checked(current, name, |path, file| {
+        if super::super::wiki_images::picture_mime(path) != Some(mime) {
+            return false;
+        }
+        let mut signature = Vec::new();
+        if file.take(4096).read_to_end(&mut signature).is_err() {
+            return false;
+        }
+        if mime == "image/svg+xml" {
+            nsh_core::svg::sniff(&signature)
+        } else {
+            nsh_core::platform::clipboard::image_mime(&signature) == Some(mime)
+        }
+    })
+}
+
+fn resolve_checked(
+    current: Option<&Path>,
+    authored: &str,
+    check: impl FnOnce(&Path, &mut fs::File) -> bool,
+) -> Result<PathBuf, WikiError> {
     let current = current.ok_or(WikiError::UnsavedDocument)?;
     let parent = current
         .parent()
@@ -112,12 +147,11 @@ pub(crate) fn resolve_relative_pdf(
     }
     let root = fs::canonicalize(parent).map_err(|_| WikiError::FileUnavailable)?;
     let final_path = fs::canonicalize(&candidate).map_err(|_| WikiError::FileUnavailable)?;
-    if !final_path.starts_with(root) || !has_pdf_extension(&final_path) {
+    if !final_path.starts_with(root) {
         return Err(WikiError::UnsupportedTarget);
     }
     let mut file = fs::File::open(&final_path).map_err(|_| WikiError::FileUnavailable)?;
-    let mut magic = [0u8; 5];
-    if file.read_exact(&mut magic).is_err() || &magic != b"%PDF-" {
+    if !check(&final_path, &mut file) {
         return Err(WikiError::UnsupportedTarget);
     }
     #[cfg(windows)]

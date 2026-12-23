@@ -96,6 +96,7 @@ async fn open(
             }
         })?;
 
+    let image = matches!(&destination, WikiDestination::ExternalImage(_));
     let target = match destination {
         WikiDestination::Current => {
             let Some(destination) = resolve_heading(origin, link.heading(), current).await? else {
@@ -104,7 +105,7 @@ async fn open(
             destination.apply(origin)?;
             origin.clone()
         }
-        WikiDestination::ExternalPdf(path) => {
+        WikiDestination::ExternalPdf(path) | WikiDestination::ExternalImage(path) => {
             let answer = nsh_core::element::open_path(path);
             let shell = Rc::downgrade(shell);
             let origin = Rc::downgrade(origin);
@@ -113,9 +114,10 @@ async fn open(
                     && let (Some(shell), Some(origin)) = (shell.upgrade(), origin.upgrade())
                     && active(&shell, &origin, second)
                 {
-                    shell
-                        .notice
-                        .set(crate::i18n::format("wiki.pdf", &[("error", &error)]));
+                    shell.notice.set(crate::i18n::format(
+                        if image { "wiki.image" } else { "wiki.pdf" },
+                        &[("error", &error)],
+                    ));
                 }
             });
             return Ok(());

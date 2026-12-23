@@ -27,11 +27,19 @@ pub(super) fn deliver(core: &mut Core<DWriteTextEngine>, id: u32, source: &nsh_c
     };
     // This platform helper actually decodes pixels through the Windows display
     // decoder. It does not read or write the system clipboard.
-    assert_eq!(
-        nsh_platform_windows::pasted_raster_mime(bytes),
-        Some("image/png")
-    );
-    let (w, h) = nsh_core::platform::clipboard::image_size(bytes).unwrap();
+    let (w, h) = if nsh_core::svg::sniff(bytes) {
+        let raster = nsh_core::svg::rasterize(bytes, 128).unwrap();
+        assert_eq!((raster.width, raster.height), (128, 64));
+        assert!(raster.pixels.iter().any(|&v| v != 0));
+        let size = nsh_core::svg::reported_size(nsh_core::svg::size(bytes).unwrap());
+        (size.width.0 as u32, size.height.0 as u32)
+    } else {
+        assert_eq!(
+            nsh_platform_windows::pasted_raster_mime(bytes),
+            Some("image/png")
+        );
+        nsh_core::platform::clipboard::image_size(bytes).unwrap()
+    };
     LOADS.with_borrow_mut(|v| v.push((id, w, h)));
     core.component_event(
         id,
@@ -105,11 +113,17 @@ fn wiki_picture_named_paragraphs_load_own_pixels_and_keep_original_bytes() {
         eprintln!("wiki projected atoms {items:?}");
         assert_eq!(
             items.iter().map(|i| i.2).collect::<Vec<_>>(),
-            [Some(120.), None],
-            "only positive standalone syntax becomes an image"
+            [Some(120.), None, None, None],
+            "only standalone embeds become preview or fallback nodes"
         );
-        let text = state.doc().text_content();
-        assert!(text.contains("![[missing.png]]") && text.contains("![[notes.pdf]]"));
+        for (i, raw, key) in [
+            (2, "![[missing.png]]", "image.missingEmbed"),
+            (3, "![[notes.pdf]]", "image.linkEmbed"),
+        ] {
+            assert_eq!(items[i].1, raw);
+            let label = crate::i18n::format(key, &[("name", &raw)]);
+            assert_eq!(m.named(&label).len(), 2, "{label} {:?}", m.labels);
+        }
         let norm = RAW.trim_start_matches('\u{feff}').replace("\r\n", "\n");
         let projection = Projection::parse(state.schema(), norm.clone()).unwrap();
         for (at, raw, _) in items {
@@ -219,7 +233,7 @@ fn a_drag_between_two_wiki_pictures_moves_the_author_tokens_and_undo_restores_th
     FILES.with_borrow_mut(|paths| *paths = Some((east, west.clone())));
     with_doc(RAW, |workbench| {
         let items = image_positions(workbench.sessions()[0].state().doc());
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 4);
         let first = &items[0].1;
         let second = &items[1].1;
         let before = format!("{first}\n\n{second}");
@@ -483,3 +497,6 @@ fn oversized_authored_image_drag_starts_at_the_visible_edge() {
         assert_eq!(fs::read(west).unwrap(), RAW.as_bytes());
     });
 }
+
+#[path = "embed_fallback_tests.rs"]
+mod embed_fallback_tests;

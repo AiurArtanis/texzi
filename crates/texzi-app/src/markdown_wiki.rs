@@ -11,6 +11,7 @@ pub(crate) enum WikiDestination {
     Current,
     File(PathBuf),
     ExternalPdf(PathBuf),
+    ExternalImage(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,6 +56,13 @@ impl WikiTarget for WikiLink {
         let name = name.strip_prefix("./").unwrap_or(name);
         if !name.split('/').all(local_page_name) {
             return Err(WikiError::UnsupportedTarget);
+        }
+        if let Some(mime) = super::wiki_images::picture_mime(Path::new(name)) {
+            if !self.parts().1.is_empty() {
+                return Err(WikiError::UnsupportedTarget);
+            }
+            return pdf::resolve_relative_image(current, name, mime)
+                .map(WikiDestination::ExternalImage);
         }
         let current = current.ok_or(WikiError::UnsavedDocument)?;
         let dir = current.parent().ok_or(WikiError::UnsavedDocument)?;

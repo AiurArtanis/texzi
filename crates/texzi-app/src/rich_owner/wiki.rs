@@ -96,6 +96,36 @@ impl RichOwner {
     }
 }
 
+/// A non-picture embed is a link only on explicit activation. Resolve its
+/// live source slot again before passing through the ordinary wiki guards.
+pub(crate) fn open_embed_link(id: u64, pos: usize, raw: &str) -> Option<()> {
+    use crate::rich_projection::{markdown_wiki::WikiIndex, wiki_images::SPELLING};
+    let owner = super::owner(id)?;
+    let state = owner.session.state();
+    let node = state.doc().node_at(pos)?;
+    if node.ty().name() != "image" || node.attrs().get(SPELLING)?.as_str()? != raw {
+        return None;
+    }
+    let projection = owner.projection.try_borrow().ok()?;
+    let at = projection.source_position(pos)?;
+    let end = projection.source_position(pos + 1)?;
+    if projection.source.get(at..end)? != raw || state.doc() != &projection.doc {
+        return None;
+    }
+    let body = raw.strip_prefix('!')?;
+    let index = WikiIndex::new(body);
+    let [link] = index.links() else {
+        return None;
+    };
+    if link.authored() != body {
+        return None;
+    }
+    let mut link = link.clone();
+    link.source = at + 1..end;
+    drop(projection);
+    owner.request_wiki(link).then_some(())
+}
+
 pub(super) fn plugin(id: u64) -> Plugin {
     Arc::new(WikiPlugin(id))
 }
