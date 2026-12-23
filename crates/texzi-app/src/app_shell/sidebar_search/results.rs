@@ -472,6 +472,10 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
         )
 }
 pub(in crate::app_shell) fn body(s: Rc<Shell>, id: u64) -> View {
+    with_editor(s, id, component_ref::<Editor>())
+}
+
+fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
     let mut content = view()
         .size_full()
         .min_w(px(0.))
@@ -525,12 +529,38 @@ pub(in crate::app_shell) fn body(s: Rc<Shell>, id: u64) -> View {
                 ),
         );
     let listing = Rc::new(Listing::from_page(&page));
-    let reference = component_ref::<Editor>();
+    let focused = signal(false);
     let select_text = signal(false);
     let selected = s.clone();
     let via_key = listing.clone();
     let keys = s.clone();
     let key_page = page.clone();
+    // The embedded editor normally consumes Enter as Newline even in a
+    // read-only view. Reserve it only for the focused result buffer.
+    effect(move || {
+        if !focused.get() || keys.results.active.get() != Some(id) {
+            return;
+        }
+        let (listing, shell, page) = (via_key.clone(), keys.clone(), key_page.clone());
+        on_key_with(
+            "enter",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                for_focus: true,
+                ..Default::default()
+            },
+            move |_| {
+                if focused.get()
+                    && !shell.modal.get()
+                    && !shell.handoff_pending.get()
+                    && let Some(api) = reference.api::<EditorApi>()
+                    && let Some(sel) = api.selections().last()
+                {
+                    listing.jump(&shell, &page, sel.head);
+                }
+            },
+        );
+    });
     let marks = listing.marks.clone();
     let raw = listing.text.clone();
     content
@@ -564,37 +594,27 @@ pub(in crate::app_shell) fn body(s: Rc<Shell>, id: u64) -> View {
                 ),
         )
         .child(
-            view()
-                .flex_1()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .on_key_down(move |event: &nsh_core::KeyEvent| {
-                    if event.key.as_ref() == "Enter"
-                        && !event.repeat
-                        && let Some(api) = reference.api::<EditorApi>()
-                        && let Some(sel) = api.selections().last()
-                    {
-                        via_key.jump(&keys, &key_page, sel.head);
-                    }
-                })
-                .child(
-                    editor()
-                        .component_ref(&reference)
-                        .read_only(true)
-                        .soft_wrap(true)
-                        .line_numbers(false)
-                        .accessibility_label(tr("resultsDoc.title"))
-                        .default_value(Some(raw.into()))
-                        .decorations(move || marks.clone())
-                        .on_text_press(move |event: &EditorTextPressEvent| {
-                            if !select_text.get() && event.clicks == 1 {
-                                listing.jump(&s, &page, event.position);
-                            }
-                        })
-                        .flex_1()
-                        .min_h(px(0.))
-                        .min_w(px(0.)),
-                ),
+            view().flex_1().min_h(px(0.)).min_w(px(0.)).child(
+                editor()
+                    .component_ref(&reference)
+                    .application_shortcuts(vec!["enter".into()])
+                    .on_focus(move |_: &()| focused.set(true))
+                    .on_blur(move |_: &()| focused.set(false))
+                    .read_only(true)
+                    .soft_wrap(true)
+                    .line_numbers(false)
+                    .accessibility_label(tr("resultsDoc.title"))
+                    .default_value(Some(raw.into()))
+                    .decorations(move || marks.clone())
+                    .on_text_press(move |event: &EditorTextPressEvent| {
+                        if !select_text.get() && event.clicks == 1 {
+                            listing.jump(&s, &page, event.position);
+                        }
+                    })
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.)),
+            ),
         )
 }
 
@@ -824,7 +844,35 @@ mod tests {
             "甲星乙星"
         );
         select(&s, 1);
-        body(s, 1)
+        let reference = component_ref::<Editor>();
+        let check = s.clone();
+        let original = doc.id;
+        view()
+            .size_full()
+            .child(with_editor(s, 1, reference))
+            .child(
+                view()
+                    .accessibility_label("select result")
+                    .on_press(move |_: &()| {
+                        let api = reference.api::<EditorApi>().unwrap();
+                        api.set_selections(vec![nsh_base::editor::EditorSelection::new(
+                            EditorPosition::new(1, 5),
+                            EditorPosition::new(1, 6),
+                        )]);
+                        assert_eq!(api.selected_text(), "乙");
+                    }),
+            )
+            .child(
+                view()
+                    .accessibility_label("check result")
+                    .on_press(move |_: &()| {
+                        assert_eq!(check.current().unwrap().id, original);
+                        assert_eq!(
+                            doc.source.snapshot().unwrap().selections.ranges,
+                            vec![(9, 12)]
+                        );
+                    }),
+            )
     }
     #[test]
     fn snapshot_survives_search_and_opens_the_second_hit_without_modifying_the_original() {
@@ -839,9 +887,69 @@ mod tests {
             ..Default::default()
         });
         core.mount_root(&Root::new::<ResultFixture>(|| ()));
-        for _ in 0..4 {
-            core.run_component_tasks();
-            let _ = core.commit();
+        use nsh_core::{
+            EventKind, EventPayload, MountItem, PayloadValue, ROOT_ID, ViewKind, keymap::Keystroke,
+        };
+        let mut input = None;
+        let mut controls = BTreeMap::new();
+        let mut keys = None;
+        for step in 0..4 {
+            for _ in 0..4 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create {
+                                id,
+                                kind: ViewKind::Input,
+                            } => input = Some(id),
+                            MountItem::ViewProps { id, props } => {
+                                if let Some(label) = props.accessibility.label {
+                                    controls.insert(label.to_string(), id);
+                                }
+                            }
+                            MountItem::AccessibilityLabel {
+                                id,
+                                label: Some(label),
+                            } => {
+                                controls.insert(label.to_string(), id);
+                            }
+                            MountItem::Keymap(map) => keys = Some(map),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            match step {
+                0 => {
+                    let id = input.unwrap();
+                    core.set_states(id, nsh_core::tailwind::state::FOCUSED);
+                    assert!(core.component_event(id, EventKind::Focus, &EventPayload::None));
+                }
+                1 => assert!(core.component_event(
+                    controls["select result"],
+                    EventKind::Press,
+                    &EventPayload::None
+                )),
+                2 => {
+                    let id = keys
+                        .as_ref()
+                        .unwrap()
+                        .find(Keystroke::parse_with("enter", false).unwrap(), true, false)
+                        .fired()
+                        .unwrap();
+                    assert!(core.component_event(
+                        ROOT_ID,
+                        EventKind::KeyCommand,
+                        &EventPayload::Value(PayloadValue::Number(id as f64))
+                    ));
+                }
+                _ => assert!(core.component_event(
+                    controls["check result"],
+                    EventKind::Press,
+                    &EventPayload::None
+                )),
+            }
         }
     }
 }
