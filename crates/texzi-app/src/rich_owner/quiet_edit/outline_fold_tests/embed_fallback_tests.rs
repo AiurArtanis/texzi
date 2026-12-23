@@ -50,7 +50,12 @@ fn wiki_picture_svg_fits_list_and_split_and_never_rewrites_a_fallback() {
             }
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
-        assert_eq!(m.named(&bad).len(), 1);
+        assert_eq!(
+            m.named(&bad).len(),
+            1,
+            "load={loaded:?} labels={:?}",
+            m.labels
+        );
         let (id, _, _) = loaded.expect("large left SVG was loaded");
         let mut widths = Vec::new();
         for total in [1080., 480., 1080.] {
@@ -87,7 +92,23 @@ fn wiki_picture_svg_fits_list_and_split_and_never_rewrites_a_fallback() {
         m.undo();
         assert_eq!(m.save(), raw.as_bytes());
         m.action(|(_, g)| g[0].shell_history(false).unwrap());
-        assert_eq!(m.save(), raw.replacen("Tail", "TailQ", 1).as_bytes());
+        let edited = raw.replacen("Tail", "TailQ", 1);
+        assert_eq!(m.save(), edited.as_bytes());
+        let expected = edited.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        m.action(move |(native, g)| {
+            let caret = g[0].selection_view().snapshot().unwrap().selections.ranges;
+            g[0].to_source();
+            assert!(!g[0].rich_mode.get());
+            assert_eq!(native.snapshot().unwrap().rope.to_string(), expected);
+            g[0].to_rich();
+            assert!(g[0].rich_mode.get());
+            assert_eq!(
+                g[0].selection_view().snapshot().unwrap().selections.ranges,
+                caret
+            );
+            assert_eq!(image_positions(g[0].session().state().doc()), items);
+        });
+        assert_eq!(m.save(), edited.as_bytes());
     });
     assert_eq!(fs::read(dir.join("宽图.SVG")).unwrap(), svg);
     assert_eq!(fs::read(&west).unwrap(), RAW.as_bytes());

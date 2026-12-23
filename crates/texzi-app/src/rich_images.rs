@@ -454,6 +454,9 @@ fn wiki_picture(
     let loaded = signal(false);
     let get_pos = cx.get_pos();
     let session = cx.session.clone();
+    let select_label = crate::i18n::format("image.select", &[("name", &name)]);
+    let missing_label = crate::i18n::format("image.missingEmbed", &[("name", &spelling)]);
+    let notice = missing_label.clone();
     let payload = signal::<Option<Arc<str>>>(None);
     spawn(async move {
         if let Ok(Some(src)) = blocking(move || picture.load()).await {
@@ -466,7 +469,13 @@ fn wiki_picture(
         .max_w(relative(1.))
         .focusable(false)
         .role(AccessibilityRole::Button)
-        .label(crate::i18n::format("image.select", &[("name", &name)]))
+        .label(move || {
+            if failed.get() {
+                missing_label.clone()
+            } else {
+                select_label.clone()
+            }
+        })
         .on_press(move |_: &()| {
             if let Some(pos) = get_pos() {
                 let _ = select_image(&session, pos);
@@ -481,11 +490,7 @@ fn wiki_picture(
             signal(None),
             dynamic(move || {
                 if failed.get() {
-                    return embed_card(
-                        crate::i18n::format("image.missingEmbed", &[("name", &spelling)]),
-                        false,
-                    )
-                    .into_element();
+                    return embed_card(notice.clone(), false).into_element();
                 }
                 let Some(uri) = payload.get() else {
                     return text(spelling.clone()).into_element();
