@@ -353,7 +353,7 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
             let split = (!shelf).then(|| id_for(&m, workbench_chrome::OMNIBAR_SPLIT_ID));
             let before = split.map(|id| bounds(&core, id));
             if let Some((x, y, _, _)) = before {
-                assert_eq!(x - start.0 - start.2, 6.);
+                assert_eq!(x - start.0 - start.2, 6. + mode_switch::WING);
                 assert!((y - start.1).abs() <= 1.);
             }
             let document = inspect(&mut core, |s| s.current().unwrap());
@@ -369,6 +369,19 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                 );
                 m.pump(&mut core);
                 assert_eq!(start, bounds(&core, control));
+                let pill = bounds(&core, id_for(&m, "texzi.editor.mode-pill"));
+                assert_eq!(pill.0 + pill.2 / 2., start.0 + 28.);
+                assert_eq!(
+                    pill.2,
+                    if matches!(event, EventKind::MouseEnter) {
+                        56. + 2. * mode_switch::WING
+                    } else {
+                        56.
+                    }
+                );
+                if let Some((x, ..)) = before {
+                    assert!(pill.0 + pill.2 <= x - 6.);
+                }
                 assert_eq!(before, split.map(|id| bounds(&core, id)));
             }
             for (label, want) in [("切换到富文本", true), ("切换到纯文本", false)] {
