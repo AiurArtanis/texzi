@@ -272,7 +272,7 @@ mod app {
                 "link".into(),
                 "text-(--iris) underline underline-offset-3".into(),
             ),
-            ("code".into(), "font-mono bg-muted".into()),
+            ("code".into(), "font-mono font-normal text-(--inline-code-ink) bg-(--inline-code-paper) rounded-[4px] px-[5px] py-[1px] border border-(--inline-code-edge)".into()),
         ]));
         classes.task_checkbox =
             Some("w-4 h-4 border border-foreground checked:bg-foreground".into());

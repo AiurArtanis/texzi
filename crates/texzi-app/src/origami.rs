@@ -210,6 +210,46 @@ fn build_palette(id: PaletteId) -> Tokens {
     for (alias, name) in ALIASES {
         palette.set_color(alias, required(&palette, name));
     }
+    // v0.7.2 Rich inline marks only. Fenced syntax keeps its own palette.
+    let (ink, fill, edge, opacity) = match id {
+        PaletteId::SoftRibbon => (
+            (0x272b3b, 0xd4d9e6),
+            (0xeef0f6, 0x232836),
+            (0x181b25, 0xdce4f4),
+            0.11,
+        ),
+        PaletteId::IndigoSea => (
+            (0x232a3a, 0xd1dae8),
+            (0xecf0f6, 0x202838),
+            (0x182234, 0xd4e0f5),
+            0.11,
+        ),
+        PaletteId::AutumnGlow => (
+            (0x322923, 0xe0d6ce),
+            (0xf3eee9, 0x2b2521),
+            (0x30241a, 0xebded4),
+            0.11,
+        ),
+        PaletteId::BurgundyAmber => (
+            (0x33252a, 0xe0d3d8),
+            (0xf3ecee, 0x2b2227),
+            (0x332228, 0xebd8e0),
+            0.11,
+        ),
+        PaletteId::MistWhite => (
+            (0x242d35, 0xd2dce4),
+            (0xeaeff3, 0x202830),
+            (0x1c2730, 0xd6e2ec),
+            0.12,
+        ),
+    };
+    palette.set_color("inline-code-ink", AdaptiveColor::rgb(ink.0, ink.1));
+    palette.set_color("inline-code-paper", AdaptiveColor::rgb(fill.0, fill.1));
+    let edge = AdaptiveColor::rgb(edge.0, edge.1);
+    palette.set_color(
+        "inline-code-edge",
+        AdaptiveColor::new(edge.light.alpha(opacity), edge.dark.alpha(0.14)),
+    );
     for (name, light, dark) in SOURCE_INKS {
         palette.set_color(name, AdaptiveColor::rgb(light, dark));
     }
@@ -730,6 +770,7 @@ impl SystemVisuals {
                         "paper",
                         "paper-subtle",
                         "paper-active-line",
+                        "inline-code-paper",
                         "surface-recessed",
                         "apricot-soft",
                         "mica-shell",
@@ -743,6 +784,8 @@ impl SystemVisuals {
                 (
                     &[
                         "ink-1",
+                        "inline-code-ink",
+                        "inline-code-edge",
                         "ink-2",
                         "muted-readable",
                         "glass-label",
@@ -1032,6 +1075,41 @@ mod tests {
             assert_eq!(tint.stops.len(), 3);
             assert!(tint.stops.iter().all(|stop| stop.color.0 & 0xff < 0xff));
         }
+    }
+
+    #[test]
+    fn inline_code_contrast_over_five_reading_contexts() {
+        let marks = crate::app::rich_classes().marks.unwrap();
+        let code = &marks["code"];
+        assert!(
+            code.contains("text-(--inline-code-ink)") && code.contains("bg-(--inline-code-paper)")
+        );
+        let mut checks = 0;
+        for id in PaletteId::ALL {
+            let palette = palette_tokens(id);
+            for dark in [false, true] {
+                let get = |name| {
+                    let pair = required(palette, name);
+                    if dark { pair.dark } else { pair.light }
+                };
+                let paper = get("paper");
+                let ink = get("inline-code-ink");
+                let chip = get("inline-code-paper");
+                let selection = get("selected-bg");
+                for (fg, bg) in [
+                    (ink, chip),
+                    (ink, paper.blend(selection)),
+                    (ink, paper.blend(get("paper-active-line"))),
+                    (ink, chip.blend(selection)),
+                    (paper.blend(ink.alpha(0.78)), paper.blend(chip.alpha(0.78))),
+                ] {
+                    let ratio = fg.contrast_ratio(bg);
+                    assert!(ratio >= 4.5, "{} dark={dark}: {ratio}", id.key());
+                    checks += 1;
+                }
+            }
+        }
+        assert_eq!(checks, 50);
     }
 
     #[test]
