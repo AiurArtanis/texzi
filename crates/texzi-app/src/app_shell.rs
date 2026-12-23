@@ -7001,9 +7001,16 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
                 }
             });
             let shell = shell.clone();
-            dynamic(move || {
+            let slot = shelf
+                .then(|| bookshelf::row_slot(shell.clone(), row.get_untracked()))
+                .flatten();
+            let content = dynamic(move || {
                 if let Row::Results(id) = row.get() {
-                    return Some(results::tab(shell.clone(), id, shelf).into_element());
+                    return Some(
+                        results::tab(shell.clone(), id, shelf)
+                            .when(shelf, bookshelf::clear_corners)
+                            .into_element(),
+                    );
                 }
                 let Row::Document(id) = row.get() else {
                     let button = settings_tab_button(shell.clone(), shelf);
@@ -7029,7 +7036,11 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
                     tab_actions::decorate(shell.clone(), Target::Document(id), button)
                         .into_element(),
                 )
-            })
+            });
+            match slot {
+                Some(slot) => slot.child(content).into_element(),
+                None => content.into_element(),
+            }
         },
     )
 }
