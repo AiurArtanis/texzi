@@ -8138,6 +8138,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         .child(
             view()
                 .child(file_actions::root_row(s.clone(), root.clone()))
+                .child(collect::tree::tools(s.clone(), root.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
                 .children(folder_motion::rows(&s, &rows, &|row| {
                     let TreeEntry {
@@ -8176,7 +8177,11 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                     let drop_shell = s.clone();
                     let drop_path = path.clone();
                     let row_path = path.clone();
+                    let select_root = root.clone();
                     let selected = computed(move || {
+                        if let Some(marked) = collect::tree::marked(&highlighted, &row_path) {
+                            return marked;
+                        }
                         highlighted.current().is_some_and(|d| {
                             d.path.with(|p| {
                                 p.as_ref().is_some_and(|current| {
@@ -8277,6 +8282,9 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                             },
                         ))
                         .on_press(move |_: &()| {
+                            if collect::tree::toggle(&s, &select_root, &path) {
+                                return;
+                            }
                             if directory {
                                 folder_motion::toggle(&s, &path);
                             } else {
@@ -8302,7 +8310,8 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                         )
                         .into_element()
                     } else {
-                        button.into_element()
+                        collect::tree::file(drop_shell, root.clone(), drop_path, button)
+                            .into_element()
                     }
                 })),
         )
