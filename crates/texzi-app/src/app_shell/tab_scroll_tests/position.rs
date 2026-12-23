@@ -919,6 +919,48 @@ fn three_documents_reveal_read_only_results_inside_the_live_strip() {
         close.page.x.0 + close.frame.size.width.0 <= track.page.x.0 + track.frame.size.width.0 + 1.
     );
     assert!(track.page.x.0 + track.frame.size.width.0 <= add.page.x.0 + 1.);
+    for shelf in [false, true] {
+        if shelf {
+            inspect(&mut core, |s| {
+                // Folder search temporarily owns the rail. Restore the desk first.
+                s.panel.set(String::new());
+                s.sidebar.set(true);
+                s.settings
+                    .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()));
+            });
+            m.pump(&mut core);
+        }
+        let node = |name: &str| {
+            *m.labels
+                .iter()
+                .find(|(_, value)| value.as_str() == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .0
+        };
+        let button = node("搜索结果 · 只读 · 星轨");
+        let close = core.measure(node("关闭搜索结果")).unwrap();
+        let mut parts = m
+            .parents
+            .iter()
+            .filter(|(_, p)| **p == button)
+            .filter_map(|(id, _)| core.measure(*id))
+            .collect::<Vec<_>>();
+        parts.sort_by(|a, b| a.page.x.0.total_cmp(&b.page.x.0));
+        eprintln!("shelf={shelf} parts={parts:?} close={close:?}");
+        assert_eq!(parts.len(), 2);
+        for part in &parts {
+            assert!(
+                (part.page.y.0 + part.frame.size.height.0 / 2.
+                    - close.page.y.0
+                    - close.frame.size.height.0 / 2.)
+                    .abs()
+                    <= 1.
+            );
+        }
+        assert!(parts[0].frame.size.width.0 >= 14. && parts[1].frame.size.width.0 >= 40.);
+        assert!(parts[0].page.x.0 + parts[0].frame.size.width.0 <= parts[1].page.x.0);
+        assert!(parts[1].page.x.0 + parts[1].frame.size.width.0 <= close.page.x.0 + 1.);
+    }
     assert_eq!(listing.matches("未保存缓冲快照").count(), 1);
     for folder in ["东甲", "西乙"] {
         assert!(listing.lines().any(|l| l == format!(r"{folder}\同名.md")));

@@ -475,4 +475,139 @@ mod mounted {
             });
         }
     }
+
+    #[component]
+    fn FirstCollect() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.add_with_mode(NativeView::fixture("正文保持不变"), None, Some(false));
+        OWNER.with(|store| store.replace(Some(shell.clone())));
+        crate::app_shell::render_shell(shell)
+    }
+
+    #[test]
+    fn first_new_from_the_mounted_preview_opens_once_and_dismisses() {
+        use nsh_core::desktop::DesktopCommand;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let size = Size::new(px(960.), px(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<FirstCollect>(|| ()).tokens(crate::origami::initial_tokens()));
+        let mut buttons = HashMap::new();
+        let mut opens = 0;
+        let settle = |core: &mut Core<ApproxTextEngine>,
+                      buttons: &mut HashMap<_, String>,
+                      opens: &mut usize| {
+            settle_layout(core, |item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.role == nsh_core::AccessibilityRole::Button =>
+                {
+                    buttons.insert(
+                        id,
+                        props
+                            .accessibility
+                            .label
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                }
+                MountItem::AccessibilityLabel { id, label } if buttons.contains_key(&id) => {
+                    buttons.insert(id, label.as_deref().unwrap_or_default().to_owned());
+                }
+                MountItem::Delete { id } => {
+                    buttons.remove(&id);
+                }
+                MountItem::Command {
+                    command: Command::SetClipboard(_),
+                    ..
+                } => panic!("implicit clipboard"),
+                MountItem::Command {
+                    command: Command::Desktop(cmd),
+                    ..
+                } if matches!(&*cmd,DesktopCommand::OpenWindow(open) if open.options.id=="texzi-blitz") =>
+                {
+                    *opens += 1;
+                }
+                _ => {}
+            });
+        };
+        settle(&mut core, &mut buttons, &mut opens);
+        let shell = OWNER.take().unwrap();
+        let expected = "- [东 甲/同名.md](./东%20甲/同名.md)\n- [新稿.md](./新稿.md) (未保存缓冲稿)\n- [西 乙/同名.md](./西%20乙/同名.md)";
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                assert!(!shell.blitz.collection_stamp().unwrap().1);
+                begin(&shell);
+                let mut preview = Preview::default();
+                for (i, name) in ["东 甲/同名.md", "新稿.md", "西 乙/同名.md"]
+                    .iter()
+                    .enumerate()
+                {
+                    preview.items.push(Item {
+                        label: name.to_string(),
+                        path: Some(PathBuf::from(name)),
+                        version: Version::Buffer(i as u64, 1),
+                        dirty: i == 1,
+                        range: 0..6,
+                        text: "星轨".into(),
+                    });
+                }
+                assert_eq!(compose(&preview.items, Format::Links, false), expected);
+                shell.collect.data.set(Some(Rc::new(preview)));
+            }
+        });
+        for (key, count) in [("collect.new", 1), ("collect.append", 2)] {
+            settle(&mut core, &mut buttons, &mut opens);
+            assert_eq!(
+                buttons.values().any(|s| s == tr("collect.append")),
+                count == 2
+            );
+            let mut choices = buttons.iter().filter(|(_, s)| s.as_str() == tr(key));
+            let id = *choices.next().expect("mounted action").0;
+            assert!(choices.next().is_none());
+            assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+            settle(&mut core, &mut buttons, &mut opens);
+            assert!(
+                !buttons
+                    .values()
+                    .any(|s| s == tr("collect.new") || s == tr("collect.append"))
+            );
+            inspect(&mut core, {
+                let shell = shell.clone();
+                move || {
+                    eprintln!(
+                        "action={key} opens={opens} panel={} feedback={} stamp={:?}",
+                        shell.panel.get(),
+                        shell.collect.feedback.get(),
+                        shell.blitz.collection_stamp()
+                    );
+                    assert!(shell.panel.get().is_empty());
+                    assert!(shell.collect.data.get().is_none());
+                    assert_eq!(opens, 1);
+                    assert_eq!(
+                        shell.blitz.test_collected_draft(),
+                        vec![expected; count].join("\n\n")
+                    );
+                    assert_eq!(
+                        shell.current().unwrap().source.text().unwrap(),
+                        "正文保持不变"
+                    );
+                    if count == 1 {
+                        reopen(&shell);
+                    }
+                }
+            });
+        }
+    }
 }

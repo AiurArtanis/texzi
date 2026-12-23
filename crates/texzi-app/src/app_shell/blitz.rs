@@ -451,6 +451,11 @@ impl Blitz {
         self.open(Invocation::Internal);
     }
 
+    #[cfg(test)]
+    pub(super) fn test_collected_draft(&self) -> String {
+        self.draft().unwrap()
+    }
+
     pub(super) fn collection_stamp(&self) -> Option<(u64, bool, u64)> {
         self.invocation.with(|_| ());
         self.source.track();

@@ -175,7 +175,11 @@ fn output(
             return;
         }
         let result = match kind {
-            Output::Draft(stamp, append) => shell.blitz.collect(&shell, stamp, &payload, append),
+            // The first write rebuilds the preview's actions. Keep the draft's
+            // editor and window alive beyond the originating button's owner.
+            Output::Draft(stamp, append) => shell
+                .owner
+                .run(|| shell.blitz.collect(&shell, stamp, &payload, append)),
             Output::Insert => state
                 .target
                 .borrow()

@@ -518,9 +518,16 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
             nsh_base::button()
                 .flex_1()
                 .min_w(px(0.))
+                .h_full()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .pl(px(6.))
+                .overflow_hidden()
                 .accessibility_label(title.clone())
-                .child(shell_glyph("search-to-doc", 15.))
-                .child(text(title).truncate())
+                .selected(move || active.get() == Some(id))
+                .child(shell_glyph("search-to-doc", 15.).flex_shrink_0())
+                .child(text(title).flex_1().min_w(px(0.)).truncate())
                 .on_press(move |_: &()| select(&open, id)),
         )
         .child(
