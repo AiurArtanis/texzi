@@ -21,6 +21,8 @@ mod block_deletion;
 mod block_handles;
 mod block_styles;
 mod code_actions;
+mod comparison;
+pub(crate) use comparison::comparison_text;
 mod copy_markdown;
 #[cfg(test)]
 mod core_contract_tests;
