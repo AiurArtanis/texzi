@@ -103,6 +103,7 @@ fn repeated_hits_use_the_actual_revision_and_utf8_byte_range() {
     let hit = |revision, range, text: &str| Hit {
         path: None,
         doc: Some(7),
+        raw_digest: None,
         revision: Some(revision),
         range,
         text: text.into(),
@@ -148,6 +149,7 @@ fn an_over_budget_selection_is_not_returned_as_a_prefix() {
     let hit = Hit {
         path: None,
         doc: Some(7),
+        raw_digest: None,
         revision: Some(1),
         range: 0..text.len(),
         text: String::new(),
@@ -168,4 +170,51 @@ fn an_over_budget_selection_is_not_returned_as_a_prefix() {
     );
     assert!(p.items.is_empty());
     assert_eq!(p.skipped[0].1, "collect.limit");
+}
+#[test]
+fn disk_hits_reject_unrelated_line_edits_and_newer_buffers() {
+    let root = std::env::temp_dir().canonicalize().unwrap();
+    let path = root.join(format!(
+        "collect-result-{}-{}.md",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let first = "旧稿\r\n命中";
+    std::fs::write(&path, first).unwrap();
+    let hit = || Hit {
+        path: Some(path.clone()),
+        doc: None,
+        revision: None,
+        raw_digest: Some(Sha256::digest(first.as_bytes()).into()),
+        range: 7..13,
+        text: "命中".into(),
+    };
+    let run = |buffers| {
+        scan::run(
+            Some(root.clone()),
+            None,
+            Request::Hits(vec![hit()]),
+            buffers,
+            &AtomicBool::new(false),
+        )
+    };
+    let initial = run(vec![]);
+    assert_eq!(initial.items.len(), 1);
+    let newer = Buffer {
+        id: 1,
+        name: "changed".into(),
+        path: Some(path.clone()),
+        dirty: true,
+        snapshot: Some((1, Rope::from_str("新稿\n命中"))),
+    };
+    assert_eq!(run(vec![newer]).skipped[0].1, "collect.changed");
+    std::fs::write(&path, "新稿\r\n命中").unwrap();
+    let stale = run(vec![]);
+    assert!(stale.items.is_empty());
+    assert_eq!(stale.skipped[0].1, "collect.changed");
+    assert_eq!(initial.items[0].text.as_ref(), "命中");
+    std::fs::remove_file(path).unwrap();
 }
