@@ -19,6 +19,7 @@ pub(super) struct Hit {
     pub(super) path: Option<PathBuf>,
     pub(super) doc: Option<u64>,
     pub(super) revision: Option<u64>,
+    pub(super) raw_digest: Option<[u8; 32]>,
     pub(super) range: Range<usize>,
     pub(super) text: String,
 }
@@ -226,6 +227,7 @@ pub(super) fn open(shell: &Rc<Shell>) {
                 path: doc.path.get_untracked(),
                 doc: Some(doc.id),
                 revision: Some(snap.revision),
+                raw_digest: None,
                 range,
                 text,
             });

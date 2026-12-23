@@ -236,7 +236,8 @@ pub(super) fn run(
     };
     let mut identities = Vec::new();
     let mut bytes = 0;
-    let mut previous = None;
+    let mut previous: Option<(PathBuf, Version, String)> = None;
+    let mut buffer_ids: Option<Vec<(FileIdentity, &Buffer)>> = None;
     for (path, hit) in requests {
         if cancel.load(Ordering::Acquire) {
             break;
@@ -269,14 +270,44 @@ pub(super) fn run(
                 && buffer.is_none()
                 && let Some(id) = id
             {
-                buffer = buffers.iter().find(|b| {
-                    b.path
-                        .as_deref()
-                        .is_some_and(|p| FileIdentity::read(p).ok() == Some(id))
+                let pinned = buffer_ids.get_or_insert_with(|| {
+                    buffers
+                        .iter()
+                        .filter_map(|b| {
+                            let p = b.path.as_deref()?;
+                            Some((FileIdentity::read(p).ok()?, b))
+                        })
+                        .collect()
                 });
+                buffer = pinned
+                    .iter()
+                    .find_map(|(identity, b)| (*identity == id).then_some(*b));
             }
             if named.is_some() && buffer.is_none() {
                 return Err("collect.changed");
+            }
+            // A frozen search result refers to the entire original file, not
+            // merely a plausible line at the old offset. A newly opened tab
+            // must agree with that file as well.
+            if buffer.is_none() || (hit.is_some() && named.is_none()) {
+                let p = path.as_deref().ok_or("collect.read")?;
+                if previous.as_ref().is_none_or(|(k, _, _)| k != p) {
+                    let (v, text) = read_disk(p, cancel)?;
+                    previous = Some((p.to_owned(), v, text));
+                }
+                let Some((_, Version::File(identity, digest), body)) = previous.as_ref() else {
+                    return Err("collect.read");
+                };
+                if Some(*identity) != id
+                    || hit.as_ref().is_some_and(|h| h.raw_digest != Some(*digest))
+                    || buffer.is_some_and(|b| {
+                        b.snapshot
+                            .as_ref()
+                            .is_none_or(|(_, rope)| rope != body.as_str())
+                    })
+                {
+                    return Err("collect.changed");
+                }
             }
             let (version, dirty, range, text) = if let Some(b) = buffer {
                 let (rev, rope) = b.snapshot.as_ref().ok_or("collect.read")?;
@@ -299,14 +330,6 @@ pub(super) fn run(
                     .to_string();
                 (Version::Buffer(b.id, *rev), b.dirty, range, text)
             } else {
-                let p = path.as_deref().ok_or("collect.read")?;
-                if previous
-                    .as_ref()
-                    .is_none_or(|(k, _, _): &(PathBuf, Version, String)| k != p)
-                {
-                    let (v, text) = read_disk(p, cancel)?;
-                    previous = Some((p.to_owned(), v, text));
-                }
                 let (_, v, body) = previous.as_ref().ok_or("collect.read")?;
                 let range = hit.as_ref().map_or(0..body.len(), |h| h.range.clone());
                 let text = body.get(range.clone()).ok_or("collect.changed")?.to_owned();
