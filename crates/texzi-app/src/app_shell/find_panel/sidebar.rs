@@ -342,6 +342,116 @@ pub(in crate::app_shell) fn snapshot_rows(
     Some((doc, hits, partial))
 }
 
+/// Refresh an exported result without opening Find, moving either selection,
+/// or borrowing the live panel's subject and its transient search scope.
+pub(in crate::app_shell) async fn rescan_snapshot(
+    doc: Rc<Document>,
+    query: String,
+    flags: SearchFlags,
+    scoped: bool,
+    original_revision: u64,
+) -> Option<(Vec<SearchHit>, bool)> {
+    // The exported descriptor doesn't carry the selection's mapped endpoints.
+    // Never silently broaden a scoped search to the entire document.
+    if scoped
+        || query.is_empty()
+        || !doc.editable_body_ready()
+        || doc.gate.busy()
+        || doc.pending_mode.get().is_some()
+    {
+        return None;
+    }
+    let (snapshot, _) = doc.source.search_snapshot().ok()?;
+    if snapshot.revision.0 != original_revision {
+        return None;
+    }
+    let rich = doc.displayed_rich();
+    let path = doc.path.get();
+    let visibility = || {
+        (rich && !flags.regex)
+            .then(|| frontmatter_card::search_visibility(&doc))
+            .flatten()
+    };
+    let card_state = visibility();
+    let card = match card_state {
+        Some(state) => Some(card::Request {
+            content: Some(frontmatter_card::search_content(&doc, state)?),
+            selected_source: None,
+        }),
+        None => None,
+    };
+    let root = if rich && !flags.regex {
+        Some(doc.gate.find_rich_root()?.0)
+    } else {
+        None
+    };
+    let scan = Scan {
+        snapshot,
+        rich: root,
+        card,
+        cached: None,
+        pattern: Pattern {
+            query,
+            options: flags.options,
+            regex: flags.regex,
+            scopes: None,
+        },
+        anchor: 0,
+        previous: false,
+        viewport: 0..0,
+        select_all: false,
+        preview_limit: texzi_search::MAX_PREVIEWS,
+    };
+    let index = blocking(move || scan.run(&AtomicBool::new(false), |_, _| {}))
+        .await
+        .ok()?
+        .ok()?;
+    if doc.gate.busy()
+        || doc.pending_mode.get().is_some()
+        || doc.displayed_rich() != rich
+        || doc.path.get() != path
+        || doc.source.search_snapshot().ok()?.0.revision.0 != original_revision
+        || visibility() != card_state
+    {
+        return None;
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from(doc.name()));
+    let hits = mapped_rows(&index, &doc, &path, true);
+    let partial = hits.len() as u64 != index.results.total;
+    Some((hits, partial))
+}
+
+// A decoded YAML value can contain escapes that have no verbatim source
+// subrange. Reuse the card's exact, uniquely located field rather than
+// assigning a partial hit to the start of its serialized scalar.
+fn property_range(
+    data: &frontmatter_card::SearchContent,
+    source: &texzi_search::Rope,
+    hit: &card::CardHit,
+    range: &Range<usize>,
+) -> Option<Range<usize>> {
+    let Some(fields) = &data.segments else {
+        let end = hit.source_byte.checked_add(range.len())?;
+        return (end <= data.source.end).then_some(hit.source_byte..end);
+    };
+    let field = fields.iter().find(|f| f.target == hit.target)?;
+    let token = source.get_byte_slice(field.source.clone())?;
+    let start = if token == field.text.as_str() {
+        field.source.start
+    } else if token.len_bytes() == field.text.len() + 2
+        && token
+            .get_byte_slice(1..token.len_bytes() - 1)
+            .is_some_and(|t| t == field.text.as_str())
+    {
+        field.source.start + 1
+    } else if hit.within == (0..field.text.len()) {
+        return Some(field.source.clone());
+    } else {
+        return None;
+    };
+    Some(start + hit.within.start..start + hit.within.end)
+}
+
 fn mapped_rows(index: &Index, doc: &Document, path: &Path, export: bool) -> Vec<SearchHit> {
     let text = &index.subject.text;
     let mut rows: Vec<_> = index
@@ -350,7 +460,7 @@ fn mapped_rows(index: &Index, doc: &Document, path: &Path, export: bool) -> Vec<
         .iter()
         .map(|range| SearchHit::preview(path, text.rope(), range.clone(), None))
         .collect();
-    if !doc.displayed_rich() {
+    if matches!(&index.subject.text, jobs::Text::Source(_)) {
         return rows;
     }
     let Ok((snapshot, _)) = doc.source.search_snapshot() else {
@@ -364,13 +474,19 @@ fn mapped_rows(index: &Index, doc: &Document, path: &Path, export: bool) -> Vec<
             row.line = 0;
         }
     }
-    let set_location = |row: &mut SearchHit, byte| {
-        if export {
-            row.source_match = byte..byte;
-        }
-        let pos = source_position(source, byte);
+    let card_data = if export && index.subject.card().is_some() {
+        frontmatter_card::search_visibility(doc)
+            .and_then(|visibility| frontmatter_card::search_content(doc, visibility))
+    } else {
+        None
+    };
+    let set_location = |row: &mut SearchHit, bytes: Range<usize>| {
+        let pos = source_position(source, bytes.start);
         row.line = pos.line as usize + 1;
         row.column = pos.column as usize + 1;
+        if export {
+            row.source_match = bytes;
+        }
     };
     for (i, row) in rows.iter_mut().enumerate() {
         if let Some(hit) = index
@@ -378,22 +494,61 @@ fn mapped_rows(index: &Index, doc: &Document, path: &Path, export: bool) -> Vec<
             .card()
             .and_then(|card| card.card_hit(&row.source_match))
         {
-            set_location(row, hit.source_byte);
+            if !export {
+                set_location(row, hit.source_byte..hit.source_byte);
+            } else if let Some(bytes) = card_data
+                .as_ref()
+                .and_then(|data| property_range(data, source, &hit, &row.source_match))
+            {
+                set_location(row, bytes);
+            }
         } else if let Some(range) = text.view(&row.source_match) {
-            indices.push(i);
+            indices.push((i, range.clone()));
             resolve.push(range.start);
-        }
-    }
-    if !resolve.is_empty()
-        && let Some(bytes) = doc.gate.with_visible_projection(snapshot.revision.0, |p| {
-            p.sidebar_source_positions(&resolve)
-        })
-    {
-        for (i, byte) in indices.into_iter().zip(bytes) {
-            if let Some(byte) = byte {
-                set_location(&mut rows[i], byte);
+            if export {
+                resolve.push(range.end);
             }
         }
+    }
+    if !resolve.is_empty() {
+        // One ordered pass over the projection, including both hit edges.
+        resolve.sort_unstable();
+        resolve.dedup();
+        let _ = doc.gate.with_visible_projection(snapshot.revision.0, |p| {
+            let bytes = p.sidebar_source_positions(&resolve);
+            let at = |pos: usize| bytes[resolve.binary_search(&pos).ok()?];
+            for (i, range) in indices {
+                let Some(start) = at(range.start) else {
+                    continue;
+                };
+                let row = &mut rows[i];
+                if !export {
+                    set_location(row, start..start);
+                    continue;
+                }
+                let Some(mut end) = at(range.end) else {
+                    continue;
+                };
+                if end <= start {
+                    continue;
+                }
+                // The right-biased caret after emphasis can include closing
+                // delimiters. Prefer the exact visible bytes only if their
+                // end independently maps back to the same rich boundary.
+                let literal_end = start.saturating_add(row.source_match.len());
+                if literal_end < end
+                    && source
+                        .get_byte_slice(start..literal_end)
+                        .is_some_and(|part| {
+                            part == text.rope().byte_slice(row.source_match.clone())
+                        })
+                    && p.rich_position(literal_end) == Some(range.end)
+                {
+                    end = literal_end;
+                }
+                set_location(row, start..end);
+            }
+        });
     }
     if export {
         rows.retain(|row| row.line > 0);
@@ -452,4 +607,94 @@ pub(in crate::app_shell) fn sidebar_rows(s: &Rc<Shell>) -> Option<(Vec<SearchHit
         }
     });
     Some((hits, choose))
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, Size, element::Root};
+
+    #[component]
+    fn ExportFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let raw = "甲 **正文** 后\n\n正文。";
+        for rich in [false, true] {
+            let doc = shell.add_with_mode(
+                NativeView::fixture(raw),
+                Some(PathBuf::from(if rich { "visible.md" } else { "plain.txt" })),
+                Some(rich),
+            );
+            assert_eq!(doc.displayed_rich(), rich);
+            let snapshot = doc.source.search_snapshot().unwrap().0;
+            let scan = Scan {
+                snapshot,
+                rich: rich.then(|| doc.gate.find_rich_root().unwrap().0),
+                card: None,
+                cached: None,
+                pattern: Pattern {
+                    query: "正文".into(),
+                    options: Options::default(),
+                    regex: false,
+                    scopes: None,
+                },
+                anchor: 0,
+                previous: false,
+                viewport: 0..0,
+                select_all: false,
+                preview_limit: texzi_search::MAX_PREVIEWS,
+            };
+            let index = scan.run(&AtomicBool::new(false), |_, _| {}).unwrap();
+            let path = doc.path.get().unwrap();
+            let hits = mapped_rows(&index, &doc, &path, true);
+            assert_eq!(
+                hits.iter()
+                    .map(|r| r.source_match.clone())
+                    .collect::<Vec<_>>(),
+                raw.match_indices("正文")
+                    .map(|(i, m)| i..i + m.len())
+                    .collect::<Vec<_>>()
+            );
+            let previews = preview_rows(&index, &doc, &path);
+            assert_eq!(
+                previews
+                    .iter()
+                    .map(|r| r.source_match.clone())
+                    .collect::<Vec<_>>(),
+                index.results.previews
+            );
+            assert!(!doc.source.is_dirty().unwrap());
+        }
+        nsh_core::prelude::view()
+    }
+
+    #[test]
+    fn exported_ranges_preserve_source_and_do_not_rekey_live_rich_hits() {
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(720.), px(540.)));
+        core.mount_root(&Root::new::<ExportFixture>(|| ()));
+        core.run_component_tasks();
+        let _ = core.commit();
+    }
+
+    #[test]
+    fn yaml_quoted_and_decoded_fields_do_not_guess_a_byte_offset() {
+        use frontmatter_card::{SearchContent, SearchSegment, SearchTarget};
+        let target = SearchTarget::Scalar(0);
+        let source = texzi_search::Rope::from_str(r#"a: "甲乙""#);
+        let mut data = SearchContent {
+            source: 0..11,
+            segments: Some(vec![SearchSegment {
+                target,
+                text: "甲乙".into(),
+                source: 3..11,
+            }]),
+        };
+        let hit = card::CardHit {
+            target,
+            within: 3..6,
+            source_byte: 7,
+        };
+        assert_eq!(property_range(&data, &source, &hit, &(5..8)), Some(7..10));
+        data.segments.as_mut().unwrap()[0].text = "甲丙".into();
+        assert_eq!(property_range(&data, &source, &hit, &(5..8)), None);
+    }
 }

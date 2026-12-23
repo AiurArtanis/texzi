@@ -10,8 +10,9 @@ use super::*;
 use crate::editor_owner::SearchScope;
 use jobs::{Index, Pattern, Scan, Subject};
 pub(super) use sidebar::{
-    sidebar_cancel, sidebar_composition, sidebar_pending, sidebar_query_changed, sidebar_rows,
-    sidebar_scope, sidebar_scope_lines, sidebar_submit, sidebar_toggle, snapshot_rows,
+    rescan_snapshot, sidebar_cancel, sidebar_composition, sidebar_pending, sidebar_query_changed,
+    sidebar_rows, sidebar_scope, sidebar_scope_lines, sidebar_submit, sidebar_toggle,
+    snapshot_rows,
 };
 use std::{
     ops::Range,
