@@ -461,6 +461,37 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                 );
                 assert_eq!(control, id_for(&m, "texzi.editor.mode-toggle"));
                 let end = bounds(&core, control);
+                if want {
+                    let more = *m
+                        .labels
+                        .iter()
+                        .find(|(_, s)| s.as_str() == "格式命令")
+                        .unwrap()
+                        .0;
+                    let original_more = bounds(&core, more);
+                    let body = id_for(&m, "texzi.editor.reading-column");
+                    let before_body = bounds(&core, body);
+                    for event in [EventKind::MouseEnter, EventKind::MouseLeave] {
+                        assert!(core.component_event(
+                            control,
+                            event,
+                            &EventPayload::Mouse(nsh_core::MouseEvent::default())
+                        ));
+                        m.pump(&mut core);
+                        let b = bounds(&core, control);
+                        let menu = bounds(&core, more);
+                        let thumb_now = bounds(&core, thumb);
+                        eprintln!(
+                            "rich shelf={shelf} width={width} more={menu:?} mode={b:?} active={thumb_now:?}"
+                        );
+                        assert_eq!(b.0 + b.2, end.0 + end.2);
+                        assert_eq!(b.0 - (menu.0 + menu.2), 4.);
+                        assert!(menu.0 >= 0.);
+                        assert_eq!((thumb_now.0, thumb_now.2), (b.0, b.2 * 0.5));
+                        assert_eq!(bounds(&core, body), before_body);
+                    }
+                    assert_eq!(bounds(&core, more), original_more);
+                }
                 assert_eq!(id_for(&m, "texzi.editor.mode-thumb"), thumb);
                 // Reduced motion follows the checked radio in this same layout.
                 assert_eq!(
