@@ -349,7 +349,92 @@ fn markdown_label(s: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
-fn compose(items: &[Item], format: Format, hide: bool) -> String {
+#[derive(Clone)]
+enum Destination {
+    Insert(PathBuf),
+    Save(PathBuf),
+}
+
+impl Preview {
+    fn folder(&self) -> Option<&Path> {
+        match &self.destination {
+            Some(Destination::Insert(path) | Destination::Save(path)) => path.parent(),
+            None => self.root.as_deref(),
+        }
+    }
+
+    fn directed(&self, destination: Option<Destination>) -> Self {
+        Self {
+            destination,
+            ..self.clone()
+        }
+    }
+}
+
+// Resolve only ordinary paths on the same drive or UNC share. Never derive
+// an address from a display label (which can be shortened or disambiguated).
+fn relative_href(folder: &Path, path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    fn parts(path: &Path) -> Option<(String, Vec<&str>)> {
+        let mut iter = path.components();
+        let Component::Prefix(prefix) = iter.next()? else {
+            return None;
+        };
+        let volume = match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                char::from(d).to_ascii_uppercase().to_string()
+            }
+            Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+                format!("//{}/{}", host.to_str()?, share.to_str()?).to_ascii_lowercase()
+            }
+            _ => return None,
+        };
+        if iter.next()? != Component::RootDir {
+            return None;
+        }
+        let names = iter
+            .map(|c| match c {
+                Component::Normal(n) => n.to_str().filter(|s| {
+                    !s.ends_with(['.', ' '])
+                        && !s.contains([':', '/', '\\'])
+                        && !s.contains(char::is_control)
+                }),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((volume, names))
+    }
+    let (drive, base) = parts(folder)?;
+    let (target, parts) = parts(path)?;
+    if drive != target {
+        return None;
+    }
+    let common = base.iter().zip(&parts).take_while(|(a, b)| a == b).count();
+    if common == parts.len() {
+        return None;
+    }
+    let prefix = if common == base.len() {
+        "./".to_owned()
+    } else {
+        "../".repeat(base.len() - common)
+    };
+    let suffix = parts[common..]
+        .join("/")
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('&', "%26");
+    Some(prefix + &suffix)
+}
+
+fn compose(data: &Preview, format: Format, hide: bool) -> (String, bool) {
+    let mut missing = false;
+    let items = &data.items;
     let mut output = String::new();
     for item in items {
         if !output.is_empty() {
@@ -369,18 +454,16 @@ fn compose(items: &[Item], format: Format, hide: bool) -> String {
         match format {
             Format::Links => {
                 output.push_str(&format!("- [{title}]"));
-                if !hide && item.path.is_some() {
-                    let href = name
-                        .replace('%', "%25")
-                        .replace('#', "%23")
-                        .replace('?', "%3F")
-                        .replace(' ', "%20")
-                        .replace('(', "%28")
-                        .replace(')', "%29")
-                        .replace('<', "%3C")
-                        .replace('>', "%3E")
-                        .replace(':', "%3A");
-                    output.push_str(&format!("(./{href})"));
+                if !hide {
+                    if let Some(href) = data
+                        .folder()
+                        .zip(item.path.as_deref())
+                        .and_then(|(base, path)| relative_href(base, path))
+                    {
+                        output.push_str(&format!("({href})"));
+                    } else {
+                        missing = true;
+                    }
                 }
                 if item.dirty {
                     output.push_str(&format!(" ({badge})"));
@@ -399,7 +482,7 @@ fn compose(items: &[Item], format: Format, hide: bool) -> String {
             }
         }
     }
-    output
+    (output, missing)
 }
 
 pub(super) fn independent(shell: &Shell, text: &str) -> Result<Rc<NativeView>, String> {
@@ -421,6 +504,11 @@ pub(super) fn independent(shell: &Shell, text: &str) -> Result<Rc<NativeView>, S
 
 fn remember(state: &State) {
     if let Some(data) = state.data.get_untracked() {
+        let data = if data.destination.is_some() {
+            Rc::new(data.directed(None))
+        } else {
+            data
+        };
         state.last.replace(Some((
             data,
             state.mode.get_untracked(),

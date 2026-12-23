@@ -65,24 +65,24 @@ fn mixed_sources_keep_unsaved_bytes_disclose_skips_and_never_export_the_root() {
             p.skipped
         );
     }
-    let link = compose(&p.items, Format::Links, false);
+    let link = compose(&p, Format::Links, false).0;
     assert!(link.contains("(./notes/a%202.md)"));
     assert!(!link.contains("texzi-collect-"));
     for format in [Format::Quote, Format::Full, Format::Links] {
-        let hidden = compose(&p.items, format, true);
+        let hidden = compose(&p, format, true).0;
         assert!(!hidden.contains("notes/"));
         assert!(!hidden.contains("secret"));
         assert!(!hidden.contains("旧稿"));
     }
-    let quote = compose(&p.items, Format::Quote, false);
+    let quote = compose(&p, Format::Quote, false).0;
     assert!(quote.contains("> 甲\n> 新稿🌟\n> 乙"));
     p.items.swap(0, 2);
-    let full = compose(&p.items, Format::Full, false);
+    let full = compose(&p, Format::Full, false).0;
     assert!(full.starts_with("### notes/b.txt"));
     let old = p.items[1].version.clone();
     std::fs::write(dir.join("a 2.md"), "丙\r\n乙").unwrap();
     assert!(old != scan::read_disk(&dir.join("a 2.md"), &stop).unwrap().0);
-    assert_eq!(full, compose(&p.items, Format::Full, false));
+    assert_eq!(full, compose(&p, Format::Full, false).0);
     stop.store(true, Ordering::Release);
     assert!(
         scan::run(
@@ -476,6 +476,210 @@ mod mounted {
         }
     }
 
+    #[test]
+    fn links_preserve_url_components_and_never_emit_other_volumes() {
+        let folder = Path::new(r"\\?\D:\库\notes");
+        let source = Path::new(r"D:\库\研究\甲 (一)#%20&copy;.md");
+        let href = relative_href(folder, source).unwrap();
+        assert_eq!(href, "../研究/甲%20%28一%29%23%2520%26copy;.md");
+        let file = url::Url::from_file_path(r"D:\库\notes\summary.md").unwrap();
+        assert_eq!(file.join(&href).unwrap().to_file_path().unwrap(), source);
+        assert_eq!(
+            relative_href(
+                Path::new(r"\\?\UNC\host\share\notes"),
+                Path::new(r"\\host\share\文.md")
+            )
+            .as_deref(),
+            Some("../文.md")
+        );
+        for (base, path) in [
+            (r"D:\notes", r"C:\a.md"),
+            (r"D:\notes", r"\\.\D:\a.md"),
+            (r"\\host\share\notes", r"\\host\other\a.md"),
+            (r"\\host\share\notes", r"\\other\share\a.md"),
+            (r"D:\notes", r"D:\a\..\secret.md"),
+            (r"D:\notes", "relative.md"),
+        ] {
+            assert_eq!(relative_href(Path::new(base), Path::new(path)), None);
+        }
+    }
+
+    #[test]
+    fn links_insert_relative_to_the_captured_document_and_undo() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let size = Size::new(px(960.), px(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<FirstCollect>(|| ()).tokens(crate::origami::initial_tokens()));
+        settle_layout(&mut core, |_| {});
+        let shell = OWNER.take().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "collect-links-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::create_dir(root.join("notes")).unwrap();
+        std::fs::create_dir(root.join("research")).unwrap();
+        let source = root.join("research/a.md");
+        let dest = root.join("notes/summary.md");
+        std::fs::write(&source, "素材").unwrap();
+        std::fs::write(&dest, "原稿").unwrap();
+        let base = root.clone();
+        let (shell, doc, source, dest, mut data, target) = inspect(&mut core, move || {
+            let doc = shell.add_with_mode(
+                NativeView::open_file(&dest).unwrap(),
+                Some(dest.clone()),
+                Some(false),
+            );
+            let target = Target::capture(&shell).unwrap();
+            let mut data = Preview::default();
+            data.items.push(Item {
+                label: "research/a.md".into(),
+                path: Some(source.clone()),
+                version: Version::Buffer(7, 1),
+                dirty: false,
+                range: 0..6,
+                text: "素材".into(),
+            });
+            data.root = Some(base);
+            begin(&shell);
+            shell.collect.data.set(Some(Rc::new(data.clone())));
+            (shell, doc, source, dest, data, target)
+        });
+        for confirm in [false, true] {
+            let mut ids = Vec::new();
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.accessibility.role == nsh_core::AccessibilityRole::Button
+                    && props
+                        .accessibility
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.starts_with(tr("collect.insert")))
+                {
+                    ids.push(id);
+                }
+            });
+            assert_eq!(ids.len(), 1, "confirm={confirm}");
+            inspect(&mut core, {
+                let shell = shell.clone();
+                move || {
+                    let data = shell.collect.data.get().unwrap();
+                    assert_eq!(shell.current().unwrap().source.text().unwrap(), "原稿");
+                    assert_eq!(
+                        compose(&data, Format::Links, false).0,
+                        if confirm {
+                            "- [research/a.md](../research/a.md)"
+                        } else {
+                            "- [research/a.md](./research/a.md)"
+                        }
+                    );
+                }
+            });
+            assert!(core.component_event(ids[0], EventKind::Press, &EventPayload::None));
+        }
+        let base = root.clone();
+        inspect(&mut core, move || {
+            let payload = "- [research/a.md](../research/a.md)";
+            let text = doc.source.text().unwrap();
+            assert_eq!(text, "- [research/a.md](../research/a.md)原稿");
+            let href = text.split_once("](").unwrap().1.split_once(')').unwrap().0;
+            assert_eq!(
+                dest.parent().unwrap().join(href).canonicalize().unwrap(),
+                source
+            );
+            assert!(!text.contains(&base.to_string_lossy().to_string()));
+            assert!(target.insert(&shell, payload).is_err());
+            doc.gate.shell_history(true).unwrap();
+            assert_eq!(doc.source.text().unwrap(), "原稿");
+
+            data.root = Some(base.join("research"));
+            data.destination = None;
+            assert_eq!(
+                compose(&data, Format::Links, false).0,
+                "- [research/a.md](./a.md)"
+            );
+            let other = data.directed(Some(Destination::Save(PathBuf::from(r"Z:\出稿.md"))));
+            assert_eq!(
+                compose(&other, Format::Links, false),
+                ("- [research/a.md]".into(), true)
+            );
+            data.items.push(Item {
+                label: "同名.md".into(),
+                path: Some(dest.clone()),
+                ..data.items[0].clone()
+            });
+            begin(&shell);
+            shell.collect.mode.set(Format::Links);
+            let export = base.join("final.md");
+            let preview = Rc::new(data.directed(Some(Destination::Save(export.clone()))));
+            let (content, missing) = compose(&preview, Format::Links, false);
+            assert!(!missing);
+            assert_eq!(
+                content,
+                "- [research/a.md](./research/a.md)\n- [同名.md](./notes/summary.md)"
+            );
+            shell.collect.data.set(Some(preview.clone()));
+            std::fs::write(&export, "先到").unwrap();
+            assert!(
+                runtime
+                    .block_on(panel::save(&shell, &preview, &content))
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&export).unwrap(), "先到");
+            std::fs::remove_file(&export).unwrap();
+            assert!(
+                runtime
+                    .block_on(panel::save(&shell, &preview, &"x".repeat(scan::BYTES + 1)))
+                    .is_err()
+            );
+            assert!(!export.exists());
+            runtime
+                .block_on(panel::save(&shell, &preview, &content))
+                .unwrap();
+            assert_eq!(std::fs::read(&export).unwrap(), content.as_bytes());
+            assert!(
+                shell
+                    .collect
+                    .last
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .destination
+                    .is_none()
+            );
+            assert_eq!(doc.source.text().unwrap(), "原稿");
+        });
+        drop(core);
+        std::fs::remove_file(root.join("final.md")).unwrap();
+        for (dir, file) in [("notes", "summary.md"), ("research", "a.md")] {
+            let folder = root.join(dir);
+            assert_eq!(
+                std::fs::read_to_string(folder.join(file)).unwrap(),
+                if dir == "notes" { "原稿" } else { "素材" }
+            );
+            std::fs::remove_file(folder.join(file)).unwrap();
+            std::fs::remove_dir(folder).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[component]
     fn FirstCollect() -> impl IntoElement {
         let shell = Shell::new();
@@ -549,21 +753,24 @@ mod mounted {
             move || {
                 assert!(!shell.blitz.collection_stamp().unwrap().1);
                 begin(&shell);
-                let mut preview = Preview::default();
+                let mut preview = Preview {
+                    root: Some(PathBuf::from(r"D:\work")),
+                    ..Preview::default()
+                };
                 for (i, name) in ["东 甲/同名.md", "新稿.md", "西 乙/同名.md"]
                     .iter()
                     .enumerate()
                 {
                     preview.items.push(Item {
                         label: name.to_string(),
-                        path: Some(PathBuf::from(name)),
+                        path: Some(preview.root.as_ref().unwrap().join(name)),
                         version: Version::Buffer(i as u64, 1),
                         dirty: i == 1,
                         range: 0..6,
                         text: "星轨".into(),
                     });
                 }
-                assert_eq!(compose(&preview.items, Format::Links, false), expected);
+                assert_eq!(compose(&preview, Format::Links, false).0, expected);
                 shell.collect.data.set(Some(Rc::new(preview)));
             }
         });

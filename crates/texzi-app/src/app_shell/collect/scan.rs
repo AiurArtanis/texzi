@@ -45,6 +45,8 @@ type RcText = Arc<str>;
 
 #[derive(Default, Clone)]
 pub(super) struct Preview {
+    pub(super) root: Option<PathBuf>,
+    pub(super) destination: Option<Destination>,
     pub(super) items: Vec<Item>,
     pub(super) skipped: Vec<(String, &'static str)>,
     pub(super) omitted: usize,
@@ -217,7 +219,10 @@ pub(super) fn run(
     buffers: Vec<Buffer>,
     cancel: &AtomicBool,
 ) -> Preview {
-    let mut out = Preview::default();
+    let mut out = Preview {
+        root: root.clone(),
+        ..Preview::default()
+    };
     let requests: Vec<_> = match request {
         Request::Paths(paths) => {
             let (Some(root), Some(policy)) = (root.as_deref(), policy) else {

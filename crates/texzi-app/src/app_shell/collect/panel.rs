@@ -148,6 +148,82 @@ enum Output {
     Copy,
 }
 
+fn redirect(state: &State, data: Preview) {
+    batch(|| {
+        state.feedback.set(String::new());
+        state.page.set(0);
+        state.data.set(Some(Rc::new(data)));
+    });
+}
+
+fn current(shell: &Shell, data: &Rc<Preview>) -> bool {
+    shell.panel.get_untracked() == PANEL
+        && !shell.modal.get()
+        && !shell.handoff_pending.get_untracked()
+        && shell
+            .collect
+            .data
+            .get_untracked()
+            .is_some_and(|p| Rc::ptr_eq(&p, data))
+}
+
+pub(super) async fn save(
+    shell: &Rc<Shell>,
+    data: &Rc<Preview>,
+    payload: &str,
+) -> Result<(), String> {
+    let Some(Destination::Save(path)) = &data.destination else {
+        let picked = shell
+            .save_dialog(|| {
+                save_overwrite::pick(&shell.draft_dialog_host, save_path_dialog(None, true))
+            })
+            .await?;
+        if let Some(path) = picked
+            && current(shell, data)
+        {
+            redirect(&shell.collect, data.directed(Some(Destination::Save(path))));
+        }
+        return Ok(());
+    };
+    if !current(shell, data)
+        || payload.len() > scan::BYTES
+        || compose(
+            data,
+            shell.collect.mode.get_untracked(),
+            shell.collect.hide.get_untracked(),
+        )
+        .0 != payload
+        || shell.folder_replace.reserves(path, None)
+        || save_status::opened_document(shell, path).is_some()
+    {
+        return Err(tr("collect.changed").into());
+    }
+    let source = independent(shell, payload)?;
+    source.convert_line_endings(texzi_document::Eol::Lf)?;
+    if source.text()?.as_bytes() != payload.as_bytes() {
+        return Err(tr("collect.changed").into());
+    }
+    // Create-only publication, including if another writer wins after preview.
+    let saved = source
+        .save_file(path.clone(), false, false)
+        .await
+        .map_err(|e| match e {
+            SaveError::Other(error) => error,
+            SaveError::Encoding => tr("collect.changed").to_owned(),
+        })?;
+    if current(shell, data) {
+        remember(&shell.collect);
+        cancel(shell);
+        if save_status::opened_document(shell, path).is_none() {
+            let doc = shell.add_with_mode(source, Some(path.clone()), Some(false));
+            shell.remember(path);
+            shell.record_save(&doc, path, Some(saved.revision), saved.newer_edits);
+            session_recovery::saved(shell, &doc);
+        }
+    }
+    Ok(())
+}
+
 fn output(
     shell: &Rc<Shell>,
     label: impl Into<String>,
@@ -162,15 +238,10 @@ fn output(
     let hide = state.hide.get();
     let payload = payload.clone();
     action(label, move || {
-        if shell.panel.get_untracked() != PANEL
-            || shell.modal.get()
-            || shell.handoff_pending.get_untracked()
+        if !current(&shell, &snapshot)
             || state.mode.get_untracked() != mode
             || state.hide.get_untracked() != hide
-            || !state
-                .data
-                .get_untracked()
-                .is_some_and(|d| Rc::ptr_eq(&d, &snapshot))
+            || payload.len() > scan::BYTES
         {
             return;
         }
@@ -180,22 +251,43 @@ fn output(
             Output::Draft(stamp, append) => shell
                 .owner
                 .run(|| shell.blitz.collect(&shell, stamp, &payload, append)),
-            Output::Insert => state
-                .target
-                .borrow()
-                .as_ref()
-                .ok_or_else(|| tr("collect.changed").to_owned())
-                .and_then(|target| target.insert(&shell, &payload)),
+            Output::Insert => {
+                let target = state.target.borrow();
+                let Some(target) = target.as_ref().filter(|t| t.checked(&shell).is_some()) else {
+                    state.feedback.set(tr("collect.changed").into());
+                    return;
+                };
+                if let Some(path) = &target.path
+                    && snapshot.destination.is_none()
+                    && mode == Format::Links
+                    && !hide
+                {
+                    let directed = snapshot.directed(Some(Destination::Insert(path.clone())));
+                    if compose(&directed, mode, hide).0 != *payload {
+                        redirect(&state, directed);
+                        return;
+                    }
+                }
+                target.insert(&shell, &payload)
+            }
             Output::Save => {
                 if shell.saving_explicitly.get_untracked() {
                     return;
                 }
-                independent(&shell, &payload).map(|source| {
-                    let doc = shell.add_with_mode(source, None, Some(false));
-                    if shell.current().is_some_and(|d| Rc::ptr_eq(&d, &doc)) {
-                        shell.save(false, true);
-                    }
-                })
+                shell.saving_explicitly.set(true);
+                let (s, d, p) = (shell.clone(), snapshot.clone(), payload.clone());
+                shell.owner.run(|| {
+                    spawn(async move {
+                        let result = save(&s, &d, &p).await;
+                        s.saving_explicitly.set(false);
+                        if let Err(error) = result
+                            && current(&s, &d)
+                        {
+                            s.collect.feedback.set(error);
+                        }
+                    })
+                });
+                return;
             }
             Output::Copy => {
                 remember(&state);
@@ -252,65 +344,84 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
     let state = &shell.collect;
     let hide = state.hide.get();
     let mut body = container().w_full().min_w(px(0.)).gap(px(8.0));
-    let mut versions = Vec::new();
-    let mut bytes = 0;
-    for item in &data.items {
-        if !versions.contains(&&item.version) {
-            versions.push(&item.version);
+    if let Some(destination) = &data.destination {
+        let path = match destination {
+            Destination::Save(p) | Destination::Insert(p) => p,
+        };
+        let (s, d) = (shell.clone(), data.clone());
+        body = body.child(text(display_path(path))).child(action(
+            tr("collect.reviewBack"),
+            move || {
+                if current(&s, &d) && !s.saving_explicitly.get_untracked() {
+                    redirect(&s.collect, d.directed(None));
+                }
+            },
+        ));
+    } else {
+        let mut versions = Vec::new();
+        let mut bytes = 0;
+        for item in &data.items {
+            if !versions.contains(&&item.version) {
+                versions.push(&item.version);
+            }
+            bytes += item.text.len();
         }
-        bytes += item.text.len();
-    }
-    let count = format!(
-        "{} {} · {} / 128 {} · {bytes} B / 1 MiB · {} {}",
-        versions.len(),
-        tr("collect.summary"),
-        data.items.len(),
-        tr("collect.items"),
-        tr("collect.skip"),
-        data.skipped.len() + data.omitted
-    );
-    body = body
-        .child(
-            row()
-                .child(option(shell, "collect.links", Some(Format::Links)))
-                .child(option(shell, "collect.quote", Some(Format::Quote)))
-                .child(option(shell, "collect.full", Some(Format::Full)))
-                .child(option(shell, "collect.hide", None)),
-        )
-        .child(text(count).text_color(|| color("ink-2")));
-    for (i, item) in data.items.iter().enumerate() {
-        body = body.child(item_row(shell, &data, i, item, hide));
-    }
-    for (name, reason) in &data.skipped {
-        body = body.child(
-            container()
-                .rounded(px(6.0))
-                .p(px(6.0))
-                .border(border_width)
-                .border_dashed()
-                .border_color(|| color("warning-fg"))
-                .bg(|| color("apricot-soft"))
-                .child(
-                    text(format!(
-                        "– {} · {} — {}",
-                        tr("collect.skip"),
-                        short_name(name, hide),
-                        tr(reason)
-                    ))
+        let count = format!(
+            "{} {} · {} / 128 {} · {bytes} B / 1 MiB · {} {}",
+            versions.len(),
+            tr("collect.summary"),
+            data.items.len(),
+            tr("collect.items"),
+            tr("collect.skip"),
+            data.skipped.len() + data.omitted
+        );
+        body = body
+            .child(
+                row()
+                    .child(option(shell, "collect.links", Some(Format::Links)))
+                    .child(option(shell, "collect.quote", Some(Format::Quote)))
+                    .child(option(shell, "collect.full", Some(Format::Full)))
+                    .child(option(shell, "collect.hide", None)),
+            )
+            .child(text(count).text_color(|| color("ink-2")));
+        for (i, item) in data.items.iter().enumerate() {
+            body = body.child(item_row(shell, &data, i, item, hide));
+        }
+        for (name, reason) in &data.skipped {
+            body = body.child(
+                container()
+                    .rounded(px(6.0))
+                    .p(px(6.0))
+                    .border(border_width)
+                    .border_dashed()
+                    .border_color(|| color("warning-fg"))
+                    .bg(|| color("apricot-soft"))
+                    .child(
+                        text(format!(
+                            "– {} · {} — {}",
+                            tr("collect.skip"),
+                            short_name(name, hide),
+                            tr(reason)
+                        ))
+                        .text_color(|| color("warning-fg")),
+                    ),
+            );
+        }
+        if data.omitted > 0 {
+            body = body.child(
+                text(format!("{} · {}", tr("collect.more"), data.omitted))
                     .text_color(|| color("warning-fg")),
-                ),
-        );
+            );
+        }
+        if data.items.is_empty() {
+            return body.child(text(tr("collect.empty")));
+        }
     }
-    if data.omitted > 0 {
-        body = body.child(
-            text(format!("{} · {}", tr("collect.more"), data.omitted))
-                .text_color(|| color("warning-fg")),
-        );
+    let (content, missing) = compose(&data, state.mode.get(), hide);
+    let payload = Rc::new(content);
+    if missing {
+        body = body.child(text(tr("collect.noLink")).text_color(|| color("warning-fg")));
     }
-    if data.items.is_empty() {
-        return body.child(text(tr("collect.empty")));
-    }
-    let payload = Rc::new(compose(&data.items, state.mode.get(), hide));
     let ranges = preview_pages(&payload);
     let page = state.page.get().min(ranges.len() - 1);
     let mut heading = row().child(text(format!(
@@ -343,6 +454,13 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
     );
     if payload.len() > scan::BYTES {
         return body.child(text(tr("collect.limit")).text_color(|| color("warning-fg")));
+    }
+    if let Some(destination) = &data.destination {
+        let (label, kind) = match destination {
+            Destination::Insert(_) => ("collect.insert", Output::Insert),
+            Destination::Save(_) => ("collect.createOnly", Output::Save),
+        };
+        return body.child(output(shell, tr(label), &data, &payload, kind));
     }
     let mut draft = container()
         .gap(px(6.))
