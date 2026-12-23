@@ -305,6 +305,9 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
             .as_nanos()
     ));
     fs::create_dir(&dir).unwrap();
+    // Workbench::open resolves the path before constructing the tab. A runner's
+    // TEMP can use an 8.3 alias that the identity guard correctly rejects.
+    let dir = dir.canonicalize().unwrap();
     let path = dir.join("原始 文件.txt");
     fs::write(&path, b"original").unwrap();
     inspect(&mut core, move || {
@@ -319,6 +322,7 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         let entry = hit.capture().unwrap();
         let shell_path = explorer_path(&entry).unwrap();
         assert_eq!(shell_path.file_name(), path.file_name());
+        assert_eq!(shell_path.canonicalize().unwrap(), path);
         assert!(!shell_path.to_string_lossy().starts_with(r"\\?\"));
         assert!(entry.matches(&shell_path));
         assert!(
