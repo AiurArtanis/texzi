@@ -123,7 +123,7 @@ fn item_row(shell: &Rc<Shell>, data: &Rc<Preview>, i: usize, item: &Item, hide: 
 
 #[derive(Copy, Clone)]
 enum Output {
-    Draft((u64, bool), bool),
+    Draft((u64, bool, u64), bool),
     Insert,
     Save,
     Copy,
