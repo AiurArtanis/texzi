@@ -79,12 +79,11 @@ impl Page {
             .as_ref()
             .and_then(|root| h.path.strip_prefix(root).ok())
             .unwrap_or(&h.path);
-        let draft = self.dirty
-            || self.root.is_some() && h.stamp.as_ref().is_some_and(|st| st.draft.is_some());
+        let draft = self.dirty || h.stamp.as_ref().is_some_and(|st| st.dirty_at_capture);
         if draft {
-            format!("{} · {}", name.display(), tr("resultsDoc.draft"))
+            format!("{} · {}", display_path(name), tr("resultsDoc.draft"))
         } else {
-            name.display().to_string()
+            display_path(name)
         }
     }
     fn plain(&self) -> String {
@@ -127,7 +126,7 @@ fn describe(
 ) -> String {
     format!(
         "{} · {} · {} {} · {} {} {} {}",
-        root.display(),
+        crate::i18n::format("spotlight.scope", &[("label", &display_path(root))]),
         flags.description(),
         tr("resultsDoc.exclude"),
         rules.exclude_globs.join(", "),
@@ -351,6 +350,7 @@ async fn refresh_local(s: &Rc<Shell>, old: &Page) -> Option<Page> {
     let (id, previous, rich, scoped) = old.local?;
     let doc = s.docs.with(|ds| ds.iter().find(|d| d.id == id).cloned())?;
     let (snap, _) = doc.source.search_snapshot().ok()?;
+    let dirty = doc.source.is_dirty().ok()?;
     if doc.displayed_rich() != rich || doc.gate.busy() {
         return None;
     }
@@ -412,7 +412,7 @@ async fn refresh_local(s: &Rc<Shell>, old: &Page) -> Option<Page> {
             )
         },
         hits,
-        dirty: doc.source.is_dirty().ok()?,
+        dirty,
         local: Some((id, snap.revision.0, rich, scoped)),
     })
 }
@@ -464,7 +464,16 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
     let open = s.clone();
     let active = s.results.active;
     let title = s.results.get(id).map(|p| p.title()).unwrap_or_default();
-    let tab = view().flex_row().items_center().h(px(32.));
+    let here = element_ref();
+    if !shelf {
+        tab_drag::reveal_when_active(&s, here, move || active.get() == Some(id));
+    }
+    let tab = view()
+        .element_ref(&here)
+        .flex_row()
+        .items_center()
+        .h(px(32.))
+        .flex_shrink_0();
     (if shelf { tab.w_full() } else { tab.w(px(166.)) })
         .bg(move || {
             if active.get() == Some(id) {
@@ -497,7 +506,9 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
         .size_full()
         .min_w(px(0.))
         .min_h(px(0.))
-        .p(px(12.))
+        .p(px(8.))
+        .bg(|| color("paper"))
+        .text_color(|| color("ink-1"))
         .gap(px(6.));
     let Some(page) = s.results.get(id) else {
         return content;
@@ -510,41 +521,69 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
     let editable = page.clone();
     let gather = s.clone();
     let collected = page.clone();
-    content = content
-        .child(text(page.title()))
-        .child(text(page.description.clone()))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(
-                    nsh_base::button()
-                        .child(text(tr("resultsDoc.refresh")))
-                        .on_press(move |_: &()| refresh(&refresh_s, &refresh_p)),
-                )
-                .child(
-                    nsh_base::button()
-                        .child(text(tr("resultsDoc.copy")))
-                        .on_press(move |_: &()| copy(&copy_s, copy_p.plain())),
-                )
-                .child(
-                    nsh_base::button()
-                        .child(text(tr("resultsDoc.edit")))
-                        .on_press(move |_: &()| {
-                            match collect::independent(&edit, &editable.plain()) {
+    content = content.child(
+        view()
+            .bg(|| color("paper-subtle"))
+            .border(border_width)
+            .border_color(|| color("seam-strong"))
+            .rounded(px(10.))
+            .px(px(12.))
+            .py(px(8.))
+            .gap(px(6.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(shell_glyph("search-to-doc", 15.))
+                    .child(
+                        text(page.title())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate(),
+                    ),
+            )
+            .child(
+                text(page.description.clone())
+                    .label(page.description.clone())
+                    .accessible(true)
+                    .text_color(secondary_foreground)
+                    .text_size(px(font_size("meta")))
+                    .number_of_lines(3)
+                    .text_overflow(EllipsizeMode::Middle),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        view::folder_search_button(tr("resultsDoc.refresh"), false)
+                            .border_color(|| color("seam-strong"))
+                            .on_press(move |_: &()| refresh(&refresh_s, &refresh_p)),
+                    )
+                    .child(
+                        view::folder_search_button(tr("resultsDoc.copy"), false)
+                            .border_color(|| color("seam-strong"))
+                            .on_press(move |_: &()| copy(&copy_s, copy_p.plain())),
+                    )
+                    .child(
+                        view::folder_search_button(tr("resultsDoc.edit"), true).on_press(
+                            move |_: &()| match collect::independent(&edit, &editable.plain()) {
                                 Ok(source) => {
                                     edit.add_with_mode(source, None, Some(false));
                                 }
                                 Err(e) => edit.notice.set(e),
-                            }
-                        }),
-                )
-                .child(
-                    icon_button("blitz-collect", tr("command.texzi.blitz.collect"), 28., 16.)
-                        .on_press(move |_: &()| collect::results(&gather, collected.collect())),
-                ),
-        );
+                            },
+                        ),
+                    )
+                    .child(
+                        icon_button("blitz-collect", tr("command.texzi.blitz.collect"), 28., 16.)
+                            .on_press(move |_: &()| collect::results(&gather, collected.collect())),
+                    ),
+            ),
+    );
     let listing = Rc::new(Listing::from_page(&page));
     let focused = signal(false);
     let select_text = signal(false);
@@ -585,9 +624,18 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
             view()
                 .flex_row()
                 .items_center()
+                .flex_wrap()
                 .gap(px(8.))
                 .child(
-                    nsh_base::button()
+                    view::search_action(false)
+                        .border_color(|| color("seam-strong"))
+                        .bg(move || {
+                            if select_text.get() {
+                                color("selected-bg")
+                            } else {
+                                recessed_surface()
+                            }
+                        })
                         .child(text(move || {
                             if select_text.get() {
                                 tr("resultsDoc.navigate")
@@ -598,8 +646,8 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
                         .on_press(move |_: &()| select_text.update(|v| *v = !*v)),
                 )
                 .child(
-                    nsh_base::button()
-                        .child(text(tr("resultsDoc.copySelection")))
+                    view::folder_search_button(tr("resultsDoc.copySelection"), false)
+                        .border_color(|| color("seam-strong"))
                         .on_press(move |_: &()| {
                             if let Some(api) = reference.api::<EditorApi>() {
                                 let selection = api.selected_text();
@@ -611,27 +659,36 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
                 ),
         )
         .child(
-            view().flex_1().min_h(px(0.)).min_w(px(0.)).child(
-                editor()
-                    .component_ref(&reference)
-                    .application_shortcuts(vec!["enter".into()])
-                    .on_focus(move |_: &()| focused.set(true))
-                    .on_blur(move |_: &()| focused.set(false))
-                    .read_only(true)
-                    .soft_wrap(true)
-                    .line_numbers(false)
-                    .accessibility_label(tr("resultsDoc.title"))
-                    .value(Some(raw.into()))
-                    .decorations(move || marks.clone())
-                    .on_text_press(move |event: &EditorTextPressEvent| {
-                        if !select_text.get() && event.clicks == 1 {
-                            listing.jump(&s, &page, event.position);
-                        }
-                    })
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.)),
-            ),
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .rounded(px(10.))
+                .border(border_width)
+                .border_color(|| color("seam-strong"))
+                .bg(|| color("paper"))
+                .overflow_hidden()
+                .child(
+                    editor()
+                        .component_ref(&reference)
+                        .application_shortcuts(vec!["enter".into()])
+                        .on_focus(move |_: &()| focused.set(true))
+                        .on_blur(move |_: &()| focused.set(false))
+                        .read_only(true)
+                        .soft_wrap(true)
+                        .line_numbers(false)
+                        .accessibility_label(tr("resultsDoc.title"))
+                        .value(Some(raw.into()))
+                        .decorations(move || marks.clone())
+                        .on_text_press(move |event: &EditorTextPressEvent| {
+                            if !select_text.get() && event.clicks == 1 {
+                                listing.jump(&s, &page, event.position);
+                            }
+                        })
+                        .flex_1()
+                        .min_h(px(0.))
+                        .min_w(px(0.)),
+                ),
         )
 }
 
@@ -763,6 +820,39 @@ impl Listing {
             })
         });
     }
+}
+
+#[cfg(test)]
+pub(in crate::app_shell) fn publish_folder_fixture(s: &Rc<Shell>, root: PathBuf) -> String {
+    let drafts = replace::drafts::capture(s, &root);
+    let report = scan_documents(
+        root.clone(),
+        "星轨".into(),
+        Flags::default(),
+        Arc::new(AtomicBool::new(false)),
+        Default::default(),
+        None,
+        drafts,
+    );
+    assert_eq!(report.hits.len(), 4);
+    assert!(
+        report
+            .hits
+            .iter()
+            .all(|h| h.stamp.as_ref().unwrap().draft.is_some())
+    );
+    s.root.set(Some(root.clone()));
+    s.search_rules.set(s.settings.folder_rules(&root));
+    s.search_query.set("星轨".into());
+    s.search_scope.set(SearchScope::Folder);
+    s.search_origin
+        .set(Some((root, "星轨".into(), s.search_flags.get())));
+    s.hits.set(report.hits);
+    s.panel.set("folder".into());
+    open(s);
+    let page = s.results.get(s.results.active.get().unwrap()).unwrap();
+    assert!(!page.description.contains(r"\?"));
+    page.plain()
 }
 
 #[cfg(test)]

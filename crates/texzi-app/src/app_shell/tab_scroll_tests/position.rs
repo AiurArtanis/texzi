@@ -640,3 +640,95 @@ fn cold_batch_keeps_selected_tab_visible_when_title_space_settles() {
     }
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn three_documents_reveal_read_only_results_inside_the_live_strip() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let root = std::env::temp_dir().join(format!("texzi-results-tabs-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let paths = ["东甲", "西乙"].map(|folder| {
+        let dir = root.join(folder);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("同名.md");
+        std::fs::write(
+            &path,
+            if folder == "东甲" {
+                "前星轨后星轨"
+            } else {
+                "星轨"
+            },
+        )
+        .unwrap();
+        path
+    });
+    let (mut core, mut m) = scene(false, 960., 16, &rt);
+    let files = paths.clone();
+    let dir = root.clone();
+    let (strip, listing) = inspect(&mut core, move |s| {
+        let old = [
+            fixture_document(&s, FIRST).id,
+            fixture_document(&s, SECOND).id,
+        ];
+        for path in files {
+            s.add_with_mode(
+                NativeView::open_file(&path).unwrap(),
+                Some(path),
+                Some(false),
+            );
+        }
+        for id in old {
+            s.remove_tab(id, CloseHistory::Forget);
+        }
+        let draft = collect::independent(&s, "星轨").unwrap();
+        s.add_with_mode(draft, None, Some(false));
+        assert_eq!(s.docs.with(|d| d.len()), 3);
+        let listing = results::publish_folder_fixture(&s, dir);
+        (s.tab_drag.strip.node().unwrap(), listing)
+    });
+    m.pump(&mut core);
+    for _ in 0..3 {
+        for &(id, offset) in &m.scrolls {
+            if id == strip {
+                core.set_scroll_offset(id, offset, u32::MAX);
+            }
+        }
+        core.run_frame(std::time::Instant::now());
+        m.pump(&mut core);
+    }
+    let bounds = |label: &str| {
+        let id = m
+            .labels
+            .iter()
+            .find(|(_, name)| name.as_str() == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .0;
+        core.measure(*id).unwrap()
+    };
+    let track = core.measure(strip).unwrap();
+    let title = bounds("搜索结果 · 只读 · 星轨");
+    let close = bounds("关闭搜索结果");
+    let add = bounds("新建标签");
+    eprintln!("track={track:?} title={title:?} close={close:?} add={add:?}");
+    assert!(title.page.x.0 >= track.page.x.0 - 1. && title.frame.size.width.0 > 40.);
+    assert!(title.page.x.0 + title.frame.size.width.0 <= close.page.x.0 + 1.);
+    assert!(
+        close.page.x.0 + close.frame.size.width.0 <= track.page.x.0 + track.frame.size.width.0 + 1.
+    );
+    assert!(track.page.x.0 + track.frame.size.width.0 <= add.page.x.0 + 1.);
+    assert_eq!(listing.matches("未保存缓冲快照").count(), 1);
+    for folder in ["东甲", "西乙"] {
+        assert!(listing.lines().any(|l| l == format!(r"{folder}\同名.md")));
+    }
+    TEST_SHELL.take();
+    drop(core);
+    for path in paths {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}

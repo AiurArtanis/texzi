@@ -85,7 +85,11 @@ fn option(
         .on_press(move |_: &()| find_panel::sidebar_toggle(&run, which))
 }
 
-fn folder_search_button(label: &'static str, primary: bool) -> nsh_base::ButtonElement {
+pub(super) fn folder_search_button(label: &'static str, primary: bool) -> nsh_base::ButtonElement {
+    search_action(primary).child(text(label).text_size(px(font_size("meta"))))
+}
+
+pub(super) fn search_action(primary: bool) -> nsh_base::ButtonElement {
     center_action(nsh_base::button())
         .h(px(30.0))
         .min_w(px(56.0))
@@ -110,7 +114,6 @@ fn folder_search_button(label: &'static str, primary: bool) -> nsh_base::ButtonE
             })
         })
         .app_class("disabled:bg-(--control-face) disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
-        .child(text(label).text_size(px(font_size("meta"))))
 }
 
 fn search_hint(content: impl IntoElement) -> nsh_base::TooltipElement {
