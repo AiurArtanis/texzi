@@ -79,8 +79,16 @@ fn nonactive_unsaved_reverse_selection_is_a_fixed_snapshot_and_expires_on_revisi
 #[component]
 fn NavigationFixture() -> impl IntoElement {
     let shell = Shell::new();
-    let body = shell.add_with_mode(NativeView::fixture("新\n同\n乙"), None, Some(false));
-    let peer = shell.add_with_mode(NativeView::fixture("旧\n同\n甲"), None, Some(false));
+    let body = shell.add_with_mode(
+        NativeView::fixture("首行\n## 聚光灯行号槽标识\n相同正文\n高对比文字"),
+        None,
+        Some(false),
+    );
+    let peer = shell.add_with_mode(
+        NativeView::fixture("首行\n## 聚光灯行首标识\n相同正文\n低对比文字"),
+        None,
+        Some(false),
+    );
     open_for(&shell, body.clone());
     let left = buffer(&shell, &peer, false).unwrap();
     let right = buffer(&shell, &body, false).unwrap();
@@ -155,5 +163,88 @@ fn narrow_comparison_selects_source_and_mode_and_steps_by_hunk() {
         assert!(texts.values().any(|t| t == &badge));
         let id = target(key).0;
         assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+    }
+}
+
+#[test]
+fn comparison_keeps_aligned_columns_and_highlights_the_second_and_fourth_rows() {
+    use crate::app_shell::reading_column_tests::settle_layout;
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(960.), px(640.)));
+    core.set_environment(Environment {
+        os: Os::Windows,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<NavigationFixture>(|| ()));
+    let mut props = HashMap::new();
+    for active in [0, 1] {
+        settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props: p } => {
+                props.insert(id, p);
+            }
+            MountItem::AccessibilityLabel { id, label } => {
+                if let Some(p) = props.get_mut(&id) {
+                    p.accessibility.label = label;
+                }
+            }
+            MountItem::Delete { id } => {
+                props.remove(&id);
+            }
+            _ => {}
+        });
+        let slots = |name: &str| {
+            let mut measured = props
+                .iter()
+                .filter_map(|(&id, p)| {
+                    (p.test_id.as_deref() == Some(name))
+                        .then(|| core.measure(id))
+                        .flatten()
+                })
+                .collect::<Vec<_>>();
+            measured.sort_by(|a, b| {
+                a.page
+                    .y
+                    .0
+                    .total_cmp(&b.page.y.0)
+                    .then(a.page.x.0.total_cmp(&b.page.x.0))
+            });
+            measured
+        };
+        let hd = slots("texzi.compare.headings");
+        assert_eq!(hd.len(), 1);
+        assert!((hd[0].frame.size.height.0 - 39.).abs() <= 1., "{hd:?}");
+        let left = slots("texzi.compare.base");
+        let right = slots("texzi.compare.current");
+        assert_eq!((left.len(), right.len()), (1, 1));
+        assert!((left[0].frame.size.width.0 - right[0].frame.size.width.0).abs() <= 1.);
+        let gutter = slots("texzi.compare.gutter");
+        assert_eq!(gutter.len(), 8);
+        assert!(
+            gutter
+                .iter()
+                .all(|m| (m.frame.size.width.0 - 34.).abs() <= 1.)
+        );
+        let del = slots("texzi.compare.deleted");
+        let add = slots("texzi.compare.inserted");
+        let plain = slots("texzi.compare.neutral");
+        assert_eq!((del.len(), add.len(), plain.len()), (2, 2, 4));
+        for n in 0..2 {
+            assert_eq!(plain[n * 2].page.y, gutter[n * 4].page.y);
+            assert_eq!(del[n].page.y, gutter[n * 4 + 2].page.y);
+            assert_eq!(del[n].page.y, add[n].page.y);
+            assert!((del[n].frame.size.height.0 - 22.).abs() <= 1.);
+            assert!((del[n].page.x.0 - left[0].page.x.0).abs() <= 1.);
+            assert!((add[n].page.x.0 - right[0].page.x.0).abs() <= 1.);
+        }
+        let frames = slots("texzi.compare.active-hunk");
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|m| m.page.y == del[active].page.y));
+        if active == 0 {
+            let (&next, _) = props
+                .iter()
+                .find(|(_, p)| p.accessibility.label.as_deref() == Some(tr("compare.next")))
+                .unwrap();
+            assert!(core.component_event(next, EventKind::Press, &EventPayload::None));
+        }
     }
 }
