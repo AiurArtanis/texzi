@@ -583,6 +583,10 @@ fn item(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .child(
+                    (command == "texzi.compare.open")
+                        .then(|| crate::origami_icons::glyph("compare-docs", 15.)),
+                )
                 .child(text(label).text_size(px(12.0)))
                 .child(hints::binding(command)().map(|keys| {
                     text(keys)

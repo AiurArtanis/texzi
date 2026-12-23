@@ -30,6 +30,7 @@ pub(super) fn card(s: Rc<Shell>) -> View {
         }
     });
     let header = row()
+        .child(crate::origami_icons::glyph("compare-docs", 18.))
         .child(text(tr("compare.title")).font_weight(FontWeight::SEMIBOLD))
         .child(
             text(

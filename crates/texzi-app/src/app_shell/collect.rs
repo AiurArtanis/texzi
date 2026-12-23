@@ -201,6 +201,11 @@ pub(super) fn reopen(shell: &Rc<Shell>) {
 }
 
 pub(super) fn open(shell: &Rc<Shell>) {
+    // The active results tab owns this command even if a tree selection
+    // or an earlier collection preview is still alive in the background.
+    if super::results::collect_active(shell) {
+        return;
+    }
     let chosen = tree::picked(shell);
     if !chosen.is_empty() {
         paths(shell, chosen);

@@ -223,6 +223,15 @@ fn select(s: &Rc<Shell>, id: u64) {
     s.show_documents();
     s.results.active.set(Some(id));
 }
+pub(in crate::app_shell) fn collect_active(s: &Rc<Shell>) -> bool {
+    let Some(id) = s.results.active.get() else {
+        return false;
+    };
+    if let Some(page) = s.results.get(id) {
+        collect::results(s, page.collect());
+    }
+    true
+}
 pub(in crate::app_shell) fn open(s: &Rc<Shell>) {
     let id = s.results.next.get();
     let Some(page) = capture(s, id) else {

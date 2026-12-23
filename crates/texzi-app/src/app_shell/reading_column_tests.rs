@@ -659,3 +659,61 @@ fn editor_status_stays_clear_of_first_line_and_releases_its_space() {
 
 #[cfg(windows)]
 mod first_width;
+
+#[component]
+fn InlinePaperFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    shell.add_with_mode(
+        NativeView::fixture("左 `inline266` 右\n\n```rust\nfence266\n```\n"),
+        Some("inline-paper.md".into()),
+        Some(true),
+    );
+    render_shell(shell)
+}
+
+#[test]
+fn inline_code_paper_reaches_the_rich_leaf_but_not_the_fence() {
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<InlinePaperFixture>(|| ()));
+    let pairs = crate::origami::inline_code_edges();
+    let mut inline = None;
+    let mut fence = false;
+    settle_layout(&mut core, |item| {
+        if let MountItem::Text { text, .. } = item {
+            for (needle, code) in [("inline266", true), ("fence266", false)] {
+                let Some((before, _)) = text.text.split_once(needle) else {
+                    continue;
+                };
+                let index = before.encode_utf16().count() as u32;
+                let bg = text.background_at(index);
+                if code {
+                    assert!(text.background_at(0).is_none());
+                    inline = Some(bg);
+                } else {
+                    assert!(!bg.is_some_and(|b| pairs.iter().any(|(c, _)| *c == b.color)));
+                    fence = true;
+                }
+            }
+        }
+    });
+    let paper = inline.expect("marked text mounted").expect("chip fill");
+    eprintln!("mounted code paper {paper:?} fence={fence}");
+    assert!(fence);
+    assert_eq!(
+        (paper.radius, paper.top, paper.bottom),
+        (px(4.), px(1.), px(1.))
+    );
+    assert!(pairs.iter().any(|(c, _)| *c == paper.color));
+}
