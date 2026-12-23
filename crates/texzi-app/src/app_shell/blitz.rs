@@ -188,6 +188,8 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 
 pub(super) struct Blitz {
     binding: workbench::Binding,
+    // A collection stays internal across close/reopen and shortcut invocations.
+    collection: Cell<bool>,
     draft_plain: Cell<Option<ComponentRef<nsh_base::editor::Editor>>>,
     draft_rich: Cell<Option<ComponentRef<nsh_base::rich_editor::view::RichEditor>>>,
     motion: motion::Motion,
@@ -254,6 +256,7 @@ impl Blitz {
         };
         Rc::new(Self {
             binding: Default::default(),
+            collection: Cell::new(false),
             draft_plain: Cell::new(None),
             draft_rich: Cell::new(None),
             motion: motion::Motion::new(),
@@ -492,6 +495,7 @@ impl Blitz {
             },
             texzi_document::InputKind::Structural,
         )?;
+        self.collection.set(true);
         self.source.notify();
         if let Some(previous) = backup {
             let doc = shell.unlisted_document(previous, None, Some(false));
@@ -501,6 +505,16 @@ impl Blitz {
         self.editor_generation.update(|generation| *generation += 1);
         Ok(())
     }
+    fn collection_invocation(&self, invocation: Invocation) -> Invocation {
+        if self.collection.get() {
+            #[cfg(windows)]
+            self.opening_source.take();
+            Invocation::Internal
+        } else {
+            invocation
+        }
+    }
+
     fn focus_window(&self) {
         if self.motion.folding.get_untracked() {
             return;
@@ -521,6 +535,7 @@ impl Blitz {
             self.focus_window();
             return;
         }
+        let invocation = self.collection_invocation(invocation);
         if !self.opened_once.replace(true) {
             self.gate.to_rich();
         }
@@ -769,6 +784,7 @@ impl Blitz {
                 #[cfg(windows)]
                 self.unconfirmed_drafts
                     .update(|drafts| drafts.retained = false);
+                self.collection.set(false);
             }
             Err(error) => self.gate.status.set(error),
         }
@@ -2745,7 +2761,10 @@ mod tests {
             }
         }
 
-        fn probe(delivery: Result<(), InsertError>, focus_restored: bool) -> Rc<WritebackProbe> {
+        pub(super) fn probe(
+            delivery: Result<(), InsertError>,
+            focus_restored: bool,
+        ) -> Rc<WritebackProbe> {
             Rc::new(WritebackProbe {
                 delivery,
                 insertions: RefCell::default(),
@@ -3533,18 +3552,37 @@ mod tests {
         let old = blitz.collection_stamp().unwrap();
         assert!(blitz.collect(&shell, stamp, "拒绝", false).is_err());
         assert_eq!(blitz.draft().unwrap(), "旧稿");
+        #[cfg(windows)]
+        let old_target = writeback::probe(Ok(()), true);
+        #[cfg(windows)]
+        let bind = || {
+            blitz
+                .invocation
+                .set(Some(Invocation::WritebackProbe(old_target.clone())));
+            blitz.ticket.replace(Some(delivery::Permit {
+                generation: blitz.generation.get(),
+            }));
+        };
+        #[cfg(windows)]
+        bind();
         shell.panel.set(collect::PANEL.into());
         collect::cancel(&shell);
         assert_eq!(blitz.collection_stamp(), Some(old));
+        #[cfg(windows)]
+        assert!(blitz.ticket.borrow().is_some());
         blitz.source.set_composing(true);
         assert!(blitz.collect(&shell, old, "拒绝", true).is_err());
         blitz.source.set_composing(false);
         blitz.collect(&shell, old, "新稿\n🌟", true).unwrap();
         assert_eq!(blitz.draft().unwrap(), "旧稿\n\n新稿\n🌟");
+        #[cfg(windows)]
+        assert!(blitz.ticket.borrow().is_none());
         assert!(!blitz.show_insert());
         blitz.gate.shell_history(true).unwrap();
         assert_eq!(blitz.draft().unwrap(), "旧稿");
         let n = shell.docs.with_untracked(Vec::len);
+        #[cfg(windows)]
+        bind();
         blitz
             .collect(&shell, blitz.collection_stamp().unwrap(), "新稿", false)
             .unwrap();
@@ -3554,6 +3592,15 @@ mod tests {
             Some(Invocation::Internal)
         ));
         assert!(!blitz.show_insert());
+        #[cfg(windows)]
+        {
+            assert!(blitz.ticket.borrow().is_none());
+            assert!(matches!(
+                blitz.collection_invocation(Invocation::WritebackProbe(old_target.clone())),
+                Invocation::Internal
+            ));
+            assert!(old_target.insertions.borrow().is_empty());
+        }
         let docs = shell.docs.get_untracked();
         assert_eq!(docs.len(), n + 1);
         assert!(docs[n].path.get_untracked().is_none());
