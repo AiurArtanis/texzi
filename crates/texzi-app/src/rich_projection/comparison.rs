@@ -48,6 +48,12 @@ mod tests {
             comparison_text("|A|B|\n|---|---|\n|**C**|D|").as_deref(),
             Some("A\tB\nC\tD")
         );
+        // The current rich reader parses the leading strong mark as
+        // the start of another paragraph, leaving a literal pipe.
+        assert_eq!(
+            comparison_text("A|B\n---|---\n**C**|D").as_deref(),
+            Some("A\tB\nC|D")
+        );
         assert_eq!(comparison_text(""), Some(String::new()));
     }
 
