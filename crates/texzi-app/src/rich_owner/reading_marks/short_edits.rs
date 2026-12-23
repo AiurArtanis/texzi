@@ -119,7 +119,8 @@ fn peer_refresh_and_structural_steps_do_not_inherit_line_ordinals() {
     assert_eq!(split.doc, full.doc);
     assert!(split.paragraph_lines.get().is_none());
     assert_eq!(marks(&split), general_marks(&full));
-    assert_eq!(marks(&split).0, 3);
+    assert_eq!(marks(&split).1.len(), 3);
+    assert_eq!(marks(&split).0, 5);
 }
 
 #[test]

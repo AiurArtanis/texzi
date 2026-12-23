@@ -908,3 +908,31 @@ fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
         assert_eq!(w.save(), edited.as_bytes());
     });
 }
+
+#[test]
+fn wrapped_paragraph_has_one_physical_marker_in_both_panes() {
+    let long = "wrap ".repeat(45);
+    let raw = format!("AB\ncontinued\n\n{long}last\nline 5\nline 6\n\nTail");
+    with_doc(&raw, |w| {
+        let start = w.position("wrap");
+        let end = w.position("last");
+        for session in w.sessions() {
+            let first = session.coords_at_pos(start).unwrap();
+            let last = session.coords_at_pos(end).unwrap();
+            assert!(last.origin.y > first.origin.y, "{first:?} {last:?}");
+        }
+        let marks = w.action(|(_, g)| {
+            g.iter()
+                .map(|gate| {
+                    gate.source_line_marks()
+                        .1
+                        .into_iter()
+                        .map(|m| m.line)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(marks, [vec![1, 4, 8], vec![1, 4, 8]]);
+        assert_eq!(w.save(), raw.as_bytes());
+    });
+}
