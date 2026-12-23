@@ -1835,5 +1835,8 @@
   "blitz.insertRefused": "Focus restored · Insert blocked · Copy manually",
   "blitz.unverifiedHost": "Detected {name} window. The original input could not be verified.",
   "external.next": "Next",
-  "external.previous": "Previous"
+  "external.previous": "Previous",
+  "resultsDoc.heading": "Search results",
+  "resultsDoc.snapshot": "Read-only snapshot",
+  "resultsDoc.groupCount": "{count} matches"
 }

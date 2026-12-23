@@ -43,6 +43,7 @@ struct Page {
     flags: Flags,
     rules: crate::quick_open::FolderRules,
     description: String,
+    summary: String,
     hits: Vec<SearchHit>,
     dirty: bool,
     local: Option<(u64, u64, bool, bool)>,
@@ -118,6 +119,28 @@ impl Page {
             .collect()
     }
 }
+fn folder_summary(status: &SearchStatus) -> String {
+    format!("{} · {}", status.summary, status.counts)
+}
+
+fn local_summary(hits: usize, partial: bool, scoped: bool) -> String {
+    let scope = tr(if scoped {
+        "compare.selection"
+    } else {
+        "search.currentFile"
+    });
+    let completion = tr(if partial {
+        "folderSearch.partial"
+    } else {
+        "folderSearch.searchComplete"
+    });
+    let counts = crate::i18n::format(
+        "folderSearch.summary",
+        &[("completion", &completion), ("count", &hits)],
+    );
+    format!("{scope} · {counts}")
+}
+
 fn describe(
     root: &Path,
     flags: Flags,
@@ -152,6 +175,7 @@ fn capture(s: &Rc<Shell>, id: u64) -> Option<Page> {
         Page {
             id,
             description: describe(&root, flags, &rules, &s.search_notice.get()),
+            summary: folder_summary(&s.search_notice.get()),
             root: Some(root),
             query,
             flags,
@@ -179,6 +203,7 @@ fn capture(s: &Rc<Shell>, id: u64) -> Option<Page> {
         }
         Page {
             id,
+            summary: local_summary(hits.len(), partial, find_panel::sidebar_scope(s).0),
             description: format!(
                 "{} · {} {}",
                 find_panel::sidebar_scope(s).2,
@@ -327,7 +352,8 @@ fn refresh(s: &Rc<Shell>, old: &Rc<Page>) {
                 s.notice.set(tr("resultsDoc.stale").into());
                 return;
             }
-            let description = describe(&root, flags, &old.rules, &r.status());
+            let status = r.status();
+            let description = describe(&root, flags, &old.rules, &status);
             replace_page(
                 &s,
                 &old,
@@ -339,6 +365,7 @@ fn refresh(s: &Rc<Shell>, old: &Rc<Page>) {
                     rules: old.rules.clone(),
                     hits: r.hits,
                     description,
+                    summary: folder_summary(&status),
                     dirty: false,
                     local: None,
                 },
@@ -397,6 +424,11 @@ async fn refresh_local(s: &Rc<Shell>, old: &Page) -> Option<Page> {
         query: old.query.clone(),
         flags: old.flags,
         rules: Default::default(),
+        summary: if scoped {
+            old.summary.clone()
+        } else {
+            local_summary(hits.len(), partial, false)
+        },
         description: if scoped {
             old.description.clone()
         } else {
@@ -501,15 +533,84 @@ pub(in crate::app_shell) fn body(s: Rc<Shell>, id: u64) -> View {
     with_editor(s, id, reference)
 }
 
+fn tool(label: &'static str) -> nsh_base::ButtonElement {
+    view::folder_search_button(label, false)
+        .accessibility_label(label)
+        .border_color(|| color("seam-strong"))
+        .bg(|| color("paper"))
+}
+
+fn tools() -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .min_w(px(0.))
+}
+
+fn step_button(
+    s: &Rc<Shell>,
+    page: &Rc<Page>,
+    listing: &Rc<Listing>,
+    reference: ComponentRef<Editor>,
+    previous: bool,
+) -> nsh_base::ButtonElement {
+    let s = s.clone();
+    let page = page.clone();
+    let listing = listing.clone();
+    tool(tr(if previous {
+        "find.previous"
+    } else {
+        "find.next"
+    }))
+    .test_id(if previous {
+        "texzi.results.previous"
+    } else {
+        "texzi.results.next"
+    })
+    .accessibility_label(tr(if previous {
+        "command.texzi.find.previous"
+    } else {
+        "command.texzi.find.next"
+    }))
+    .disabled(listing.marks.is_empty())
+    .on_press(move |_: &()| {
+        if s.results.active.get() != Some(page.id)
+            || !s
+                .results
+                .get(page.id)
+                .is_some_and(|p| Rc::ptr_eq(&p, &page))
+            || s.modal.get()
+            || s.handoff_pending.get()
+        {
+            return;
+        }
+        if let Some(api) = reference.api::<EditorApi>() {
+            let at = api.selections().last().map(|sel| sel.head);
+            if let Some(range) = listing.step(at, previous) {
+                // Keep the caret on the hit start so Enter always uses
+                // this hit even when an adjacent match starts at its end.
+                api.set_selections(vec![nsh_base::editor::EditorSelection::new(
+                    range.end,
+                    range.start,
+                )]);
+                api.focus();
+                api.reveal_position(range.start, true);
+            }
+        }
+    })
+}
+
 fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
-    let mut content = view()
+    let content = view()
         .size_full()
         .min_w(px(0.))
         .min_h(px(0.))
         .p(px(8.))
         .bg(|| color("paper"))
         .text_color(|| color("ink-1"))
-        .gap(px(6.));
+        .gap(px(8.));
     let Some(page) = s.results.get(id) else {
         return content;
     };
@@ -521,73 +622,197 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
     let editable = page.clone();
     let gather = s.clone();
     let collected = page.clone();
-    content = content.child(
-        view()
-            .bg(|| color("paper-subtle"))
-            .border(border_width)
-            .border_color(|| color("seam-strong"))
-            .rounded(px(10.))
-            .px(px(12.))
-            .py(px(8.))
-            .gap(px(6.))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(shell_glyph("search-to-doc", 15.))
-                    .child(
-                        text(page.title())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate(),
-                    ),
-            )
-            .child(
-                text(page.description.clone())
-                    .label(page.description.clone())
-                    .accessible(true)
-                    .text_color(secondary_foreground)
-                    .text_size(px(font_size("meta")))
-                    .number_of_lines(3)
-                    .text_overflow(EllipsizeMode::Middle),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(
-                        view::folder_search_button(tr("resultsDoc.refresh"), false)
-                            .border_color(|| color("seam-strong"))
-                            .on_press(move |_: &()| refresh(&refresh_s, &refresh_p)),
-                    )
-                    .child(
-                        view::folder_search_button(tr("resultsDoc.copy"), false)
-                            .border_color(|| color("seam-strong"))
-                            .on_press(move |_: &()| copy(&copy_s, copy_p.plain())),
-                    )
-                    .child(
-                        view::folder_search_button(tr("resultsDoc.edit"), true).on_press(
-                            move |_: &()| match collect::independent(&edit, &editable.plain()) {
-                                Ok(source) => {
-                                    edit.add_with_mode(source, None, Some(false));
-                                }
-                                Err(e) => edit.notice.set(e),
-                            },
-                        ),
-                    )
-                    .child(
-                        icon_button("blitz-collect", tr("command.texzi.blitz.collect"), 28., 16.)
-                            .on_press(move |_: &()| collect::results(&gather, collected.collect())),
-                    ),
-            ),
-    );
     let listing = Rc::new(Listing::from_page(&page));
     let focused = signal(false);
     let select_text = signal(false);
+    let wrap = signal(false);
+    let details = signal(false);
     let selected = s.clone();
+    let full = page.clone();
+    let title = format!("{} · {}", tr("resultsDoc.heading"), page.query);
+    let scope = page
+        .root
+        .as_ref()
+        .and_then(|root| root.file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    let summary = scope.map_or_else(
+        || page.summary.clone(),
+        |name| format!("{name} · {}", page.summary),
+    );
+    let header = view()
+        .test_id("texzi.results.header")
+        .min_w(px(0.))
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(8.))
+        .bg(|| color("paper-subtle"))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(shell_glyph("search-to-doc", 16.))
+                .child(
+                    text(title.clone())
+                        .label(title)
+                        .accessible(true)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                )
+                .child(
+                    text(tr("resultsDoc.snapshot"))
+                        .test_id("texzi.results.snapshot")
+                        .text_size(px(font_size("meta")))
+                        .bg(|| color("selected-bg"))
+                        .text_color(|| color("selected-text"))
+                        .rounded(px(7.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    tool(tr("shell.details"))
+                        .test_id("texzi.results.details")
+                        .selected(move || details.get())
+                        .style_when(
+                            move || details.get(),
+                            |style| {
+                                style
+                                    .bg(|| color("selected-bg"))
+                                    .text_color(|| color("selected-text"))
+                            },
+                        )
+                        .on_press(move |_: &()| details.update(|v| *v = !*v)),
+                ),
+        )
+        .child(
+            text(summary.clone())
+                .test_id("texzi.results.summary")
+                .label(summary)
+                .accessible(true)
+                .text_color(secondary_foreground)
+                .text_size(px(font_size("meta")))
+                .number_of_lines(1)
+                .text_overflow(EllipsizeMode::Tail),
+        )
+        .child(when(
+            move || details.get(),
+            move || {
+                let description = format!("{}\n{}", full.title(), full.description);
+                text(description.clone())
+                    .test_id("texzi.results.description")
+                    .label(description)
+                    .accessible(true)
+                    .text_size(px(font_size("meta")))
+                    .text_color(secondary_foreground)
+            },
+        ));
+    let document_tools = tools()
+        .child(
+            tool(tr("resultsDoc.refresh")).on_press(move |_: &()| refresh(&refresh_s, &refresh_p)),
+        )
+        .child(tool(tr("resultsDoc.copy")).on_press(move |_: &()| copy(&copy_s, copy_p.plain())))
+        .child(
+            view::folder_search_button(tr("resultsDoc.edit"), true)
+                .accessibility_label(tr("resultsDoc.edit"))
+                .on_press(
+                    move |_: &()| match collect::independent(&edit, &editable.plain()) {
+                        Ok(source) => {
+                            edit.add_with_mode(source, None, Some(false));
+                        }
+                        Err(e) => edit.notice.set(e),
+                    },
+                ),
+        )
+        .child(
+            icon_button("blitz-collect", tr("command.texzi.blitz.collect"), 30., 16.)
+                .border(border_width)
+                .border_color(|| color("seam-strong"))
+                .bg(|| color("paper"))
+                .on_press(move |_: &()| collect::results(&gather, collected.collect())),
+        );
+    let navigation = tools()
+        .child(step_button(&s, &page, &listing, reference, true))
+        .child(step_button(&s, &page, &listing, reference, false))
+        .child(
+            tool(tr("command.texzi.editor.toggleWrap"))
+                .test_id("texzi.results.wrap")
+                .selected(move || wrap.get())
+                .style_when(
+                    move || wrap.get(),
+                    |style| {
+                        style
+                            .bg(|| color("selected-bg"))
+                            .text_color(|| color("selected-text"))
+                    },
+                )
+                .on_press(move |_: &()| wrap.update(|v| *v = !*v)),
+        )
+        .child(
+            view::search_action(false)
+                .border_color(|| color("seam-strong"))
+                .bg(|| color("paper"))
+                .selected(move || select_text.get())
+                .style_when(
+                    move || select_text.get(),
+                    |style| {
+                        style
+                            .bg(|| color("selected-bg"))
+                            .text_color(|| color("selected-text"))
+                    },
+                )
+                .child(
+                    text(move || {
+                        tr(if select_text.get() {
+                            "resultsDoc.navigate"
+                        } else {
+                            "resultsDoc.select"
+                        })
+                    })
+                    .text_size(px(font_size("meta"))),
+                )
+                .on_press(move |_: &()| select_text.update(|v| *v = !*v)),
+        )
+        .child(
+            tool(tr("resultsDoc.copySelection")).on_press(move |_: &()| {
+                if let Some(api) = reference.api::<EditorApi>() {
+                    let selection = api.selected_text();
+                    if !selection.is_empty() {
+                        copy(&selected, selection);
+                    }
+                }
+            }),
+        );
+    let content = content.child(
+        scroll()
+            .test_id("texzi.results.controls")
+            .w_full()
+            .max_h(relative(0.58))
+            .min_h(px(0.))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .border(border_width)
+                    .border_color(|| color("seam-strong"))
+                    .bg(|| color("paper"))
+                    .child(header)
+                    .child(
+                        view()
+                            .test_id("texzi.results.tools")
+                            .border_t(border_width)
+                            .border_color(|| color("seam"))
+                            .p(px(9.))
+                            .gap(px(6.))
+                            .child(document_tools)
+                            .child(navigation),
+                    ),
+            ),
+    );
     let via_key = listing.clone();
     let keys = s.clone();
     let key_page = page.clone();
@@ -617,91 +842,71 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
             },
         );
     });
-    let marks = listing.marks.clone();
+    let marks = listing
+        .structure
+        .iter()
+        .chain(&listing.marks)
+        .cloned()
+        .collect::<Vec<_>>();
     let raw = listing.text.clone();
-    content
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(8.))
-                .child(
-                    view::search_action(false)
-                        .border_color(|| color("seam-strong"))
-                        .bg(move || {
-                            if select_text.get() {
-                                color("selected-bg")
-                            } else {
-                                recessed_surface()
-                            }
-                        })
-                        .child(text(move || {
-                            if select_text.get() {
-                                tr("resultsDoc.navigate")
-                            } else {
-                                tr("resultsDoc.select")
-                            }
-                        }))
-                        .on_press(move |_: &()| select_text.update(|v| *v = !*v)),
-                )
-                .child(
-                    view::folder_search_button(tr("resultsDoc.copySelection"), false)
-                        .border_color(|| color("seam-strong"))
-                        .on_press(move |_: &()| {
-                            if let Some(api) = reference.api::<EditorApi>() {
-                                let selection = api.selected_text();
-                                if !selection.is_empty() {
-                                    copy(&selected, selection);
-                                }
-                            }
-                        }),
-                ),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .rounded(px(10.))
-                .border(border_width)
-                .border_color(|| color("seam-strong"))
-                .bg(|| color("paper"))
-                .overflow_hidden()
-                .child(
-                    editor()
-                        .component_ref(&reference)
-                        .application_shortcuts(vec!["enter".into()])
-                        .on_focus(move |_: &()| focused.set(true))
-                        .on_blur(move |_: &()| focused.set(false))
-                        .read_only(true)
-                        .soft_wrap(true)
-                        .line_numbers(false)
-                        .accessibility_label(tr("resultsDoc.title"))
-                        .value(Some(raw.into()))
-                        .decorations(move || marks.clone())
-                        .on_text_press(move |event: &EditorTextPressEvent| {
-                            if !select_text.get() && event.clicks == 1 {
-                                listing.jump(&s, &page, event.position);
-                            }
-                        })
-                        .flex_1()
-                        .min_h(px(0.))
-                        .min_w(px(0.)),
-                ),
-        )
+    let labels = listing.clone();
+    let visible = signal(None);
+    content.child(
+        view()
+            .test_id("texzi.results.paper")
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .rounded(px(10.))
+            .border(border_width)
+            .border_color(|| color("seam-strong"))
+            .bg(|| color("paper"))
+            .overflow_hidden()
+            .child(
+                editor()
+                    .component_ref(&reference)
+                    .application_shortcuts(vec!["enter".into()])
+                    .on_focus(move |_: &()| focused.set(true))
+                    .on_blur(move |_: &()| focused.set(false))
+                    .read_only(true)
+                    .soft_wrap(move || wrap.get())
+                    .viewport_feedback(true)
+                    .on_viewport_change(move |range: &EditorRange| visible.set(Some(*range)))
+                    .line_numbers(false)
+                    .line_height(px(25.))
+                    .accessibility_label(tr("resultsDoc.title"))
+                    .value(Some(raw.into()))
+                    .decorations(move || marks.clone())
+                    .on_text_press(move |event: &EditorTextPressEvent| {
+                        if !select_text.get() && event.clicks == 1 {
+                            listing.jump(&s, &page, event.position);
+                        }
+                    })
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.)),
+            )
+            .child(dynamic(move || {
+                labels.group_counts(reference, visible.get())
+            })),
+    )
 }
 
 // Only the rendered copy uses UTF-16 coordinates. The targets retain exact source bytes.
 struct Listing {
     text: String,
     marks: Vec<EditorDecoration>,
+    structure: Vec<EditorDecoration>,
+    groups: Vec<(EditorRange, usize)>,
     rows: BTreeMap<u32, Vec<(Range<u32>, usize)>>,
 }
 impl Listing {
     fn from_page(page: &Page) -> Self {
         let mut body = String::new();
         let mut marks = Vec::new();
+        let mut structure = Vec::new();
+        let mut groups = Vec::new();
         let mut rows = BTreeMap::<u32, Vec<_>>::new();
         let mut last = None;
         let mut row = 0;
@@ -716,7 +921,44 @@ impl Listing {
                         body.push('\n');
                         row += 1;
                     }
-                    body.push_str(&page.file(hit));
+                    // Display-only metadata never enters plain(), the source
+                    // ranges or the hit index. Keep each filename on one row.
+                    let mut heading = page.file(hit).replace(['\r', '\n'], " ");
+                    let dirty =
+                        page.dirty || hit.stamp.as_ref().is_some_and(|st| st.dirty_at_capture);
+                    if !dirty {
+                        let source = if hit.stamp.as_ref().is_some_and(|st| st.draft.is_some()) {
+                            "savestatus.saved"
+                        } else {
+                            "collect.disk"
+                        };
+                        heading.push_str(" · ");
+                        heading.push_str(tr(source));
+                    }
+                    let mut group = EditorDecoration::default();
+                    group.range = EditorRange::new(
+                        EditorPosition::new(row, 0),
+                        EditorPosition::new(row, heading.encode_utf16().count() as u32),
+                    );
+                    group.line_class = Some("bg-(--surface-recessed)".into());
+                    group.class = Some("font-semibold text-(--ink-1)".into());
+                    groups.push((group.range, 0usize));
+                    let end = group.range.end;
+                    structure.push(group);
+                    if dirty {
+                        let mut draft = EditorDecoration::default();
+                        draft.range = EditorRange::new(
+                            EditorPosition::new(
+                                row,
+                                end.column - tr("resultsDoc.draft").encode_utf16().count() as u32,
+                            ),
+                            end,
+                        );
+                        draft.class =
+                            Some("text-(--warning-fg) bg-(--apricot-soft) font-semibold".into());
+                        structure.push(draft);
+                    }
+                    body.push_str(&heading);
                     body.push('\n');
                     row += 1;
                 }
@@ -726,9 +968,19 @@ impl Listing {
                 }
                 let label = format!("{}  ", hit.line);
                 prefix = label.len() as u32;
+                let mut number = EditorDecoration::default();
+                number.range = EditorRange::new(
+                    EditorPosition::new(row, 0),
+                    EditorPosition::new(row, prefix),
+                );
+                number.class = Some("bg-(--paper-subtle) text-(--number-readable)".into());
+                structure.push(number);
                 body.push_str(&label);
                 body.push_str(content);
                 last = Some((&hit.path, hit.line));
+            }
+            if let Some((_, count)) = groups.last_mut() {
+                *count += 1;
             }
             let column = |byte: usize| {
                 prefix
@@ -754,9 +1006,88 @@ impl Listing {
         Self {
             text: body,
             marks,
+            structure,
+            groups,
             rows,
         }
     }
+    // These labels live outside the selectable text. Only draw in actual
+    // free space on the same measured header row, never over a wrapped name.
+    fn group_counts(&self, reference: ComponentRef<Editor>, visible: Option<EditorRange>) -> View {
+        let mut layer = view()
+            .absolute()
+            .inset(px(0.))
+            .overflow_hidden()
+            .pointer_events(PointerEvents::None)
+            .accessible(false);
+        let (Some(visible), Some(api)) = (visible, reference.api::<EditorApi>()) else {
+            return layer;
+        };
+        let (Some((_, height)), Some((_, right))) =
+            (api.caret_viewport_bounds(), api.text_viewport_span())
+        else {
+            return layer;
+        };
+        for &(range, count) in &self.groups {
+            if !(visible.start.line..=visible.end.line).contains(&range.start.line) {
+                continue;
+            }
+            let boxes = api.range_bounds(range);
+            let Some(first) = boxes.first() else { continue };
+            let top = first.bounds.origin.y;
+            let h = first.bounds.size.height;
+            if top.0 < 0. || top.0 + h.0 > height || boxes.iter().any(|b| b.bounds.origin.y != top)
+            {
+                continue;
+            }
+            let edge = boxes
+                .iter()
+                .map(|b| b.bounds.origin.x.0 + b.bounds.size.width.0)
+                .fold(0f32, f32::max);
+            if right - edge < 110. {
+                continue;
+            }
+            layer = layer.child(
+                view()
+                    .absolute()
+                    .top(top)
+                    .left(px(edge + 8.))
+                    .right(px(14.))
+                    .h(h)
+                    .items_end()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(
+                        text(crate::i18n::format(
+                            "resultsDoc.groupCount",
+                            &[("count", &count)],
+                        ))
+                        .text_color(secondary_foreground)
+                        .text_size(px(font_size("meta")))
+                        .number_of_lines(1),
+                    ),
+            );
+        }
+        layer
+    }
+
+    fn step(&self, at: Option<EditorPosition>, previous: bool) -> Option<EditorRange> {
+        let key = |p: EditorPosition| (p.line, p.column);
+        let found = if previous {
+            self.marks
+                .iter()
+                .rev()
+                .find(|d| at.is_some_and(|p| key(d.range.start) < key(p)))
+                .or_else(|| self.marks.last())
+        } else {
+            self.marks
+                .iter()
+                .find(|d| at.is_some_and(|p| key(d.range.start) > key(p)))
+                .or_else(|| self.marks.first())
+        };
+        found.map(|d| d.range)
+    }
+
     fn target(&self, pos: EditorPosition) -> Option<usize> {
         let row = self.rows.get(&pos.line)?;
         row.iter()
@@ -918,6 +1249,7 @@ mod tests {
             flags: Flags::default(),
             rules: Default::default(),
             description: "root".into(),
+            summary: "4 matches".into(),
             hits,
             dirty: false,
             local: None,
@@ -934,6 +1266,26 @@ mod tests {
         let p = page(rows);
         let listing = Listing::from_page(&p);
         assert_eq!(listing.marks.len(), 4);
+        assert_eq!(
+            listing
+                .groups
+                .iter()
+                .map(|(r, n)| (r.start.line, *n))
+                .collect::<Vec<_>>(),
+            [(0, 2), (2, 2)]
+        );
+        assert_eq!(
+            listing
+                .structure
+                .iter()
+                .filter(|d| d.line_class.is_some())
+                .count(),
+            2
+        );
+        let initial = listing.step(None, false).unwrap();
+        let last = listing.step(Some(initial.start), true).unwrap();
+        assert_eq!(listing.target(last.start), Some(3));
+        assert_eq!(listing.step(Some(last.start), false), Some(initial));
         assert_eq!(listing.text.matches(&prefix).count(), 2);
         assert_eq!(p.plain().matches(&prefix).count(), 2);
         assert_eq!(p.collect().len(), 2);
@@ -946,6 +1298,111 @@ mod tests {
         }
         assert_eq!(listing.target(EditorPosition::new(2, 0)), None);
     }
+    #[cfg(windows)]
+    mod mounted {
+        use super::*;
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{EventKind, EventPayload, MountItem};
+
+        thread_local! {
+            static BUFFER: Cell<Option<ComponentRef<Editor>>> = const { Cell::new(None) };
+        }
+
+        #[component]
+        fn LongResultFixture() -> impl IntoElement {
+            let s = Shell::new();
+            let raw = format!("{}星轨和星轨", "前".repeat(768));
+            let ranges = raw
+                .match_indices("星轨")
+                .map(|(b, v)| b..b + v.len())
+                .collect::<Vec<_>>();
+            let mut p = page(hits("root/稿.md", &Rope::from_str(&raw), &ranges, None));
+            p.description = "D:/fixtures/root · exclude/** · 3000".into();
+            p.summary = "2 hits".into();
+            p.dirty = true;
+            s.results.tabs.set(vec![Rc::new(p)]);
+            select(&s, 1);
+            BUFFER.set(Some(s.results.reference));
+            // Leave room for a 284 DIP search rail in the regular client.
+            view()
+                .size_full()
+                .child(view().w_full().max_w(px(676.)).h_full().child(body(s, 1)))
+        }
+
+        #[test]
+        fn paper_stays_separate_and_long_line_navigation_preserves_the_snapshot() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _guard = rt.enter();
+            for (width, height, dark) in [(960., 640., false), (335., 480., true)] {
+                let size = Size::new(px(width), px(height));
+                let mut core = Core::new(ApproxTextEngine, size);
+                core.set_task_runtime(rt.handle().clone());
+                core.set_environment(Environment {
+                    os: Os::Windows,
+                    window: size,
+                    dark,
+                    reduce_motion: true,
+                    ..Default::default()
+                });
+                core.set_tokens(nsh_base::tokens_of(None).unwrap());
+                core.mount_root(&Root::of::<LongResultFixture>());
+                let mut names = BTreeMap::new();
+                for (action, column) in [
+                    ("texzi.results.next", 771),
+                    ("texzi.results.next", 774),
+                    ("texzi.results.previous", 771),
+                    ("texzi.results.wrap", 771),
+                    ("texzi.results.details", 771),
+                ] {
+                    settle_layout(&mut core, |item| {
+                        if let MountItem::ViewProps { id, props } = item
+                            && let Some(name) = props.test_id
+                        {
+                            names.insert(name.to_string(), id);
+                        }
+                    });
+                    let controls = core.measure(names["texzi.results.controls"]).unwrap();
+                    let paper = core.measure(names["texzi.results.paper"]).unwrap();
+                    assert!(
+                        controls.frame.size.height.0 > 0.
+                            && controls.page.y.0 + controls.frame.size.height.0 < paper.page.y.0
+                    );
+                    assert!(
+                        paper.frame.size.height.0 > 100.
+                            && paper.page.y.0 + paper.frame.size.height.0 <= height
+                    );
+                    assert!(!names.contains_key("texzi.results.description"));
+                    assert!(core.component_event(
+                        names[action],
+                        EventKind::Press,
+                        &EventPayload::None
+                    ));
+                    let mut expanded = false;
+                    settle_layout(&mut core, |item| {
+                        if let MountItem::ViewProps { props, .. } = item
+                            && props.test_id.as_deref() == Some("texzi.results.description")
+                        {
+                            expanded = true;
+                        }
+                    });
+                    assert_eq!(expanded, action == "texzi.results.details");
+                    inspect(&mut core, move || {
+                        let api = BUFFER.get().unwrap().api::<EditorApi>().unwrap();
+                        assert_eq!(api.selections()[0].head, EditorPosition::new(1, column));
+                        assert_eq!(api.selected_text(), "星轨");
+                        assert_eq!(
+                            api.value().lines().nth(1).unwrap(),
+                            format!("1  {}星轨和星轨", "前".repeat(768))
+                        );
+                    });
+                }
+            }
+        }
+    }
+
     #[component]
     fn ResultFixture() -> impl IntoElement {
         let s = Shell::new();

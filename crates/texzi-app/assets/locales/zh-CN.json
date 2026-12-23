@@ -1835,5 +1835,8 @@
   "blitz.insertRefused": "已返回原输入框，无法安全回填，请手动复制",
   "blitz.unverifiedHost": "已识别 {name} 窗口，无法确认原输入控件",
   "external.next": "下一处",
-  "external.previous": "上一处"
+  "external.previous": "上一处",
+  "resultsDoc.heading": "搜索结果",
+  "resultsDoc.snapshot": "只读快照",
+  "resultsDoc.groupCount": "{count} 处命中"
 }
