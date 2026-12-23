@@ -278,6 +278,7 @@ struct Corners {
 
 fn trailing_space(top: f32, bottom: f32, height: f32, compact: bool) -> f32 {
     if height <= 0.
+        || bottom <= top
         || (compact && top < 28. && bottom > -4.)
         || (bottom > height - 34. && top < height + 4.)
     {
@@ -287,22 +288,78 @@ fn trailing_space(top: f32, bottom: f32, height: f32, compact: bool) -> f32 {
     }
 }
 
+const BOTTOM_ROOM: f32 = 44.;
+
+#[derive(Clone, Copy)]
+struct RowFrame(Signal<(f32, f32)>);
+
+// ContextMenu inserts a view around its trigger. Its trigger's local y
+// is always zero, so measure the direct child of the scrolling stack.
+pub(super) fn row_slot(shell: Rc<Shell>, key: tab_actions::Row) -> Option<View> {
+    use tab_actions::Row;
+    let corners = use_context::<Corners>()?;
+    let frame = signal((0., 0.));
+    provide_context(RowFrame(frame));
+    let strip = shell.tab_drag.strip;
+    let active = computed(move || {
+        if shell.settings_active() {
+            key == Row::Settings
+        } else if let Some(id) = shell.results.active.get() {
+            key == Row::Results(id)
+        } else {
+            key == Row::Document(shell.active.get())
+        }
+    });
+    effect(move || {
+        if !active.get() {
+            return;
+        }
+        let (y, h) = frame.get();
+        let viewport = corners.height.get();
+        if h <= 0. || viewport <= 0. {
+            return;
+        }
+        // Follow activation and layout, never a manual scroll. Leave the
+        // same room for the floating button as the real trailing padding.
+        let offset = corners.offset.get_untracked();
+        let top = (y - 1.0_f32).max(0.);
+        let end = (y + h + BOTTOM_ROOM - viewport).min(top);
+        let target = offset.clamp(end.max(0.), top);
+        if (target - offset).abs() > 0.5 {
+            strip.scroll_to(point(px(0.), px(target)), false);
+        }
+    });
+    Some(
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_shrink_0()
+            .on_layout(move |b: &Bounds<Points>| {
+                let next = (b.origin.y.0, b.size.height.0);
+                if frame.get_untracked() != next {
+                    frame.set(next);
+                }
+            }),
+    )
+}
+
 pub(super) fn clear_corners(row: View) -> View {
     let Some(corners) = use_context::<Corners>() else {
         return row;
     };
-    let frame = signal((0., 0.));
-    row.on_layout(move |b: &Bounds<Points>| frame.set((b.origin.y.0, b.size.height.0)))
-        .pr(move || {
-            let (y, h) = frame.get();
-            let top = y - corners.offset.get();
-            px(trailing_space(
-                top,
-                top + h,
-                corners.height.get(),
-                corners.compact,
-            ))
-        })
+    let Some(RowFrame(frame)) = use_context::<RowFrame>() else {
+        return row;
+    };
+    row.pr(move || {
+        let (y, h) = frame.get();
+        let top = y - corners.offset.get();
+        px(trailing_space(
+            top,
+            top + h,
+            corners.height.get(),
+            corners.compact,
+        ))
+    })
 }
 
 fn desk(shell: Rc<Shell>, compact: bool) -> View {
@@ -360,7 +417,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .p(px(1.0))
-                        .pb(px(44.0))
+                        .pb(px(BOTTOM_ROOM))
                         .gap(px(4.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
                         .child(workbench_tabs(shell, true)),
