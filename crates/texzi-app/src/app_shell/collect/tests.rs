@@ -346,34 +346,45 @@ mod mounted {
             let mut extents = HashMap::new();
             let mut selected = HashMap::new();
             let mut buttons = HashMap::new();
-            settle_layout(&mut core, |item| match item {
-                MountItem::ViewProps { id, props } => {
-                    if let Some(name) = props.test_id {
-                        names.insert(name.to_string(), id);
+            // A clipped scroll child is only materialized when the viewport approaches it.
+            for pass in 0..2 {
+                if pass == 1 {
+                    let scroll = names["texzi.collect.scroll"];
+                    let port = core.measure(scroll).unwrap();
+                    let bottom: &Size<Points> = &extents[&scroll];
+                    let max = bottom.height.0 - port.frame.size.height.0;
+                    eprintln!("collect extent={bottom:?} port={port:?} names={names:?}");
+                    core.set_scroll_offset(scroll, point(px(0.), px(max)), u32::MAX);
+                }
+                settle_layout(&mut core, |item| match item {
+                    MountItem::ViewProps { id, props } => {
+                        if let Some(name) = props.test_id {
+                            names.insert(name.to_string(), id);
+                        }
+                        if props.accessibility.role == nsh_core::AccessibilityRole::Button {
+                            selected.insert(id, props.accessibility.state.selected);
+                            buttons.insert(id, props.accessibility.label);
+                        }
                     }
-                    if props.accessibility.role == nsh_core::AccessibilityRole::Button {
-                        selected.insert(id, props.accessibility.state.selected);
-                        buttons.insert(id, props.accessibility.label);
+                    MountItem::AccessibilityLabel { id, label } if buttons.contains_key(&id) => {
+                        buttons.insert(id, label);
                     }
-                }
-                MountItem::AccessibilityLabel { id, label } if buttons.contains_key(&id) => {
-                    buttons.insert(id, label);
-                }
-                MountItem::Delete { id } => {
-                    buttons.remove(&id);
-                }
-                MountItem::ViewStyle { id, style } => {
-                    colors.insert(id, style.background_color);
-                }
-                MountItem::ScrollContent { id, size } => {
-                    extents.insert(id, size);
-                }
-                MountItem::Command {
-                    command: Command::SetClipboard(_),
-                    ..
-                } => panic!("preview copied implicitly"),
-                _ => {}
-            });
+                    MountItem::Delete { id } => {
+                        buttons.remove(&id);
+                    }
+                    MountItem::ViewStyle { id, style } => {
+                        colors.insert(id, style.background_color);
+                    }
+                    MountItem::ScrollContent { id, size } => {
+                        extents.insert(id, size);
+                    }
+                    MountItem::Command {
+                        command: Command::SetClipboard(_),
+                        ..
+                    } => panic!("preview copied implicitly"),
+                    _ => {}
+                });
+            }
             // ButtonElement exposes its mounted press target via its accessibility label.
             let matching = |label: &str| {
                 buttons
