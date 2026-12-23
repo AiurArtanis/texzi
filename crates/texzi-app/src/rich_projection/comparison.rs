@@ -45,7 +45,7 @@ mod tests {
             Some(expected)
         );
         assert_eq!(
-            comparison_text("A|B\n---|---\n**C**|D").as_deref(),
+            comparison_text("|A|B|\n|---|---|\n|**C**|D|").as_deref(),
             Some("A\tB\nC\tD")
         );
         assert_eq!(comparison_text(""), Some(String::new()));
