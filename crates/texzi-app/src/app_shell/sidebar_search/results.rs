@@ -851,7 +851,7 @@ mod tests {
             .size_full()
             .child(with_editor(s, 1, reference))
             .child(
-                view()
+                nsh_base::button()
                     .accessibility_label("select result")
                     .on_press(move |_: &()| {
                         let api = reference.api::<EditorApi>().unwrap();
@@ -863,7 +863,7 @@ mod tests {
                     }),
             )
             .child(
-                view()
+                nsh_base::button()
                     .accessibility_label("check result")
                     .on_press(move |_: &()| {
                         assert_eq!(check.current().unwrap().id, original);
