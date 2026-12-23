@@ -5181,7 +5181,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .editable(move || !handoff.get())
                                     .source_line_count(move || numbered_lines.with(|(count, _)| *count))
                                     .source_line_numbers(move || numbered_lines.with(|(_, marks)| marks.clone()))
-                                    .number_projected_blocks(true)
                                     .outline_folding(true)
                                     .markdown_table_layout(true)
                                     .code_block_horizontal_scroll(true)

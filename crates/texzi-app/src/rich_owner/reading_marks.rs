@@ -1,4 +1,5 @@
-//! Number the rich document's marked rows while retaining their source coordinates.
+//! The gutter reserves digits for the highest physical source line it labels.
+//! Both flat paragraphs and general blocks emit anchors in document order.
 use super::{ModeGate, Projection};
 use markdown::{ParseOptions, mdast};
 use nsh_base::rich_editor::{model::Node, view::RichEditorLineNumber};
@@ -23,7 +24,7 @@ fn marks(projection: &Projection) -> (u32, Vec<RichEditorLineNumber>) {
                     .paragraph_lines
                     .set(rows.iter().map(|row| row.line).collect());
             }
-            return (rows.len() as u32, rows);
+            return (rows.last().map_or(0, |row| row.line), rows);
         }
     }
     general_marks(projection)
@@ -120,7 +121,7 @@ fn general_marks(projection: &Projection) -> (u32, Vec<RichEditorLineNumber>) {
             })
         })
         .collect();
-    (u32::try_from(labels.len()).unwrap_or(u32::MAX), labels)
+    (labels.last().map_or(0, |row| row.line), labels)
 }
 
 fn has_text_row(node: &Node) -> bool {
@@ -157,7 +158,10 @@ mod tests {
 
     fn mark_pairs(projection: &Projection) -> Vec<(u32, u32)> {
         let (count, labels) = marks(projection);
-        assert_eq!(count as usize, labels.len());
+        assert_eq!(
+            count,
+            labels.iter().map(|label| label.line).max().unwrap_or(0)
+        );
         labels
             .into_iter()
             .map(|mark| (mark.position, mark.line))
@@ -383,6 +387,17 @@ mod tests {
     }
 
     #[test]
+    fn long_continuation_reserves_digits_for_physical_line_hundreds() {
+        let source = format!("{}\nLAST", "a\n".repeat(100));
+        let projection = Projection::parse(manager().schema(), source).unwrap();
+        for _ in 0..2 {
+            let (highest, labels) = marks(&projection);
+            assert_eq!(labels.iter().map(|n| n.line).collect::<Vec<_>>(), [1, 102]);
+            assert_eq!(highest, 102);
+        }
+    }
+
+    #[test]
     fn all_heading_levels_mark_an_empty_editable_row_and_keep_hidden_source_lines() {
         let editor = manager();
         for level in 1..=6 {
@@ -392,7 +407,7 @@ mod tests {
             );
             let projection = Projection::parse(editor.schema(), source).unwrap();
             let (count, labels) = marks(&projection);
-            assert_eq!(count, 5);
+            assert_eq!(count, 15);
             assert_eq!(
                 labels.iter().map(|n| n.line).collect::<Vec<_>>(),
                 [5, 7, 9, 13, 15]
@@ -411,7 +426,7 @@ mod tests {
         );
         let projection = Projection::parse(manager().schema(), source.to_owned()).unwrap();
         let (count, positions) = marks(&projection);
-        assert_eq!(count, 5);
+        assert_eq!(count, 18);
         assert_eq!(
             positions.iter().map(|mark| mark.line).collect::<Vec<_>>(),
             [1, 4, 7, 9, 18],

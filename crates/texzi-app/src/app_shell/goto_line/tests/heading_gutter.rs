@@ -15,18 +15,56 @@ fn assert_painted_marks(view: &Mounted, expected: &[(u32, u32)]) {
         .collect::<BTreeSet<_>>();
     let wanted = expected
         .iter()
-        .map(|(block, source)| {
-            (
-                block.to_string(),
-                format!("富文第 {block} 行，源码第 {source} 行"),
-            )
-        })
+        .map(|(_, source)| (source.to_string(), format!("源码第 {source} 行")))
         .collect::<BTreeSet<_>>();
     assert_eq!(actual, wanted);
 }
 
 #[test]
-fn heading_enter_draws_block_numbers_with_source_labels_and_keeps_the_next_fold_number() {
+fn wrapped_paragraphs_draw_only_their_first_source_line_across_edits_and_reopen() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let long = "wrap ".repeat(45);
+    let raw = format!("AB\ncontinued\n\n{long}last\nline 5\nline 6\n\nTail");
+    let edited = raw.replacen("AB", "A\\\nB", 1);
+    let file = FixtureFile::new(&raw);
+    let before = [(1, 1), (2, 4), (3, 8)];
+    let after = [(1, 1), (2, 5), (3, 9)];
+    {
+        let (mut view, shell, doc) = mount(&file.0, &runtime);
+        jump(&mut view, &doc, "1:2", 1);
+        let model = doc.clone();
+        let length = long.len();
+        observe(&mut view, move || {
+            let session = model.gate.session();
+            let pos = model.gate.source_line_marks().1[1].position as usize + 1;
+            let start = session.coords_at_pos(pos).unwrap();
+            let last = session.coords_at_pos(pos + length).unwrap();
+            assert!(last.origin.y > start.origin.y, "{start:?} {last:?}");
+        });
+        assert_painted_marks(&view, &before);
+        for (key, text, marks) in [
+            ("shift+enter", &edited, &after),
+            ("ctrl+z", &raw, &before),
+            ("ctrl+y", &edited, &after),
+        ] {
+            view.key_in(key, true);
+            assert_eq!(body_bytes(&mut view, &doc), text.as_bytes());
+            assert_painted_marks(&view, marks);
+            eprintln!("101 {key} {marks:?}");
+        }
+        save(&mut view, &shell, &doc, &file.0, &edited);
+    }
+    let (mut view, _, doc) = mount(&file.0, &runtime);
+    jump(&mut view, &doc, "9:1", edited.find("Tail").unwrap());
+    assert_painted_marks(&view, &after);
+    assert_eq!(history(&doc), (0, 0));
+}
+
+#[test]
+fn heading_enter_draws_source_numbers_and_keeps_the_next_fold_number() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -52,7 +90,7 @@ fn last_marks(mounted: &mut Mounted, doc: &Rc<Document>, skip: usize) -> Vec<(u3
     let doc = doc.clone();
     observe(mounted, move || {
         let (count, marks) = doc.gate.source_line_marks();
-        assert_eq!(count as usize, marks.len());
+        assert_eq!(count, marks.iter().map(|m| m.line).max().unwrap_or(0));
         marks
             .iter()
             .enumerate()
@@ -246,7 +284,7 @@ fn list_gutter_tracks_item_edits_paragraph_splits_and_reopening() {
         let doc = doc.clone();
         observe(mounted, move || {
             let (count, marks) = doc.gate.source_line_marks();
-            assert_eq!(count as usize, marks.len());
+            assert_eq!(count, marks.iter().map(|m| m.line).max().unwrap_or(0));
             marks.into_iter().map(|m| (m.position, m.line)).collect()
         })
     }
