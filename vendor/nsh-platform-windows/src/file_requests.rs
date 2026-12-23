@@ -44,9 +44,8 @@ use windows::{
                 FOF_SILENT, FOFX_RECYCLEONDELETE, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
                 FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
                 FileOperation, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileOperation,
-                IFileSaveDialog, ILCreateFromPathW, ILFree, IShellItem,
-                SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH,
-                ShellExecuteW,
+                IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+                SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH, ShellExecuteW,
             },
             WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_SHOWNORMAL},
         },
@@ -513,12 +512,15 @@ fn reveal(path: &Path) -> windows::core::Result<()> {
     // call that reads it; with no items, the shell selects the item the
     // list names.
     unsafe {
-        let list = ILCreateFromPathW(&HSTRING::from(path.as_os_str()));
+        // ILCreateFromPathW does not contractually set the thread's last
+        // error. Preserve the parser's HRESULT instead of a stale token error.
+        let mut list = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut list, 0, None)?;
         if list.is_null() {
-            return Err(windows::core::Error::from_thread());
+            return Err(windows::Win32::Foundation::E_UNEXPECTED.into());
         }
         let shown = SHOpenFolderAndSelectItems(list, None, 0);
-        ILFree(Some(list));
+        CoTaskMemFree(Some(list.cast()));
         shown
     }
 }

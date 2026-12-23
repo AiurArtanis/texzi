@@ -416,8 +416,26 @@ pub(super) fn spotlight_file(
     if allowed(s, &hit, action) {
         start(s, &hit, action);
     } else {
-        s.explain(tr("files.error"), &changed());
+        report(s, action, tr("files.error"), &changed());
     }
+}
+
+fn report(s: &Rc<Shell>, action: Action, title: &str, message: &str) {
+    if matches!(action, Reveal | Full | Relative) {
+        s.notifications.file_error(title, message);
+    } else {
+        s.explain(title, message);
+    }
+}
+
+fn explorer_path(entry: &Entry) -> Result<PathBuf, String> {
+    // The shell parses DOS/UNC names. Verify that stripping the verbatim
+    // prefix did not normalize a special name to a different file.
+    let shell_path = PathBuf::from(display_path(&entry.path));
+    if entry.path.to_str().is_none() || !entry.matches(&shell_path) {
+        return Err(changed());
+    }
+    Ok(shell_path)
 }
 
 fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
@@ -427,7 +445,7 @@ fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
     let entry = match h.capture() {
         Ok(e) => e,
         Err(e) => {
-            s.explain(tr("files.error"), &e);
+            report(s, action, tr("files.error"), &e);
             return;
         }
     };
@@ -454,8 +472,9 @@ fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
 }
 
 fn run(s: &Rc<Shell>, r: Request, name: String) {
+    let action = r.action;
     if !allowed(s, &r.hit, r.action) || !r.entry.matches(&r.entry.path) {
-        s.explain(tr("files.error"), &changed());
+        report(s, action, tr("files.error"), &changed());
         return;
     }
     cancel(s);
@@ -467,7 +486,7 @@ fn run(s: &Rc<Shell>, r: Request, name: String) {
             let result = execute(&shell, r, name, &mut title).await;
             shell.saving_explicitly.set(false);
             if let Err(e) = result {
-                shell.explain(tr(title), &e)
+                report(&shell, action, tr(title), &e)
             } else {
                 shell.restore_editor_focus()
             }
@@ -703,7 +722,7 @@ async fn execute(
             if entry.folder {
                 nsh_core::element::open_path(entry.path).await?
             } else {
-                nsh_core::element::reveal_path(entry.path).await?
+                nsh_core::element::reveal_path(explorer_path(&entry)?).await?
             }
         }
         Rename | Paste => {
