@@ -218,3 +218,51 @@ fn disk_hits_reject_unrelated_line_edits_and_newer_buffers() {
     assert_eq!(initial.items[0].text.as_ref(), "命中");
     std::fs::remove_file(path).unwrap();
 }
+
+#[component]
+fn InsertFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(NativeView::fixture("甲乙"), None, Some(false));
+    let before = doc.source.snapshot().unwrap();
+    let stale = Target::capture(&shell).unwrap();
+    doc.source
+        .find_select(before.revision, std::slice::from_ref(&(3..3)))
+        .unwrap();
+    assert!(stale.insert(&shell, "错").is_err());
+    let target = Target::capture(&shell).unwrap();
+    target.insert(&shell, "🌟\n中").unwrap();
+    assert_eq!(doc.source.text().unwrap(), "甲🌟\n中乙");
+    assert!(target.insert(&shell, "重复").is_err());
+    doc.gate.shell_history(true).unwrap();
+    assert_eq!(doc.source.text().unwrap(), "甲乙");
+    let original = Target::capture(&shell).unwrap();
+    let other = shell.add_with_mode(NativeView::fixture("邻文"), None, Some(false));
+    assert!(original.insert(&shell, "错误目标").is_err());
+    assert_eq!(other.source.text().unwrap(), "邻文");
+    assert_eq!(doc.source.text().unwrap(), "甲乙");
+    nsh_core::prelude::view()
+}
+
+#[test]
+fn insert_checks_document_selection_revision_and_undo() {
+    use nsh_core::{
+        ApproxTextEngine, Core, Size,
+        element::{Environment, Root},
+        platform::Os,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(900.0), px(600.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::of::<InsertFixture>());
+    core.run_component_tasks();
+    core.commit().expect("insert fixture mounts");
+}

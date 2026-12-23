@@ -238,7 +238,7 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
         bytes += item.text.len();
     }
     let count = format!(
-        "{} {} · {} {} · {bytes} B · {} {}",
+        "{} {} · {} / 128 {} · {bytes} B / 1 MiB · {} {}",
         versions.len(),
         tr("collect.summary"),
         data.items.len(),
@@ -263,6 +263,9 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
             container()
                 .rounded(px(6.0))
                 .p(px(6.0))
+                .border(border_width)
+                .border_dashed()
+                .border_color(|| color("warning-fg"))
                 .bg(|| color("apricot-soft"))
                 .child(
                     text(format!(
