@@ -3056,6 +3056,28 @@ fn selection_tint(text: &AttributedText) -> Color {
     base.with_alpha(0.3)
 }
 
+static CODE_EDGES: std::sync::OnceLock<Vec<(Color, Color)>> = std::sync::OnceLock::new();
+
+/// Register the application's dedicated inline-code paper and edge pairs
+/// once before mounting. Unregistered themes keep their native backgrounds.
+pub fn set_inline_code_edges(pairs: Vec<(Color, Color)>) {
+    let _ = CODE_EDGES.set(pairs);
+}
+
+fn rich_document(view: &NshView) -> bool {
+    let mut parent = view.parent_view();
+    while let Some(v) = parent {
+        if matches!(
+            v.state().props.test_id.as_deref(),
+            Some("rich-editor-document-scroll" | "rich-editor-document-scroll.secondary")
+        ) {
+            return true;
+        }
+        parent = v.parent_view();
+    }
+    false
+}
+
 /// Draws a text view's text.
 pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
     let Some(drawn) = &state.text else { return };
@@ -3066,14 +3088,39 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
     let document_tabs =
         !layout.inline.is_empty() && source_ink::document_row(state.props.native_id.as_deref());
     if drawn.text.has_backgrounds() {
-        layout.background_rects(&drawn.text, document_tabs, |x, y, w, h, r, color| {
+        let mut rich = None;
+        layout.background_rects(&drawn.text, document_tabs, |x, y, w, h, r, bg| {
             let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
                 rect: rect_f(ox + x, oy + y, w, h),
                 radiusX: r,
                 radiusY: r,
             };
             // SAFETY: a COM call between BeginDraw and EndDraw.
-            unsafe { cx.dc.FillRoundedRectangle(&rr, cx.solid(color)) };
+            unsafe { cx.dc.FillRoundedRectangle(&rr, cx.solid(bg.color)) };
+            // Nested text has no native border node. Stroke the joined
+            // background inside its bounds, before selection and glyphs.
+            if bg.radius == px(4.)
+                && bg.top == px(1.)
+                && bg.bottom == px(1.)
+                && w > 1.
+                && h > 1.
+                && let Some((_, edge)) = CODE_EDGES
+                    .get()
+                    .and_then(|pairs| pairs.iter().find(|(fill, _)| *fill == bg.color))
+                && *rich.get_or_insert_with(|| rich_document(view))
+            {
+                let radius = (r - 0.5).max(0.);
+                let outline = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                    rect: rect_f(ox + x + 0.5, oy + y + 0.5, w - 1., h - 1.),
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                // SAFETY: same device and drawing pass as the fill above.
+                unsafe {
+                    cx.dc
+                        .DrawRoundedRectangle(&outline, cx.solid(*edge), 1., None)
+                };
+            }
         });
     }
     let range = drawn.selection.as_ref().and_then(|s| s.range.get());
@@ -4009,7 +4056,7 @@ impl WinLayout {
         &self,
         text: &AttributedText,
         document_tabs: bool,
-        mut f: impl FnMut(f32, f32, f32, f32, f32, Color),
+        mut f: impl FnMut(f32, f32, f32, f32, f32, nsh_core::TextBackground),
     ) {
         let mut pieces = Vec::new();
         for line in &self.lines {
@@ -4059,7 +4106,7 @@ impl WinLayout {
                     b.width.0,
                     (b.ascent + b.descent).0,
                     b.radius().0,
-                    b.background.color,
+                    b.background,
                 );
             });
         }

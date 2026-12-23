@@ -111,6 +111,7 @@ pub use crate::system::{
     show_recovered_draft_dialog_with_details, show_save_failure,
     show_workspace_recycle_confirmation,
 };
+pub use crate::text::set_inline_code_edges;
 pub use crate::window::{
     ZenFullScreen, app_window_has_transparent_composition, enter_zen_full_screen,
     exit_zen_full_screen,

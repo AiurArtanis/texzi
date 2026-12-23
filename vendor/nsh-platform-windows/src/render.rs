@@ -4313,6 +4313,78 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_edge_on_warp() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, TextBackground, TextEngine};
+        let _release_graphics = ReleaseTestGraphics;
+        let gfx = Gfx::warp_for_test().expect("offline WARP device");
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let paper = Color(0xeef0f6ff);
+        crate::set_inline_code_edges(vec![(paper, Color(0x181b251c))]);
+        let size = (200, 130);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.);
+        let panel = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0., 0., 200., 130.),
+        );
+        panel.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let row = view(Some(&panel), 4, ViewKind::Text, rect(12., 12., 160., 106.));
+        let paint = |scope: &str, fill: Color, vertical: f32| {
+            panel.state_mut().props.test_id = Some(scope.into());
+            let mut text = AttributedText::default();
+            text.push(
+                "甲code\n乙code",
+                ResolvedTextStyle {
+                    font_size: Points(20.),
+                    color: Color::BLACK,
+                    background: Some(TextBackground {
+                        node: 5,
+                        color: fill,
+                        radius: Points(4.),
+                        top: Points(vertical),
+                        bottom: Points(vertical),
+                    }),
+                    ..Default::default()
+                },
+            );
+            let text = std::sync::Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let measured = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, measured);
+            crate::text::set(
+                &row,
+                &text,
+                &layout,
+                Bounds::new(Point::default(), measured),
+            );
+            let first = crate::text::range_bounds(&row.state(), 0, 1).unwrap();
+            let second = crate::text::range_bounds(&row.state(), 6, 7).unwrap();
+            let target = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &target, 1., false, None, None, None).unwrap();
+            (first, second, read_opaque(&gfx, &target, size))
+        };
+        let scope = "rich-editor-document-scroll";
+        let plain = paint("other", paper, 1.);
+        let edged = paint(scope, paper, 1.);
+        assert_eq!((plain.0, plain.1), (edged.0, edged.1));
+        assert_eq!(
+            edged,
+            paint("rich-editor-document-scroll.secondary", paper, 1.)
+        );
+        for b in [plain.0, plain.1] {
+            let y = (12. + b.origin.y.0 + b.size.height.0 / 2.) as usize;
+            let x = (12. + b.origin.x.0) as usize;
+            let k = (y * size.0 as usize + x) * 4;
+            assert!(edged.2[k] < plain.2[k], "line edge at {x},{y}");
+        }
+        for (fill, pad) in [(Color(0x445566ff), 1.), (paper, 0.)] {
+            assert_eq!(paint("other", fill, pad), paint(scope, fill, pad));
+        }
+    }
+
+    #[test]
     fn multi_rect_partial_frame_matches_whole_frame_for_text_on_opaque_target() {
         use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
         let Ok(gfx) = gfx::get() else {

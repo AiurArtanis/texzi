@@ -8,6 +8,13 @@ The native hotkey callback checks the registered foreground surface and captures
 
 ## Text drawing
 
+- #266: Texzi registers its light/dark inline-code paper and edge pairs via
+  `set_inline_code_edges` before mounting. The Windows renderer strokes the
+  existing joined, padded background inside each rich-document line. Other
+  fills, ordinary text, source rows and unregistered clients retain their
+  existing paint. No geometry, input or text-engine contract changes.
+  Check `inline_code_edge_on_warp` and `inline_code_contrast_over_five_reading_contexts`.
+
 - In mixed-family text, DirectWrite resolves each span’s ordered font fallback using its UTF-16 range. Plain text, inline code and other marks still share a paragraph layout for wrapping, hit testing and baseline snapping.
 
 - Opted-in editor row foregrounds draw Han clusters of the actual regular

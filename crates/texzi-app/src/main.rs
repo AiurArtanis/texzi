@@ -306,6 +306,7 @@ mod app {
         STARTUP
             .set(startup)
             .expect("only one launch request per process");
+        platform::set_inline_code_edges(crate::origami::inline_code_edges());
         let mut main_window = nsh_core::desktop::MainWindowOptions::default();
         main_window.attributes.min_size = Some(Some(workbench_minimum_client_size()));
         let mut title_bar = nsh_core::desktop::TitleBarOptions::default();
