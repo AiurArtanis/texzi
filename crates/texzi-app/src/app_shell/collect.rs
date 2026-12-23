@@ -33,6 +33,7 @@ enum Format {
 
 struct Target {
     document: Weak<Document>,
+    path: Option<PathBuf>,
     selection: FocusSelection,
     second: bool,
     point: usize,
@@ -54,6 +55,7 @@ impl Target {
         }
         Some(Self {
             document: Rc::downgrade(&doc),
+            path: doc.path.get_untracked(),
             selection,
             second: shell.second_active.get_untracked(),
             point: *a,
@@ -70,6 +72,7 @@ impl Target {
             && !shell.settings_active()
             && !doc.controls.open()
             && doc.name() == self.name
+            && doc.path.get_untracked() == self.path
             && doc.pending_mode.get_untracked().is_none()
             && doc.gate.capture_focus_selection()? == self.selection)
             .then_some(doc)
