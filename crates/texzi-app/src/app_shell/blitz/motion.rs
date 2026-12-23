@@ -82,16 +82,19 @@ impl Blitz {
                         blitz.motion.folding.set(false);
                         // A queued IME/owner transaction can land after the positive
                         // reply even with the visible editor already read-only.
-                        if !blitz.gate.busy()
-                            && blitz
-                                .source
-                                .snapshot()
-                                .is_ok_and(|s| s.revision == blitz.motion.closing_revision.get())
-                        {
+                        let current = blitz.source.snapshot().ok().map(|s| s.revision);
+                        let sent = blitz.motion.closing_revision.get();
+                        if !blitz.gate.busy() && current == Some(sent) {
                             blitz.close_draft();
                         } else {
                             p.set(1.);
-                            blitz.warning.set(Some(DraftWarning::Changed));
+                            blitz
+                                .warning
+                                .set(Some(if current.is_some_and(|rev| rev != sent) {
+                                    DraftWarning::PreviousInserted
+                                } else {
+                                    DraftWarning::Changed
+                                }));
                         }
                     }
                 });
