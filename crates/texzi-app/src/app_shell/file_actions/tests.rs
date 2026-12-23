@@ -283,3 +283,57 @@ fn repeated_folder_paste_explains_conflict_and_permission_separately() {
         }
     });
 }
+
+#[test]
+fn explorer_selection_uses_the_inactive_tab_identity() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<FileWorkbench>(|| ()).tokens(crate::origami::initial_tokens()));
+    settle_layout(&mut core, |_| {});
+    let shell = WORKBENCH.take().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "texzi-252-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    // Workbench::open resolves the path before constructing the tab. A runner's
+    // TEMP can use an 8.3 alias that the identity guard correctly rejects.
+    let dir = dir.canonicalize().unwrap();
+    let path = dir.join("原始 文件.txt");
+    fs::write(&path, b"original").unwrap();
+    inspect(&mut core, move || {
+        let original = shell.add_with_mode(
+            NativeView::open_file(&path).unwrap(),
+            Some(path.clone()),
+            Some(false),
+        );
+        let other = shell.add_with_mode(NativeView::fixture("other"), None, Some(false));
+        shell.activate_primary(other.id);
+        let hit = Hit::tab(&shell, Target::Document(original.id));
+        let entry = hit.capture().unwrap();
+        let shell_path = explorer_path(&entry).unwrap();
+        assert_eq!(shell_path.file_name(), path.file_name());
+        assert_eq!(shell_path.canonicalize().unwrap(), path);
+        assert!(!shell_path.to_string_lossy().starts_with(r"\\?\"));
+        assert!(entry.matches(&shell_path));
+        assert!(
+            Hit::tab(&shell, Target::Document(other.id))
+                .capture()
+                .is_err()
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(explorer_path(&entry).is_err());
+        assert_eq!(shell.primary().unwrap().id, other.id);
+    });
+    drop(core);
+    fs::remove_dir(dir).unwrap();
+}

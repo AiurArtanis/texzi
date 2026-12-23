@@ -368,7 +368,26 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                     &EventPayload::Mouse(nsh_core::MouseEvent::default()),
                 );
                 m.pump(&mut core);
-                assert_eq!(start, bounds(&core, control));
+                assert_eq!(
+                    bounds(&core, control).0 + bounds(&core, control).2,
+                    start.0 + start.2
+                );
+                let pill = bounds(&core, id_for(&m, "texzi.editor.mode-pill"));
+                assert_eq!(pill.0 + pill.2, start.0 + 56.);
+                let thumb_now = bounds(&core, thumb);
+                assert_eq!(thumb_now.0 + thumb_now.2, start.0 + 56.);
+                assert_eq!(thumb_now.2, pill.2 * 0.5);
+                assert_eq!(
+                    pill.2,
+                    if matches!(event, EventKind::MouseEnter) {
+                        56. + 2. * mode_switch::WING
+                    } else {
+                        56.
+                    }
+                );
+                if let Some((x, ..)) = before {
+                    assert!(pill.0 + pill.2 <= x - 6.);
+                }
                 assert_eq!(before, split.map(|id| bounds(&core, id)));
             }
             for (label, want) in [("切换到富文本", true), ("切换到纯文本", false)] {
@@ -388,7 +407,7 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                     core.set_states(node, nsh_core::tailwind::state::FOCUSED);
                     core.component_event(node, EventKind::Focus, &EventPayload::None);
                     m.pump(&mut core);
-                    assert_eq!(bounds(&core, control).2, 56., "focus within");
+                    assert_eq!(bounds(&core, control).2, 152., "focus within");
                     let stroke = nsh_core::keymap::Keystroke::parse_with(key, false).unwrap();
                     let command = m
                         .keys
@@ -442,6 +461,37 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                 );
                 assert_eq!(control, id_for(&m, "texzi.editor.mode-toggle"));
                 let end = bounds(&core, control);
+                if want {
+                    let more = *m
+                        .labels
+                        .iter()
+                        .find(|(_, s)| s.as_str() == "格式命令")
+                        .unwrap()
+                        .0;
+                    let original_more = bounds(&core, more);
+                    let body = id_for(&m, "texzi.editor.reading-column");
+                    let before_body = bounds(&core, body);
+                    for event in [EventKind::MouseEnter, EventKind::MouseLeave] {
+                        assert!(core.component_event(
+                            control,
+                            event,
+                            &EventPayload::Mouse(nsh_core::MouseEvent::default())
+                        ));
+                        m.pump(&mut core);
+                        let b = bounds(&core, control);
+                        let menu = bounds(&core, more);
+                        let thumb_now = bounds(&core, thumb);
+                        eprintln!(
+                            "rich shelf={shelf} width={width} more={menu:?} mode={b:?} active={thumb_now:?}"
+                        );
+                        assert_eq!(b.0 + b.2, end.0 + end.2);
+                        assert_eq!(b.0 - (menu.0 + menu.2), 4.);
+                        assert!(menu.0 >= 0.);
+                        assert_eq!((thumb_now.0, thumb_now.2), (b.0, b.2 * 0.5));
+                        assert_eq!(bounds(&core, body), before_body);
+                    }
+                    assert_eq!(bounds(&core, more), original_more);
+                }
                 assert_eq!(id_for(&m, "texzi.editor.mode-thumb"), thumb);
                 // Reduced motion follows the checked radio in this same layout.
                 assert_eq!(
@@ -463,6 +513,153 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
     }
 }
 
+#[test]
+fn mode_picker_keeps_the_right_edge_and_both_targets_through_hover() {
+    use nsh_core::time::{Clock, now};
+    use std::time::{Duration, SystemTime};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    for shelf in [false, true] {
+        let (mut core, mut m) = scene_with_motion(shelf, 960., 16, &rt, false);
+        inspect(&mut core, |s| {
+            s.settings
+                .apply(settings::UI_LANGUAGE, None, Some("en".into()));
+        });
+        m.pump(&mut core);
+        let id = |name: &str| *m.ids.iter().find(|(_, v)| v.as_str() == name).unwrap().0;
+        let group = id("texzi.editor.mode-toggle");
+        let column = id("texzi.editor.reading-column");
+        let label = |name: &str| {
+            *m.labels
+                .iter()
+                .find(|(_, v)| v.as_str() == name)
+                .unwrap_or_else(|| panic!("{name} {:?}", m.labels))
+                .0
+        };
+        let left = label("Switch to Rich Text");
+        let right = label("Plain Text Mode");
+        let initial = core.measure(group).unwrap();
+        let edge = initial.page.x.0 + 56.;
+        let body = core.measure(column).unwrap();
+        let check = |core: &Core<ApproxTextEngine>, phase: &str| {
+            let (g, l, r) = (
+                core.measure(group).unwrap(),
+                core.measure(left).unwrap(),
+                core.measure(right).unwrap(),
+            );
+            let pane = core.measure(column).unwrap();
+            assert_eq!((body.page, body.frame.size), (pane.page, pane.frame.size));
+            let end = |b: &nsh_core::Measurement| b.page.x.0 + b.frame.size.width.0;
+            eprintln!(
+                "mode shelf={shelf} {phase} [{},{},{}) body={:?}",
+                g.page.x.0,
+                r.page.x.0,
+                end(&g),
+                pane.page
+            );
+            assert_eq!(
+                (end(&g), l.page.x.0, end(&l), end(&r)),
+                (edge, g.page.x.0, r.page.x.0, edge)
+            );
+            assert!((l.frame.size.width.0 - r.frame.size.width.0).abs() <= 1.);
+            assert_eq!((l.frame.size.height.0, r.frame.size.height.0), (24., 24.));
+            g.frame.size.width.0
+        };
+        assert_eq!(check(&core, "closed"), 56.);
+        for (event, stage, goal) in [
+            (EventKind::MouseEnter, "open", 152.),
+            (EventKind::MouseLeave, "close", 56.),
+        ] {
+            assert!(core.component_event(
+                group,
+                event,
+                &EventPayload::Mouse(nsh_core::MouseEvent::default())
+            ));
+            m.pump(&mut core);
+            for ms in [32, 128] {
+                clock.advance_to(now() + Duration::from_millis(ms));
+                core.run_frame(now());
+                m.pump(&mut core);
+                let w = check(&core, stage);
+                if ms == 32 {
+                    assert!(w > 56. && w < 152.);
+                } else {
+                    assert_eq!(w, goal);
+                }
+            }
+            assert!(inspect(&mut core, |s| !s
+                .current()
+                .unwrap()
+                .displayed_rich()));
+        }
+        TEST_SHELL.take();
+    }
+}
+
+#[test]
+fn mode_picker_each_split_owns_its_reveal() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    for shelf in [false, true] {
+        TEST_RICH.set(false);
+        TEST_SPLIT.set(Some(shelf));
+        let size = Size::new(px(960.), px(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        core.set_task_runtime(rt.handle().clone());
+        core.mount_root(&Root::new::<TabScrollWorkbench>(|| ()));
+        let mut m = Mounts::default();
+        m.pump(&mut core);
+        let groups: Vec<_> = m
+            .ids
+            .iter()
+            .filter(|(_, v)| v.as_str() == "texzi.editor.mode-toggle")
+            .map(|(&id, _)| (id, core.measure(id).unwrap()))
+            .collect();
+        assert_eq!(groups.len(), 2);
+        for (id, start) in &groups {
+            for (event, open) in [
+                (EventKind::MouseEnter, true),
+                (EventKind::MouseLeave, false),
+            ] {
+                assert!(core.component_event(
+                    *id,
+                    event,
+                    &EventPayload::Mouse(nsh_core::MouseEvent::default())
+                ));
+                m.pump(&mut core);
+                let g = core.measure(*id).unwrap();
+                assert_eq!(
+                    g.page.x + g.frame.size.width,
+                    start.page.x + start.frame.size.width
+                );
+                assert_eq!(g.frame.size.width.0, if open { 152. } else { 56. });
+                let (other, prev) = groups.iter().find(|(n, _)| n != id).unwrap();
+                let neighbour = core.measure(*other).unwrap();
+                assert_eq!(
+                    (neighbour.page, neighbour.frame.size),
+                    (prev.page, prev.frame.size)
+                );
+                eprintln!("split shelf={shelf} id={id:?} open={open} {g:?} other={neighbour:?}");
+            }
+        }
+        TEST_SPLIT.set(None);
+        TEST_SHELL.take();
+    }
+}
 #[test]
 fn mode_picker_reverses_from_the_visible_thumb_without_delaying_the_checked_mode() {
     use nsh_core::time::{Clock, now};
@@ -626,4 +823,158 @@ fn cold_batch_keeps_selected_tab_visible_when_title_space_settles() {
         std::fs::remove_file(dir.join(format!("{stem}.md"))).unwrap();
     }
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn three_documents_reveal_read_only_results_inside_the_live_strip() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let root = std::env::temp_dir().join(format!("texzi-results-tabs-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let paths = ["东甲", "西乙"].map(|folder| {
+        let dir = root.join(folder);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("同名.md");
+        std::fs::write(
+            &path,
+            if folder == "东甲" {
+                "前星轨后星轨"
+            } else {
+                "星轨"
+            },
+        )
+        .unwrap();
+        path
+    });
+    let (mut core, mut m) = scene(false, 960., 16, &rt);
+    let files = paths.clone();
+    let dir = root.clone();
+    let (strip, listing) = inspect(&mut core, move |s| {
+        let old = [
+            fixture_document(&s, FIRST).id,
+            fixture_document(&s, SECOND).id,
+        ];
+        for path in files {
+            s.add_with_mode(
+                NativeView::open_file(&path).unwrap(),
+                Some(path),
+                Some(false),
+            );
+        }
+        for id in old {
+            s.remove_tab(id, CloseHistory::Forget);
+        }
+        let path = dir.join("新稿.md");
+        std::fs::write(&path, "原盘").unwrap();
+        let draft = NativeView::open_file(&path).unwrap();
+        let before = draft.snapshot().unwrap();
+        draft
+            .edit(
+                before.revision,
+                before.view_epoch,
+                vec![(0..0, "星轨".into())],
+                ExternalSelections {
+                    ranges: vec![(6, 6)],
+                    primary: 0,
+                },
+                ExternalEditKind::Typing,
+            )
+            .unwrap();
+        s.add_with_mode(draft, Some(path), Some(false));
+        assert_eq!(s.docs.with(|d| d.len()), 3);
+        let listing = results::publish_folder_fixture(&s, dir);
+        (s.tab_drag.strip.node().unwrap(), listing)
+    });
+    m.pump(&mut core);
+    for _ in 0..3 {
+        for &(id, offset) in &m.scrolls {
+            if id == strip {
+                core.set_scroll_offset(id, offset, u32::MAX);
+            }
+        }
+        core.run_frame(std::time::Instant::now());
+        m.pump(&mut core);
+    }
+    let bounds = |label: &str| {
+        let id = m
+            .labels
+            .iter()
+            .find(|(_, name)| name.as_str() == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .0;
+        core.measure(*id).unwrap()
+    };
+    let track = core.measure(strip).unwrap();
+    let title = bounds("搜索结果 · 只读 · 星轨");
+    let close = bounds("关闭搜索结果");
+    let add = bounds("新建标签");
+    eprintln!("track={track:?} title={title:?} close={close:?} add={add:?}");
+    assert!(title.page.x.0 >= track.page.x.0 - 1. && title.frame.size.width.0 > 40.);
+    assert!(title.page.x.0 + title.frame.size.width.0 <= close.page.x.0 + 1.);
+    assert!(
+        close.page.x.0 + close.frame.size.width.0 <= track.page.x.0 + track.frame.size.width.0 + 1.
+    );
+    assert!(track.page.x.0 + track.frame.size.width.0 <= add.page.x.0 + 1.);
+    for shelf in [false, true] {
+        if shelf {
+            inspect(&mut core, |s| {
+                // Folder search temporarily owns the rail. Restore the desk first.
+                s.panel.set(String::new());
+                s.sidebar.set(true);
+                s.settings
+                    .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()));
+            });
+            m.pump(&mut core);
+        }
+        let node = |name: &str| {
+            *m.labels
+                .iter()
+                .find(|(_, value)| value.as_str() == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .0
+        };
+        let button = node("搜索结果 · 只读 · 星轨");
+        let close = core.measure(node("关闭搜索结果")).unwrap();
+        let mut parts = m
+            .parents
+            .iter()
+            .filter(|(_, p)| **p == button)
+            .filter_map(|(id, _)| core.measure(*id))
+            .collect::<Vec<_>>();
+        parts.sort_by(|a, b| a.page.x.0.total_cmp(&b.page.x.0));
+        eprintln!("shelf={shelf} parts={parts:?} close={close:?}");
+        assert_eq!(parts.len(), 2);
+        for part in &parts {
+            assert!(
+                (part.page.y.0 + part.frame.size.height.0 / 2.
+                    - close.page.y.0
+                    - close.frame.size.height.0 / 2.)
+                    .abs()
+                    <= 1.
+            );
+        }
+        assert!(parts[0].frame.size.width.0 >= 14. && parts[1].frame.size.width.0 >= 40.);
+        assert!(parts[0].page.x.0 + parts[0].frame.size.width.0 <= parts[1].page.x.0);
+        assert!(parts[1].page.x.0 + parts[1].frame.size.width.0 <= close.page.x.0 + 1.);
+    }
+    assert_eq!(listing.matches("未保存缓冲快照").count(), 1);
+    for folder in ["东甲", "西乙"] {
+        assert!(listing.lines().any(|l| l == format!(r"{folder}\同名.md")));
+    }
+    TEST_SHELL.take();
+    drop(core);
+    assert_eq!(
+        std::fs::read(root.join("新稿.md")).unwrap(),
+        "星轨原盘".as_bytes()
+    );
+    std::fs::remove_file(root.join("新稿.md")).unwrap();
+    for path in paths {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
 }

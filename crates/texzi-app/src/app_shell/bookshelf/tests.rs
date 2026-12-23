@@ -592,12 +592,21 @@ fn compact_bookshelf_keeps_four_card_targets_clear_at_open_and_scroll_end() {
     let max = extents[&scroll].height.0 - strip.frame.size.height.0;
     assert!(max > 0.);
     for y in [0., max] {
-        core.set_scroll_offset(scroll, point(px(0.), px(y)), u32::MAX);
+        let offset = point(px(0.), px(y));
+        core.set_scroll_offset(scroll, offset, u32::MAX);
+        assert!(core.component_event(scroll, EventKind::Scroll, &EventPayload::Scroll(offset)));
+        settle_layout(&mut core, |_| {});
         let mut bottom = f32::NEG_INFINITY;
         for &id in &tabs {
             let m = core.measure(id).unwrap();
             let right = m.page.x.0 + m.frame.size.width.0;
-            assert!(right < add.page.x.0 && right < dismiss.page.x.0);
+            for corner in [add, dismiss] {
+                if m.page.y < corner.page.y + corner.frame.size.height
+                    && m.page.y + m.frame.size.height > corner.page.y
+                {
+                    assert!(right < corner.page.x.0, "y={y}: {m:?} {corner:?}");
+                }
+            }
             bottom = bottom.max(m.page.y.0 + m.frame.size.height.0);
         }
         if y > 0. {
@@ -611,4 +620,132 @@ fn compact_bookshelf_keeps_four_card_targets_clear_at_open_and_scroll_end() {
     assert_eq!(inspect(&mut core, move || copy.docs.with(Vec::len)), 5);
     assert!(core.component_event(slots["close"], EventKind::Press, &EventPayload::None));
     assert!(!inspect(&mut core, move || shell.compact_drawer.get()));
+}
+
+#[component]
+fn FiveDocumentDesk() -> impl IntoElement {
+    let shell = Shell::new();
+    shell
+        .settings
+        .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()));
+    shell.docs.update(|docs| docs.clear());
+    for name in [
+        "17-22.md",
+        "lf-before.md",
+        "lf-after.md",
+        "crlf-after.md",
+        "crlf-before.md",
+    ] {
+        shell.add_with_mode(NativeView::fixture("稿"), Some(name.into()), Some(false));
+    }
+    // The 240 DIP sidebar in win05-shelf/011 has a 215 x 193 scroll viewport.
+    view()
+        .size_full()
+        .child(desk(shell, false).w(px(223.)).h(px(207.)))
+}
+
+#[test]
+fn five_shelf_cards_follow_activation_and_clear_the_add_button_after_manual_scroll() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(rt.handle().clone());
+    core.mount_root(&Root::new::<FiveDocumentDesk>(|| ()).tokens(crate::origami::initial_tokens()));
+    let mut ids = BTreeMap::new();
+    let mut closes = Vec::new();
+    let mut heights = BTreeMap::new();
+    let mut requests = Vec::new();
+    settle_layout(&mut core, |item| match item {
+        MountItem::ViewProps { id, props } => {
+            if let Some(test_id) = &props.test_id {
+                ids.insert(test_id.to_string(), id);
+            }
+            if props.accessibility.label.as_deref() == Some(crate::i18n::text("shelf.closeTab")) {
+                closes.push(id);
+            }
+        }
+        MountItem::ScrollContent { id, size } => {
+            heights.insert(id, size.height.0);
+        }
+        MountItem::Command {
+            id,
+            command: Command::ScrollTo {
+                y, animated: false, ..
+            },
+        } => requests.push((id, y.0)),
+        _ => {}
+    });
+    closes.sort();
+    closes.dedup();
+    assert_eq!(closes.len(), 5);
+    let scroll = ids["texzi.bookshelf.tabs"];
+    let viewport = core.measure(scroll).unwrap();
+    let add = core.measure(ids["texzi.bookshelf.add"]).unwrap();
+    near(viewport.frame.size.width.0, 215.);
+    near(viewport.frame.size.height.0, 193.);
+    let right = viewport.page.x.0 + viewport.frame.size.width.0;
+    near(right - add.page.x.0 - add.frame.size.width.0, 16.);
+    let max = heights[&scroll] - viewport.frame.size.height.0;
+    near(max, 28.);
+    let reveal = requests
+        .into_iter()
+        .filter(|(id, _)| *id == scroll)
+        .next_back()
+        .unwrap()
+        .1;
+    near(reveal, max);
+    // The source of truth while scrolling is the actual native offset.
+    for y in [0., reveal, max * 0.25, 0., max] {
+        let offset = point(px(0.), px(y));
+        core.set_scroll_offset(scroll, offset, u32::MAX);
+        assert!(core.component_event(scroll, EventKind::Scroll, &EventPayload::Scroll(offset)));
+        settle_layout(&mut core, |item| {
+            assert!(
+                !matches!(item, MountItem::Command { id, command: Command::ScrollTo { .. } } if id == scroll)
+            );
+        });
+        closes.sort_by_key(|&id| core.measure(id).unwrap().page.y.0 as i32);
+        for (index, &id) in closes.iter().enumerate() {
+            let close = core.measure(id).unwrap();
+            near(close.frame.size.width.0, 24.);
+            near(close.frame.size.height.0, 24.);
+            let edge = close.page.x.0 + close.frame.size.width.0;
+            if close.page.y + close.frame.size.height > add.page.y {
+                assert_eq!(index, 4);
+                assert!(edge < add.page.x.0, "y={y}: {close:?} {add:?}");
+            } else {
+                near(right - edge, 10.);
+            }
+        }
+        let last = core.measure(closes[4]).unwrap();
+        if y == 0. {
+            assert!(last.page.y + last.frame.size.height > add.page.y);
+        } else if y == max {
+            near(
+                viewport.page.y.0 + viewport.frame.size.height.0
+                    - last.page.y.0
+                    - last.frame.size.height.0,
+                48.,
+            );
+        }
+    }
+}
+
+#[test]
+fn only_rows_crossing_a_floating_control_reserve_its_width() {
+    assert_eq!(trailing_space(1., 33., 216., false), 8.);
+    assert_eq!(trailing_space(1., 33., 216., true), 47.);
+    assert_eq!(trailing_space(37., 69., 216., true), 8.);
+    assert_eq!(trailing_space(155., 187., 216., false), 47.);
+    assert_eq!(trailing_space(140., 172., 216., false), 8.);
 }

@@ -17,6 +17,7 @@ type Warm = Arc<Mutex<VecDeque<Arc<str>>>>;
 pub(crate) struct Picture {
     state: Mutex<(File, Option<Weak<str>>)>,
     warm: Warm,
+    svg: bool,
     #[cfg(test)]
     reads: std::sync::atomic::AtomicUsize,
 }
@@ -84,6 +85,7 @@ impl Picture {
         Some(Self {
             state: Mutex::new((file, None)),
             warm,
+            svg: super::picture_mime(relative) == Some("image/svg+xml"),
             #[cfg(test)]
             reads: Default::default(),
         })
@@ -105,14 +107,24 @@ impl Picture {
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
             return None;
         }
-        let mime = nsh_core::platform::clipboard::image_mime(&bytes)?;
-        let (w, h) = nsh_core::platform::clipboard::image_size(&bytes)?;
+        let (mime, (w, h)) = if self.svg {
+            if !nsh_core::svg::sniff(&bytes) {
+                return None;
+            }
+            let size = nsh_core::svg::reported_size(nsh_core::svg::size(&bytes).ok()?);
+            ("image/svg+xml", (size.width.0 as u32, size.height.0 as u32))
+        } else {
+            (
+                nsh_core::platform::clipboard::image_mime(&bytes)?,
+                nsh_core::platform::clipboard::image_size(&bytes)?,
+            )
+        };
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
             return None;
         }
         if !matches!(
             mime,
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/svg+xml"
         ) {
             return None;
         }

@@ -325,3 +325,115 @@ fn goto_line_nearby_mixed_lists_keep_unsupported_html_protected() {
     assert_eq!(body_bytes(&mut mounted, &doc), original.as_bytes());
     assert_eq!(fs::read(&file.0).unwrap(), original.as_bytes());
 }
+
+#[test]
+fn nested_ordered_enter_retains_siblings_caret_and_display_modes() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let ancestry = &[
+        "doc",
+        "orderedList",
+        "listItem",
+        "orderedList",
+        "listItem",
+        "paragraph",
+    ];
+    let raw = "1. parent\n   1. Item\n      - child __keep__\n   7. later\n2. next\n\nTail &amp;\n";
+    let start = raw.find("Item").unwrap();
+    for (offset, replacement) in [
+        (0, "\n   1. \n   2. Item"),
+        (2, "   1. It\n   2. em"),
+        (4, "   1. Item\n   2. "),
+    ] {
+        let edited = raw.replacen("   1. Item", replacement, 1);
+        let at = edited.find("   2. ").unwrap() + 6;
+        for (bom, eol) in [("", "\n"), ("\u{feff}", "\r\n")] {
+            let disk = |s: &str| format!("{}{}", bom, s.replace('\n', eol));
+            let file = FixtureFile::new(&disk(raw));
+            eprintln!("265 {offset} {eol:?}");
+            {
+                let (mut view, shell, doc) = mount(&file.0, &runtime);
+                jump(
+                    &mut view,
+                    &doc,
+                    &format!("2:{}", 7 + offset),
+                    start + offset,
+                );
+                assert_caret(&mut view, &doc, start + offset, ancestry);
+                view.key_in("enter", true);
+                assert_eq!(history(&doc), (1, 0));
+                assert_eq!(
+                    body_bytes(&mut view, &doc),
+                    edited.replace('\n', eol).as_bytes()
+                );
+                if !bom.is_empty() {
+                    let target = doc.clone();
+                    observe(&mut view, move || {
+                        assert_eq!(target.source.file_status().unwrap().0, "UTF-8 BOM")
+                    });
+                }
+                assert_caret(&mut view, &doc, at, ancestry);
+                for (mode, labels) in [
+                    ("cycle", ["a.", "b.", "c."]),
+                    ("path", ["1-1.", "1-2.", "1-3."]),
+                    ("numeric", ["1.", "2.", "3."]),
+                ] {
+                    let config = shell.clone();
+                    observe(&mut view, move || {
+                        config.settings.apply(
+                            crate::settings::ORDERED_STYLE,
+                            None,
+                            Some(serde_json::json!(mode)),
+                        );
+                    });
+                    view.pump();
+                    let drawn = view
+                        .drawn_text
+                        .iter()
+                        .filter_map(|(id, t)| {
+                            let frame = view.core.measure(*id)?.frame;
+                            (frame.size.width > px(0.) && frame.size.height > px(0.))
+                                .then_some(t.trim())
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(
+                        labels.iter().all(|label| drawn.contains(label)),
+                        "{mode}: {drawn:?}"
+                    );
+                    assert_eq!(history(&doc), (1, 0));
+                }
+                save(&mut view, &shell, &doc, &file.0, &disk(&edited));
+                focus_input(&mut view);
+                view.key_in("ctrl+z", true);
+                assert_eq!(history(&doc), (0, 1));
+                assert_caret(&mut view, &doc, start + offset, ancestry);
+                save(&mut view, &shell, &doc, &file.0, &disk(raw));
+                view.key_in("ctrl+y", true);
+                assert_eq!(history(&doc), (1, 0));
+                assert_caret(&mut view, &doc, at, ancestry);
+                save(&mut view, &shell, &doc, &file.0, &disk(&edited));
+                view.key_in("ctrl+e", true);
+                assert_eq!(doc.source.snapshot().unwrap().selections.ranges, [(at, at)]);
+                focus_input(&mut view);
+                switch_rich(&mut view, &doc);
+                assert_caret(&mut view, &doc, at, ancestry);
+            }
+            let (mut view, _, doc) = mount(&file.0, &runtime);
+            assert_eq!(
+                body_bytes(&mut view, &doc),
+                edited.replace('\n', eol).as_bytes()
+            );
+            if !bom.is_empty() {
+                let target = doc.clone();
+                observe(&mut view, move || {
+                    assert_eq!(target.source.file_status().unwrap().0, "UTF-8 BOM")
+                });
+            }
+            jump(&mut view, &doc, if offset == 0 { "4:7" } else { "3:7" }, at);
+            assert_caret(&mut view, &doc, at, ancestry);
+            assert_eq!(history(&doc), (0, 0));
+        }
+    }
+}

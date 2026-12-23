@@ -95,7 +95,7 @@ pub(super) fn install(
                 if !active() || generation != blitz.generation.get() {
                     continue;
                 }
-                source.identified = evidence.identified();
+                source.evidence = evidence;
                 source.target = target.map(|t| t.on_display(source.display));
                 if cfg!(debug_assertions)
                     && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
@@ -257,8 +257,32 @@ struct Source {
     until: Instant,
     identity: windows::ShortcutSource,
     target: Option<windows::Target>,
-    identified: bool,
+    evidence: probe::Evidence,
     display: Option<DisplayId>,
+}
+
+// Called only after confirmation refused the ticket. A known host never
+// upgrades the proof of a field, and a lost ticket takes precedence.
+pub(super) fn declined(
+    evidence: probe::Evidence,
+    lost_ticket: bool,
+    display: Option<DisplayId>,
+    host: Option<&'static str>,
+) -> Invocation {
+    if lost_ticket {
+        Invocation::Expired(display, host)
+    } else if matches!(
+        evidence,
+        probe::Evidence::FocusedDocument | probe::Evidence::ReadOnly
+    ) {
+        Invocation::TextArea(display)
+    } else if evidence.identified() {
+        Invocation::NoAdapter(display, host)
+    } else if let Some(name) = host {
+        Invocation::UnverifiedHost(display, name)
+    } else {
+        Invocation::Unavailable(display)
+    }
 }
 
 impl Source {
@@ -293,7 +317,7 @@ impl Source {
             Capture::Bound(Self {
                 identity,
                 target: None,
-                identified: false,
+                evidence: probe::Evidence::Unavailable,
                 started,
                 until: started + budget,
                 display,
@@ -311,11 +335,12 @@ impl Source {
             Some(target) if Instant::now() < self.until && target.has_focus() => {
                 Invocation::External(target)
             }
-            _ if self.identified => Invocation::NoAdapter(self.display, self.identity.known_host()),
-            _ => match self.identity.known_host() {
-                Some(name) => Invocation::UnverifiedHost(self.display, name),
-                None => Invocation::Unavailable(self.display),
-            },
+            rejected => declined(
+                self.evidence,
+                rejected.is_some(),
+                self.display,
+                self.identity.known_host(),
+            ),
         };
         self.identity.is_current().then_some(invocation)
     }

@@ -69,7 +69,7 @@ impl Scope {
             return None;
         }
         // Only probe the named file. An unrelated keystroke/reparse never
-        // reopens it. Missing files remain editable text until the next open.
+        // reopens it. A new document scope retries missing files.
         let found = Picture::open(parent, name, self.warm.clone()).map(Arc::new);
         known.insert(name.to_owned(), found.clone());
         found
@@ -127,30 +127,45 @@ pub(crate) fn bind(schema: &Schema, scope: Arc<Scope>) -> bool {
     *old = Some(scope);
     true
 }
+pub(crate) fn picture_mime(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "jpeg" | "jpg" => Some("image/jpeg"),
+        _ => None,
+    }
+}
+
 fn target(raw: &str) -> Option<(&str, Option<f32>)> {
+    let (name, width) = reference(raw)?;
+    picture_mime(Path::new(name))?;
+    Some((name, width))
+}
+
+// Keep authored local embeds reversible even when no image is available.
+// A non-image fallback never enters the image loader.
+fn reference(raw: &str) -> Option<(&str, Option<f32>)> {
     if raw.len() > MAX_TOKEN {
         return None;
     }
     let inner = raw.strip_prefix("![[")?.strip_suffix("]]")?;
+    if inner.contains(['[', ']', '\r', '\n', '\0']) {
+        return None;
+    }
     let (name, suffix) = inner
         .split_once('|')
         .map_or((inner, None), |(n, s)| (n, Some(s)));
     let name = name.trim();
-    if name.is_empty() || name.contains(['#', '^', ':', '\r', '\n', '\0', '[', ']']) {
+    if name.is_empty() || name.contains(['#', '^', ':']) {
         return None;
     }
     let relative = name.strip_prefix("./").unwrap_or(name);
     if !relative
         .split('/')
         .all(super::markdown_wiki::local_page_name)
-    {
-        return None;
-    }
-    let path = Path::new(relative);
-    let ext = path.extension()?.to_str()?;
-    if !["png", "jpg", "jpeg", "gif", "bmp", "webp"]
-        .iter()
-        .any(|x| ext.eq_ignore_ascii_case(x))
     {
         return None;
     }
@@ -169,7 +184,6 @@ fn collect(
     source: &str,
     map: &TextMap,
     schema: &Schema,
-    scope: &Scope,
     out: &mut Vec<Candidate>,
 ) {
     let children = match ast {
@@ -178,7 +192,7 @@ fn collect(
         _ => {
             if let Some(children) = ast.children() {
                 for child in children {
-                    collect(child, source, map, schema, scope, out)
+                    collect(child, source, map, schema, out)
                 }
             }
             return;
@@ -197,7 +211,7 @@ fn collect(
     if trimmed != body.value.trim() {
         return;
     }
-    let Some((name, width)) = target(trimmed) else {
+    let Some((name, width)) = reference(trimmed) else {
         return;
     };
     let start = pos.start.offset + raw.len() - raw.trim_start().len();
@@ -219,9 +233,6 @@ fn collect(
     let Some(rich) = map.rich_span_of_source(&span) else {
         return;
     };
-    if scope.picture(Path::new(name)).is_none() {
-        return;
-    }
     let attrs = Attrs::from([
         ("src".into(), name.into()),
         ("alt".into(), name.into()),
@@ -311,7 +322,7 @@ pub(super) fn display(ast: &mdast::Node, source: &str, node: &mut Node, map: &mu
         return;
     }
     let mut candidates = Vec::new();
-    collect(ast, source, map, schema, &scope, &mut candidates);
+    collect(ast, source, map, schema, &mut candidates);
     if candidates.is_empty() {
         return;
     }
@@ -375,6 +386,9 @@ mod tests {
             "![[not.pdf]]",
         ] {
             assert_eq!(target(raw), None, "{raw}");
+            if raw != "![[not.pdf]]" {
+                assert_eq!(reference(raw), None, "{raw}");
+            }
         }
         assert_eq!(
             target("![[./普通 子目录/照片.PNG|320x20]]"),

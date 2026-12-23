@@ -111,7 +111,7 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
         })
         .style_when(move || shelf && down.get(), |pair| pair.flex_col())
         .px(px(2.0))
-        .when(shelf, |pair| pair.pr(px(2.0 + super::bookshelf::CORNER_GUTTER)))
+        .when(shelf, super::bookshelf::clear_corners)
         .gap(px(2.0))
         .rounded(px(metric("tabRadius")))
         .border(border_width)
@@ -837,9 +837,13 @@ mod tests {
                         halves[0].page.x + halves[0].frame.size.width <= halves[1].page.x + px(1.0)
                     );
                 }
-                // Even when scrolled under a floating corner, both halves
-                // and their close buttons stay before its left edge.
-                let corner_left = slot.page.x + slot.frame.size.width - px(16.0 + 28.0);
+                // The pair can use the full width away from the floating controls.
+                let top = pair.page.y.0 - slot.page.y.0;
+                let bottom = top + pair.frame.size.height.0;
+                let clear = bottom <= slot.frame.size.height.0 - 34.
+                    && (!window_metrics::sidebar_is_drawer(width) || top >= 28.);
+                let corner_left =
+                    slot.page.x + slot.frame.size.width - px(if clear { 7. } else { 44. });
                 for half in halves {
                     assert!(half.page.x + half.frame.size.width < corner_left, "{case}");
                 }

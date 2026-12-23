@@ -110,5 +110,26 @@ export function lineStrip(css, source, id) {
   const last = Math.ceil(duration*.06);
   const frames = Array.from({length:last+1},(_,i) => parts.map(fn => fn(i*duration/last)).join(''));
   assert(new Set(frames).size >= 3, id + ' motion collapsed');
-  return {svg:frames[0],frames:[duration,...frames].join('\n')+'\n'};
+  const strips = [[duration,...frames]];
+  // The chevron hover lives on the path. Activation rotates its parent,
+  // independently, so the active hover must retain the parent's rotation.
+  if (id === 'chevron-down' || id === 'chevron-right') {
+    const cls = id === 'chevron-down' ? 'tx-chev-d-flip' : 'tx-chev-r-flip';
+    const degrees = id === 'chevron-down' ? 180 : 90;
+    assert(css.includes('.tx-trigger.is-active .'+cls+' { transform: rotate('+degrees+'deg); }'));
+    const rule = css.match(/\.tx-chev-d-flip, \.tx-chev-r-flip\s*\{([^}]+)\}/)[1];
+    assert(rule.includes('transform-origin: 12px 12px;'));
+    const [,ms,curve] = rule.match(/transition: transform calc\((\d+)ms .*?\) (cubic-bezier\([^)]+\))/);
+    const rotate = (frame, t) => t === 0 ? frame :
+      frame.replace(/<g\s*>/, '<g transform="rotate(' + +(degrees*t).toFixed(5) + ' 12 12)">');
+    strips.push([duration,...frames.map(frame => rotate(frame,1))]);
+    const steps = Math.ceil(+ms*.06);
+    for (const activate of [true,false]) {
+      strips.push([+ms,...Array.from({length:steps+1},(_,i) => {
+        const t = i === 0 ? 0 : i === steps ? 1 : progress(i/steps,curve);
+        return rotate(frames[0],activate ? t : 1-t);
+      })]);
+    }
+  }
+  return {svg:frames[0],frames:strips.map(strip => strip.join('\n')).join('\n\n')+'\n'};
 }

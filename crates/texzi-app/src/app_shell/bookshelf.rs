@@ -267,11 +267,108 @@ pub(super) fn sidebar(shell: Rc<Shell>, compact: bool) -> impl IntoElement {
     )
 }
 
-// Keep the scroll slot and tab outlines full width. Only inset row contents
-// clear of the two floating controls, including when a row is partly scrolled.
-pub(super) const CORNER_GUTTER: f32 = 16.0 + 28.0 + 4.0 - 1.0;
+// The native overlay scroll track occupies the last 8 DIP. Only rows
+// crossing a floating button need additional clearance.
+#[derive(Clone, Copy)]
+struct Corners {
+    offset: Signal<f32>,
+    height: Signal<f32>,
+    compact: bool,
+}
+
+fn trailing_space(top: f32, bottom: f32, height: f32, compact: bool) -> f32 {
+    if height <= 0.
+        || bottom <= top
+        || (compact && top < 28. && bottom > -4.)
+        || (bottom > height - 34. && top < height + 4.)
+    {
+        47.
+    } else {
+        8.
+    }
+}
+
+const BOTTOM_ROOM: f32 = 44.;
+
+#[derive(Clone, Copy)]
+struct RowFrame(Signal<(f32, f32)>);
+
+// ContextMenu inserts a view around its trigger. Its trigger's local y
+// is always zero, so measure the direct child of the scrolling stack.
+pub(super) fn row_slot(shell: Rc<Shell>, key: tab_actions::Row) -> Option<View> {
+    use tab_actions::Row;
+    let corners = use_context::<Corners>()?;
+    let frame = signal((0., 0.));
+    provide_context(RowFrame(frame));
+    let strip = shell.tab_drag.strip;
+    let active = computed(move || {
+        if shell.settings_active() {
+            key == Row::Settings
+        } else if let Some(id) = shell.results.active.get() {
+            key == Row::Results(id)
+        } else {
+            key == Row::Document(shell.active.get())
+        }
+    });
+    effect(move || {
+        if !active.get() {
+            return;
+        }
+        let (y, h) = frame.get();
+        let viewport = corners.height.get();
+        if h <= 0. || viewport <= 0. {
+            return;
+        }
+        // Follow activation and layout, never a manual scroll. Leave the
+        // same room for the floating button as the real trailing padding.
+        let offset = corners.offset.get_untracked();
+        let top = (y - 1.0_f32).max(0.);
+        let end = (y + h + BOTTOM_ROOM - viewport).min(top);
+        let target = offset.clamp(end.max(0.), top);
+        if (target - offset).abs() > 0.5 {
+            strip.scroll_to(point(px(0.), px(target)), false);
+        }
+    });
+    Some(
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_shrink_0()
+            .on_layout(move |b: &Bounds<Points>| {
+                let next = (b.origin.y.0, b.size.height.0);
+                if frame.get_untracked() != next {
+                    frame.set(next);
+                }
+            }),
+    )
+}
+
+pub(super) fn clear_corners(row: View) -> View {
+    let Some(corners) = use_context::<Corners>() else {
+        return row;
+    };
+    let Some(RowFrame(frame)) = use_context::<RowFrame>() else {
+        return row;
+    };
+    row.pr(move || {
+        let (y, h) = frame.get();
+        let top = y - corners.offset.get();
+        px(trailing_space(
+            top,
+            top + h,
+            corners.height.get(),
+            corners.compact,
+        ))
+    })
+}
 
 fn desk(shell: Rc<Shell>, compact: bool) -> View {
+    let corners = Corners {
+        offset: signal(0.),
+        height: signal(0.),
+        compact,
+    };
+    provide_context(corners);
     let docs = shell.docs;
     let create = shell.clone();
     let close = shell.clone();
@@ -308,6 +405,10 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         .child(
             scroll()
                 .test_id("texzi.bookshelf.tabs")
+                .on_layout(move |b: &Bounds<Points>| corners.height.set(b.size.height.0))
+                .on_scroll(move |e: &nsh_core::element::ScrollEvent| {
+                    corners.offset.set(e.offset.y.0)
+                })
                 .element_ref(&shell.tab_drag.strip)
                 .flex_1()
                 .min_h(px(0.0))
@@ -316,7 +417,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .p(px(1.0))
-                        .pb(px(44.0))
+                        .pb(px(BOTTOM_ROOM))
                         .gap(px(4.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
                         .child(workbench_tabs(shell, true)),
@@ -346,13 +447,34 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                 .child(
                     view()
                         .test_id("texzi.bookshelf.add")
+                        .size(px(28.))
+                        .items_center()
+                        .justify_center()
+                        .shadow([
+                            nsh_core::BoxShadow {
+                                offset_y: px(4.),
+                                blur: px(12.),
+                                color: nsh_core::Color(0x14182a2e),
+                                ..Default::default()
+                            },
+                            nsh_core::BoxShadow {
+                                offset_y: px(1.),
+                                blur: px(3.),
+                                color: nsh_core::Color(0x14182a1a),
+                                ..Default::default()
+                            },
+                        ])
                         .rounded(px(8.0))
                         .bg(spotlight::card_paper)
                         .style_when(spotlight::frosted_backdrop, |style| {
                             style.backdrop_blur(px(14.0))
                         })
                         .child(
-                            icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 28.0, 14.0)
+                            icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 28.0, 16.0)
+                                .border(px(1.5))
+                                .border_color(|| color("iris-border"))
+                                .rounded(px(8.))
+                                .text_color(|| color("iris"))
                                 .on_press(move |_: &()| create.run("texzi.file.new")),
                         ),
                 ),
@@ -420,7 +542,11 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
     let selected = computed({
         let shell = shell.clone();
         let id = doc.id;
-        move || shell.active.get() == id && !shell.settings_active()
+        move || {
+            shell.active.get() == id
+                && !shell.settings_active()
+                && shell.results.active.get().is_none()
+        }
     });
     let target = tab_actions::Target::Document(doc.id);
     let locked = computed({
@@ -435,13 +561,12 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
     let close = shell.clone();
     let open = shell.clone();
     let file_icon_doc = doc.clone();
-    view()
+    clear_corners(view())
         .relative()
         .group_named(TAB_CLOSE_GROUP)
         .w_full()
         .min_w(px(0.0))
-        .h(px(42.0))
-        .pr(px(CORNER_GUTTER))
+        .h(px(32.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -510,8 +635,9 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                                 } else {
                                     "file-code"
                                 },
-                                14.0,
+                                15.0,
                             )
+                            .flex_shrink_0()
                         }))
                         .child(tab_actions::document_tab_title(
                             shell.clone(),
@@ -527,44 +653,41 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                                     .bg(|| color("warning-fg"))
                             },
                         )),
-                )
-                .child(
-                    text(move || {
-                        let mode = if metadata.displayed_rich() {
-                            crate::i18n::text("shell.richText").into()
-                        } else {
-                            metadata.source_language().map_or_else(
-                                || crate::i18n::text("shell.plainText").into(),
-                                |kind| crate::i18n::format("shelf.plain", &[("kind", &kind.label)]),
-                            )
-                        };
-                        metadata.path.with(|path| {
-                            let Some(parent) = path.as_deref().and_then(Path::parent) else {
-                                return mode.clone();
-                            };
-                            let root = metadata_root.get();
-                            let relative = root
-                                .as_deref()
-                                .and_then(|base| parent.strip_prefix(base).ok());
-                            let directory = relative
-                                .filter(|path| !path.as_os_str().is_empty())
-                                .map(|path| path.to_string_lossy().into_owned())
-                                .or_else(|| {
-                                    parent
-                                        .file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                });
-                            directory.map_or_else(|| mode.clone(), |dir| format!("{dir} · {mode}"))
-                        })
-                    })
-                    .pl(px(19.0))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .number_of_lines(1)
-                    .text_overflow(EllipsizeMode::Tail)
-                    .text_size(px(font_size("meta")))
-                    .text_color(secondary_foreground),
                 ),
+        )
+        .tooltip(
+            nsh_base::tooltip().child(
+                text(move || {
+                    let mode = if metadata.displayed_rich() {
+                        crate::i18n::text("shell.richText").into()
+                    } else {
+                        metadata.source_language().map_or_else(
+                            || crate::i18n::text("shell.plainText").into(),
+                            |kind| crate::i18n::format("shelf.plain", &[("kind", &kind.label)]),
+                        )
+                    };
+                    metadata.path.with(|path| {
+                        let Some(parent) = path.as_deref().and_then(Path::parent) else {
+                            return mode.clone();
+                        };
+                        let root = metadata_root.get();
+                        let relative = root
+                            .as_deref()
+                            .and_then(|base| parent.strip_prefix(base).ok());
+                        let directory = relative
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .or_else(|| {
+                                parent
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                            });
+                        directory.map_or_else(|| mode.clone(), |dir| format!("{dir} · {mode}"))
+                    })
+                })
+                .max_w(px(340.))
+                .text_size(px(font_size("meta"))),
+            ),
         )
         .child(when(locked, tab_actions::lock_badge))
         .child(when(

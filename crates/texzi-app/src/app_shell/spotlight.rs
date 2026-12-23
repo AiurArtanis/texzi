@@ -721,6 +721,10 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     {
                         return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.theEditorForThisListChanged"));
                     }
+                    if spotlight && command=="texzi.find.openResultsAsDocument" {
+                        run.hide_quick();
+                        return results::open_remembered(&run);
+                    }
                     let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
                     run.hide_quick();
                     if let Some(id) = id.strip_prefix("file:").and_then(|s| s.parse::<u64>().ok()) {

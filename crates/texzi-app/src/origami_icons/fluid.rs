@@ -24,7 +24,29 @@ pub(super) struct Fluid {
 include!("../../assets/origami-icons/motion/editions.rs");
 
 type Frames = Vec<Vec<&'static str>>;
-static CHANNELS: [OnceLock<Frames>; 27] = [const { OnceLock::new() }; 27];
+// The importer assigns dense slots in pilot order, not catalog order.
+// Validate the manifest before any UI can index an unallocated track.
+const TRACKS: usize = {
+    let mut count = 0;
+    let mut i = 0;
+    while i < EDITIONS.len() {
+        if EDITIONS[i].1.is_some() {
+            count += 1;
+        }
+        i += 1;
+    }
+    let mut used = [false; EDITIONS.len()];
+    i = 0;
+    while i < EDITIONS.len() {
+        if let Some(track) = EDITIONS[i].1 {
+            assert!(track.slot < count && !used[track.slot]);
+            used[track.slot] = true;
+        }
+        i += 1;
+    }
+    count
+};
+static CHANNELS: [OnceLock<Frames>; TRACKS] = [const { OnceLock::new() }; TRACKS];
 
 impl Fluid {
     fn frame(self, size: f32, pose: Pose) -> &'static str {
@@ -207,8 +229,9 @@ mod tests {
 
     #[test]
     fn fluid_pilots_resolve_all_palette_pairs_and_explicit_fallbacks() {
-        assert_eq!(EDITIONS.len(), 146);
-        assert_eq!(EDITIONS.iter().filter(|item| item.1.is_some()).count(), 27);
+        assert_eq!(EDITIONS.len(), 149);
+        assert_eq!(EDITIONS.len(), catalog::ASSETS.len());
+        assert_eq!(TRACKS, 29);
         assert!(
             EDITIONS
                 .iter()

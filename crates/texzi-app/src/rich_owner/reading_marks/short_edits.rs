@@ -33,7 +33,7 @@ impl ModeGate {
             let lines = p.paragraph_lines.get().unwrap();
             assert_eq!(lines.len(), p.blocks.len());
             let (count, live) = self.source_line_marks();
-            assert_eq!(count as usize, lines.len());
+            assert_eq!(count, lines.iter().copied().max().unwrap_or(0));
             assert!(live == reference.unwrap());
             eprintln!(
                 "SHORT_ROWS rev={revision} local={local} bytes={} rows={} payload={} old_ns={} linear_ns={} live_ns={}",
@@ -119,7 +119,8 @@ fn peer_refresh_and_structural_steps_do_not_inherit_line_ordinals() {
     assert_eq!(split.doc, full.doc);
     assert!(split.paragraph_lines.get().is_none());
     assert_eq!(marks(&split), general_marks(&full));
-    assert_eq!(marks(&split).0, 3);
+    assert_eq!(marks(&split).1.len(), 3);
+    assert_eq!(marks(&split).0, 5);
 }
 
 #[test]

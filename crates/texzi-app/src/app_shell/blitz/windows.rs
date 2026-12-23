@@ -523,7 +523,9 @@ fn classify_edit_focus(
     if returning
         && focus.hwndActive == window
         && focus.hwndFocus == window
-        && focus.hwndCaret.is_null()
+        // During WM_SETFOCUS the original Edit may already own the caret.
+        // Keep waiting for the child itself; this state never authorizes a send.
+        && (focus.hwndCaret.is_null() || (kind == EditKind::Standard && focus.hwndCaret == edit))
     {
         return TargetFocus::Waiting;
     }
@@ -1363,7 +1365,26 @@ mod tests {
             classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
             TargetFocus::Waiting
         );
+        focus.hwndCaret = other_child;
+        focus.hwndFocus = window;
+        assert_eq!(
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
+            TargetFocus::Changed
+        );
         focus.hwndCaret = edit;
+        assert_eq!(
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, true),
+            TargetFocus::Waiting
+        );
+        assert_eq!(
+            classify_edit_focus(EditKind::Standard, window, edit, &focus, false),
+            TargetFocus::Changed
+        );
+        assert_eq!(
+            classify_edit_focus(EditKind::Rich, window, edit, &focus, true),
+            TargetFocus::Changed
+        );
+        focus.hwndFocus = edit;
         for returning in [true, false] {
             assert_eq!(
                 classify_edit_focus(EditKind::Standard, window, edit, &focus, returning),

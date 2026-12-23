@@ -216,6 +216,7 @@ pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum Row {
+    Results(u64),
     Document(u64),
     Settings,
 }
@@ -307,6 +308,7 @@ pub(super) fn rows(shell: &Shell) -> Vec<Row> {
     if shell.settings_tab.get() != SettingsTab::Closed {
         keys.push(Row::Settings);
     }
+    keys.extend(shell.results.ids().into_iter().map(Row::Results));
     shell
         .tab_actions
         .order
@@ -336,6 +338,7 @@ pub(super) fn targets(shell: &Shell) -> Vec<Target> {
                 }
             }
             Row::Settings => targets.push(Target::Settings),
+            Row::Results(_) => (),
         }
     }
     targets
@@ -580,6 +583,10 @@ fn item(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .child(
+                    (command == "texzi.compare.open")
+                        .then(|| crate::origami_icons::glyph("compare-docs", 15.)),
+                )
                 .child(text(label).text_size(px(12.0)))
                 .child(hints::binding(command)().map(|keys| {
                     text(keys)
@@ -600,7 +607,25 @@ fn menu(shell: Rc<Shell>, target: Target, opened: Signal<bool>) -> View {
     let closable = shell.clone();
     let close = shell.clone();
     let others = shell.clone();
+    let compare = shell.clone();
     view()
+        .child(item(
+            "texzi.compare.open",
+            crate::i18n::text("command.texzi.compare.open"),
+            move || matches!(target, Target::Settings),
+            move || {
+                let doc = match target {
+                    Target::Document(id) => compare
+                        .docs
+                        .with(|ds| ds.iter().find(|d| d.id == id).cloned()),
+                    Target::Secondary(id) => compare.visible_split().filter(|d| d.id == id),
+                    Target::Settings => None,
+                };
+                if let Some(doc) = doc {
+                    compare_docs::open_for(&compare, doc);
+                }
+            },
+        ))
         .p(px(5.0))
         .child(dynamic(move || {
             let shell = lock.clone();

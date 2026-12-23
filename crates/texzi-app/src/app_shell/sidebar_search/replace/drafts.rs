@@ -8,6 +8,7 @@ pub(in crate::app_shell::sidebar_search) struct Draft {
     pub(in crate::app_shell::sidebar_search) id: u64,
     pub(in crate::app_shell::sidebar_search) path: PathBuf,
     pub(in crate::app_shell::sidebar_search) snapshot: Snapshot,
+    pub(in crate::app_shell::sidebar_search) dirty: bool,
     identity: Option<SaveFileIdentity>,
     original: Option<Arc<[u8]>>,
 }
@@ -70,6 +71,7 @@ pub(in crate::app_shell::sidebar_search) fn capture(shell: &Shell, root: &Path) 
                     id: doc.id,
                     path,
                     snapshot,
+                    dirty: doc.source.is_dirty().unwrap_or(true),
                     identity: doc.source.save_baseline_identity(),
                     original,
                 })
@@ -244,6 +246,7 @@ mod tests {
             id: 3,
             path: path.clone(),
             snapshot,
+            dirty: true,
             identity: Some(FileSource::open(&path).unwrap().save_identity().unwrap()),
             original: Some(Arc::from(&b"disk"[..])),
         };

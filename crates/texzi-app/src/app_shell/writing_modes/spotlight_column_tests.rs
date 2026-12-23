@@ -699,6 +699,7 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
         core.mount_root(&Root::new::<SpotlightColumnWorkbench>(|| ()));
         let mut bands = HashSet::new();
         let mut paragraphs = HashSet::new();
+        let mut markers = HashSet::new();
         let mut settle = |core: &mut Core<ApproxTextEngine>| {
             settle_layout(core, |item| match item {
                 MountItem::ViewProps { id, props }
@@ -706,6 +707,12 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
                         == Some("texzi.writing.spotlight-active-paragraph") =>
                 {
                     bands.insert(id);
+                }
+                MountItem::ViewProps { id, props }
+                    if props.test_id.as_deref()
+                        == Some("texzi.writing.spotlight-number-marker") =>
+                {
+                    markers.insert(id);
                 }
                 MountItem::Text { id, text, .. } => {
                     if text.text.contains("Anchor text") {
@@ -715,6 +722,7 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
                     }
                 }
                 MountItem::Delete { id } => {
+                    markers.remove(&id);
                     bands.remove(&id);
                     paragraphs.remove(&id);
                 }
@@ -723,6 +731,10 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
             (
                 bands.iter().copied().collect::<Vec<NodeId>>(),
                 paragraphs.iter().copied().collect::<Vec<NodeId>>(),
+                markers
+                    .iter()
+                    .filter_map(|&id| core.measure(id))
+                    .collect::<Vec<_>>(),
             )
         };
         let _ = settle(&mut core);
@@ -740,7 +752,7 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
                 let shell = shell.clone();
                 move || shell.zen.set(zen)
             });
-            let (bands, paragraphs) = settle(&mut core);
+            let (bands, paragraphs, markers) = settle(&mut core);
             let active_body = inspect(&mut core, {
                 let right = right.clone();
                 move || right.body.node().expect("the active editor body")
@@ -751,6 +763,33 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
             let bands: Vec<_> = bands.iter().filter_map(|&id| core.measure(id)).collect();
             assert_eq!(bands.len(), 1, "only the current pane draws a band");
             let band = bands[0];
+            assert_eq!(
+                markers.len(),
+                1,
+                "{label}: one continuous marker, including wrapped text"
+            );
+            let mark = markers[0];
+            let slot = if case.rich {
+                inspect(&mut core, {
+                    let right = right.clone();
+                    move || {
+                        right
+                            .rich_reference
+                            .api::<RichEditorApi>()
+                            .unwrap()
+                            .paragraph_number_slot()
+                            .unwrap()
+                    }
+                })
+            } else {
+                0.0
+            };
+            assert_eq!(mark.frame.size.width, px(3.0));
+            assert!(
+                (mark.page.x - body.page.x - px(slot + 3.0)).0.abs() <= 1.0,
+                "{label}: {mark:?} in {body:?}"
+            );
+            assert!(mark.page.x + mark.frame.size.width <= band.page.x);
             let paragraph = paragraphs
                 .iter()
                 .filter_map(|&id| core.measure(id))
@@ -771,6 +810,41 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
                 paragraph.page.x
             );
             measurements.push((case.rich, label, body, band, paragraph));
+            if label == "restored" {
+                let set_mode = |core: &mut Core<ApproxTextEngine>, on| {
+                    inspect(core, {
+                        let shell = shell.clone();
+                        move || shell.writing_modes.spotlight.set(on)
+                    })
+                };
+                set_mode(&mut core, false);
+                let (_, off, marks) = settle(&mut core);
+                assert!(marks.is_empty());
+                assert!(
+                    off.iter()
+                        .filter_map(|&id| core.measure(id))
+                        .any(|p| p.page.x == paragraph.page.x),
+                    "toggling Spotlight must not move the first glyph"
+                );
+                set_mode(&mut core, true);
+                inspect(&mut core, {
+                    let shell = shell.clone();
+                    move || {
+                        assert!(shell.settings.apply(
+                            settings::LINE_NUMBERS,
+                            None,
+                            Some(false.into())
+                        ))
+                    }
+                });
+                let (bands, _, marks) = settle(&mut core);
+                assert!(marks.is_empty(), "no fallback stripe on the body");
+                assert_eq!(
+                    bands.len(),
+                    1,
+                    "the active paragraph still bounds both veils"
+                );
+            }
         }
         assert_eq!(
             inspect(&mut core, move || {
@@ -789,5 +863,74 @@ fn spotlight_horizontal_band_stays_with_the_visible_reading_column() {
                 && (-1.0..=6.0).contains(&paragraph_offset),
             "{rich} {stage}: Spotlight must stay alongside the paragraph within its editor column"
         );
+    }
+}
+
+#[test]
+fn spotlight_does_not_borrow_a_quote_number_for_its_unmarked_continuation() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    CASE.set(Case {
+        rich: true,
+        bookshelf: false,
+    });
+    SOURCE_OVERRIDE.set(Some(
+        "> Anchor text\n>\n> Continuation\n\nAfter.\n".to_owned(),
+    ));
+    let size = Size::new(px(1160.), px(630.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: nsh_core::platform::Os::Windows,
+        window: size,
+        reduce_motion: true,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<SpotlightColumnWorkbench>(|| ()));
+    let mut marks = HashSet::new();
+    let mut bands = HashSet::new();
+    let mut settle = |core: &mut Core<ApproxTextEngine>| {
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                Some("texzi.writing.spotlight-number-marker") => {
+                    marks.insert(id);
+                }
+                Some("texzi.writing.spotlight-active-paragraph") => {
+                    bands.insert(id);
+                }
+                _ => {}
+            },
+            MountItem::Delete { id } => {
+                marks.remove(&id);
+                bands.remove(&id);
+            }
+            _ => {}
+        });
+        (
+            marks.iter().filter_map(|&id| core.measure(id)).count(),
+            bands.iter().filter_map(|&id| core.measure(id)).count(),
+        )
+    };
+    let _ = settle(&mut core);
+    let (_shell, _left, right) = MOUNTED.with(|slot| slot.take().unwrap());
+    for (second, expected) in [(false, 1), (true, 0), (false, 1)] {
+        inspect(&mut core, {
+            let right = right.clone();
+            move || {
+                let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+                let state = api.selection_state();
+                let quote = state.doc().child(0);
+                assert_eq!(quote.child_count(), 2);
+                let pos = if second {
+                    quote.child(0).node_size() as u32 + 2
+                } else {
+                    2
+                };
+                api.set_selection(pos, pos);
+            }
+        });
+        assert_eq!(settle(&mut core), (expected, 1));
     }
 }

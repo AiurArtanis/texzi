@@ -111,6 +111,10 @@ impl MenuGroup {
                 "texzi.file.save",
                 "texzi.file.saveAs",
                 "texzi.tab.close",
+                "",
+                "texzi.compare.open",
+                "texzi.blitz.collect",
+                "texzi.find.openResultsAsDocument",
             ],
             Self::Appearance => &[
                 "texzi.sidebar.toggle",
@@ -201,6 +205,27 @@ fn bundled_commands() -> Vec<Command> {
         });
     }
     commands.extend([
+        Command {
+            id: "texzi.compare.open".into(),
+            name: "主动比较文稿".into(),
+            group: "文本处理".into(),
+            keywords: vec!["Compare documents".into()],
+            keys: vec![],
+        },
+        Command {
+            id: "texzi.blitz.collect".into(),
+            name: "整理到闪写".into(),
+            group: "文本处理".into(),
+            keywords: vec!["Collect in Blitz".into()],
+            keys: vec![],
+        },
+        Command {
+            id: "texzi.find.openResultsAsDocument".into(),
+            name: "将搜索结果打开为文档".into(),
+            group: "文本处理".into(),
+            keywords: vec!["Open search results as a document".into()],
+            keys: vec![],
+        },
         Command {
             id: "texzi.tools.formatDocument".into(),
             name: "格式化文档".into(),
@@ -537,7 +562,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 5, 3]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([9, 5, 3]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {

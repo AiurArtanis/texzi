@@ -923,7 +923,7 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
     });
     let target = doc.clone();
     let follow = Cell::new(OutlineFollow::default());
-    let active_byte = computed(move || {
+    let current = computed(move || {
         let native = target.gate.selection_view();
         native.track_selection();
         let state = native.snapshot().ok()?;
@@ -949,7 +949,13 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
             state.revision,
             caret,
             api.scroll_top(),
-            api.viewport_caret_top().is_some(),
+            // Reflow and composition can move the viewport before a caret
+            // rectangle exists. Only follow a genuinely offscreen paragraph.
+            native.is_composing()
+                || api.viewport_caret_top().is_some()
+                || api
+                    .paragraph_viewport()
+                    .is_none_or(|(start, end, h)| end > 0. && start < h),
         );
         follow.set(next);
         if !reading_mode {
@@ -965,7 +971,38 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
             })
             .or(caret)
     });
+    // Do not map a new offset through old headings during async analysis.
+    let retained = Cell::new(None);
+    let active_byte = computed(move || {
+        let rev = revision.get();
+        let byte = current.get();
+        if outline.with(|tree| matches!(tree, Outline::Ready(id, ..) if Some(*id) == rev)) {
+            retained.set(byte);
+        }
+        retained.get()
+    });
     (outline, active_byte)
+}
+
+#[derive(Clone, Copy)]
+struct OutlineViewport {
+    list: ElementRef,
+    height: Signal<f32>,
+    offset: Signal<f32>,
+}
+
+fn reveal_offset(top: f32, height: f32, y: f32, row: f32) -> Option<f32> {
+    if height <= 0. || row <= 0. {
+        return None;
+    }
+    let bottom = y + row.min(height);
+    if y < top {
+        Some(y)
+    } else if bottom > top + height {
+        Some(bottom - height)
+    } else {
+        None
+    }
 }
 
 fn document_outline(
@@ -980,10 +1017,20 @@ fn document_outline(
         .doc
         .auto_save
         .control_focus(move || pending.get_untracked().is_some());
+    let viewport = OutlineViewport {
+        list: focus_scope,
+        height: signal(0.),
+        offset: signal(0.),
+    };
+    let scrollbar = nsh_base::native_overlay_scrollbar(focus_scope);
     nsh_core::element::scroll()
         .test_id("texzi.editor.outline.scroll")
         .element_ref(&focus_scope)
-        .on_layout(nsh_base::native_overlay_scrollbar(focus_scope))
+        .on_layout(move |b: &Bounds<Points>| {
+            scrollbar(b);
+            viewport.height.set(b.size.height.0);
+        })
+        .on_scroll(move |e: &nsh_core::element::ScrollEvent| viewport.offset.set(e.offset.y.0))
         .min_h(px(0.0))
         .max_h(move || {
             px((pane.outline_limit() - OUTLINE_HEADER - 2.0 * shell_border().0).max(0.0))
@@ -1003,6 +1050,7 @@ fn document_outline(
                 description(crate::i18n::text("outline.noHeadingsToDisplay")).into_element()
             }
             Outline::Ready(revision, entries, truncated) => outline_rows(
+                viewport,
                 scope.clone(),
                 revision,
                 entries,
@@ -1015,6 +1063,7 @@ fn document_outline(
 }
 
 fn outline_rows(
+    viewport: OutlineViewport,
     scope: Scope,
     revision: u64,
     entries: Arc<[Entry]>,
@@ -1034,6 +1083,29 @@ fn outline_rows(
         let byte = active_byte.get()?;
         let index = active_entry(&tree, byte)?;
         Some(collapsed.with(|set| nearest_visible(&tree, index, set)))
+    });
+    // Core reports layout before native culling. Track the active row,
+    // without subscribing to manual outline scrolls or requesting focus.
+    let frames: Rc<Vec<_>> = Rc::new(
+        entries
+            .iter()
+            .map(|_| signal(None::<Bounds<Points>>))
+            .collect(),
+    );
+    let layout = frames.clone();
+    effect(move || {
+        let Some(index) = active.get() else { return };
+        let Some(b) = layout[index].get() else { return };
+        if let Some(y) = reveal_offset(
+            viewport.offset.get_untracked(),
+            viewport.height.get(),
+            b.origin.y.0,
+            b.size.height.0,
+        ) {
+            viewport
+                .list
+                .scroll_to(nsh_core::geometry::point(px(0.), px(y)), false);
+        }
     });
     let controls = Rc::new(
         (0..entries.len())
@@ -1131,6 +1203,7 @@ fn outline_rows(
             let tree = entries.clone();
             let scope = scope.clone();
             let control = controls[index];
+            let frame = frames[index];
             let fold = fold.clone();
             when(
                 move || collapsed.with(|set| visible(&tree, index, set)),
@@ -1144,6 +1217,7 @@ fn outline_rows(
                         collapsed,
                         focused,
                         control,
+                        frame,
                         fold.clone(),
                     )
                 },
@@ -1192,6 +1266,7 @@ fn outline_row(
     collapsed: Signal<BTreeSet<usize>>,
     focused: Signal<Option<usize>>,
     control: ElementRef,
+    frame: Signal<Option<Bounds<Points>>>,
     fold: Rc<dyn Fn(usize, bool)>,
 ) -> impl IntoElement {
     let level = format!("H{}", entry.level);
@@ -1206,10 +1281,11 @@ fn outline_row(
     view()
         .flex_row()
         .relative()
-        .h(px(26.0))
+        .min_h(px(26.0))
+        .on_layout(move |b: &Bounds<Points>| frame.set(Some(*b)))
         .flex_shrink_0()
         .min_w(px(0.0))
-        .items_center()
+        .items_start()
         .pl(px(6.0 + entry.depth.min(4) as f32 * 10.0))
         .style_when(
             move || active.get() == Some(index),
@@ -1241,19 +1317,29 @@ fn outline_row(
                         ..Default::default()
                     })
                     .w(px(16.0))
-                    .h_full()
+                    .h(px(26.0))
                     .flex_shrink_0()
                     .focusable(true)
                     .items_center()
                     .justify_center()
                     .app_class(CONTROL_STATES)
-                    .child(text(move || {
-                        if collapsed.with(|set| set.contains(&index)) {
-                            "›"
-                        } else {
-                            "⌄"
-                        }
-                    }))
+                    .child(
+                        view()
+                            .w(px(16.))
+                            .h(px(20.))
+                            .items_center()
+                            .justify_center()
+                            .child(dynamic(move || {
+                                shell_glyph(
+                                    if collapsed.with(|set| set.contains(&index)) {
+                                        "chevron-right"
+                                    } else {
+                                        "chevron-down"
+                                    },
+                                    12.,
+                                )
+                            })),
+                    )
                     .on_press(move |_: &()| {
                         fold(index, !collapsed.with(|set| set.contains(&index)));
                         control.focus();
@@ -1275,7 +1361,7 @@ fn outline_row(
                 })
                 .flex_1()
                 .min_w(px(0.0))
-                .h_full()
+                .py(px(3.0))
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
@@ -1294,8 +1380,8 @@ fn outline_row(
                     text(title)
                         .flex_1()
                         .min_w(px(0.0))
-                        .whitespace_nowrap()
-                        .number_of_lines(1)
+                        .line_height(px(20.0))
+                        .number_of_lines(3)
                         .text_overflow(EllipsizeMode::Tail)
                         .text_size(px(12.0))
                         .style_when(
@@ -2247,26 +2333,31 @@ mod tests {
         assert!(entry.title.starts_with("Chapter "));
         let label = format!("H1 {}", entry.title);
 
-        // The outline scrolls independently. Its current heading might not
-        // have a native row until that part of the outline enters view.
-        let mut outline_y = px(0.0);
-        let row = loop {
-            if let Some(row) = mounted.labels.iter().find_map(|(&id, name)| {
-                (name == &label).then_some(id).filter(|&id| {
-                    core.measure(id).is_some_and(|row| {
-                        row.page.y >= viewport.page.y
-                            && row.page.y + row.frame.size.height
-                                <= viewport.page.y + viewport.frame.size.height
-                    })
-                })
-            }) {
-                break row;
-            }
-            assert!(outline_y < outline_max, "missing visible row {label}");
-            outline_y = (outline_y + viewport.frame.size.height * 0.75).min(outline_max);
-            core.set_scroll_offset(scroller, point(px(0.0), outline_y), 0);
-            mounted.settle(&mut core);
-        };
+        // Only feed back the actual ScrollTo command. Never hunt for a row
+        // by setting a test-chosen outline offset.
+        let &(_, offset, animated) = mounted
+            .scroll_requests
+            .iter()
+            .rev()
+            .find(|(node, ..)| *node == scroller)
+            .expect("auto reveal");
+        assert!(!animated && offset > px(0.) && offset <= outline_max);
+        mounted.scroll_prose(&mut core, scroller, offset);
+        mounted.wait_for_label(&mut core, &label);
+        let row = mounted
+            .labels
+            .iter()
+            .find_map(|(&id, name)| (name == &label).then_some(id))
+            .unwrap();
+        let bounds = core.measure(row).unwrap();
+        assert!(bounds.page.y >= viewport.page.y);
+        assert!(
+            bounds.page.y + bounds.frame.size.height
+                <= viewport.page.y + viewport.frame.size.height + px(1.)
+        );
+        let requests = mounted.scroll_requests.len();
+        mounted.scroll_prose(&mut core, editor, prose_y);
+        assert_eq!(mounted.scroll_requests.len(), requests);
         assert!(
             mounted.selected.contains(&row),
             "{label} at source byte {source_byte} was not selected, selected labels: {:?}",
@@ -2289,8 +2380,15 @@ mod tests {
             assert_eq!(after.rope.to_string(), original.rope.to_string());
         });
 
-        core.set_scroll_offset(scroller, point(px(0.0), px(0.0)), 0);
         mounted.scroll_prose(&mut core, editor, px(0.0));
+        let &(_, up, animated) = mounted
+            .scroll_requests
+            .iter()
+            .rev()
+            .find(|(id, ..)| *id == scroller)
+            .unwrap();
+        assert!(!animated && up < offset);
+        mounted.scroll_prose(&mut core, scroller, up);
         assert_eq!(mounted.anchor("rich-editor-document-scroll"), editor);
         assert!(mounted.selected.iter().any(|id| {
             mounted
@@ -2300,6 +2398,14 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn minimal_outline_reveal_respects_wrapped_rows_and_manual_scroll() {
+        assert_eq!(reveal_offset(100., 80., 100., 26.), None);
+        assert_eq!(reveal_offset(100., 80., 114., 66.), None);
+        assert_eq!(reveal_offset(100., 80., 115., 66.), Some(101.));
+        assert_eq!(reveal_offset(100., 80., 99., 26.), Some(99.));
+        assert_eq!(reveal_offset(100., 10., 121., 66.), Some(121.));
+    }
     #[test]
     fn typing_in_one_section_does_not_follow_transient_missing_caret_geometry() {
         let text = "# 功能\n\n说明\n\n# bug\n\n- 输入abc";

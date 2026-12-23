@@ -1710,9 +1710,25 @@ fn spotlight_aligns_command_titles_keycaps_and_its_two_footer_items_in_both_layo
                 .any(|(&id, value)| value == "没有匹配结果" && harness.core.measure(id).is_some())
         );
         harness.query("texzi.find.open");
+        harness.assert_two_item_footer(2);
+        let (id, row) = harness.option_row("查找", false);
+        let find = harness.result_text(id, "查找");
+        let shortcut = harness.result_text(id, "Ctrl+F");
+        assert!(shortcut.frame.size.width.0 > 0.0);
+        assert!((center_y(&row) - center_y(&shortcut)).abs() <= 1.0);
+        let label = "将搜索结果打开为文档";
+        let (results_id, results_row) = harness.option_row(label, false);
+        let title = harness.result_text(results_id, label);
+        assert_ne!(id, results_id);
+        assert!((title.page.x.0 - find.page.x.0).abs() <= 1.0);
+        assert!((center_y(&results_row) - center_y(&title)).abs() <= 1.0);
+        assert!(!harness.texts.iter().any(|(&node, value)| {
+            value == "Ctrl+F" && harness.is_exposed_within(node, results_id)
+        }));
+
+        harness.query("texzi.find.openResultsAsDocument");
         harness.assert_two_item_footer(1);
-        let (id, _) = harness.option_row("查找", false);
-        assert!(harness.result_text(id, "Ctrl+F").frame.size.width.0 > 0.0);
+        harness.option_row(label, false);
     }
 }
 

@@ -8,6 +8,13 @@ The native hotkey callback checks the registered foreground surface and captures
 
 ## Text drawing
 
+- #266: Texzi registers its light/dark inline-code paper and edge pairs via
+  `set_inline_code_edges` before mounting. The Windows renderer strokes the
+  existing joined, padded background inside each rich-document line. Other
+  fills, ordinary text, source rows and unregistered clients retain their
+  existing paint. No geometry, input or text-engine contract changes.
+  Check `inline_code_edge_on_warp` and `inline_code_contrast_over_five_reading_contexts`.
+
 - In mixed-family text, DirectWrite resolves each span’s ordered font fallback using its UTF-16 range. Plain text, inline code and other marks still share a paragraph layout for wrapping, hit testing and baseline snapping.
 
 - Opted-in editor row foregrounds draw Han clusters of the actual regular
@@ -318,3 +325,24 @@ reentrant points are not estimated. No external identifiers, document text,
 extra frame requests or callbacks are exported. No dependency or upstream
 manifest change. Check edits::flow plus scripts/test_windows_edit_trace.py,
 including stale packets, missing markers, overlap and ordinary-stream rejection.
+
+## Explorer selection (#252)
+
+The STA reveal request parses the checked DOS/UNC path once. It removes
+the last ID from an ILClone and passes the parent plus exactly one child
+borrowed from the original to SHOpenFolderAndSelectItems. Both allocations
+use CoTaskMemFree. Parser and dispatch failures propagate without retry.
+See explorer_selection_uses_the_inactive_tab_identity and
+reveal_passes_one_relative_child_and_propagates_shell_failure. The latter
+recombines the actual Shell lists without opening Explorer. Only an
+independent Explorer observation can verify visible selection.
+
+## Italic text leaf overhang (#271)
+
+Read horizontal overhang on the final DirectWrite layout only when it
+contains visible italic spans. Expand the leaf's paint clip, damage and
+culling bounds together. Explicit overflow clips, ancestor scroll bounds,
+advances, hit testing and line metrics stay unchanged. No API or dependency
+change. See italic_ink_respects_native_edges_without_changing_text_positions
+for regular/italic, CJK/Latin, sizes and explicit clipping controls. Native
+DPI and screenshot comparisons require independent Windows checks.

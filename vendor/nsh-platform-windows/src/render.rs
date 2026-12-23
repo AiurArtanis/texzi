@@ -1035,10 +1035,11 @@ fn own_area(state: &ViewState) -> D2D_RECT_F {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     // A point more for the antialiased edges.
     let o = crate::decor::outset(state).max(crate::shader::overflow(state)) + 1.0;
+    let (left, right) = crate::text::text_outsets(state);
     let mut area = D2D_RECT_F {
-        left: -o,
+        left: -o - left,
         top: -o,
-        right: w + o,
+        right: w + o + right,
         bottom: h + o,
     };
     for native in &state.natives {
@@ -1081,10 +1082,11 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     // A point more for the antialiased edges.
     let o = crate::decor::outset(&state).max(crate::shader::overflow(&state)) + 1.0;
+    let (left, right) = crate::text::text_outsets(&state);
     let mut area = D2D_RECT_F {
-        left: -o,
+        left: -o - left,
         top: -o,
-        right: w + o,
+        right: w + o + right,
         bottom: h + o,
     };
     if state.clips() {
@@ -1153,9 +1155,10 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
         // The children are clipped even when nothing of the view draws.
         cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
     } else if content {
-        // The view's own content stays inside it, as a UIKit view's drawing
-        // stays in its backing store.
-        cx.push_clip_rect(0.0, 0.0, w, h);
+        // Only a text leaf may paint its measured side bearings past
+        // the advances. Ancestor clips and the layout box stay intact.
+        let (left, right) = crate::text::text_outsets(&state);
+        cx.push_clip_rect(-left, 0.0, w + left + right, h);
     }
     if content {
         crate::text::draw(cx, view, &state);
@@ -4306,6 +4309,78 @@ mod tests {
             } else {
                 assert_eq!(hit, [0; 4], "ordinary inline padding stays unpainted");
             }
+        }
+    }
+
+    #[test]
+    fn inline_code_edge_on_warp() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, TextBackground, TextEngine};
+        let _release_graphics = ReleaseTestGraphics;
+        let gfx = Gfx::warp_for_test().expect("offline WARP device");
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let paper = Color(0xeef0f6ff);
+        crate::set_inline_code_edges(vec![(paper, Color(0x181b251c))]);
+        let size = (200, 130);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.);
+        let panel = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0., 0., 200., 130.),
+        );
+        panel.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let row = view(Some(&panel), 4, ViewKind::Text, rect(12., 12., 160., 106.));
+        let paint = |scope: &str, fill: Color, vertical: f32| {
+            panel.state_mut().props.test_id = Some(scope.into());
+            let mut text = AttributedText::default();
+            text.push(
+                "甲code\n乙code",
+                ResolvedTextStyle {
+                    font_size: Points(20.),
+                    color: Color::BLACK,
+                    background: Some(TextBackground {
+                        node: 5,
+                        color: fill,
+                        radius: Points(4.),
+                        top: Points(vertical),
+                        bottom: Points(vertical),
+                    }),
+                    ..Default::default()
+                },
+            );
+            let text = std::sync::Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let measured = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, measured);
+            crate::text::set(
+                &row,
+                &text,
+                &layout,
+                Bounds::new(Point::default(), measured),
+            );
+            let first = crate::text::range_bounds(&row.state(), 0, 1).unwrap();
+            let second = crate::text::range_bounds(&row.state(), 6, 7).unwrap();
+            let target = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &target, 1., false, None, None, None).unwrap();
+            (first, second, read_opaque(&gfx, &target, size))
+        };
+        let scope = "rich-editor-document-scroll";
+        let plain = paint("other", paper, 1.);
+        let edged = paint(scope, paper, 1.);
+        assert_eq!((plain.0, plain.1), (edged.0, edged.1));
+        assert_eq!(
+            edged,
+            paint("rich-editor-document-scroll.secondary", paper, 1.)
+        );
+        for b in [plain.0, plain.1] {
+            let y = (12. + b.origin.y.0 + b.size.height.0 / 2.) as usize;
+            let x = (12. + b.origin.x.0) as usize;
+            let k = (y * size.0 as usize + x) * 4;
+            assert!(edged.2[k] < plain.2[k], "line edge at {x},{y}");
+        }
+        for (fill, pad) in [(Color(0x445566ff), 1.), (paper, 0.)] {
+            assert_eq!(paint("other", fill, pad), paint(scope, fill, pad));
         }
     }
 

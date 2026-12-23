@@ -40,13 +40,13 @@ use windows::{
         },
         UI::{
             Shell::{
-                Common::COMDLG_FILTERSPEC, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-                FOF_SILENT, FOFX_RECYCLEONDELETE, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-                FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
-                FileOperation, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileOperation,
-                IFileSaveDialog, ILCreateFromPathW, ILFree, IShellItem,
-                SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH,
-                ShellExecuteW,
+                Common::{COMDLG_FILTERSPEC, ITEMIDLIST},
+                FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_RECYCLEONDELETE,
+                FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+                FOS_PICKFOLDERS, FileOpenDialog, FileOperation, FileSaveDialog, IFileDialog,
+                IFileOpenDialog, IFileOperation, IFileSaveDialog, ILClone, ILFindLastID,
+                ILRemoveLastID, IShellItem, SHCreateItemFromParsingName,
+                SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH, ShellExecuteW,
             },
             WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_SHOWNORMAL},
         },
@@ -507,19 +507,46 @@ fn open(path: &Path) -> windows::core::Result<()> {
     }
 }
 
-/// Shows `path` selected in File Explorer.
+/// Shows the selected child of its containing folder, without renaming it.
 fn reveal(path: &Path) -> windows::core::Result<()> {
-    // SAFETY: the ID list made of a NUL-terminated path is freed after the
-    // call that reads it; with no items, the shell selects the item the
-    // list names.
+    with_reveal_selection(path, |parent, children| {
+        // SAFETY: both lists live through this synchronous call in the request STA.
+        unsafe { SHOpenFolderAndSelectItems(parent, Some(children), 0) }
+    })
+}
+
+struct ShellList(*mut ITEMIDLIST);
+
+impl Drop for ShellList {
+    fn drop(&mut self) {
+        // SAFETY: owns one COM task allocation, never a borrowed child.
+        unsafe { CoTaskMemFree(Some(self.0.cast())) }
+    }
+}
+
+fn with_reveal_selection(
+    path: &Path,
+    select: impl FnOnce(*const ITEMIDLIST, &[*const ITEMIDLIST; 1]) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{E_OUTOFMEMORY, E_UNEXPECTED};
+    // SAFETY: parse the checked name once. Shorten only the owned clone;
+    // ILFindLastID borrows its single relative child from the intact original.
     unsafe {
-        let list = ILCreateFromPathW(&HSTRING::from(path.as_os_str()));
+        let mut list = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut list, 0, None)?;
         if list.is_null() {
-            return Err(windows::core::Error::from_thread());
+            return Err(E_UNEXPECTED.into());
         }
-        let shown = SHOpenFolderAndSelectItems(list, None, 0);
-        ILFree(Some(list));
-        shown
+        let original = ShellList(list);
+        let parent = ShellList(ILClone(original.0));
+        if parent.0.is_null() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        let child = ILFindLastID(original.0);
+        if child.is_null() || !ILRemoveLastID(Some(parent.0)).as_bool() {
+            return Err(E_UNEXPECTED.into());
+        }
+        select(parent.0, &[child])
     }
 }
 
@@ -547,6 +574,62 @@ fn trash(path: &Path) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_passes_one_relative_child_and_propagates_shell_failure() {
+        use windows::Win32::{
+            Foundation::E_ABORT,
+            UI::Shell::{ILCombine, SHGetPathFromIDListW},
+        };
+        std::thread::spawn(|| {
+            with_com(|| {
+                let root = std::env::temp_dir().join(format!(
+                    "reveal-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir(&root).unwrap();
+                let target = root.join("西 乙,同名.md");
+                let other = root.join("东 甲,同名.md");
+                std::fs::write(&target, b"target").unwrap();
+                std::fs::write(&other, b"other").unwrap();
+                let mut calls = 0;
+                let result = with_reveal_selection(&target, |parent, &[child]| {
+                    calls += 1;
+                    // SAFETY: both arguments are live for the callback. Recombine
+                    // them with the real Shell parser without opening Explorer.
+                    unsafe {
+                        let resolve = |id| {
+                            let mut path = [0u16; 260];
+                            assert!(SHGetPathFromIDListW(id, &mut path).as_bool());
+                            let end = path.iter().position(|c| *c == 0).unwrap();
+                            PathBuf::from(String::from_utf16(&path[..end]).unwrap())
+                                .canonicalize()
+                                .unwrap()
+                        };
+                        assert_eq!(resolve(parent), root.canonicalize().unwrap());
+                        assert_eq!(ILFindLastID(child).cast_const(), child);
+                        let joined = ShellList(ILCombine(Some(parent), Some(child)));
+                        assert!(!joined.0.is_null());
+                        assert_eq!(resolve(joined.0), target.canonicalize().unwrap());
+                        assert_ne!(resolve(joined.0), other.canonicalize().unwrap());
+                    }
+                    Err(E_ABORT.into())
+                });
+                assert_eq!(calls, 1);
+                assert_eq!(result.unwrap_err().code(), E_ABORT);
+                std::fs::remove_file(target).unwrap();
+                std::fs::remove_file(other).unwrap();
+                std::fs::remove_dir(root).unwrap();
+            })
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn workbench_open_revalidates_its_owner_before_showing_files_or_folders() {

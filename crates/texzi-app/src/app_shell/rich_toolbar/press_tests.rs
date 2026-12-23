@@ -359,7 +359,9 @@ fn ToolbarWidthsFixture() -> impl IntoElement {
         Some("sample.md".into()),
         Some(true),
     );
-    view().size_full().child(toolbar(shell, doc, false))
+    view()
+        .size_full()
+        .child(toolbar(shell, doc, false, mode_switch::Reveal::new()))
 }
 
 #[test]

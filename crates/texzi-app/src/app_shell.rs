@@ -8,6 +8,8 @@ mod bookshelf;
 mod bookshelf_new_file;
 mod breadcrumbs;
 mod caption_art;
+mod collect;
+mod compare_docs;
 mod directory_watch;
 mod draft_close;
 mod external_change;
@@ -19,6 +21,7 @@ mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+use sidebar_search::results;
 mod hints;
 #[cfg(all(test, windows))]
 mod icon_slot_tests;
@@ -732,6 +735,9 @@ struct Shell {
     line_endings_target: Cell<Option<(u64, bool)>>,
     line_endings_cancel: ElementRef,
     goto_line: goto_line::State,
+    compare: Rc<compare_docs::State>,
+    collect: Rc<collect::State>,
+    results: results::State,
     language_picker: language_picker::State,
     text_transform: text_transform_panel::State,
     palette_query: Signal<String>,
@@ -857,7 +863,7 @@ impl Shell {
             .with(|ds| ds.iter().find(|d| d.id == self.active.get()).cloned())
     }
     fn current(&self) -> Option<Rc<Document>> {
-        if self.settings_active() {
+        if self.settings_active() || self.results.active.get().is_some() {
             return None;
         }
         self.selected_document()
@@ -907,6 +913,7 @@ impl Shell {
         }
         self.leave_editor_document(None);
         self.goto_line.advance_focus();
+        self.results.active.set(None);
         self.settings_tab.set(SettingsTab::Active);
         if reveal_target {
             let focus_epoch = self.goto_line.focus_epoch();
@@ -948,6 +955,7 @@ impl Shell {
     }
 
     fn show_documents(&self) {
+        self.results.active.set(None);
         if self.settings_active() {
             // Changing tabs can leave the numeric input without delivering Blur.
             self.settings_view
@@ -1281,6 +1289,9 @@ impl Shell {
             line_endings_target: Cell::new(None),
             line_endings_cancel: element_ref(),
             goto_line: goto_line::State::new(),
+            compare: Rc::new(compare_docs::State::new()),
+            collect: Rc::new(collect::State::new()),
+            results: results::State::new(),
             language_picker: language_picker::State::new(),
             text_transform: text_transform_panel::State::new(),
             palette_query: signal(String::new()),
@@ -1406,6 +1417,7 @@ impl Shell {
         });
         find_panel::install(&s);
         goto_line::install(&s);
+        compare_docs::install(&s);
         language_picker::install(&s);
         text_transform_panel::install(&s);
         let title_shell = Rc::downgrade(&s);
@@ -3543,6 +3555,7 @@ impl Shell {
         }
         if target == Target::Settings && self.settings_tab.get() != SettingsTab::Closed {
             self.settings_pane.set(Some(edge));
+            self.results.active.set(None);
             self.settings_tab.set(SettingsTab::Active);
             self.restore_editor_focus();
             return;
@@ -3695,7 +3708,9 @@ impl Shell {
         }
     }
     fn focus_active_page(&self) {
-        if self.settings_active() {
+        if self.results.active.get().is_some() {
+            self.results.focus();
+        } else if self.settings_active() {
             self.settings_view.focus();
         } else {
             self.focus_group(if self.second_active.get() { 2 } else { 1 });
@@ -3706,6 +3721,7 @@ impl Shell {
         // Retry for a remounted editor only while the same page still owns
         // the request. A panel opened in this frame has its own focus target.
         let page = self.current();
+        let result = self.results.active.get_untracked();
         let settings = self.settings_active();
         let panel = self.panel.get_untracked();
         let s = self.clone();
@@ -3714,6 +3730,7 @@ impl Shell {
                 let _ = next_frame().await;
                 if s.modal.get()
                     || s.panel.get_untracked() != panel
+                    || s.results.active.get_untracked() != result
                     || s.settings_active() != settings
                     || s.current().as_ref().map(Rc::as_ptr) != page.as_ref().map(Rc::as_ptr)
                 {
@@ -3786,6 +3803,8 @@ impl Shell {
         let panel = self.panel.get();
         if panel == "folder" && self.search_help.get_untracked() {
             self.search_help.set(false);
+        } else if panel == collect::PANEL {
+            collect::cancel(self);
         } else if panel == goto_line::PANEL {
             goto_line::escape(self);
         } else if panel == language_picker::PANEL {
@@ -3816,7 +3835,11 @@ impl Shell {
         let owned_editor_panel = find_panel::is_open(&panel)
             || matches!(
                 panel.as_str(),
-                goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
+                compare_docs::PANEL
+                    | collect::PANEL
+                    | goto_line::PANEL
+                    | text_transform_panel::PANEL
+                    | language_picker::PANEL
             );
         if panel == line_endings::PANEL {
             self.line_endings_target.set(None);
@@ -3843,7 +3866,11 @@ impl Shell {
                         && !shell.modal.get()
                         && (!matches!(
                             panel.as_str(),
-                            goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
+                            compare_docs::PANEL
+                                | collect::PANEL
+                                | goto_line::PANEL
+                                | text_transform_panel::PANEL
+                                | language_picker::PANEL
                         ) || shell.goto_line.focus_epoch() == focus_epoch)
                         && shell.second_active.get() == second
                         && shell
@@ -4013,6 +4040,7 @@ impl Shell {
             }
             return;
         }
+        results::remember_search(self);
         self.quick_focus_origin
             .replace(self.current().map(|doc| QuickFocusOrigin {
                 document: Rc::downgrade(&doc),
@@ -4105,6 +4133,10 @@ impl Shell {
             "texzi.folder.close" => self.close_workspace(),
             "texzi.window.close" => self.close_window(),
             "texzi.tab.close" => {
+                if let Some(id) = self.results.active.get() {
+                    results::close(self, id);
+                    return;
+                }
                 let target = if self.settings_active() {
                     tab_actions::Target::Settings
                 } else if let Some(doc) = self.visible_split().filter(|_| self.second_active.get())
@@ -4195,6 +4227,10 @@ impl Shell {
             }
             "texzi.view.openPagedPreview" => large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
+            "texzi.compare.open" => compare_docs::open(self),
+            "texzi.blitz.collect" => collect::open(self),
+            "texzi.find.openResultsAsDocument" => results::open(self),
+
             text_transform_panel::FORMAT => text_transform_panel::open_format(self),
             text_transform_panel::COMMAND => text_transform_panel::open(self),
             crate::rich_links::OPEN_COMMAND => {
@@ -4575,6 +4611,10 @@ pub(crate) fn supported(id: &str) -> bool {
         || source_command(id).is_some()
         || matches!(
             id,
+            "texzi.compare.open" | "texzi.blitz.collect" | "texzi.find.openResultsAsDocument"
+        )
+        || matches!(
+            id,
             "texzi.file.new"
                 | "texzi.file.open"
                 | "texzi.file.save"
@@ -4832,11 +4872,14 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let show_switch = computed(move || !zen.get() && has_toolbar.get());
     let shelf_open = computed(move || shelf.get() && rich_mode.get() && show_switch.get());
     let shelf_progress = mode_switch::progress(shelf_open, 220);
+    let reveal = mode_switch::Reveal::new();
     let toolbar_visible =
         computed(move || show_switch.get() && (rich_mode.get() || shelf_progress.get() > 0.0));
     let toolbar_inset = computed(move || {
-        px(if has_toolbar.get() && (rich_mode.get() || shelf.get()) {
+        px(if has_toolbar.get() && rich_mode.get() {
             rich_toolbar::HEIGHT * document_chrome()
+        } else if has_toolbar.get() && shelf.get() {
+            16.0 * document_chrome()
         } else {
             0.0
         })
@@ -5181,7 +5224,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .editable(move || !handoff.get())
                                     .source_line_count(move || numbered_lines.with(|(count, _)| *count))
                                     .source_line_numbers(move || numbered_lines.with(|(_, marks)| marks.clone()))
-                                    .number_projected_blocks(true)
                                     .outline_folding(true)
                                     .markdown_table_layout(true)
                                     .code_block_horizontal_scroll(true)
@@ -5280,7 +5322,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let find_marks = finder.clone();
                 let mark_doc = find_doc.clone();
                 let mut classes = nsh_base::editor::EditorClasses::default();
-                classes.gutter = Some("pl-[3px] pr-[3px]".into());
+                // Reserve the first 6 DIP for the number marker without growing the gutter.
+                classes.gutter = Some("pl-[6px] pr-0".into());
                 classes.content = Some("pl-[3px]".into());
                 classes.line_number = Some("text-(--muted-readable)".into());
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
@@ -5475,6 +5518,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                 toolbar_shell.clone(),
                                 toolbar_doc.clone(),
                                 second,
+                                reveal,
                             ))
                     },
                 )),
@@ -5484,13 +5528,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             move || {
                 // Move the measured hit target with the icons, including UIA bounds.
                 let in_path = mode_switch::progress(path_mode, 180);
-                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second)
+                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, reveal)
                     .absolute()
                     .right(move || {
                         px(if shelf.get() {
-                            8.0
+                            8.
                         } else {
-                            8.0 + 30.0 * in_path.get()
+                            8. + 30. * in_path.get()
                         })
                     })
                     .top(move || {
@@ -5716,6 +5760,9 @@ fn document_paper(
 }
 
 fn groups(s: Rc<Shell>) -> AnyElement {
+    if let Some(id) = s.results.active.get() {
+        return results::body(s, id).into_element();
+    }
     let down = s.split_down.get();
     let zen = s.zen;
     let second_active = s.second_active;
@@ -6656,12 +6703,13 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
     view()
         .relative()
         .group_named(TAB_CLOSE_GROUP)
-        .h(px(metric("tab")))
+        .h(px(if shelf { 32. } else { metric("tab") }))
         .rounded(px(if shelf { 7.0 } else { metric("tabRadius") }))
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .pr(px(6.0 + if shelf { bookshelf::CORNER_GUTTER } else { 0.0 }))
+        .pr(px(6.))
+        .when(shelf, bookshelf::clear_corners)
         .bg(move || {
             if settings_tab.get() == SettingsTab::Active {
                 current_color("tab-active-bg")
@@ -6673,6 +6721,7 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
         .duration(workbench_switch_motion::tab_duration)
         .child(
             nsh_base::button()
+                .when(shelf, |b| b.flex_1().min_w(px(0.)).justify_start())
                 .h_full()
                 .px(px(10.0))
                 .gap(px(5.0))
@@ -6723,6 +6772,7 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
 fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
     let tab_name_shell = s.clone();
     let active = s.active;
+    let result_active = s.results.active;
     let settings_tab = s.settings_tab;
     let tab = s.clone();
     let close = s.clone();
@@ -6740,7 +6790,10 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         .rounded(px(metric("tabRadius")))
         .border(shell_border)
         .border_color(move || {
-            if active.get() == id && settings_tab.get() != SettingsTab::Active {
+            if active.get() == id
+                && settings_tab.get() != SettingsTab::Active
+                && result_active.get().is_none()
+            {
                 shell_divider()
             } else {
                 rgba(0).into()
@@ -6752,7 +6805,10 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         .flex_row()
         .items_center()
         .bg(move || {
-            if active.get() == id && settings_tab.get() != SettingsTab::Active {
+            if active.get() == id
+                && settings_tab.get() != SettingsTab::Active
+                && result_active.get().is_none()
+            {
                 current_color("tab-active-bg")
             } else {
                 Hsla::from(rgba(0))
@@ -6772,7 +6828,10 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 .app_class(CONTROL_STATES)
                 .text_color(move || {
                     color(
-                        if active.get() == id && settings_tab.get() != SettingsTab::Active {
+                        if active.get() == id
+                            && settings_tab.get() != SettingsTab::Active
+                            && result_active.get().is_none()
+                        {
                             "selected-text"
                         } else {
                             "ink-1"
@@ -6785,7 +6844,11 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                         &tab_label,
                     )))
                 })
-                .selected(move || active.get() == id && settings_tab.get() != SettingsTab::Active)
+                .selected(move || {
+                    active.get() == id
+                        && settings_tab.get() != SettingsTab::Active
+                        && result_active.get().is_none()
+                })
                 .child(dynamic(move || {
                     let current = &tab_kind;
                     if current.large.is_some() || current.source.disk_len() >= LARGE_BYTES {
@@ -6823,13 +6886,19 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 tab_close_button(
                     close.clone(),
                     crate::i18n::text("shell.closeThisTab"),
-                    move || active.get() == id && settings_tab.get() != SettingsTab::Active,
+                    move || {
+                        active.get() == id
+                            && settings_tab.get() != SettingsTab::Active
+                            && result_active.get().is_none()
+                    },
                     move || tab_actions::request_close(&close, target),
                 )
             },
         ))
         .child(tab_ribbon(move || {
-            active.get() == id && settings_tab.get() != SettingsTab::Active
+            active.get() == id
+                && settings_tab.get() != SettingsTab::Active
+                && result_active.get().is_none()
         }))
 }
 
@@ -6933,7 +7002,17 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
                 }
             });
             let shell = shell.clone();
-            dynamic(move || {
+            let slot = shelf
+                .then(|| bookshelf::row_slot(shell.clone(), row.get_untracked()))
+                .flatten();
+            let content = dynamic(move || {
+                if let Row::Results(id) = row.get() {
+                    return Some(
+                        results::tab(shell.clone(), id, shelf)
+                            .when(shelf, bookshelf::clear_corners)
+                            .into_element(),
+                    );
+                }
                 let Row::Document(id) = row.get() else {
                     let button = settings_tab_button(shell.clone(), shelf);
                     return Some(
@@ -6958,7 +7037,11 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
                     tab_actions::decorate(shell.clone(), Target::Document(id), button)
                         .into_element(),
                 )
-            })
+            });
+            match slot {
+                Some(slot) => slot.child(content).into_element(),
+                None => content.into_element(),
+            }
         },
     )
 }
@@ -7393,6 +7476,8 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .child(tab_drag::preview(s.clone()))
         .child(workspace_motion::drop_feedback(s.clone()))
         .child(goto_line::overlay(s.clone()))
+        .child(compare_docs::view(s.clone()))
+        .child(collect::view(s.clone()))
         .child(file_actions::rename_overlay(s.clone()))
         .child(when(
             move || zen.get(),
@@ -8093,6 +8178,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         .child(
             view()
                 .child(file_actions::root_row(s.clone(), root.clone()))
+                .child(collect::tree::tools(s.clone(), root.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
                 .children(folder_motion::rows(&s, &rows, &|row| {
                     let TreeEntry {
@@ -8131,7 +8217,11 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                     let drop_shell = s.clone();
                     let drop_path = path.clone();
                     let row_path = path.clone();
+                    let select_root = root.clone();
                     let selected = computed(move || {
+                        if let Some(marked) = collect::tree::marked(&highlighted, &row_path) {
+                            return marked;
+                        }
                         highlighted.current().is_some_and(|d| {
                             d.path.with(|p| {
                                 p.as_ref().is_some_and(|current| {
@@ -8232,6 +8322,9 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                             },
                         ))
                         .on_press(move |_: &()| {
+                            if collect::tree::toggle(&s, &select_root, &path) {
+                                return;
+                            }
                             if directory {
                                 folder_motion::toggle(&s, &path);
                             } else {
@@ -8257,7 +8350,8 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                         )
                         .into_element()
                     } else {
-                        button.into_element()
+                        collect::tree::file(drop_shell, root.clone(), drop_path, button)
+                            .into_element()
                     }
                 })),
         )
@@ -8423,6 +8517,10 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
     shell.folder_match.set(None);
     shell.sidebar_selected.set(None);
     let Some(root) = shell.root.get() else { return };
+    open_source_hit(shell, hit, root, false);
+}
+fn open_source_hit(shell: &Rc<Shell>, hit: &SearchHit, root: PathBuf, frozen: bool) {
+    let original = shell.results.active.get_untracked();
     let opened = || -> Result<_, String> {
         let doc = if let Some((id, revision)) = hit.stamp.as_ref().and_then(|s| s.draft) {
             let changed = crate::i18n::text("shell.contentChangedSearchAgain");
@@ -8486,14 +8584,21 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
             revision: snapshot.revision.0,
             range,
         }));
-        shell
-            .sidebar_selected
-            .set(Some((hit.path.clone(), hit.source_match.clone())));
+        if !frozen {
+            shell
+                .sidebar_selected
+                .set(Some((hit.path.clone(), hit.source_match.clone())));
+        }
         Ok(doc)
     };
     let doc = match opened() {
         Ok(doc) => doc,
         Err(error) => {
+            if frozen {
+                shell.results.active.set(original);
+                shell.notice.set(error);
+                return;
+            }
             shell
                 .search_notice
                 .set(crate::i18n::format("shell.locateFailed", &[("error", &error)]).into());
@@ -8522,7 +8627,12 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let mode = s.panel.get();
     if matches!(
         mode.as_str(),
-        "" | "folder" | goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
+        "" | "folder"
+            | compare_docs::PANEL
+            | collect::PANEL
+            | goto_line::PANEL
+            | text_transform_panel::PANEL
+            | language_picker::PANEL
     ) || is_quick_panel(&mode)
         || find_panel::is_open(&mode)
     {

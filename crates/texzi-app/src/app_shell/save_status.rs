@@ -67,7 +67,7 @@ fn filename(path: &Path) -> String {
     )
 }
 
-fn workspace_relative(path: &Path, root: &Path) -> Option<String> {
+pub(super) fn workspace_relative(path: &Path, root: &Path) -> Option<String> {
     let with_slashes = |path: &Path| {
         path.components()
             .map(|component| component.as_os_str().to_string_lossy())

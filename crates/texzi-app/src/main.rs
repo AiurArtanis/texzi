@@ -272,7 +272,7 @@ mod app {
                 "link".into(),
                 "text-(--iris) underline underline-offset-3".into(),
             ),
-            ("code".into(), "font-mono bg-muted".into()),
+            ("code".into(), "font-mono font-normal text-(--inline-code-ink) bg-(--inline-code-paper) rounded-[4px] px-[5px] py-[1px] border border-(--inline-code-edge)".into()),
         ]));
         classes.task_checkbox =
             Some("w-4 h-4 border border-foreground checked:bg-foreground".into());
@@ -306,6 +306,7 @@ mod app {
         STARTUP
             .set(startup)
             .expect("only one launch request per process");
+        platform::set_inline_code_edges(crate::origami::inline_code_edges());
         let mut main_window = nsh_core::desktop::MainWindowOptions::default();
         main_window.attributes.min_size = Some(Some(workbench_minimum_client_size()));
         let mut title_bar = nsh_core::desktop::TitleBarOptions::default();

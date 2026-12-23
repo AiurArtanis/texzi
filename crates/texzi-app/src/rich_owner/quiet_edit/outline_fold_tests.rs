@@ -36,6 +36,7 @@ mod wiki_transfer;
 type Sources = (Rc<NativeView>, [Rc<ModeGate>; 2]);
 type Action = Box<dyn FnOnce(&Sources)>;
 thread_local! {
+    static WORKBENCH_COLUMN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LEADING_FOLD_GUTTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GRIPS:std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static MENUS:RefCell<Vec<RichEditorBlockMenu>>=const {RefCell::new(Vec::new())};
@@ -79,6 +80,25 @@ fn FoldWorkbench() -> impl IntoElement {
         );
         view().label(label).flex_1().min_w(px(0.)).child(
             rich_editor()
+                .classes(|| {
+                    if WORKBENCH_COLUMN.get() {
+                        crate::app::rich_classes_with_inset(
+                            crate::origami::font_size("richBody"),
+                            "",
+                            false,
+                        )
+                    } else {
+                        Default::default()
+                    }
+                })
+                .content_padding(|| {
+                    WORKBENCH_COLUMN.get().then(|| nsh_core::EdgeInsets {
+                        left: px(16.),
+                        right: px(16.),
+                        top: px(16.),
+                        bottom: px(32.),
+                    })
+                })
                 .outline_folding(true)
                 .leading_block_gutter(
                     label == "fold-left" && LEADING_FOLD_GUTTER.with(std::cell::Cell::get),
@@ -171,7 +191,12 @@ impl Mounted {
         env.clipboard_write_result = true;
         core.set_environment(env);
         core.set_task_runtime(rt.handle().clone());
-        core.mount_root(&Root::new::<FoldWorkbench>(|| ()));
+        let root = Root::new::<FoldWorkbench>(|| ());
+        if WORKBENCH_COLUMN.get() {
+            core.mount_root(&root.tokens(crate::origami::initial_tokens()));
+        } else {
+            core.mount_root(&root);
+        }
         let mut this = Self {
             file,
             receipt,
@@ -906,5 +931,33 @@ fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
         assert_eq!(marks, [(0, 1), (6, 3), (9, 5), (next, 7), (more, 8)]);
         assert!((next..more).contains(&u32::try_from(b).unwrap()));
         assert_eq!(w.save(), edited.as_bytes());
+    });
+}
+
+#[test]
+fn wrapped_paragraph_has_one_physical_marker_in_both_panes() {
+    let long = "wrap ".repeat(45);
+    let raw = format!("AB\ncontinued\n\n{long}last\nline 5\nline 6\n\nTail");
+    with_doc(&raw, |w| {
+        let start = w.position("wrap");
+        let end = w.position("last");
+        for session in w.sessions() {
+            let first = session.coords_at_pos(start).unwrap();
+            let last = session.coords_at_pos(end).unwrap();
+            assert!(last.origin.y > first.origin.y, "{first:?} {last:?}");
+        }
+        let marks = w.action(|(_, g)| {
+            g.iter()
+                .map(|gate| {
+                    gate.source_line_marks()
+                        .1
+                        .into_iter()
+                        .map(|m| m.line)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(marks, [vec![1, 4, 8], vec![1, 4, 8]]);
+        assert_eq!(w.save(), raw.as_bytes());
     });
 }

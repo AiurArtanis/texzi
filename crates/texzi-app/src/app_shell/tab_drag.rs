@@ -415,24 +415,12 @@ fn release(shell: &Rc<Shell>, position: Point<Points>) {
     }
 }
 
-pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View {
-    let here = element_ref();
-    shell.tab_drag.refs.borrow_mut().push((target, here));
-    let tabs = shell.clone();
-    let selected = computed(move || {
-        !tabs.is_bookshelf()
-            && match target {
-                Target::Settings => tabs.settings_active(),
-                Target::Document(id) => {
-                    !tabs.settings_active() && !tabs.second_active.get() && tabs.active.get() == id
-                }
-                Target::Secondary(id) => {
-                    !tabs.settings_active()
-                        && tabs.second_active.get()
-                        && tabs.visible_split().is_some_and(|doc| doc.id == id)
-                }
-            }
-    });
+pub(super) fn reveal_when_active(
+    shell: &Shell,
+    here: ElementRef,
+    active: impl Fn() -> bool + 'static,
+) {
+    let selected = computed(active);
     let strip_width = shell.tab_drag.strip_width;
     // Resolve against the layout of this commit, including the new tab and
     // any controls that were added to the strip. Never track user scrolling.
@@ -446,6 +434,27 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
                 }
             });
         }
+    });
+}
+
+pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View {
+    let here = element_ref();
+    shell.tab_drag.refs.borrow_mut().push((target, here));
+    let tabs = shell.clone();
+    reveal_when_active(&shell, here, move || {
+        tabs.results.active.get().is_none()
+            && !tabs.is_bookshelf()
+            && match target {
+                Target::Settings => tabs.settings_active(),
+                Target::Document(id) => {
+                    !tabs.settings_active() && !tabs.second_active.get() && tabs.active.get() == id
+                }
+                Target::Secondary(id) => {
+                    !tabs.settings_active()
+                        && tabs.second_active.get()
+                        && tabs.visible_split().is_some_and(|doc| doc.id == id)
+                }
+            }
     });
     let dead = shell.clone();
     cleanup(move || {

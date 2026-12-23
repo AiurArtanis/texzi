@@ -28,6 +28,50 @@ pub(super) fn width(props: RichEditorProps) -> Points {
     px(source_gutter_width(props.source_line_count.get()))
 }
 
+impl super::RichEditorApi {
+    /// The source-number slot of the active paragraph, if it has one.
+    /// Use the viewport's anchor and the gutter's first text row.
+    pub fn paragraph_number_slot(&self) -> Option<f32> {
+        let rv = &self.rv;
+        if rv.props.source_line_count.get() == 0 || width(rv.props) == px(0.0) {
+            return None;
+        }
+        rv.layout_rev.get();
+        let state = self.selection_state();
+        let selection = state.selection();
+        let all;
+        let anchor = if selection.is_all() {
+            let (inset, size) = rv.visible_viewport();
+            let pos =
+                rv.all_selection_paragraph_anchor(state.doc(), rv.scroll_y.get() + inset, size)?;
+            all = state.doc().resolve(pos).ok()?;
+            &all
+        } else {
+            selection.resolved_anchor()
+        };
+        if !anchor.parent().is_textblock() {
+            return None;
+        }
+        let text_start = anchor.start(anchor.depth);
+        let numbered = rv.props.source_line_numbers.with(|marks| {
+            (1..=anchor.depth).rev().any(|depth| {
+                let pos = anchor.before(depth);
+                u32::try_from(pos).is_ok_and(|key| {
+                    marks
+                        .binary_search_by_key(&key, |mark| mark.position)
+                        .is_ok()
+                }) && first_text_start(anchor.node(depth), pos) == Some(text_start)
+            })
+        });
+        if !numbered {
+            return None;
+        }
+        let geo = rv.geo.borrow();
+        geo.text_box(geo.text_at(text_start)?)?;
+        Some(geo.insets.get(&DOC)?.x.0)
+    }
+}
+
 fn first_text_start(node: &Node, position: usize) -> Option<usize> {
     if node.is_textblock() {
         return Some(position + 1);
