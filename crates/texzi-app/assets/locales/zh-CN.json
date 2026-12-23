@@ -263,6 +263,7 @@
   "collect.truncated": "已达扫描上限，未收集其余素材",
   "compare.title": "比较文稿 · 只读",
   "compare.clipboard": "与剪贴板比较",
+  "compare.unsaved": "{name}（未保存缓冲）",
   "compare.saved": "上次保存",
   "compare.tabs": "另一标签",
   "compare.files": "比较两个文件",

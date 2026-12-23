@@ -186,6 +186,32 @@ fn selected(d: &Document) -> Option<Range<usize>> {
     (!snap.rectangular && a != b).then_some(a.min(b)..a.max(b))
 }
 
+// Only the open workspace supplies directory context. Never expose an
+// absolute path in the visible or accessible column headings.
+fn column_name(root: Option<&Path>, path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    if let Some(root) = root.filter(|p| p.is_absolute() && p.file_name().is_some())
+        && let Some(relative) = save_status::workspace_relative(path, root)
+        && !relative.is_empty()
+        && Path::new(&relative)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Some(relative);
+    }
+    Some(name.into_owned())
+}
+
+fn distinguish(mut pair: [Snapshot; 2]) -> [Snapshot; 2] {
+    // Two files outside the workspace can have the same safe display name.
+    // Number them once, before any swaps, without revealing their parents.
+    if pair[0].label.eq_ignore_ascii_case(&pair[1].label) {
+        pair[0].label.push_str(" · 1");
+        pair[1].label.push_str(" · 2");
+    }
+    pair
+}
+
 fn buffer(s: &Shell, d: &Rc<Document>, selection: bool) -> Option<Snapshot> {
     if !attached(s, d)
         || !d.editable_body_ready()
@@ -201,14 +227,21 @@ fn buffer(s: &Shell, d: &Rc<Document>, selection: bool) -> Option<Snapshot> {
         0..snap.body.len_bytes()
     };
     let raw = snap.body.source_spelling(range)?;
-    let mut label = tab_actions::file_list_title(s, d);
+    let path = d.path.get();
+    let mut label = path
+        .as_deref()
+        .and_then(|p| column_name(s.root.get().as_deref(), p))
+        .unwrap_or_else(|| d.name());
+    if d.source.is_dirty().ok()? {
+        label = crate::i18n::format("compare.unsaved", &[("name", &label)]);
+    }
     if selection {
         label.push_str(&format!(" · {}", tr("compare.selection")));
     }
     Some(Snapshot {
         label,
         raw: raw.into(),
-        origin: Origin::Buffer(Rc::downgrade(d), snap.revision.0, d.path.get()),
+        origin: Origin::Buffer(Rc::downgrade(d), snap.revision.0, path),
     })
 }
 
@@ -228,10 +261,11 @@ async fn disk(s: &Shell, path: PathBuf, prefer_open: bool) -> Option<Snapshot> {
     .ok()??;
     let snap = prepared.attach().ok()?.body_snapshot()?;
     let raw = snap.body.source_spelling(0..snap.body.len_bytes())?;
+    let name = column_name(s.root.get().as_deref(), &path)?;
     let label = if prefer_open {
-        display_path(&path)
+        name
     } else {
-        format!("{} · {}", tr("compare.saved"), display_path(&path))
+        format!("{} · {}", tr("compare.saved"), name)
     };
     Some(Snapshot {
         label,
@@ -301,7 +335,7 @@ fn start(s: &Rc<Shell>, request: Request) {
                 } else {
                     request
                 };
-                compute(&shell, epoch, request, pair, false)
+                compute(&shell, epoch, request, distinguish(pair), false)
             } else {
                 shell.compare.status.set("compare.error")
             }

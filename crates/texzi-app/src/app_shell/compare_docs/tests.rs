@@ -38,6 +38,9 @@ fn ComparisonFixture() -> impl IntoElement {
     assert_eq!(&*sample.raw, "甲\r\n乙");
     assert!(!sample.stale(&shell));
     assert_ne!(sample.label, left.label);
+    let dirty_label = crate::i18n::format("compare.unsaved", &[("name", &d.name())]);
+    assert!(dirty && sample.label.starts_with(&dirty_label));
+    assert_eq!(left.label, peer.name());
     assert_eq!(source.snapshot().unwrap().selections.ranges, ranges);
     assert_eq!(source.has_undo_redo().unwrap(), history);
     assert_eq!(source.is_dirty().unwrap(), dirty);
@@ -50,6 +53,10 @@ fn ComparisonFixture() -> impl IntoElement {
             .unwrap()
     );
     assert!(sample.stale(&shell));
+    assert!(sample.label.starts_with(&dirty_label));
+    let mut same = distinguish([left.clone(), left.clone()]);
+    same.swap(0, 1);
+    assert!(same[0].label.ends_with(" · 2") && same[1].label.ends_with(" · 1"));
     assert!(!left.stale(&shell));
     assert_eq!(&*sample.raw, "甲\r\n乙");
     let diff = model::Diff::new([&left.raw, &sample.raw], false).unwrap();
@@ -80,7 +87,7 @@ fn nonactive_unsaved_reverse_selection_is_a_fixed_snapshot_and_expires_on_revisi
 fn NavigationFixture() -> impl IntoElement {
     let shell = Shell::new();
     let body = shell.add_with_mode(
-        NativeView::fixture("首行\n## 聚光灯行号槽标识\n相同正文\n高对比文字"),
+        NativeView::fixture("首行\n## 聚光灯行号槽标识\n相同正文\n高对比文"),
         None,
         Some(false),
     );
@@ -89,9 +96,29 @@ fn NavigationFixture() -> impl IntoElement {
         None,
         Some(false),
     );
+    let root = PathBuf::from(r"D:\fixtures");
+    shell.root.set(Some(root.clone()));
+    peer.path.set(Some(root.join("drafts").join("旧稿.md")));
+    body.path.set(Some(root.join("山城写作稿.md")));
+    let before = body.source.snapshot().unwrap();
+    let end = before.rope.len_bytes();
+    body.source
+        .edit_scoped(
+            before.revision,
+            before.view_epoch,
+            vec![(end..end, "字".into())],
+            ExternalSelections {
+                primary: 0,
+                ranges: vec![(end + 3, end + 3)],
+            },
+            texzi_document::InputKind::Structural,
+        )
+        .unwrap();
     open_for(&shell, body.clone());
     let left = buffer(&shell, &peer, false).unwrap();
     let right = buffer(&shell, &body, false).unwrap();
+    assert_eq!(left.label, "drafts/旧稿.md");
+    assert_eq!(right.label, "山城写作稿.md（未保存缓冲）");
     let diff = model::Diff::new([&left.raw, &right.raw], false).unwrap();
     shell.compare.result.set(Some(Rc::new(ResultView {
         pair: [left, right],
@@ -156,6 +183,14 @@ fn narrow_comparison_selects_source_and_mode_and_steps_by_hunk() {
             );
             (id, p.accessibility.state.selected)
         };
+        for name in ["drafts/旧稿.md", "山城写作稿.md（未保存缓冲）"] {
+            assert!(
+                props
+                    .values()
+                    .any(|p| p.accessibility.label.as_deref() == Some(name)),
+                "{name}"
+            );
+        }
         assert!(target("compare.tabs").1);
         assert!(target("compare.raw").1);
         assert!(!target("compare.visible").1);
@@ -247,4 +282,25 @@ fn comparison_keeps_aligned_columns_and_highlights_the_second_and_fourth_rows() 
             assert!(core.component_event(next, EventKind::Press, &EventPayload::None));
         }
     }
+}
+
+#[test]
+fn column_names_only_reveal_trusted_workspace_components() {
+    let root = Some(Path::new(r"D:\fixtures"));
+    for (path, expected) in [
+        (r"\\?\D:\fixtures\drafts\旧稿.md", "drafts/旧稿.md"),
+        (r"D:\fixtures\other\旧稿.md", "other/旧稿.md"),
+        (r"D:\fixtures\..\private\旧稿.md", "旧稿.md"),
+        (r"D:\fixtures-extra\private\旧稿.md", "旧稿.md"),
+        (r"\\server\private\旧稿.md", "旧稿.md"),
+    ] {
+        assert_eq!(
+            column_name(root, Path::new(path)).as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        column_name(None, Path::new(r"D:\private\旧稿.md")).as_deref(),
+        Some("旧稿.md")
+    );
 }

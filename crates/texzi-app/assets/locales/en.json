@@ -263,6 +263,7 @@
   "collect.truncated": "Scan limit reached. Remaining items were not collected.",
   "compare.title": "Compare documents · Read-only",
   "compare.clipboard": "Compare with clipboard",
+  "compare.unsaved": "{name} (unsaved buffer)",
   "compare.saved": "Last saved",
   "compare.tabs": "Other tab",
   "compare.files": "Compare two files",
