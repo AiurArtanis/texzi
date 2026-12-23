@@ -235,7 +235,7 @@ pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl
                             ))
                     },
                 ))
-                .child(view().w(px(mode_switch::WIDTH)).flex_shrink_0())
+                .child(view().w(px(mode_switch::SLOT)).flex_shrink_0())
         },
     )
 }

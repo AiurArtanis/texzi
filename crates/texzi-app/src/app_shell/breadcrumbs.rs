@@ -1079,7 +1079,7 @@ mod tests {
                     );
                     // Core rounds each end of the gap to a device pixel. At 120 DPI
                     // a 6 DIP gap is 7.5 pixels, so either adjacent integer is valid.
-                    // Plain Markdown has a 56 DIP mode slot and a gap on each side.
+                    // Plain Markdown has a fixed mode slot including the right wing and a gap on each side.
                     let mode = mounted
                         .anchors
                         .get("texzi.path.mode-slot")
@@ -1088,7 +1088,10 @@ mod tests {
                         assert!(mode.is_some(), "{case} missing mode slot");
                     }
                     let right = if let Some(mode) = mode {
-                        assert!((mode.frame.size.width.0 - 56.0).abs() * pixel_ratio < 0.01);
+                        assert!(
+                            (mode.frame.size.width.0 - mode_switch::SLOT).abs() * pixel_ratio
+                                < 0.01
+                        );
                         let gap = (mode.page.x.0 - path_right) * pixel_ratio;
                         let expected = 6.0 * pixel_ratio;
                         assert!(

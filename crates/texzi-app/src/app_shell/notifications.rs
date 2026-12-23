@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+const FILE_ERROR: &str = "workbench.file-error";
+const FILE_TTL: Duration = Duration::from_secs(6);
 const EDGE: f32 = 12.0;
 const CARET_CLEARANCE: f32 = 96.0;
 const REOPEN_CLEARANCE: f32 = 8.0;
@@ -117,6 +119,7 @@ struct Presentation {
     collapsed: bool,
     all: usize,
     detail: Vec<(u64, u32, bool)>,
+    file_timers: Vec<(u64, Option<Instant>, Option<Duration>)>,
 }
 
 #[derive(Default)]
@@ -165,7 +168,11 @@ impl Queue {
             expanded: false,
             hovered: false,
             focused: false,
-            remaining: notice.severity.lifetime(notice.action.is_some()),
+            remaining: if notice.key == FILE_ERROR {
+                Some(FILE_TTL)
+            } else {
+                notice.severity.lifetime(notice.action.is_some())
+            },
             deadline: None,
             notice: Rc::new(notice),
         });
@@ -244,6 +251,11 @@ impl Queue {
             overflow: self.entries.len() - page.len(),
             collapsed: self.obscured || self.limit == 0,
             all: self.entries.len(),
+            file_timers: page
+                .iter()
+                .filter(|e| e.notice.key == FILE_ERROR)
+                .map(|e| (e.id, e.deadline, e.remaining))
+                .collect(),
             detail: page
                 .iter()
                 .map(|entry| (entry.id, entry.count, entry.expanded))
@@ -275,6 +287,11 @@ impl Center {
             scheduled: Cell::new(None),
             generation: Cell::new(0),
         })
+    }
+
+    pub(super) fn file_error(self: &Rc<Self>, title: &str, message: &str) {
+        self.log_error(title);
+        self.post(FILE_ERROR, Severity::Error, title, message, None);
     }
 
     pub(crate) fn post(
@@ -570,6 +587,98 @@ fn card(
     notice: Rc<Notice>,
     geometry: Signal<LayerGeometry>,
 ) -> impl IntoElement {
+    let file_error = notice.key == FILE_ERROR;
+    let actions = file_error.then(|| {
+        let copy = center.clone();
+        let dismiss = center.clone();
+        let value = notice.body.render();
+        let copy_label = crate::i18n::text("notifications.copyDetails");
+        let close_label = crate::i18n::text("common.close");
+        view()
+            .flex_row()
+            .justify_end()
+            .gap(px(6.))
+            .child(
+                small_action(center.display)
+                    .accessibility_label(copy_label)
+                    .child(text(copy_label))
+                    .on_press(move |_: &()| {
+                        if !copy.is_visible(id) {
+                            return;
+                        }
+                        let result = nsh_core::element::set_clipboard(value.clone());
+                        let owner = copy.clone();
+                        copy.owner.run(move || {
+                            spawn(async move {
+                                if !matches!(
+                                    result.await,
+                                    nsh_core::element::ClipboardWrite::Written
+                                ) {
+                                    owner.post(
+                                        "clipboard-failed",
+                                        Severity::Warning,
+                                        crate::i18n::text("large.clipboardDidNotConfirmTheCopy"),
+                                        "",
+                                        None,
+                                    );
+                                }
+                            })
+                        });
+                    }),
+            )
+            .child(
+                small_action(center.display)
+                    .accessibility_label(close_label)
+                    .child(text(close_label))
+                    .on_press(move |_: &()| {
+                        if dismiss.is_visible(id) {
+                            dismiss.change(|q| q.remove(id));
+                        }
+                    }),
+            )
+    });
+    let countdown = file_error.then(|| {
+        let fraction = signal(1.0);
+        let display = center.display;
+        let clock =
+            computed(move || display.with(|p| p.file_timers.iter().find(|t| t.0 == id).copied()));
+        effect(move || {
+            if nsh_core::element::reduce_motion() {
+                return;
+            }
+            let Some((_, deadline, remaining)) = clock.get() else {
+                return;
+            };
+            let Some(end) = deadline else {
+                fraction.set(remaining.unwrap_or_default().as_secs_f32() / FILE_TTL.as_secs_f32());
+                return;
+            };
+            spawn(async move {
+                loop {
+                    let _ = nsh_core::element::next_frame().await;
+                    if clock.try_get().flatten().and_then(|t| t.1) != Some(end) {
+                        break;
+                    }
+                    let left = end.saturating_duration_since(now());
+                    if !fraction
+                        .try_set((left.as_secs_f32() / FILE_TTL.as_secs_f32()).clamp(0., 1.))
+                        || left.is_zero()
+                    {
+                        break;
+                    }
+                }
+            });
+        });
+        view()
+            .absolute()
+            .left(px(0.))
+            .bottom(px(0.))
+            .h(px(2.5))
+            .w(move || relative(fraction.get()))
+            .bg(|| color("error-fg"))
+            .pointer_events(PointerEvents::None)
+            .accessible(false)
+    });
     let focus = element_ref();
     let hover_in = center.clone();
     let hover_out = center.clone();
@@ -658,7 +767,13 @@ fn card(
         .on_mouse_leave(move |_: &MouseEvent| {
             hover_out.update_entry(id, |entry| entry.hovered = false)
         })
-        .child(local_glass_surface(px(12.0)))
+        .when(file_error, |v| {
+            v.rounded(px(10.))
+                .border(px(1.))
+                .border_color(|| color("error-fg"))
+                .overflow_hidden()
+        })
+        .child(local_glass_surface(px(if file_error { 10. } else { 12. })))
         .child(
             view()
                 .absolute()
@@ -748,6 +863,8 @@ fn card(
             },
         ))
         .child(action)
+        .child(actions)
+        .child(countdown)
 }
 
 fn clear_button(center: Rc<Center>, title: &'static str) -> impl IntoElement {
@@ -1046,6 +1163,31 @@ mod tests {
         assert_eq!(queue.state().visible, expanded.visible);
         assert_eq!(queue.state().detail, expanded.detail);
         assert_eq!(queue.next_deadline(), Some(at(13500)));
+    }
+
+    #[test]
+    fn file_errors_resume_the_unused_six_seconds_while_other_errors_persist() {
+        let start = now();
+        let at = |sec| start + Duration::from_secs(sec);
+        let mut queue = Queue {
+            limit: 3,
+            ..Default::default()
+        };
+        let mut file = notice(Severity::Error, "file", "detail", None);
+        file.key = FILE_ERROR;
+        queue.insert(file);
+        queue.insert(notice(Severity::Error, "save", "detail", None));
+        queue.restore_deadlines(start);
+        assert_eq!(queue.next_deadline(), Some(at(6)));
+        queue.entries[0].hovered = true;
+        queue.restore_deadlines(at(2));
+        assert_eq!(queue.next_deadline(), None);
+        queue.entries[0].hovered = false;
+        queue.restore_deadlines(at(10));
+        assert_eq!(queue.next_deadline(), Some(at(14)));
+        queue.expire(at(14));
+        assert_eq!(queue.entries.len(), 1);
+        assert_ne!(queue.entries[0].notice.key, FILE_ERROR);
     }
 
     #[test]

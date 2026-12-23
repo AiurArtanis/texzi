@@ -4870,8 +4870,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let toolbar_visible =
         computed(move || show_switch.get() && (rich_mode.get() || shelf_progress.get() > 0.0));
     let toolbar_inset = computed(move || {
-        px(if has_toolbar.get() && (rich_mode.get() || shelf.get()) {
+        px(if has_toolbar.get() && rich_mode.get() {
             rich_toolbar::HEIGHT * document_chrome()
+        } else if has_toolbar.get() && shelf.get() {
+            16.0 * document_chrome()
         } else {
             0.0
         })
@@ -5522,11 +5524,12 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second)
                     .absolute()
                     .right(move || {
-                        px(if shelf.get() {
-                            8.0
-                        } else {
-                            8.0 + 30.0 * in_path.get()
-                        })
+                        px(mode_switch::WING
+                            + if shelf.get() {
+                                8.0
+                            } else {
+                                8.0 + 30.0 * in_path.get()
+                            })
                     })
                     .top(move || {
                         px(if shelf.get() {
@@ -5568,7 +5571,7 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
             || {
                 view()
                     .test_id("texzi.path.mode-slot")
-                    .w(px(mode_switch::WIDTH))
+                    .w(px(mode_switch::SLOT))
                     .flex_shrink_0()
             },
         ))

@@ -318,3 +318,10 @@ reentrant points are not estimated. No external identifiers, document text,
 extra frame requests or callbacks are exported. No dependency or upstream
 manifest change. Check edits::flow plus scripts/test_windows_edit_trace.py,
 including stale packets, missing markers, overlap and ordinary-stream rejection.
+
+## Explorer selection (#252)
+
+The STA reveal request uses SHParseDisplayName and returns its HRESULT, then
+selects that exact absolute PIDL and frees it with CoTaskMemFree. The app
+supplies a DOS/UNC spelling only after matching the pinned tab entry. See
+file_actions::tests::explorer_selection_uses_the_inactive_tab_identity.
