@@ -857,6 +857,7 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
         .collect::<Vec<_>>();
     let raw = listing.text.clone();
     let labels = listing.clone();
+    let sources = page.clone();
     let visible = signal(None);
     content.child(
         view()
@@ -895,7 +896,7 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
                     .min_w(px(0.)),
             )
             .child(dynamic(move || {
-                labels.group_counts(reference, visible.get())
+                labels.group_counts(reference, visible.get(), &sources, wrap.get())
             })),
     )
 }
@@ -905,7 +906,7 @@ struct Listing {
     text: String,
     marks: Vec<EditorDecoration>,
     structure: Vec<EditorDecoration>,
-    groups: Vec<(EditorRange, usize)>,
+    groups: Vec<(EditorRange, usize, Range<usize>, bool)>,
     rows: BTreeMap<u32, Vec<(Range<u32>, usize)>>,
 }
 impl Listing {
@@ -949,7 +950,12 @@ impl Listing {
                     );
                     group.line_class = Some("bg-(--surface-recessed)".into());
                     group.class = Some("font-semibold text-(--ink-1)".into());
-                    groups.push((group.range, 0usize));
+                    groups.push((
+                        group.range,
+                        0usize,
+                        body.len()..body.len() + heading.len(),
+                        dirty,
+                    ));
                     let end = group.range.end;
                     structure.push(group);
                     if dirty {
@@ -986,7 +992,7 @@ impl Listing {
                 body.push_str(content);
                 last = Some((&hit.path, hit.line));
             }
-            if let Some((_, count)) = groups.last_mut() {
+            if let Some((_, count, ..)) = groups.last_mut() {
                 *count += 1;
             }
             let column = |byte: usize| {
@@ -1020,7 +1026,13 @@ impl Listing {
     }
     // These labels live outside the selectable text. Only draw in actual
     // free space on the same measured header row, never over a wrapped name.
-    fn group_counts(&self, reference: ComponentRef<Editor>, visible: Option<EditorRange>) -> View {
+    fn group_counts(
+        &self,
+        reference: ComponentRef<Editor>,
+        visible: Option<EditorRange>,
+        page: &Page,
+        wrap: bool,
+    ) -> View {
         let mut layer = view()
             .absolute()
             .inset(px(0.))
@@ -1030,12 +1042,57 @@ impl Listing {
         let (Some(visible), Some(api)) = (visible, reference.api::<EditorApi>()) else {
             return layer;
         };
-        let (Some((_, height)), Some((_, right))) =
+        let (Some((_, height)), Some((left, right))) =
             (api.caret_viewport_bounds(), api.text_viewport_span())
         else {
             return layer;
         };
-        for &(range, count) in &self.groups {
+        // caret_viewport_bounds tracks both scroll axes. Only paint into
+        // empty space, keeping the selectable editor and all offsets intact.
+        let shifted = !wrap && api.scroll_offset().x.0 > 0.;
+        if shifted && left >= 20. {
+            for (&row, hits) in self.rows.range(visible.start.line..=visible.end.line) {
+                let Some(hit) = hits.first().and_then(|(_, i)| page.hits.get(*i)) else {
+                    continue;
+                };
+                let number = hit.line.to_string();
+                let point = EditorPosition::new(row, number.len() as u32);
+                let Some(pos) = api
+                    .range_bounds(EditorRange::new(point, point))
+                    .into_iter()
+                    .next()
+                else {
+                    continue;
+                };
+                let b = pos.bounds;
+                if b.origin.x.0 > left
+                    || b.origin.y.0 < 0.
+                    || b.origin.y.0 + b.size.height.0 > height
+                {
+                    continue;
+                }
+                layer = layer.child(
+                    view()
+                        .test_id("texzi.results.pinnedNumber")
+                        .absolute()
+                        .left(px(1.))
+                        .w(px(left - 4.))
+                        .top(b.origin.y)
+                        .h(b.size.height)
+                        .items_end()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            text(number)
+                                .text_size(px(font_size("meta")))
+                                .text_color(|| color("number-readable"))
+                                .number_of_lines(1),
+                        ),
+                );
+            }
+        }
+        for (range, count, bytes, dirty) in &self.groups {
+            let (range, count) = (*range, *count);
             if !(visible.start.line..=visible.end.line).contains(&range.start.line) {
                 continue;
             }
@@ -1051,6 +1108,35 @@ impl Listing {
                 .iter()
                 .map(|b| b.bounds.origin.x.0 + b.bounds.size.width.0)
                 .fold(0f32, f32::max);
+            let edge = if shifted && edge <= left {
+                let room = right - left;
+                let reserve = if room >= 230. { 108. } else { 14. };
+                let dirty = *dirty;
+                layer = layer.child(
+                    view()
+                        .test_id("texzi.results.pinnedGroup")
+                        .absolute()
+                        .top(top)
+                        .left(px(left + 4.))
+                        .right(px(reserve))
+                        .h(h)
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            text(self.text[bytes.clone()].to_owned())
+                                .text_size(px(font_size("meta")))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    color(if dirty { "warning-fg" } else { "ink-1" })
+                                })
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Middle),
+                        ),
+                );
+                right - reserve - 8.
+            } else {
+                edge
+            };
             if right - edge < 110. {
                 continue;
             }
@@ -1277,7 +1363,7 @@ mod tests {
             listing
                 .groups
                 .iter()
-                .map(|(r, n)| (r.start.line, *n))
+                .map(|(r, n, ..)| (r.start.line, *n))
                 .collect::<Vec<_>>(),
             [(0, 2), (2, 2)]
         );
@@ -1371,6 +1457,47 @@ mod tests {
                             names.insert(name.to_string(), id);
                         }
                     });
+                    if action == "texzi.results.next" && column == 771 {
+                        for x in [4096., 0.] {
+                            inspect(&mut core, move || {
+                                let api = BUFFER.get().unwrap().api::<EditorApi>().unwrap();
+                                api.set_scroll_offset(point(px(x), px(0.)));
+                            });
+                            let mut pinned = Vec::new();
+                            settle_layout(&mut core, |item| {
+                                if let MountItem::ViewProps { id, props } = item
+                                    && let Some(name) = props.test_id
+                                    && name.starts_with("texzi.results.pinned")
+                                {
+                                    pinned.push((name.to_string(), id));
+                                }
+                            });
+                            let span = inspect(&mut core, || {
+                                BUFFER
+                                    .get()
+                                    .unwrap()
+                                    .api::<EditorApi>()
+                                    .unwrap()
+                                    .text_viewport_span()
+                            });
+                            eprintln!("width={width} x={x} span={span:?} pinned={pinned:?}");
+                            if x > 0. {
+                                for name in
+                                    ["texzi.results.pinnedGroup", "texzi.results.pinnedNumber"]
+                                {
+                                    let id = pinned.iter().find(|(n, _)| n == name).unwrap().1;
+                                    let rect = core.measure(id).unwrap();
+                                    assert!(
+                                        rect.frame.size.width.0 > 10.
+                                            && rect.page.x.0 >= 0.
+                                            && rect.page.x.0 + rect.frame.size.width.0 <= width
+                                    );
+                                }
+                            } else {
+                                assert!(pinned.is_empty());
+                            }
+                        }
+                    }
                     let controls = core.measure(names["texzi.results.controls"]).unwrap();
                     let paper = core.measure(names["texzi.results.paper"]).unwrap();
                     assert!(
