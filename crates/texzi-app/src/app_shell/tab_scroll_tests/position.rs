@@ -684,8 +684,23 @@ fn three_documents_reveal_read_only_results_inside_the_live_strip() {
         for id in old {
             s.remove_tab(id, CloseHistory::Forget);
         }
-        let draft = collect::independent(&s, "星轨").unwrap();
-        s.add_with_mode(draft, None, Some(false));
+        let path = dir.join("新稿.md");
+        std::fs::write(&path, "原盘").unwrap();
+        let draft = NativeView::open_file(&path).unwrap();
+        let before = draft.snapshot().unwrap();
+        draft
+            .edit(
+                before.revision,
+                before.view_epoch,
+                vec![(0..0, "星轨".into())],
+                ExternalSelections {
+                    ranges: vec![(6, 6)],
+                    primary: 0,
+                },
+                ExternalEditKind::Typing,
+            )
+            .unwrap();
+        s.add_with_mode(draft, Some(path), Some(false));
         assert_eq!(s.docs.with(|d| d.len()), 3);
         let listing = results::publish_folder_fixture(&s, dir);
         (s.tab_drag.strip.node().unwrap(), listing)
@@ -726,6 +741,11 @@ fn three_documents_reveal_read_only_results_inside_the_live_strip() {
     }
     TEST_SHELL.take();
     drop(core);
+    assert_eq!(
+        std::fs::read(root.join("新稿.md")).unwrap(),
+        "星轨原盘".as_bytes()
+    );
+    std::fs::remove_file(root.join("新稿.md")).unwrap();
     for path in paths {
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(path.parent().unwrap()).unwrap();

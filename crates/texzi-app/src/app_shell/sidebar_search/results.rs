@@ -852,7 +852,39 @@ pub(in crate::app_shell) fn publish_folder_fixture(s: &Rc<Shell>, root: PathBuf)
     open(s);
     let page = s.results.get(s.results.active.get().unwrap()).unwrap();
     assert!(!page.description.contains(r"\?"));
-    page.plain()
+    let frozen = page.plain();
+    let root = page.root.clone().unwrap();
+    let target = root.join("新稿.md");
+    let doc = s.docs.with(|docs| {
+        docs.iter()
+            .find(|d| d.path.get().as_ref() == Some(&target))
+            .unwrap()
+            .clone()
+    });
+    assert!(doc.source.is_dirty().unwrap());
+    tokio::runtime::Handle::current()
+        .block_on(doc.source.save_file(target.clone(), true, false))
+        .unwrap();
+    assert!(!doc.source.is_dirty().unwrap());
+    assert_eq!(s.results.get(page.id).unwrap().plain(), frozen);
+    let fresh = scan_documents(
+        root.clone(),
+        page.query.clone(),
+        page.flags,
+        Arc::new(AtomicBool::new(false)),
+        page.rules.clone(),
+        None,
+        replace::drafts::capture(s, &root),
+    );
+    let hit = fresh.hits.iter().find(|h| h.path == target).unwrap();
+    let old = page.hits.iter().find(|h| h.path == target).unwrap();
+    assert_eq!(
+        old.stamp.as_ref().unwrap().draft,
+        hit.stamp.as_ref().unwrap().draft
+    );
+    assert_eq!(page.file(hit), "新稿.md");
+    assert!(page.file(old).ends_with(tr("resultsDoc.draft")));
+    frozen
 }
 
 #[cfg(test)]

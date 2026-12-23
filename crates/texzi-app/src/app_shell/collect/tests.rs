@@ -353,7 +353,7 @@ mod mounted {
                     let port = core.measure(scroll).unwrap();
                     let bottom: &Size<Points> = &extents[&scroll];
                     let max = bottom.height.0 - port.frame.size.height.0;
-                    eprintln!("collect extent={bottom:?} port={port:?} names={names:?}");
+                    eprintln!("collect extent={bottom:?} port={port:?}");
                     core.set_scroll_offset(scroll, point(px(0.), px(max)), u32::MAX);
                 }
                 settle_layout(&mut core, |item| match item {
