@@ -756,6 +756,8 @@ struct Stop {
 /// A final layout: plain data, drawn on the main thread.
 #[derive(Default)]
 pub(crate) struct WinLayout {
+    // Horizontal native ink beyond the measured leaf, never extra advance.
+    italic_edges: (f32, f32),
     // Maximum distance of ink or a line edge from the baseline, in DIPs.
     ink_radius: Option<f32>,
     runs: Vec<Run>,
@@ -1110,6 +1112,7 @@ fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) 
 
 /// What [`DWriteTextEngine::prepare`] makes.
 pub struct Prepared {
+    italic_em: f32,
     text: Vec<u16>,
     /// The layout every measurement re-breaks (engine thread only).
     layout: Option<IDWriteTextLayout>,
@@ -1918,6 +1921,48 @@ impl Default for DWriteTextEngine {
     }
 }
 
+// DirectWrite reports horizontal overhang relative to the configured
+// layout box, including real and simulated obliques. The custom vertical
+// stack in this engine changes baselines only. Do not uncover overflow of
+// a deliberately narrow, unwrapped label or a hidden ellipsis tail.
+fn italic_edges(layout: &IDWriteTextLayout, em: f32) -> (f32, f32) {
+    if em <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    // SAFETY: the same engine-owned layout has just completed Draw.
+    unsafe {
+        if layout.GetMetrics(&mut metrics).is_err() || metrics.width > metrics.layoutWidth + 0.01 {
+            return (0.0, 0.0);
+        }
+        let Ok(ink) = layout.GetOverhangMetrics() else {
+            return (0.0, 0.0);
+        };
+        (ink_edge(ink.left, em), ink_edge(ink.right, em))
+    }
+}
+
+fn ink_edge(edge: f32, em: f32) -> f32 {
+    // Include the antialias fringe, but never treat arbitrary overflow
+    // as a side bearing.
+    if edge.is_finite() && edge > 0.0 && edge <= em {
+        edge.ceil() + 1.0
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn text_outsets(state: &ViewState) -> (f32, f32) {
+    if state.text.is_none() || state.clips() || state.image.is_some() || state.canvas.is_some() {
+        return (0.0, 0.0);
+    }
+    state
+        .text
+        .as_ref()
+        .and_then(|t| t.layout.downcast::<WinLayout>())
+        .map_or((0.0, 0.0), |layout| layout.italic_edges)
+}
+
 impl TextEngine for DWriteTextEngine {
     type Prepared = Prepared;
 
@@ -1941,12 +1986,16 @@ impl TextEngine for DWriteTextEngine {
         let rtl = t
             .writing_direction
             .unwrap_or_else(|| first_strong(&t.text).unwrap_or(t.rtl));
+        let mut italic_em = 0.0f32;
         let spans: Vec<SpanBox> = t
             .spans
             .iter()
             .map(|s| {
                 let m = self.face(&s.style).metrics;
                 let size = s.style.font_size.0;
+                if s.style.italic && !s.style.hidden {
+                    italic_em = italic_em.max(size);
+                }
                 SpanBox {
                     start: s.start,
                     end: s.end,
@@ -1997,6 +2046,7 @@ impl TextEngine for DWriteTextEngine {
             _ => 0.0,
         };
         Prepared {
+            italic_em,
             text,
             layout,
             format,
@@ -2237,6 +2287,7 @@ impl TextEngine for DWriteTextEngine {
         }
         runs.sort_by_key(|(line, _, _)| *line);
         let mut out = WinLayout {
+            italic_edges: italic_edges(drawn, p.italic_em),
             attachments: vec![None; p.attachments.len()],
             ..WinLayout::default()
         };
@@ -4268,6 +4319,56 @@ mod tests {
             }
         }
         assert_eq!(l.visible_runs(f32::NAN, 0., 1.).len(), l.runs.len());
+    }
+
+    #[test]
+    fn italic_ink_respects_native_edges_without_changing_text_positions() {
+        assert_eq!(ink_edge(1.2, 16.0), 3.0);
+        for edge in [-0.25, 0.0, 18.0, f32::NAN] {
+            assert_eq!(ink_edge(edge, 16.0), 0.0);
+        }
+        let engine = engine();
+        for scale in [1.0, 1.25, 1.5] {
+            let normal = plain(16.0 * scale);
+            let italic = ResolvedTextStyle {
+                italic: true,
+                ..normal
+            };
+            for sample in ["历史", "-- 历史记录，中文斜体 ABC", "A中B史", "fj"] {
+                for style in [normal, italic] {
+                    let t = Arc::new(text(&[(sample, style)]));
+                    let prepared = engine.prepare(&t);
+                    assert_eq!(
+                        prepared.italic_em,
+                        if style.italic { style.font_size.0 } else { 0.0 }
+                    );
+                    let size = engine.measure(&prepared, None);
+                    let layout = engine.layout(&prepared, size);
+                    assert_eq!(drawn(&t, &layout), sample);
+                    let native = prepared.layout.as_ref().unwrap();
+                    // SAFETY: a read of the engine-owned layout after Draw.
+                    let overhang = unsafe { native.GetOverhangMetrics() }.unwrap();
+                    let edges = layout.downcast::<WinLayout>().unwrap().italic_edges;
+                    if style.italic {
+                        assert!(edges.0 >= overhang.left && edges.1 >= overhang.right);
+                    } else {
+                        assert_eq!(edges, (0., 0.));
+                    }
+                    let view = NshView::new(7, nsh_core::ViewKind::Text);
+                    let frame = Bounds::new(nsh_core::Point::default(), size);
+                    view.state_mut().frame = frame;
+                    set(&view, &t, &layout, frame);
+                    assert_eq!(text_outsets(&view.state()), edges);
+                    let damage = crate::render::drawn_area(&view).unwrap();
+                    assert!(damage.left <= -edges.0 && damage.right >= size.width.0 + edges.1);
+                    view.state_mut().style.overflow_hidden = true;
+                    assert_eq!(text_outsets(&view.state()), (0., 0.));
+                    let again = engine.layout(&prepared, size);
+                    assert_eq!(engine.lines(&layout), engine.lines(&again));
+                    assert_eq!(engine.measure(&prepared, None), size);
+                }
+            }
+        }
     }
 
     #[test]

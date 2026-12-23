@@ -325,3 +325,13 @@ The STA reveal request uses SHParseDisplayName and returns its HRESULT, then
 selects that exact absolute PIDL and frees it with CoTaskMemFree. The app
 supplies a DOS/UNC spelling only after matching the pinned tab entry. See
 file_actions::tests::explorer_selection_uses_the_inactive_tab_identity.
+
+## Italic text leaf overhang (#271)
+
+Read horizontal overhang on the final DirectWrite layout only when it
+contains visible italic spans. Expand the leaf's paint clip, damage and
+culling bounds together. Explicit overflow clips, ancestor scroll bounds,
+advances, hit testing and line metrics stay unchanged. No API or dependency
+change. See italic_ink_respects_native_edges_without_changing_text_positions
+for regular/italic, CJK/Latin, sizes and explicit clipping controls. Native
+DPI and screenshot comparisons require independent Windows checks.

@@ -1035,10 +1035,11 @@ fn own_area(state: &ViewState) -> D2D_RECT_F {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     // A point more for the antialiased edges.
     let o = crate::decor::outset(state).max(crate::shader::overflow(state)) + 1.0;
+    let (left, right) = crate::text::text_outsets(state);
     let mut area = D2D_RECT_F {
-        left: -o,
+        left: -o - left,
         top: -o,
-        right: w + o,
+        right: w + o + right,
         bottom: h + o,
     };
     for native in &state.natives {
@@ -1081,10 +1082,11 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     // A point more for the antialiased edges.
     let o = crate::decor::outset(&state).max(crate::shader::overflow(&state)) + 1.0;
+    let (left, right) = crate::text::text_outsets(&state);
     let mut area = D2D_RECT_F {
-        left: -o,
+        left: -o - left,
         top: -o,
-        right: w + o,
+        right: w + o + right,
         bottom: h + o,
     };
     if state.clips() {
@@ -1153,9 +1155,10 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
         // The children are clipped even when nothing of the view draws.
         cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
     } else if content {
-        // The view's own content stays inside it, as a UIKit view's drawing
-        // stays in its backing store.
-        cx.push_clip_rect(0.0, 0.0, w, h);
+        // Only a text leaf may paint its measured side bearings past
+        // the advances. Ancestor clips and the layout box stay intact.
+        let (left, right) = crate::text::text_outsets(&state);
+        cx.push_clip_rect(-left, 0.0, w + left + right, h);
     }
     if content {
         crate::text::draw(cx, view, &state);
