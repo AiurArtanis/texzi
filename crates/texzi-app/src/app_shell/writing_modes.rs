@@ -563,17 +563,19 @@ pub(super) fn editor_layer(
         let _ = mount_epoch.get();
         let composing = doc.gate.busy();
         let retain_edge = composing || doc.gate.selection_view().has_selection();
-        let (paragraph, span) = if doc.displayed_rich() {
+        let (paragraph, span, slot) = if doc.displayed_rich() {
             let (left, right) = rich_insets();
-            let paragraph = doc
-                .rich_reference
-                .api::<RichEditorApi>()
-                .and_then(|api| api.paragraph_viewport());
-            (paragraph, Some((left, width - right)))
+            let api = doc.rich_reference.api::<RichEditorApi>()?;
+            (
+                api.paragraph_viewport(),
+                Some((left, width - right)),
+                api.paragraph_number_slot(),
+            )
         } else if let Some(api) = doc.reference.api::<EditorApi>() {
-            (api.paragraph_viewport(), api.text_viewport_span())
+            let slot = (shell.preference(settings::LINE_NUMBERS) == true).then_some(0.0);
+            (api.paragraph_viewport(), api.text_viewport_span(), slot)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let band = paragraph.and_then(|band| clip_anchor(band, retain_edge));
         // The native input can briefly replace its selection before the
@@ -581,7 +583,11 @@ pub(super) fn editor_layer(
         let band = keep_composing_band(&last_band, composing, band)?;
         let (left, right) = span?;
         let (left, right) = (left.clamp(0.0, width), right.clamp(0.0, width));
-        (left < right).then_some((band, (left, width - right)))
+        // A fold button or an unmeasured column never authorizes a marker.
+        let marker = slot
+            .map(|x| x + 3.0)
+            .filter(|&x| x >= 3.0 && x + 3.0 <= left);
+        (left < right).then_some((band, (left, width - right), marker))
     });
     let layer = move || {
         // Follow the editor vertically below its breadcrumb. The computed
@@ -622,8 +628,7 @@ pub(super) fn editor_layer(
             ))
     };
     let has_band = move || spotlight_band.with(Option::is_some);
-    // Solid fills stay behind text, selection and preedit. The accent stays
-    // above the editor even when a block has an opaque background or border.
+    // The text column receives only the veils; the number rail is a sibling.
     let underlay = when(
         move || has_band() && !spotlight_glass(),
         move || layer().z_index(-1).child(veils(false)),
@@ -640,8 +645,21 @@ pub(super) fn editor_layer(
             move || veils(true),
         ))
         .child(when(has_band, move || {
-            column().child(spotlight_accent(top, bottom))
-        }));
+            column().child(
+                view()
+                    .test_id("texzi.writing.spotlight-active-paragraph")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(move || px(top()))
+                    .h(move || px(bottom() - top()))
+                    .pointer_events(PointerEvents::None),
+            )
+        }))
+        .child(when(
+            move || layout().2.is_some(),
+            move || spotlight_accent(top, bottom, move || layout().2.unwrap_or_default()),
+        ));
     [underlay.into_element(), overlay.into_element()]
 }
 
@@ -681,6 +699,7 @@ fn keep_composing_band(
 fn spotlight_accent(
     top: impl Fn() -> f32 + Copy + 'static,
     bottom: impl Fn() -> f32 + Copy + 'static,
+    left: impl Fn() -> f32 + Copy + 'static,
 ) -> View {
     use nsh_core::{
         Gradient, GradientKind, PropertyValue, StyleKey, element::Style, geometry::percentage,
@@ -689,59 +708,43 @@ fn spotlight_accent(
     let height = move || bottom() - top();
     let inset = move || (height() / 4.0).min(6.0);
     view()
-        .test_id("texzi.writing.spotlight-active-paragraph")
+        .test_id("texzi.writing.spotlight-number-marker")
         .absolute()
-        .top(move || px(top()))
-        .left(px(0.0))
-        .right(px(0.0))
-        .h(move || px(height()))
         .pointer_events(PointerEvents::None)
-        .style_when(spotlight_glass, |style| {
-            style
-                .bg_linear(deg(90.0))
-                .gradient_from(|| color("iris").opacity(0.065))
-                .gradient_via(|| color("iris").opacity(0.015))
-                .gradient_via_position(nsh_core::geometry::percentage(0.65))
-                .gradient_to(|| AdaptiveColor::TRANSPARENT)
+        .top(move || px(top() + inset()))
+        .h(move || px(height() - 2.0 * inset()))
+        .left(move || px(left()))
+        .w(px(3.0))
+        .rounded_full()
+        .bg(|| {
+            if spotlight_glass() {
+                AdaptiveColor::TRANSPARENT
+            } else {
+                color("iris")
+            }
         })
-        .child(
-            view()
-                .absolute()
-                .top(move || px(inset()))
-                .bottom(move || px(inset()))
-                .left(px(0.0))
-                .w(px(2.5))
-                .rounded_full()
-                .bg(|| {
-                    if spotlight_glass() {
-                        AdaptiveColor::TRANSPARENT
-                    } else {
-                        color("iris")
-                    }
-                })
-                .inline_style(|| {
-                    let gradients = if spotlight_glass() {
-                        let iris = current_color("iris");
-                        let faded = iris.opacity(0.35);
-                        vec![Gradient {
-                            kind: GradientKind::Linear { angle: deg(180.0) },
-                            stops: vec![
-                                (faded, percentage(0.0)).into(),
-                                (iris, percentage(0.22)).into(),
-                                (iris, percentage(0.78)).into(),
-                                (faded, percentage(1.0)).into(),
-                            ],
-                            repeating: false,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    Style::default().with(
-                        StyleKey::BackgroundImage,
-                        PropertyValue::Gradients(gradients.into()),
-                    )
-                }),
-        )
+        .inline_style(|| {
+            let gradients = if spotlight_glass() {
+                let iris = current_color("iris");
+                let faded = iris.opacity(0.35);
+                vec![Gradient {
+                    kind: GradientKind::Linear { angle: deg(180.0) },
+                    stops: vec![
+                        (faded, percentage(0.0)).into(),
+                        (iris, percentage(0.22)).into(),
+                        (iris, percentage(0.78)).into(),
+                        (faded, percentage(1.0)).into(),
+                    ],
+                    repeating: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            Style::default().with(
+                StyleKey::BackgroundImage,
+                PropertyValue::Gradients(gradients.into()),
+            )
+        })
 }
 
 fn veil(
@@ -851,6 +854,7 @@ mod tests {
 
         let mut bands = HashMap::new();
         let mut contexts = std::collections::HashSet::new();
+        let mut markers = std::collections::HashSet::new();
         let mut parents = HashMap::new();
         let mut stacks = HashMap::<NodeId, Vec<NodeId>>::new();
         let mut styles = HashMap::<NodeId, Box<ViewStyle>>::new();
@@ -878,6 +882,9 @@ mod tests {
                     }
                     if props.test_id.as_deref() == Some("texzi.writing.spotlight-context") {
                         contexts.insert(id);
+                    }
+                    if props.test_id.as_deref() == Some("texzi.writing.spotlight-number-marker") {
+                        markers.insert(id);
                     }
                     pointer.insert(id, props.pointer_events);
                 }
@@ -907,6 +914,7 @@ mod tests {
                     }
                     styles.remove(&id);
                     painted_ink.remove(&id);
+                    markers.remove(&id);
                     pointer.remove(&id);
                 }
                 MountItem::Remove { id } => {
@@ -966,14 +974,15 @@ mod tests {
                 .expect("body text is painted in the active pane");
             let stack_position = |id| stack.iter().position(|&child| child == id).unwrap();
             let beneath_text = stack_position(veil_layer) < stack_position(text_branch);
-            let marker = parents.iter().find(|(_, parent)| **parent == id).unwrap().0;
+            let mut active = markers.iter().filter(|&&id| core.measure(id).is_some());
+            let marker = active.next().expect("one source gutter marker");
+            assert!(active.next().is_none());
             let marker_style = &styles[marker];
             let marker_color = marker_style.background_color;
             let active_mark = core.measure(*marker).expect("laid-out active accent");
-            // The mounted frame is snapped to the environment's physical
-            // pixels. The 2.5 DIP layout can present as 2 or 3 DIP at 96 DPI.
             let width = active_mark.frame.size.width;
-            assert!((width.0 - 2.5).abs() <= 0.5, "marker width {width:?}");
+            assert_eq!(width, px(3.0));
+            assert!(active_mark.page.x + width <= band.page.x);
             assert!(
                 marker_style
                     .corner_radius
@@ -986,8 +995,7 @@ mod tests {
             if quote {
                 let quote =
                     quote_frame.expect("the current quote has its 3 DIP border and filled box");
-                assert!(active_mark.page.x < quote.page.x + px(3.0));
-                assert!(active_mark.page.x + active_mark.frame.size.width > quote.page.x);
+                assert!(active_mark.page.x + width <= quote.page.x);
                 assert!(active_mark.page.y >= quote.page.y);
                 assert!(
                     active_mark.page.y + active_mark.frame.size.height
@@ -996,7 +1004,7 @@ mod tests {
                 eprintln!("quote border={quote:?}, marker={active_mark:?}, order={stack:?}");
                 assert!(
                     stack_position(accent_layer) > stack_position(text_branch),
-                    "the system Highlight accent must paint over the quote's 3 DIP border"
+                    "system Highlight uses the gutter overlay, not the quote border"
                 );
                 assert_eq!(marker_color, Color::from(nsh_core::color::rgb(SYSTEM[2])));
             }

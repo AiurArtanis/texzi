@@ -5280,7 +5280,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let find_marks = finder.clone();
                 let mark_doc = find_doc.clone();
                 let mut classes = nsh_base::editor::EditorClasses::default();
-                classes.gutter = Some("pl-[3px] pr-[3px]".into());
+                // Reserve the first 6 DIP for the number marker without growing the gutter.
+                classes.gutter = Some("pl-[6px] pr-0".into());
                 classes.content = Some("pl-[3px]".into());
                 classes.line_number = Some("text-(--muted-readable)".into());
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());

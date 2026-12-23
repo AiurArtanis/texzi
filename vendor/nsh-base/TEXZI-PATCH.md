@@ -248,3 +248,11 @@ This avoids one removal and one size query per trailing block on early edits.
 No model, layout, selection or public API changes. Compare against full walk
 with flat_paragraph_patch_matches_full_walk_and_rejects_moves and exercise
 mounted RichEditor edits on a long document.
+
+## Spotlight source-number slot (#260)
+
+RichEditorApi::paragraph_number_slot exposes the mounted document inset only
+when the current paragraph owns a projected number. It reuses the existing
+anchor, source marks and first-text placement, including container blocks.
+No new numbering, model changes, or editor writes. Exercise the mounted
+writing_modes spotlight tests with wrapping, quotes and disabled numbers.
