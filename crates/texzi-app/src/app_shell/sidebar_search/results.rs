@@ -1,6 +1,9 @@
 use super::*;
 use crate::i18n::text as tr;
-use nsh_core::element::{ClipboardWrite, scroll, set_clipboard};
+use nsh_base::editor::{
+    EditorDecoration, EditorPosition, EditorRange, EditorTextPressEvent, editor,
+};
+use nsh_core::element::{ClipboardWrite, set_clipboard};
 
 pub(in crate::app_shell) struct State {
     pub(in crate::app_shell) active: Signal<Option<u64>>,
@@ -33,6 +36,7 @@ struct Page {
     description: String,
     hits: Vec<SearchHit>,
     dirty: bool,
+    local: Option<(u64, u64, bool, bool)>,
 }
 impl FileStamp {
     pub(super) fn capture_lines(&mut self, rope: &Rope, ranges: &[Range<usize>]) {
@@ -146,6 +150,7 @@ fn capture(s: &Rc<Shell>, id: u64) -> Option<Page> {
             rules,
             hits: s.hits.get(),
             dirty: false,
+            local: None,
         }
     } else {
         let (doc, mut hits, partial) = find_panel::snapshot_rows(s)?;
@@ -182,6 +187,12 @@ fn capture(s: &Rc<Shell>, id: u64) -> Option<Page> {
             rules: Default::default(),
             hits,
             dirty: doc.source.is_dirty().ok()?,
+            local: Some((
+                doc.id,
+                snapshot.revision.0,
+                doc.displayed_rich(),
+                find_panel::sidebar_scope(s).0,
+            )),
         }
     };
     if page.hits.is_empty() || page.hits.iter().any(|h| line(h).is_none()) {
@@ -222,19 +233,20 @@ pub(in crate::app_shell) fn close(s: &Rc<Shell>, id: u64) {
 }
 fn refresh(s: &Rc<Shell>, old: &Rc<Page>) {
     let Some(root) = old.root.clone() else {
-        // A local result belongs to the exact active file, projection and selection scope.
-        let new = capture(s, old.id).filter(|p| {
-            p.root.is_none()
-                && p.flags == old.flags
-                && p.query == old.query
-                && p.hits[0].stamp.as_ref().unwrap().draft.map(|v| v.0)
-                    == old.hits[0].stamp.as_ref().unwrap().draft.map(|v| v.0)
+        let old = old.clone();
+        let weak = Rc::downgrade(s);
+        s.owner.run(|| {
+            spawn(async move {
+                let Some(s) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(page) = refresh_local(&s, &old).await {
+                    replace_page(&s, &old, page);
+                } else {
+                    s.notice.set(tr("resultsDoc.stale").into());
+                }
+            })
         });
-        if let Some(page) = new {
-            replace_page(s, old, page);
-        } else {
-            s.notice.set(tr("resultsDoc.stale").into());
-        }
         return;
     };
     if s.root.get().as_ref() != Some(&root) || s.settings.folder_rules(&root) != old.rules {
@@ -290,11 +302,82 @@ fn refresh(s: &Rc<Shell>, old: &Rc<Page>) {
                     hits: r.hits,
                     description,
                     dirty: false,
+                    local: None,
                 },
             );
         })
     });
 }
+async fn refresh_local(s: &Rc<Shell>, old: &Page) -> Option<Page> {
+    let (id, previous, rich, scoped) = old.local?;
+    let doc = s.docs.with(|ds| ds.iter().find(|d| d.id == id).cloned())?;
+    let (snap, _) = doc.source.search_snapshot().ok()?;
+    if doc.displayed_rich() != rich || doc.gate.busy() {
+        return None;
+    }
+    let (mut hits, partial) = if scoped {
+        // Do not broaden an original selection after a source edit.
+        if snap.revision.0 != previous {
+            return None;
+        }
+        (old.hits.clone(), false)
+    } else {
+        find_panel::rescan_snapshot(
+            doc.clone(),
+            old.query.clone(),
+            old.flags,
+            false,
+            snap.revision.0,
+        )
+        .await?
+    };
+    if !s.docs.with(|ds| ds.iter().any(|d| Rc::ptr_eq(d, &doc)))
+        || doc.displayed_rich() != rich
+        || doc.source.search_snapshot().ok()?.0.revision != snap.revision
+    {
+        return None;
+    }
+    let rope = snap.body.source();
+    let mut stamp = FileStamp::new(rope);
+    stamp.draft = Some((id, snap.revision.0));
+    stamp.capture_lines(
+        rope,
+        &hits
+            .iter()
+            .map(|h| h.source_match.clone())
+            .collect::<Vec<_>>(),
+    );
+    let stamp = Arc::new(stamp);
+    for h in &mut hits {
+        h.stamp = Some(stamp.clone());
+        line(h)?;
+    }
+    Some(Page {
+        id: old.id,
+        root: None,
+        query: old.query.clone(),
+        flags: old.flags,
+        rules: Default::default(),
+        description: if scoped {
+            old.description.clone()
+        } else {
+            format!(
+                "{} · {} {}",
+                doc.name(),
+                old.flags.description(),
+                if partial {
+                    tr("resultsDoc.partial")
+                } else {
+                    ""
+                }
+            )
+        },
+        hits,
+        dirty: doc.source.is_dirty().ok()?,
+        local: Some((id, snap.revision.0, rich, scoped)),
+    })
+}
+
 fn replace_page(s: &Shell, old: &Rc<Page>, new: Page) {
     s.results.tabs.update(|tabs| {
         if let Some(p) = tabs.iter_mut().find(|p| Rc::ptr_eq(p, old)) {
@@ -418,39 +501,324 @@ pub(in crate::app_shell) fn body(s: Rc<Shell>, id: u64) -> View {
                         .on_press(move |_: &()| collect::results(&gather, collected.collect())),
                 ),
         );
-    let mut rows = view().gap(px(4.));
-    let mut last = None;
-    for hit in page.rows() {
-        if last != Some(&hit.path) {
-            rows = rows.child(text(page.file(hit)));
-            last = Some(&hit.path);
-        }
-        let Some((_, value)) = line(hit) else {
-            continue;
-        };
-        let body = value.clone();
-        let title = format!("{}  {}", hit.line, body);
-        let back = s.clone();
-        let ctrl = s.clone();
-        let root = page.root.clone().unwrap_or_default();
-        let h = hit.clone();
-        rows = rows.child(
+    let listing = Rc::new(Listing::from_page(&page));
+    let reference = component_ref::<Editor>();
+    let select_text = signal(false);
+    let selected = s.clone();
+    let via_key = listing.clone();
+    let keys = s.clone();
+    let key_page = page.clone();
+    let marks = listing.marks.clone();
+    let raw = listing.text.clone();
+    content
+        .child(
             view()
                 .flex_row()
                 .items_center()
+                .gap(px(8.))
                 .child(
                     nsh_base::button()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .accessibility_label(title.clone())
-                        .child(text(title))
-                        .on_press(move |_: &()| open_source_hit(&back, &h, root.clone(), true)),
+                        .child(text(move || {
+                            if select_text.get() {
+                                tr("resultsDoc.navigate")
+                            } else {
+                                tr("resultsDoc.select")
+                            }
+                        }))
+                        .on_press(move |_: &()| select_text.update(|v| *v = !*v)),
                 )
                 .child(
-                    icon_button("copy", tr("resultsDoc.row"), 26., 14.)
-                        .on_press(move |_: &()| copy(&ctrl, body.to_string())),
+                    nsh_base::button()
+                        .child(text(tr("resultsDoc.copySelection")))
+                        .on_press(move |_: &()| {
+                            if let Some(api) = reference.api::<EditorApi>() {
+                                let selection = api.selected_text();
+                                if !selection.is_empty() {
+                                    copy(&selected, selection);
+                                }
+                            }
+                        }),
                 ),
-        );
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .on_key_down(move |event: &nsh_core::KeyEvent| {
+                    if event.key.as_ref() == "Enter"
+                        && !event.repeat
+                        && let Some(api) = reference.api::<EditorApi>()
+                        && let Some(sel) = api.selections().last()
+                    {
+                        via_key.jump(&keys, &key_page, sel.head);
+                    }
+                })
+                .child(
+                    editor()
+                        .component_ref(&reference)
+                        .read_only(true)
+                        .soft_wrap(true)
+                        .line_numbers(false)
+                        .accessibility_label(tr("resultsDoc.title"))
+                        .default_value(Some(raw.into()))
+                        .decorations(move || marks.clone())
+                        .on_text_press(move |event: &EditorTextPressEvent| {
+                            if !select_text.get() && event.clicks == 1 {
+                                listing.jump(&s, &page, event.position);
+                            }
+                        })
+                        .flex_1()
+                        .min_h(px(0.))
+                        .min_w(px(0.)),
+                ),
+        )
+}
+
+// Only the rendered copy uses UTF-16 coordinates. The targets retain exact source bytes.
+struct Listing {
+    text: String,
+    marks: Vec<EditorDecoration>,
+    rows: BTreeMap<u32, Vec<(Range<u32>, usize)>>,
+}
+impl Listing {
+    fn from_page(page: &Page) -> Self {
+        let mut body = String::new();
+        let mut marks = Vec::new();
+        let mut rows = BTreeMap::<u32, Vec<_>>::new();
+        let mut last = None;
+        let mut row = 0;
+        let mut prefix = 0;
+        for (i, hit) in page.hits.iter().enumerate() {
+            let Some((range, content)) = line(hit) else {
+                continue;
+            };
+            if last != Some((&hit.path, hit.line)) {
+                if last.is_none_or(|(p, _)| p != &hit.path) {
+                    if !body.is_empty() {
+                        body.push('\n');
+                        row += 1;
+                    }
+                    body.push_str(&page.file(hit));
+                    body.push('\n');
+                    row += 1;
+                }
+                if last.is_some_and(|(p, _)| p == &hit.path) {
+                    body.push('\n');
+                    row += 1;
+                }
+                let label = format!("{}  ", hit.line);
+                prefix = label.len() as u32;
+                body.push_str(&label);
+                body.push_str(content);
+                last = Some((&hit.path, hit.line));
+            }
+            let column = |byte: usize| {
+                prefix
+                    + content[..byte.clamp(range.start, range.end) - range.start]
+                        .encode_utf16()
+                        .count() as u32
+            };
+            let start = column(hit.source_match.start);
+            let end = column(hit.source_match.end);
+            rows.entry(row).or_default().push((start..end, i));
+            let mut d = EditorDecoration::default();
+            d.range = EditorRange::new(
+                EditorPosition::new(row, start),
+                EditorPosition::new(row, end),
+            );
+            d.class =
+                Some("bg-(--apricot-soft) underline decoration-(--apricot) decoration-1".into());
+            if start == end {
+                d.outline_color = Some(color("apricot"));
+            }
+            marks.push(d);
+        }
+        Self {
+            text: body,
+            marks,
+            rows,
+        }
     }
-    content.child(scroll().flex_1().min_h(px(0.)).child(rows))
+    fn target(&self, pos: EditorPosition) -> Option<usize> {
+        let row = self.rows.get(&pos.line)?;
+        row.iter()
+            .find(|(r, _)| r.contains(&pos.column) || r.start == pos.column)
+            .or_else(|| row.iter().find(|(r, _)| r.end == pos.column))
+            .or_else(|| row.first())
+            .map(|(_, i)| *i)
+    }
+    fn jump(&self, s: &Rc<Shell>, page: &Rc<Page>, pos: EditorPosition) {
+        if s.results.active.get() != Some(page.id)
+            || !s.results.get(page.id).is_some_and(|p| Rc::ptr_eq(&p, page))
+        {
+            return;
+        }
+        let Some(index) = self.target(pos) else {
+            return;
+        };
+        let hit = &page.hits[index];
+        let root = page.root.clone().unwrap_or_default();
+        let Some(stamp) = hit.stamp.clone() else {
+            return;
+        };
+        if stamp.draft.is_some() {
+            open_source_hit(s, hit, root, true);
+            return;
+        }
+        let path = hit.path.clone();
+        let page = page.clone();
+        let weak = Rc::downgrade(s);
+        s.owner.run(|| {
+            spawn(async move {
+                let verified = blocking(move || {
+                    texzi_app::folder_subject::read(&path, &AtomicBool::new(false)).is_ok_and(
+                        |file| {
+                            let digest: [u8; 32] = Sha256::digest(&file.bytes).into();
+                            stamp.disk_id.is_some()
+                                && file.identity == stamp.disk_id
+                                && stamp.raw_digest == Some(digest)
+                        },
+                    )
+                })
+                .await;
+                let Some(s) = weak.upgrade() else {
+                    return;
+                };
+                if s.results.active.get() != Some(page.id)
+                    || !s
+                        .results
+                        .get(page.id)
+                        .is_some_and(|p| Rc::ptr_eq(&p, &page))
+                    || s.modal.get()
+                    || s.handoff_pending.get()
+                {
+                    return;
+                }
+                if matches!(verified, Ok(true)) {
+                    open_source_hit(&s, &page.hits[index], root, true);
+                } else {
+                    s.notice.set(tr("resultsDoc.stale").into());
+                }
+            })
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, Size,
+        element::{Environment, Root},
+        platform::Os,
+    };
+    fn hits(
+        path: &str,
+        rope: &Rope,
+        ranges: &[Range<usize>],
+        draft: Option<(u64, u64)>,
+    ) -> Vec<SearchHit> {
+        let mut stamp = FileStamp::new(rope);
+        stamp.draft = draft;
+        stamp.capture_lines(rope, ranges);
+        let stamp = Arc::new(stamp);
+        ranges
+            .iter()
+            .map(|r| SearchHit::preview(Path::new(path), rope, r.clone(), Some(stamp.clone())))
+            .collect()
+    }
+    fn page(hits: Vec<SearchHit>) -> Page {
+        Page {
+            id: 1,
+            root: Some("root".into()),
+            query: "星".into(),
+            flags: Flags::default(),
+            rules: Default::default(),
+            description: "root".into(),
+            hits,
+            dirty: false,
+            local: None,
+        }
+    }
+    #[test]
+    fn grouped_unclipped_lines_keep_distinct_utf16_targets_and_byte_receipts() {
+        let prefix = "甲🧭".repeat(120);
+        let raw = format!("{prefix}星e\u{301}星\n尾");
+        let rope = Rope::from_str(&raw);
+        let ranges: Vec<_> = raw.match_indices('星').map(|(b, _)| b..b + 3).collect();
+        let mut rows = hits("root/a/file.md", &rope, &ranges, Some((7, 4)));
+        rows.extend(hits("root/b/file.md", &rope, &ranges, None));
+        let p = page(rows);
+        let listing = Listing::from_page(&p);
+        assert_eq!(listing.marks.len(), 4);
+        assert_eq!(listing.text.matches(&prefix).count(), 2);
+        assert_eq!(p.plain().matches(&prefix).count(), 2);
+        assert_eq!(p.collect().len(), 2);
+        for (i, (row, col)) in [(1, 363), (1, 366), (3, 363), (3, 366)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(listing.target(EditorPosition::new(row, col)), Some(i));
+            assert_eq!(p.hits[i].source_match, ranges[i % 2]);
+        }
+        assert_eq!(listing.target(EditorPosition::new(2, 0)), None);
+    }
+    #[component]
+    fn ResultFixture() -> impl IntoElement {
+        let s = Shell::new();
+        let doc = s.add_with_mode(NativeView::fixture("甲星乙星"), None, Some(false));
+        let snap = doc.source.search_snapshot().unwrap().0;
+        let p = Rc::new(page(hits(
+            "稿.md",
+            snap.body.source(),
+            &[3..6, 9..12],
+            Some((doc.id, snap.revision.0)),
+        )));
+        s.results.tabs.set(vec![p.clone()]);
+        select(&s, 1);
+        s.search_query.set("下一场".into());
+        s.close_panel();
+        assert!(s.current().is_none());
+        let listing = Listing::from_page(&p);
+        listing.jump(&s, &p, EditorPosition::new(1, 6));
+        assert_eq!(s.current().unwrap().id, doc.id);
+        assert_eq!(
+            doc.source.snapshot().unwrap().selections.ranges,
+            vec![(9, 12)]
+        );
+        let copy = collect::independent(&s, &p.plain()).unwrap();
+        s.add_with_mode(copy.clone(), None, Some(false));
+        assert!(copy.is_dirty().unwrap());
+        assert_eq!(
+            doc.source
+                .search_snapshot()
+                .unwrap()
+                .0
+                .body
+                .source()
+                .to_string(),
+            "甲星乙星"
+        );
+        select(&s, 1);
+        body(s, 1)
+    }
+    #[test]
+    fn snapshot_survives_search_and_opens_the_second_hit_without_modifying_the_original() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(335.), px(480.)));
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ResultFixture>(|| ()));
+        for _ in 0..4 {
+            core.run_component_tasks();
+            let _ = core.commit();
+        }
+    }
 }
