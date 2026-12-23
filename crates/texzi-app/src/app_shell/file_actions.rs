@@ -299,6 +299,11 @@ pub(super) fn directory(s: Rc<Shell>, root: PathBuf, path: PathBuf, row: View) -
                         .p(px(5.0))
                         .child(item(&menu, &menu_hit, NewFile))
                         .child(item(&menu, &menu_hit, NewFolder))
+                        .child(collect::tree::command(
+                            menu.clone(),
+                            menu_hit.root.clone().expect("directory root"),
+                            menu_hit.path.clone().expect("directory path"),
+                        ))
                         .child(separator())
                         .child(operations(&menu, &menu_hit))
                 })),

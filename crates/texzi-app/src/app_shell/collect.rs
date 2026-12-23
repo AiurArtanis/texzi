@@ -7,6 +7,7 @@ use nsh_core::element::{ClipboardWrite, blocking};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 mod scan;
+pub(super) mod tree;
 use scan::{Buffer, Item, Preview, Request, Version};
 mod panel;
 #[cfg(test)]
@@ -104,6 +105,7 @@ impl Target {
 }
 
 pub(super) struct State {
+    picks: Signal<Option<(PathBuf, Vec<PathBuf>)>>,
     focus: ElementRef,
     data: Signal<Option<Rc<Preview>>>,
     last: RefCell<Option<(Rc<Preview>, Format, bool)>>,
@@ -119,6 +121,7 @@ pub(super) struct State {
 impl State {
     pub(super) fn new() -> Self {
         Self {
+            picks: signal(None),
             focus: element_ref(),
             data: signal_with(None, SignalEquals::Never),
             last: Default::default(),
@@ -194,6 +197,11 @@ pub(super) fn reopen(shell: &Rc<Shell>) {
 }
 
 pub(super) fn open(shell: &Rc<Shell>) {
+    let chosen = tree::picked(shell);
+    if !chosen.is_empty() {
+        paths(shell, chosen);
+        return;
+    }
     let mut rows = Vec::new();
     if let Some(doc) = shell.current()
         && doc.editable_body_ready()
