@@ -131,7 +131,7 @@ for (const id of ['folder', 'settings-logs']) {
 import { lineStrip } from './origami-line-motion.mjs';
 const css = src('src/motion.css');
 const ids = manifest.map(x => x.id).sort();
-for (const id of ['blitz-bolt', ...manifest.slice(101).map(x => x.id)]) {
+for (const id of ['blitz-bolt', 'chevron-down', 'chevron-right', ...manifest.slice(101).map(x => x.id)]) {
   for (const style of ['outline', 'duotone']) {
     const { svg, frames } = lineStrip(css, lineArt(style, id, true), id);
     save(style + '/' + id + '.svg', svg + '\n');

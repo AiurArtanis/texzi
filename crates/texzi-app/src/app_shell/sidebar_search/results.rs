@@ -35,7 +35,7 @@ struct Page {
     dirty: bool,
 }
 impl FileStamp {
-    fn capture_lines(&mut self, rope: &Rope, ranges: &[Range<usize>]) {
+    pub(super) fn capture_lines(&mut self, rope: &Rope, ranges: &[Range<usize>]) {
         for r in ranges {
             let i = rope.byte_to_line(r.start);
             self.lines.entry(i + 1).or_insert_with(|| {
@@ -95,6 +95,7 @@ impl Page {
                 let (range, body) = line(h)?;
                 let draft = h.stamp.as_ref()?.draft;
                 Some(collect::Hit {
+                    raw_digest: h.stamp.as_ref()?.raw_digest,
                     path: h.path.is_absolute().then(|| h.path.clone()),
                     doc: draft.map(|v| v.0),
                     revision: draft.map(|v| v.1),
@@ -341,11 +342,8 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
     let open = s.clone();
     let active = s.results.active;
     let title = s.results.get(id).map(|p| p.title()).unwrap_or_default();
-    view()
-        .flex_row()
-        .items_center()
-        .h(px(32.))
-        .w(if shelf { pct(100.) } else { px(166.).into() })
+    let tab = view().flex_row().items_center().h(px(32.));
+    (if shelf { tab.w_full() } else { tab.w(px(166.)) })
         .bg(move || {
             if active.get() == Some(id) {
                 color("selected-bg")
