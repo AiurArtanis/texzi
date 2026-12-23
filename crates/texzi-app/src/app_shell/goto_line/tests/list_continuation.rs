@@ -364,7 +364,16 @@ fn nested_ordered_enter_retains_siblings_caret_and_display_modes() {
                 assert_caret(&mut view, &doc, start + offset, ancestry);
                 view.key_in("enter", true);
                 assert_eq!(history(&doc), (1, 0));
-                assert_eq!(body_bytes(&mut view, &doc), disk(&edited).as_bytes());
+                assert_eq!(
+                    body_bytes(&mut view, &doc),
+                    edited.replace('\n', eol).as_bytes()
+                );
+                if !bom.is_empty() {
+                    let target = doc.clone();
+                    observe(&mut view, move || {
+                        assert_eq!(target.source.file_status().unwrap().0, "UTF-8 BOM")
+                    });
+                }
                 assert_caret(&mut view, &doc, at, ancestry);
                 for (mode, labels) in [
                     ("cycle", ["a.", "b.", "c."]),
@@ -412,7 +421,16 @@ fn nested_ordered_enter_retains_siblings_caret_and_display_modes() {
                 assert_caret(&mut view, &doc, at, ancestry);
             }
             let (mut view, _, doc) = mount(&file.0, &runtime);
-            assert_eq!(body_bytes(&mut view, &doc), disk(&edited).as_bytes());
+            assert_eq!(
+                body_bytes(&mut view, &doc),
+                edited.replace('\n', eol).as_bytes()
+            );
+            if !bom.is_empty() {
+                let target = doc.clone();
+                observe(&mut view, move || {
+                    assert_eq!(target.source.file_status().unwrap().0, "UTF-8 BOM")
+                });
+            }
             jump(&mut view, &doc, if offset == 0 { "4:7" } else { "3:7" }, at);
             assert_caret(&mut view, &doc, at, ancestry);
             assert_eq!(history(&doc), (0, 0));
