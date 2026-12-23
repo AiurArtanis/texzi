@@ -8,6 +8,7 @@ use nsh_core::element::{ClipboardWrite, set_clipboard};
 pub(in crate::app_shell) struct State {
     pub(in crate::app_shell) active: Signal<Option<u64>>,
     tabs: Signal<Vec<Rc<Page>>>,
+    reference: ComponentRef<Editor>,
     next: Cell<u64>,
     remembered: RefCell<Option<Page>>,
 }
@@ -16,12 +17,18 @@ impl State {
         Self {
             active: signal(None),
             tabs: signal(vec![]),
+            reference: component_ref::<Editor>(),
             next: Cell::new(1),
             remembered: RefCell::new(None),
         }
     }
     pub(in crate::app_shell) fn ids(&self) -> Vec<u64> {
         self.tabs.with(|tabs| tabs.iter().map(|p| p.id).collect())
+    }
+    pub(in crate::app_shell) fn focus(&self) {
+        if let Some(api) = self.reference.api::<EditorApi>() {
+            api.focus();
+        }
     }
     fn get(&self, id: u64) -> Option<Rc<Page>> {
         self.tabs
@@ -472,7 +479,8 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
         )
 }
 pub(in crate::app_shell) fn body(s: Rc<Shell>, id: u64) -> View {
-    with_editor(s, id, component_ref::<Editor>())
+    let reference = s.results.reference;
+    with_editor(s, id, reference)
 }
 
 fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
@@ -604,7 +612,7 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
                     .soft_wrap(true)
                     .line_numbers(false)
                     .accessibility_label(tr("resultsDoc.title"))
-                    .default_value(Some(raw.into()))
+                    .value(Some(raw.into()))
                     .decorations(move || marks.clone())
                     .on_text_press(move |event: &EditorTextPressEvent| {
                         if !select_text.get() && event.clicks == 1 {
@@ -820,6 +828,7 @@ mod tests {
         )));
         s.results.tabs.set(vec![p.clone()]);
         select(&s, 1);
+        s.panel.set("folder".into());
         s.search_query.set("下一场".into());
         s.close_panel();
         assert!(s.current().is_none());
@@ -844,7 +853,7 @@ mod tests {
             "甲星乙星"
         );
         select(&s, 1);
-        let reference = component_ref::<Editor>();
+        let reference = s.results.reference;
         let check = s.clone();
         let original = doc.id;
         view()

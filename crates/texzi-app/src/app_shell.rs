@@ -3708,7 +3708,9 @@ impl Shell {
         }
     }
     fn focus_active_page(&self) {
-        if self.settings_active() {
+        if self.results.active.get().is_some() {
+            self.results.focus();
+        } else if self.settings_active() {
             self.settings_view.focus();
         } else {
             self.focus_group(if self.second_active.get() { 2 } else { 1 });
@@ -3719,6 +3721,7 @@ impl Shell {
         // Retry for a remounted editor only while the same page still owns
         // the request. A panel opened in this frame has its own focus target.
         let page = self.current();
+        let result = self.results.active.get_untracked();
         let settings = self.settings_active();
         let panel = self.panel.get_untracked();
         let s = self.clone();
@@ -3727,6 +3730,7 @@ impl Shell {
                 let _ = next_frame().await;
                 if s.modal.get()
                     || s.panel.get_untracked() != panel
+                    || s.results.active.get_untracked() != result
                     || s.settings_active() != settings
                     || s.current().as_ref().map(Rc::as_ptr) != page.as_ref().map(Rc::as_ptr)
                 {
