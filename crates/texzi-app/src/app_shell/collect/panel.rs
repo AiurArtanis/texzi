@@ -45,12 +45,6 @@ fn option(shell: &Rc<Shell>, label: &'static str, mode: Option<Format>) -> nsh_b
             state.feedback.set(String::new());
         })
     })
-    .test_id(match mode {
-        Some(Format::Links) => "texzi.collect.links",
-        Some(Format::Quote) => "texzi.collect.quote",
-        Some(Format::Full) => "texzi.collect.full",
-        None => "texzi.collect.hide",
-    })
     .selected(move || selected)
     .style_when(
         move || selected,
@@ -368,7 +362,6 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
                 &payload,
                 Output::Draft(stamp, false),
             )
-            .test_id("texzi.collect.new")
             .bg(|| color("iris"))
             .border_color(|| color("iris"))
             .text_color(|| color("on-primary"))
@@ -379,26 +372,20 @@ fn preview(shell: &Rc<Shell>, data: Rc<Preview>) -> View {
             }),
         );
         if stamp.1 {
-            choices = choices.child(
-                output(
-                    shell,
-                    tr("collect.append"),
-                    &data,
-                    &payload,
-                    Output::Draft(stamp, true),
-                )
-                .test_id("texzi.collect.append"),
-            );
+            choices = choices.child(output(
+                shell,
+                tr("collect.append"),
+                &data,
+                &payload,
+                Output::Draft(stamp, true),
+            ));
         }
     } else {
         body = body.child(text(tr("collect.blocked")));
     }
     let cancel_shell = shell.clone();
-    choices = choices.child(
-        action(tr("collect.cancel"), move || cancel(&cancel_shell))
-            .test_id("texzi.collect.cancel")
-            .bg(|| color("paper")),
-    );
+    choices = choices
+        .child(action(tr("collect.cancel"), move || cancel(&cancel_shell)).bg(|| color("paper")));
     let mut export = row()
         .child(output(
             shell,
@@ -494,7 +481,6 @@ pub(super) fn overlay(shell: Rc<Shell>) -> impl IntoElement {
                                 )
                                 .child(
                                     action(tr("collect.cancel"), move || cancel(&close))
-                                        .test_id("texzi.collect.close")
                                         .element_ref(&shell.collect.focus),
                                 ),
                         )

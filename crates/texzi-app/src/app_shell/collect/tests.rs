@@ -345,12 +345,22 @@ mod mounted {
             let mut colors = HashMap::new();
             let mut extents = HashMap::new();
             let mut selected = HashMap::new();
+            let mut buttons = HashMap::new();
             settle_layout(&mut core, |item| match item {
                 MountItem::ViewProps { id, props } => {
                     if let Some(name) = props.test_id {
                         names.insert(name.to_string(), id);
-                        selected.insert(id, props.accessibility.state.selected);
                     }
+                    if props.accessibility.role == nsh_core::AccessibilityRole::Button {
+                        selected.insert(id, props.accessibility.state.selected);
+                        buttons.insert(id, props.accessibility.label);
+                    }
+                }
+                MountItem::AccessibilityLabel { id, label } if buttons.contains_key(&id) => {
+                    buttons.insert(id, label);
+                }
+                MountItem::Delete { id } => {
+                    buttons.remove(&id);
                 }
                 MountItem::ViewStyle { id, style } => {
                     colors.insert(id, style.background_color);
@@ -364,6 +374,37 @@ mod mounted {
                 } => panic!("preview copied implicitly"),
                 _ => {}
             });
+            // ButtonElement exposes its mounted press target via its accessibility label.
+            let matching = |label: &str| {
+                buttons
+                    .iter()
+                    .filter_map(|(&id, name)| {
+                        (name.as_deref() == Some(label) && core.measure(id).is_some()).then_some(id)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (key, label) in [
+                ("new", tr("collect.new").to_owned()),
+                ("append", tr("collect.append").to_owned()),
+                ("links", format!("✓ {}", tr("collect.links"))),
+                ("quote", tr("collect.quote").to_owned()),
+            ] {
+                let ids = matching(&label);
+                assert_eq!(ids.len(), 1, "{key} {buttons:?}");
+                names.insert(format!("texzi.collect.{key}"), ids[0]);
+            }
+            let mut cancels = matching(tr("collect.cancel"));
+            assert_eq!(cancels.len(), 2);
+            cancels.sort_by(|a, b| {
+                core.measure(*a)
+                    .unwrap()
+                    .page
+                    .y
+                    .0
+                    .total_cmp(&core.measure(*b).unwrap().page.y.0)
+            });
+            names.insert("texzi.collect.close".into(), cancels[0]);
+            names.insert("texzi.collect.cancel".into(), cancels[1]);
             assert_eq!(colors[&names["texzi.collect.paper"]], paper);
             assert_ne!(colors[&names["texzi.collect.scrim"]].0 & 255, 0);
             assert_eq!(colors[&names["texzi.collect.new"]], Color(0x4567abff));
