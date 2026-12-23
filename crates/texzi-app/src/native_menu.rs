@@ -54,13 +54,7 @@ pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "文内查找替换",
-        &[
-            "texzi.find.open",
-            "texzi.compare.open",
-            "texzi.blitz.collect",
-            "texzi.find.openResultsAsDocument",
-            "texzi.tools.formatDocument",
-        ],
+        &["texzi.find.open", "texzi.tools.formatDocument"],
     ),
 ];
 pub(super) const ZEN_STROKE: &str = "f11";
@@ -568,7 +562,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 5, 3]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([9, 5, 3]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {
@@ -633,9 +627,6 @@ mod tests {
                 "texzi.edit.paste",
                 "texzi.edit.selectAll",
                 "texzi.find.open",
-                "texzi.compare.open",
-                "texzi.blitz.collect",
-                "texzi.find.openResultsAsDocument",
                 "texzi.tools.formatDocument",
             ]
         );

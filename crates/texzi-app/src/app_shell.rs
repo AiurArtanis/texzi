@@ -4036,6 +4036,7 @@ impl Shell {
             }
             return;
         }
+        results::remember_search(self);
         self.quick_focus_origin
             .replace(self.current().map(|doc| QuickFocusOrigin {
                 document: Rc::downgrade(&doc),

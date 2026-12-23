@@ -9,6 +9,7 @@ pub(in crate::app_shell) struct State {
     pub(in crate::app_shell) active: Signal<Option<u64>>,
     tabs: Signal<Vec<Rc<Page>>>,
     next: Cell<u64>,
+    remembered: RefCell<Option<Page>>,
 }
 impl State {
     pub(in crate::app_shell) fn new() -> Self {
@@ -16,6 +17,7 @@ impl State {
             active: signal(None),
             tabs: signal(vec![]),
             next: Cell::new(1),
+            remembered: RefCell::new(None),
         }
     }
     pub(in crate::app_shell) fn ids(&self) -> Vec<u64> {
@@ -220,6 +222,27 @@ pub(in crate::app_shell) fn open(s: &Rc<Shell>) {
         s.notice.set(tr("resultsDoc.empty").into());
         return;
     };
+    publish(s, page);
+}
+pub(in crate::app_shell) fn remember_search(s: &Rc<Shell>) {
+    s.results
+        .remembered
+        .replace(if s.panel.get_untracked() == "folder" {
+            capture(s, 0)
+        } else {
+            None
+        });
+}
+pub(in crate::app_shell) fn open_remembered(s: &Rc<Shell>) {
+    if let Some(page) = s.results.remembered.take() {
+        publish(s, page);
+    } else {
+        open(s);
+    }
+}
+fn publish(s: &Rc<Shell>, mut page: Page) {
+    let id = s.results.next.get();
+    page.id = id;
     s.results.next.set(id + 1);
     s.results.tabs.update(|tabs| tabs.push(Rc::new(page)));
     select(s, id);
