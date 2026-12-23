@@ -75,3 +75,85 @@ fn nonactive_unsaved_reverse_selection_is_a_fixed_snapshot_and_expires_on_revisi
         let _ = core.commit();
     }
 }
+
+#[component]
+fn NavigationFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let body = shell.add_with_mode(NativeView::fixture("新\n同\n乙"), None, Some(false));
+    let peer = shell.add_with_mode(NativeView::fixture("旧\n同\n甲"), None, Some(false));
+    open_for(&shell, body.clone());
+    let left = buffer(&shell, &peer, false).unwrap();
+    let right = buffer(&shell, &body, false).unwrap();
+    let diff = model::Diff::new([&left.raw, &right.raw], false).unwrap();
+    shell.compare.result.set(Some(Rc::new(ResultView {
+        pair: [left, right],
+        request: Request::Peer(Rc::downgrade(&peer)),
+        diff,
+        visible: false,
+    })));
+    super::view(shell)
+}
+
+#[test]
+fn narrow_comparison_selects_source_and_mode_and_steps_by_hunk() {
+    use crate::app_shell::reading_column_tests::settle_layout;
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    use std::collections::HashMap;
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(335.), px(500.)));
+    core.set_environment(Environment {
+        os: Os::Windows,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<NavigationFixture>(|| ()));
+    let mut props = HashMap::new();
+    let mut texts = HashMap::new();
+    for (step, key) in [
+        (1, "compare.next"),
+        (2, "compare.prev"),
+        (1, "compare.spaces"),
+    ] {
+        settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props: p } => {
+                props.insert(id, p);
+            }
+            MountItem::AccessibilityLabel { id, label } => {
+                if let Some(p) = props.get_mut(&id) {
+                    p.accessibility.label = label;
+                }
+            }
+            MountItem::Text { id, text, .. } => {
+                texts.insert(id, text.visible_text().into_owned());
+            }
+            MountItem::Delete { id } => {
+                props.remove(&id);
+                texts.remove(&id);
+            }
+            _ => {}
+        });
+        let target = |name| {
+            let (&id, p) = props
+                .iter()
+                .find(|(id, p)| {
+                    p.accessibility.role == AccessibilityRole::Button
+                        && p.accessibility.label.as_deref() == Some(tr(name))
+                        && core.measure(**id).is_some()
+                })
+                .expect("mounted comparison control");
+            let m = core.measure(id).unwrap();
+            assert!(
+                m.page.x.0 >= 0.
+                    && m.page.x.0 + m.frame.size.width.0 <= 335.1
+                    && m.frame.size.height.0 >= 30.,
+                "{name}: {m:?}"
+            );
+            (id, p.accessibility.state.selected)
+        };
+        assert!(target("compare.tabs").1);
+        assert!(target("compare.raw").1);
+        assert!(!target("compare.visible").1);
+        let badge = format!("{} {step} / 2", tr("compare.changes"));
+        assert!(texts.values().any(|t| t == &badge));
+        let id = target(key).0;
+        assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+    }
+}
