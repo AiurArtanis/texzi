@@ -194,6 +194,22 @@ fn physical_caret(source: &ShortcutSource) -> Option<[i32; 4]> {
 // scrollback or requiring a particular document start or coordinate system.
 struct Caret(IUIAutomationTextRange);
 
+// Chromium can return a tree selection even for a different text provider.
+// CompareEndpoints returns an ordering, not a character count.
+fn contains_caret(selection: i32, from_start: i32, from_end: i32) -> bool {
+    selection == 0 && from_start >= 0 && from_end <= 0
+}
+
+#[test]
+fn selection_must_be_collapsed_inside_the_focused_provider() {
+    for (start, end) in [(0, 0), (0, -8), (5, 0), (1, -1)] {
+        assert!(contains_caret(0, start, end));
+        assert!(!contains_caret(-1, start, end));
+    }
+    assert!(!contains_caret(0, -1, -2));
+    assert!(!contains_caret(0, 2, 1));
+}
+
 impl Caret {
     fn read(pattern: &IUIAutomationTextPattern) -> Option<Self> {
         let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
@@ -204,7 +220,13 @@ impl Caret {
                 return None;
             }
             let range = ranges.GetElement(0).ok()?.Clone().ok()?;
-            (range.CompareEndpoints(start, &range, end).ok()? == 0).then_some(Self(range))
+            let bounds = pattern.DocumentRange().ok()?;
+            contains_caret(
+                range.CompareEndpoints(start, &range, end).ok()?,
+                range.CompareEndpoints(start, &bounds, start).ok()?,
+                range.CompareEndpoints(end, &bounds, end).ok()?,
+            )
+            .then_some(Self(range))
         }
     }
 
