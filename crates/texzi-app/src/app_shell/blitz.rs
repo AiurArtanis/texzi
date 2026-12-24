@@ -1129,6 +1129,12 @@ impl Blitz {
                     },
                     move || observed.focus_state(Some(origin)),
                     move || async move {
+                        if target.provider_source().is_some() {
+                            if !prewrite.current_attempt(&writing) {
+                                return Err(windows::InsertError::NotDelivered);
+                            }
+                            return probe::submit(target, origin, text, writing, deadline).await;
+                        }
                         if !prewrite.current_attempt(&writing)
                             || !target.revalidate(deadline).await
                             || !prewrite.current_attempt(&writing)

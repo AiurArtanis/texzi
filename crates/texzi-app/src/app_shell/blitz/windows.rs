@@ -1,5 +1,4 @@
-//! Guarded insertion into a verified single-document native Edit. No synthetic keys
-//! or clipboard writes are used. Other providers can keep the draft for Copy.
+//! Guarded native Edit and retained UIA caret delivery. No clipboard access.
 
 pub(super) mod landing;
 
@@ -176,6 +175,26 @@ impl ShortcutSource {
             .is_some_and(|f| f.hwnd == hwnd && f.pid == pid)
     }
 
+    // After dispatch the expected edit itself moves the native caret.
+    // Only the receipt may tolerate this; it still needs the same focused
+    // child and the independently checked original UIA leaf and endpoints.
+    pub(super) fn same_receiver(&self) -> bool {
+        self.processes.iter().all(|p| process_alive(&p.handle))
+            && FocusIdentity::read(self.focus.root.hwnd as HWND)
+                .is_some_and(|f| f.root == self.focus.root && f.focus == self.focus.focus)
+    }
+
+    pub(super) fn returned(&self) -> Option<Self> {
+        let fresh = Self::capture(self.focus.root.hwnd)?;
+        (self.focus.root == fresh.focus.root
+            && self.focus.focus == fresh.focus.focus
+            && self.processes.iter().all(|p| process_alive(&p.handle)))
+        .then_some(fresh)
+    }
+    pub(super) fn focused_handle(&self) -> Option<usize> {
+        Some(self.focus.focus?.hwnd)
+    }
+
     pub(super) fn target(&self, until: Instant) -> Option<Target> {
         Target::capture(self, until.min(Instant::now() + SHORTCUT_READ_BUDGET))
     }
@@ -191,7 +210,7 @@ fn host_label(stem: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) struct ObservedDelta(String);
+pub(super) struct ObservedDelta(pub(super) String);
 pub(super) const MAX_RECEIPT_BYTES: usize = 32768;
 
 // Bound the CRLF-expanded UTF-8 needle separately from native UTF-16 capacity.
@@ -223,8 +242,8 @@ pub(super) struct Target {
     thread: u32,
     pid: u32,
     process: Arc<OwnedHandle>,
-    kind: EditKind,
-    anchor: EmptyDocument,
+    native: Option<(EditKind, EmptyDocument)>,
+    provider: Option<ShortcutSource>,
     integrity: u32,
     source_name: Option<Arc<str>>,
     display: Option<DisplayId>,
@@ -337,10 +356,37 @@ impl Target {
             thread,
             pid,
             process,
-            kind,
-            anchor,
+            native: Some((kind, anchor)),
+            provider: None,
             integrity,
             source_name: None,
+            display: None,
+        })
+    }
+
+    pub(super) fn at_caret(source: &ShortcutSource) -> Option<Self> {
+        let root = source.focus.root;
+        let edit = source.focus.focus?;
+        let host = source.known_host();
+        if !source.ordinary_peer() || !source.is_current() || edit.pid != root.pid {
+            return None;
+        }
+        Some(Self {
+            token: Arc::new(()),
+            window: root.hwnd,
+            edit: edit.hwnd,
+            thread: root.thread,
+            pid: root.pid,
+            process: source
+                .processes
+                .iter()
+                .find(|p| p.pid == root.pid)?
+                .handle
+                .clone(),
+            native: None,
+            provider: Some(source.clone()),
+            integrity: 0x2000,
+            source_name: host.map(Into::into),
             display: None,
         })
     }
@@ -359,6 +405,10 @@ impl Target {
 
     pub(super) fn display(&self) -> Option<DisplayId> {
         self.display
+    }
+
+    pub(super) fn provider_source(&self) -> Option<&ShortcutSource> {
+        self.provider.as_ref()
     }
 
     pub(super) async fn revalidate(&self, deadline: Instant) -> bool {
@@ -382,7 +432,7 @@ impl Target {
                 && t.window == self.window
                 && t.thread == self.thread
                 && t.pid == self.pid
-                && t.anchor == self.anchor
+                && t.native == self.native
                 && source.is_current()
                 && self.has_focus()
         })
@@ -396,7 +446,11 @@ impl Target {
         let source = ShortcutSource::capture(self.window).ok_or(missing)?;
         if !source.exact_leaf(self.edit, self.pid)
             || !super::probe::confirmed(&source, self.clone(), delta.0).await
-            || !source.is_current()
+            || !(if self.provider.is_some() {
+                source.same_receiver()
+            } else {
+                source.is_current()
+            })
             || !self.has_focus()
         {
             return Err(missing);
@@ -417,9 +471,34 @@ impl Target {
             return Err(not_sent);
         }
         let expected = receipt_text(text).ok_or(not_sent)?;
-        let payload = replacement(text, self.anchor.facts).ok_or(not_sent)?;
+        let Some((kind, anchor)) = &self.native else {
+            let inputs = unicode_batch(text).ok_or(not_sent)?;
+            if !super::delivery::released()
+                || !self.has_focus()
+                || Instant::now() >= until
+                || !attempt.begin()
+            {
+                return Err(not_sent);
+            }
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+            // SAFETY: one contiguous batch of Unicode packets, no virtual key,
+            // modifier or control characters. Never retry a partial dispatch.
+            super::trace("dispatch", "unicode_once");
+            let sent = unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                )
+            };
+            if sent as usize != inputs.len() {
+                return Err(InsertError::Unconfirmed);
+            }
+            return Ok(ObservedDelta(expected));
+        };
+        let payload = replacement(text, anchor.facts).ok_or(not_sent)?;
         let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
-        self.anchor.dispatch(
+        anchor.dispatch(
             empty_document(edit, deadline),
             || {
                 self.has_focus()
@@ -438,12 +517,7 @@ impl Target {
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
         let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;
         if !self.has_focus()
-            || !self.kind.confirms(
-                self.anchor.facts,
-                &payload[..payload.len() - 1],
-                caret,
-                length,
-            )
+            || !kind.confirms(anchor.facts, &payload[..payload.len() - 1], caret, length)
         {
             return Err(InsertError::Unconfirmed);
         }
@@ -486,24 +560,106 @@ impl Target {
         if foreground() != window {
             return TargetFocus::Changed;
         }
-        classify_edit_focus(self.kind, window, edit, &focus, origin.is_some())
+        if let Some((kind, _)) = &self.native {
+            return classify_edit_focus(*kind, window, edit, &focus, origin.is_some());
+        }
+        if focus.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0 {
+            return TargetFocus::Changed;
+        }
+        if focus.hwndActive != window
+            || focus.hwndFocus.is_null()
+            || (focus.hwndFocus == window && window != edit)
+        {
+            return TargetFocus::Waiting;
+        }
+        if self
+            .provider
+            .as_ref()
+            .is_some_and(ShortcutSource::same_receiver)
+        {
+            TargetFocus::Ready
+        } else {
+            TargetFocus::Changed
+        }
     }
 
     fn verify_identity(&self) -> bool {
+        let Some((kind, _)) = &self.native else {
+            return self.provider.as_ref().is_some_and(|s| {
+                // SAFETY: both handles are only borrowed for identity checks.
+                let owner = unsafe { GetAncestor(self.edit as HWND, GA_ROOT) };
+                s.ordinary_peer()
+                    && s.processes.iter().all(|p| process_alive(&p.handle))
+                    && WindowIdentity::read(self.window as HWND) == Some(s.focus.root)
+                    && WindowIdentity::read(self.edit as HWND) == s.focus.focus
+                    && owner == self.window as HWND
+            });
+        };
         process_alive(&self.process)
-            && classic_notepad(
-                &self.process,
-                self.window as HWND,
-                self.edit as HWND,
-                self.kind,
-            )
+            && classic_notepad(&self.process, self.window as HWND, self.edit as HWND, *kind)
             && integrity_of(&self.process) == Some(self.integrity)
             && verify_window(
                 self.window as HWND,
                 self.edit as HWND,
                 self.thread,
                 self.pid,
-            ) == Some(self.kind)
+            ) == Some(*kind)
+    }
+}
+
+fn unicode_batch(
+    text: &str,
+) -> Option<Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    if text.is_empty()
+        || text.len() > MAX_RECEIPT_BYTES
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    Some(
+        text.encode_utf16()
+            .flat_map(|unit| {
+                [0, KEYEVENTF_KEYUP].map(|flag| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | flag,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn provider_batch_contains_only_paired_unicode_and_no_shortcuts() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    for refused in [
+        "", "\r", "a\nb", "\t", "\0", "\u{1b}", "\u{2028}", "\u{2029}",
+    ] {
+        assert!(unicode_batch(refused).is_none());
+    }
+    let draft = "nihao你好🧭";
+    let packets = unicode_batch(draft).unwrap();
+    assert_eq!(packets.len(), draft.encode_utf16().count() * 2);
+    for (pair, unit) in packets.chunks_exact(2).zip(draft.encode_utf16()) {
+        for (p, flag) in pair.iter().zip([0, KEYEVENTF_KEYUP]) {
+            assert_eq!(p.r#type, INPUT_KEYBOARD);
+            // SAFETY: checked keyboard variant above.
+            let key = unsafe { p.Anonymous.ki };
+            assert_eq!(
+                (key.wVk, key.wScan, key.dwFlags),
+                (0, unit, KEYEVENTF_UNICODE | flag)
+            );
+        }
     }
 }
 
