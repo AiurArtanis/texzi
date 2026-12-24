@@ -169,6 +169,32 @@ impl ShortcutSource {
         (root.hwnd == hwnd && root.pid == pid) || self.exact_leaf(hwnd, pid)
     }
 
+    // Only for a host reached through the focused provider's own raw
+    // ancestry. Placement and native Edit still require their exact handles.
+    pub(super) fn renderer_host(&self, handle: usize, pid: u32) -> bool {
+        let Some(focus) = self.focus.focus else {
+            return false;
+        };
+        let root = self.focus.root;
+        let Some(host) = WindowIdentity::read(handle as HWND) else {
+            return false;
+        };
+        // SAFETY: non-mutating queries on borrowed handles. Reject popups,
+        // sibling branches and windows whose owner or GUI thread changed.
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::IsChild;
+            IsWindowVisible(handle as HWND) != 0
+                && renderer_branch(
+                    root,
+                    focus,
+                    host,
+                    pid,
+                    GetAncestor(handle as HWND, GA_ROOT) as usize,
+                    IsChild(focus.hwnd as HWND, handle as HWND) != 0,
+                )
+        }
+    }
+
     pub(super) fn exact_leaf(&self, hwnd: usize, pid: u32) -> bool {
         self.focus
             .focus
@@ -206,6 +232,65 @@ impl ShortcutSource {
 
     pub(super) fn target(&self, until: Instant) -> Option<Target> {
         Target::capture(self, until.min(Instant::now() + SHORTCUT_READ_BUDGET))
+    }
+}
+
+fn renderer_branch(
+    root: WindowIdentity,
+    focus: WindowIdentity,
+    host: WindowIdentity,
+    provider_pid: u32,
+    actual_root: usize,
+    under_focus: bool,
+) -> bool {
+    root == focus
+        && under_focus
+        && actual_root == root.hwnd
+        && host.pid == provider_pid
+        && host.pid == focus.pid
+        && focus.pid == root.pid
+        && host.thread == focus.thread
+        && focus.thread == root.thread
+}
+
+#[test]
+fn raw_renderer_must_descend_from_the_focused_branch_of_the_same_window() {
+    let root = WindowIdentity {
+        hwnd: 10,
+        pid: 20,
+        thread: 30,
+    };
+    let field = WindowIdentity { hwnd: 11, ..root };
+    let renderer = WindowIdentity { hwnd: 12, ..root };
+    assert!(!renderer_branch(root, field, renderer, 20, 10, true));
+    let focus = root;
+    {
+        assert!(renderer_branch(root, focus, renderer, 20, 10, true));
+        assert!(!renderer_branch(root, focus, renderer, 20, 10, false));
+        assert!(!renderer_branch(root, focus, renderer, 20, 13, true));
+        assert!(!renderer_branch(root, focus, renderer, 21, 10, true));
+        assert!(!renderer_branch(
+            root,
+            focus,
+            WindowIdentity {
+                thread: 31,
+                ..renderer
+            },
+            20,
+            10,
+            true
+        ));
+        assert!(!renderer_branch(
+            root,
+            focus,
+            WindowIdentity {
+                pid: 21,
+                ..renderer
+            },
+            21,
+            10,
+            true
+        ));
     }
 }
 

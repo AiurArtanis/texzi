@@ -158,7 +158,10 @@ enum Check {
 
 // This stays on the MTA. A window handle or a fresh provider with a
 // similar accessibility tree cannot supply the original document witness.
+struct Host(usize, IUIAutomationElement);
+
 struct Witness {
+    host: Host,
     status: Option<status::Status>,
     token: Weak<()>,
     leaf: IUIAutomationElement,
@@ -317,10 +320,16 @@ impl Caret {
 }
 
 impl Witness {
-    fn same(&self, client: &IUIAutomation, token: &Arc<()>, leaf: &IUIAutomationElement) -> bool {
+    fn same(
+        &self,
+        client: &IUIAutomation,
+        token: &Arc<()>,
+        leaf: &IUIAutomationElement,
+        host: &Host,
+    ) -> bool {
         self.token.ptr_eq(&Arc::downgrade(token)) &&
         // SAFETY: both proxies are kept on this MTA.
-        unsafe {client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
+        self.host.0 == host.0 && unsafe {client.CompareElements(&self.host.1,&host.1).is_ok_and(|v|v.as_bool()) && client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
     }
 
     fn confirms(
@@ -457,7 +466,7 @@ fn start() -> Option<SyncSender<Request>> {
                         evidence,
                         Evidence::NativeEdit | Evidence::CaretEdit | Evidence::VirtualEdit
                     )
-                    && let (Some(c), Some(leaf)) = (&client, leaf)
+                    && let (Some(c), Some((leaf, host))) = (&client, leaf)
                 {
                     match &req.check {
                         Check::Bind(_) => {
@@ -470,6 +479,7 @@ fn start() -> Option<SyncSender<Request>> {
                                     && current()
                                 {
                                     witness = Some(Witness {
+                                        host,
                                         token: Arc::downgrade(&t.token),
                                         // SAFETY: hold the original provider for a bounded
                                         // receipt if it exists; never query Value for text.
@@ -499,6 +509,7 @@ fn start() -> Option<SyncSender<Request>> {
                                 witness = eligible(
                                     pattern,
                                     |pattern| Witness {
+                                        host,
                                         status,
                                         token: Arc::downgrade(&t.token),
                                         leaf,
@@ -525,7 +536,7 @@ fn start() -> Option<SyncSender<Request>> {
                         }
                         Check::Recheck(token) => {
                             if let Some(w) = &witness
-                                && w.same(c, token, &leaf)
+                                && w.same(c, token, &leaf, &host)
                                 && current()
                             {
                                 if evidence == Evidence::NativeEdit
@@ -540,7 +551,7 @@ fn start() -> Option<SyncSender<Request>> {
                         }
                         Check::Submit(t, origin, text, attempt) => {
                             if let Some(w) = &witness
-                                && w.same(c, &t.token, &leaf)
+                                && w.same(c, &t.token, &leaf, &host)
                                 && match (&w.status, &status) {
                                     (None, None) => true,
                                     (Some(a), Some(b)) => a.same(c, b),
@@ -578,7 +589,7 @@ fn start() -> Option<SyncSender<Request>> {
                         }
                         Check::Receipt(t, text) => {
                             if let Some(original) = witness.take()
-                                && original.same(c, &t.token, &leaf)
+                                && original.same(c, &t.token, &leaf, &host)
                                 && current()
                             {
                                 let native = t.provider_source().is_none();
@@ -738,7 +749,7 @@ fn observe(
     client: &IUIAutomation,
     source: &ShortcutSource,
     current: &impl Fn() -> bool,
-    original: &mut Option<IUIAutomationElement>,
+    original: &mut Option<(IUIAutomationElement, Host)>,
     phase: &impl Fn(u8),
     status: &mut Option<status::Status>,
     before_input: bool,
@@ -747,6 +758,7 @@ fn observe(
     unsafe {
         let cache = client.CreateCacheRequest().ok()?;
         cache.SetTreeScope(TreeScope_Element).ok()?;
+        cache.SetTreeFilter(&client.RawViewCondition().ok()?).ok()?;
         for &property in PROPERTIES {
             cache.AddProperty(property).ok()?;
         }
@@ -775,11 +787,11 @@ fn observe(
             }
             _ => return Some(Evidence::Unsupported),
         };
-        let native = |node: &IUIAutomationElement| {
-            i32::try_from(&field(node, UIA_NativeWindowHandlePropertyId)?)
-                .ok()
-                .map(|v| v as u32 as usize)
-        };
+        let native =
+            |node: &IUIAutomationElement| match field(node, UIA_NativeWindowHandlePropertyId) {
+                Some(value) => i32::try_from(&value).ok().map(|v| v as u32 as usize),
+                None => node.CurrentNativeWindowHandle().ok().map(|h| h.0 as usize),
+            };
         let pid = |node: &IUIAutomationElement| {
             i32::try_from(&field(node, UIA_ProcessIdPropertyId)?)
                 .ok()
@@ -789,9 +801,19 @@ fn observe(
         // Ask UIA for the nearest native host, not just any matching root.
         // An intervening sibling/overlay must veto even within the same PID.
         // A renderer can nest the focus well below the old 32-parent limit.
-        let host = if native(&leaf).is_some_and(|h| h != 0) {
-            leaf.clone()
+        let process = pid(&leaf)?;
+        let leaf_handle = native(&leaf)?;
+        let (handle, host) = if leaf_handle != 0 {
+            let h = leaf_handle;
+            if !source.owns(h, process) {
+                phase(21);
+                return Some(Evidence::Unrelated);
+            }
+            (h, leaf.clone())
         } else {
+            // Chromium exposes a non-control accessibility host below the
+            // focused root. Ask for the closest nonzero native ancestor in
+            // one trip. A matched property condition alone proves nothing.
             let zero = client
                 .CreatePropertyCondition(
                     UIA_NativeWindowHandlePropertyId,
@@ -801,24 +823,30 @@ fn observe(
             let walker = client
                 .CreateTreeWalker(&client.CreateNotCondition(&zero).ok()?)
                 .ok()?;
-            let only_handle = client.CreateCacheRequest().ok()?;
-            only_handle.SetTreeScope(TreeScope_Element).ok()?;
-            only_handle
-                .AddProperty(UIA_NativeWindowHandlePropertyId)
-                .ok()?;
-            only_handle.AddProperty(UIA_ProcessIdPropertyId).ok()?;
+            let cache = client.CreateCacheRequest().ok()?;
+            cache.SetTreeScope(TreeScope_Element).ok()?;
+            cache.SetTreeFilter(&client.RawViewCondition().ok()?).ok()?;
+            cache.AddProperty(UIA_NativeWindowHandlePropertyId).ok()?;
+            cache.AddProperty(UIA_ProcessIdPropertyId).ok()?;
             if !current() {
                 return None;
             }
-            walker
-                .NormalizeElementBuildCache(&leaf, &only_handle)
-                .ok()?
+            let node = walker.NormalizeElementBuildCache(&leaf, &cache).ok()?;
+            let h = native(&node)?;
+            if h == 0 {
+                phase(22);
+                return Some(Evidence::Unrelated);
+            }
+            if pid(&node)? != process {
+                phase(23);
+                return Some(Evidence::Unrelated);
+            }
+            if !source.owns(h, process) && !source.renderer_host(h, process) {
+                phase(24);
+                return Some(Evidence::Unrelated);
+            }
+            (h, node)
         };
-        let handle = native(&host)?;
-        let process = pid(&host)?;
-        if handle == 0 || !source.owns(handle, process) || pid(&leaf)? != process {
-            return Some(Evidence::Unrelated);
-        }
         if !current() {
             return None;
         }
@@ -866,7 +894,7 @@ fn observe(
         let standard = source.standard_edit();
         let native_edit = standard
             && kind == Evidence::FocusedEdit
-            && source.exact_leaf(native(&leaf).unwrap_or(0), pid(&leaf)?);
+            && source.exact_leaf(leaf_handle, pid(&leaf)?);
         if standard && !native_edit {
             return Some(Evidence::Unrelated);
         }
@@ -919,7 +947,7 @@ fn observe(
                 (pattern, range)
             };
             let virtual_edit = text_edit
-                && native(&leaf).unwrap_or(0) == 0
+                && leaf_handle == 0
                 && flag(UIA_IsTextPattern2AvailablePropertyId) != Some(true);
             if before_input && virtual_edit && kind == Evidence::FocusedEdit {
                 phase(6);
@@ -937,7 +965,7 @@ fn observe(
                 };
                 *status = guard;
             }
-            *original = Some(leaf);
+            *original = Some((leaf, Host(handle, host)));
             current().then_some(if native_edit {
                 Evidence::NativeEdit
             } else if virtual_edit {
@@ -946,7 +974,7 @@ fn observe(
                 Evidence::CaretEdit
             })
         } else if native_edit && value_available == Some(true) {
-            *original = Some(leaf);
+            *original = Some((leaf, Host(handle, host)));
             current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)

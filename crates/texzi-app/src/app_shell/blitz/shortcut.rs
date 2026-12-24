@@ -94,7 +94,7 @@ pub(super) fn install(
                 let generation = blitz.generation.get();
                 let (evidence, target, trace) =
                     probe::preflight(&source.identity, source.until, source.started).await;
-                report = trace;
+                report = trace.map(|line| format!("{line}/g{}", u8::from(source.foreground_grant)));
                 if !active() || generation != blitz.generation.get() {
                     continue;
                 }
@@ -260,6 +260,7 @@ async fn register(
 }
 
 struct Source {
+    foreground_grant: bool,
     started: Instant,
     until: Instant,
     identity: windows::ShortcutSource,
@@ -319,9 +320,19 @@ impl Source {
             return Capture::Changed;
         }
 
+        // The draft does not exist yet. Preserve only this process's
+        // WM_HOTKEY foreground entitlement across the UIA and mount hops.
+        // Windows rejects an ineligible caller and revokes the grant on
+        // intervening user input. Never grant another PID or synthesize keys.
+        // SAFETY: own non-reserved PID, only in the active registered callback.
+        let foreground_grant = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(std::process::id())
+                != 0
+        };
         let display = display_for_window(window);
         if identity.is_current() {
             Capture::Bound(Self {
+                foreground_grant,
                 identity,
                 target: None,
                 evidence: probe::Evidence::Unavailable,

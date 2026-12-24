@@ -172,6 +172,7 @@ pub(crate) struct AppWindow {
     opened: Cell<bool>,
     draft_focus_pending: Cell<Option<std::time::Instant>>,
     draft_focus_requested: Cell<bool>,
+    draft_foreground_result: Cell<Option<bool>>,
     /// The app hid it before its first show (`WindowRef.hide()` while its
     /// root rendered): the first show does not show it.
     hidden: Cell<bool>,
@@ -232,7 +233,7 @@ fn draft_can_receive(
         && matches!(previous, None | Some(EditorWindow::Workbench))
 }
 
-pub(crate) fn draft_focus_snapshot(surface: &Surface) -> Option<(bool, bool, bool)> {
+pub(crate) fn draft_focus_snapshot(surface: &Surface) -> Option<(bool, bool, bool, Option<bool>)> {
     let windows = surface.windows.try_borrow().ok()?;
     let mut drafts = windows.iter().filter(|w| {
         w.role == EditorWindow::Draft && w.opened.get() && !w.closed.get() && !w.hidden.get()
@@ -249,7 +250,12 @@ pub(crate) fn draft_focus_snapshot(surface: &Surface) -> Option<(bool, bool, boo
             v.kind() == nsh_core::ViewKind::Input
                 && crate::text_input::diagnostic_target(surface, &v)
         });
-    Some((window.draft_focus_requested.get(), foreground, field))
+    Some((
+        window.draft_focus_requested.get(),
+        foreground,
+        field,
+        window.draft_foreground_result.get(),
+    ))
 }
 
 // A cross-thread foreground request may finish after ShowWindow and
@@ -571,7 +577,24 @@ pub(crate) fn command(
                         .draft_focus_pending
                         .set(Some(std::time::Instant::now()));
                 }
-                crate::shell::request(hwnd, request);
+                // Capture the OS result for the already-visible draft only.
+                // This replaces, never supplements, shell::request(Focus).
+                // No registry borrow crosses the synchronous activation.
+                if window.role == EditorWindow::Draft
+                    && matches!(request, WindowRequest::Focus)
+                    && !crate::window::in_background()
+                    && crate::window_state::top_level(hwnd)
+                    && crate::window::shell(hwnd).is_none_or(|s| s.attrs().focusable)
+                    // SAFETY: a retained top-level draft owned by this thread.
+                    && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+                {
+                    let result = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd)
+                    };
+                    window.draft_foreground_result.set(Some(result.as_bool()));
+                } else {
+                    crate::shell::request(hwnd, request);
+                }
                 if matches!(request, WindowRequest::Focus) {
                     focus_draft_input(surface, &window);
                 }
@@ -701,6 +724,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         opened: Cell::new(false),
         draft_focus_pending: Cell::new(None),
         draft_focus_requested: Cell::new(false),
+        draft_foreground_result: Cell::new(None),
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
@@ -2122,6 +2146,7 @@ mod tests {
             opened: Cell::new(false),
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
+            draft_foreground_result: Cell::new(None),
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
@@ -2184,6 +2209,7 @@ mod tests {
             opened: Cell::new(false),
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
+            draft_foreground_result: Cell::new(None),
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),

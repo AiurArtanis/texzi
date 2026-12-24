@@ -360,3 +360,7 @@ whether a Focus request arrived, the draft is foreground and its own keyboard
 input is active. Called for an explicitly enabled diagnostic on the UI thread.
 Upstream revision and dependencies unchanged. Test with the draft focus
 controls and external activation/selection scenarios in the workbench.
+
+### Blitz build2 activation receipt
+
+For the sole visible Draft, record the result of its existing foreground request alongside the focused input state. The ordinary shell, hidden or minimized windows and background mode keep their existing routes. No extra request or activation retry.

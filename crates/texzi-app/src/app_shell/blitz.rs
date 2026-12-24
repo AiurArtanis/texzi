@@ -1351,12 +1351,17 @@ impl Blitz {
                         return;
                     }
                     let bits = sample
-                        .map(|(requested, foreground, input)| {
+                        .map(|(requested, foreground, input, result)| {
                             format!(
-                                "{}{}{}",
+                                "{}{}{}/s{}",
                                 u8::from(requested),
                                 u8::from(foreground),
-                                u8::from(input)
+                                u8::from(input),
+                                match result {
+                                    Some(true) => "1",
+                                    Some(false) => "0",
+                                    None => "-",
+                                }
                             )
                         })
                         .unwrap_or_else(|| "-".into());
