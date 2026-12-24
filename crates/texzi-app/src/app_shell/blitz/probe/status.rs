@@ -51,6 +51,7 @@ impl Status {
         client: &IUIAutomation,
         newer: &Self,
         columns: u32,
+        matched: impl FnOnce(),
     ) -> Option<bool> {
         if !self.zero_area || !newer.zero_area
             // SAFETY: retained status identities in this MTA only.
@@ -58,6 +59,7 @@ impl Status {
         {
             return None;
         }
+        matched();
         advance(self.location, newer.location, columns)
     }
 
@@ -277,4 +279,44 @@ fn proxy_51573829418_needs_same_line_exact_columns_and_stable_physical_movement(
         assert!(!stable_shift(old, bad, bad));
         assert!(!stable_shift(old, after, bad));
     }
+}
+
+// Status updates and the system caret can arrive in either order. Neither
+// original position is a sample of the new position. Once one complete
+// sample arrives, regressions or any conflicting coordinates are terminal.
+pub(super) fn sample(
+    old: [i32; 4],
+    first: &mut Option<[i32; 4]>,
+    point: [i32; 4],
+    advanced: bool,
+) -> Option<bool> {
+    if let Some(prev) = *first {
+        return (advanced && stable_shift(old, prev, point)).then_some(true);
+    }
+    if point != old {
+        if !right(old, point) {
+            return None;
+        }
+        if advanced {
+            *first = Some(point);
+        }
+    }
+    Some(false)
+}
+
+#[test]
+fn reads_two_complete_positions_after_async_status_or_caret_change() {
+    let old = [45, 9, 1, 20];
+    let new = [85, 9, 1, 20];
+    for (early, label) in [(old, true), (new, false), (old, false)] {
+        let mut first = None;
+        assert_eq!(sample(old, &mut first, early, label), Some(false));
+        assert_eq!(first, None);
+        assert_eq!(sample(old, &mut first, new, true), Some(false));
+        assert_eq!(sample(old, &mut first, new, true), Some(true));
+        for (bad, changed) in [(old, true), (new, false), ([86, 9, 1, 20], true)] {
+            assert_eq!(sample(old, &mut first, bad, changed), None);
+        }
+    }
+    assert_eq!(sample(old, &mut None, [85, 10, 1, 20], false), None);
 }

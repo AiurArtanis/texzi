@@ -384,6 +384,7 @@ fn receipt_budget_checks_expanded_bytes_before_any_native_write() {
 #[derive(Clone)]
 pub(super) struct Target {
     pub(super) token: Arc<()>,
+    pub(super) receipt_stage: Option<Arc<std::sync::atomic::AtomicU8>>,
     window: usize,
     edit: usize,
     thread: u32,
@@ -468,6 +469,15 @@ pub(super) enum TargetFocus {
 }
 
 impl Target {
+    // Only the explicit synthetic trace owns a stage cell. No coordinates,
+    // identities, length or text leave the observer.
+    pub(super) fn stage(&self, step: u8) {
+        if let Some(stage) = &self.receipt_stage {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _ = stage.fetch_update(Relaxed, Relaxed, |prior| (prior < 128).then_some(step));
+        }
+    }
+
     fn capture(source: &ShortcutSource, deadline: Instant) -> Option<Self> {
         let WindowIdentity { hwnd, thread, pid } = source.focus.root;
         let window = hwnd as HWND;
@@ -500,6 +510,7 @@ impl Target {
         let anchor = insertion_point(edit, deadline)?;
         Some(Self {
             token: Arc::new(()),
+            receipt_stage: None,
             window: window as usize,
             edit: edit as usize,
             thread,
@@ -523,6 +534,7 @@ impl Target {
         }
         Some(Self {
             token: Arc::new(()),
+            receipt_stage: None,
             window: root.hwnd,
             edit: edit.hwnd,
             thread: root.thread,
@@ -602,6 +614,7 @@ impl Target {
     }
 
     pub(super) async fn confirm_delta(&self, delta: ObservedDelta) -> Result<(), InsertError> {
+        self.stage(2);
         let missing = InsertError::Unconfirmed;
         if !self.has_focus() {
             return Err(missing);
@@ -610,6 +623,7 @@ impl Target {
         if !source.exact_leaf(self.edit, self.pid) {
             return Err(missing);
         }
+        self.stage(3);
         let receipt = super::probe::receipt(&source, self.clone(), delta.0).await;
         if !(if self.provider.is_some() {
             source.same_receiver()
@@ -617,6 +631,7 @@ impl Target {
             source.is_current()
         }) || !self.has_focus()
         {
+            self.stage(4);
             return Err(missing);
         }
         match receipt {

@@ -410,6 +410,8 @@ impl Witness {
         let columns = status::columns(expected)?;
         let mut first = None;
         while current() {
+            let step = if first.is_none() { 10 } else { 30 };
+            target.stage(step);
             let mut observed = None;
             let mut indicator = None;
             if observe(
@@ -424,14 +426,18 @@ impl Witness {
             {
                 return None;
             }
+            target.stage(step + 1);
             let (leaf, host) = observed?;
-            if !self.same(client, &target.token, &leaf, &host)
-                || host.2.is_some()
-                || !caret.matches(self.pattern.as_ref()?)
-            {
+            if !self.same(client, &target.token, &leaf, &host) || host.2.is_some() {
                 return None;
             }
+            target.stage(step + 2);
+            if !caret.matches(self.pattern.as_ref()?) {
+                return None;
+            }
+            target.stage(step + 3);
             let point = physical_caret(source)?;
+            target.stage(step + 4);
             // SAFETY: compare the live foreground leaf after the metadata reads.
             if !current()
                 || !unsafe { client.CompareElements(&self.leaf, &client.GetFocusedElement().ok()?) }
@@ -440,14 +446,23 @@ impl Witness {
             {
                 return None;
             }
-            match (status.advanced(client, &indicator?, columns)?, first) {
-                (false, None) => {}
-                (true, None) => first = Some(point),
-                (true, Some(prev)) => {
-                    return (status::stable_shift(before, prev, point) && current()).then_some(());
-                }
-                _ => return None,
+            target.stage(step + 5);
+            let indicator = indicator?;
+            target.stage(step + 6);
+            let advanced =
+                status.advanced(client, &indicator, columns, || target.stage(step + 7))?;
+            target.stage(step + 8);
+            if status::sample(before, &mut first, point, advanced)? {
+                target.stage(50);
+                return current().then_some(());
             }
+            target.stage(if first.is_some() {
+                20
+            } else if advanced {
+                21
+            } else {
+                22
+            });
             std::thread::sleep(Duration::from_millis(12));
         }
         None
@@ -608,7 +623,29 @@ fn start() -> Option<SyncSender<Request>> {
                         phase.store(value, Ordering::Relaxed);
                     }
                 };
-                let mut evidence = if current() && req.identity.ordinary_peer() {
+                // A bound empty proxy requires two complete samples including
+                // the selection indicator. Do not spend the first round trip
+                // collecting a third sample without that indicator.
+                let mut evidence = if !current() || !req.identity.ordinary_peer() {
+                    Evidence::Protected
+                } else if let Check::Receipt(t, text) = &req.check
+                    && witness.as_ref().is_some_and(|w| w.status.is_some())
+                {
+                    t.stage(5);
+                    match (client.as_ref(), witness.take()) {
+                        (Some(c), Some(w))
+                            if t.provider_source().is_some()
+                                && !t.console()
+                                && w.placement(c, &req.identity, t, text, || {
+                                    current() && t.has_focus()
+                                })
+                                .is_some() =>
+                        {
+                            Evidence::PlacementObserved
+                        }
+                        _ => Evidence::NoReceipt,
+                    }
+                } else {
                     client
                         .as_ref()
                         .and_then(|c| {
@@ -623,8 +660,6 @@ fn start() -> Option<SyncSender<Request>> {
                             )
                         })
                         .unwrap_or(Evidence::Unavailable)
-                } else {
-                    Evidence::Protected
                 };
                 let mut native = None;
                 if current()
@@ -781,19 +816,7 @@ fn start() -> Option<SyncSender<Request>> {
                                 if native && delta && original.pattern.is_none() {
                                     super::trace("receipt", "native_delta_only");
                                 }
-                                if !native
-                                    && evidence == Evidence::VirtualEdit
-                                    && original.status.is_some()
-                                {
-                                    if original
-                                        .placement(c, &req.identity, t, text, || {
-                                            current() && t.has_focus()
-                                        })
-                                        .is_some()
-                                    {
-                                        evidence = Evidence::PlacementObserved;
-                                    }
-                                } else if delta
+                                if delta
                                     && original
                                         .confirms(c, text, &req.identity, || {
                                             current() && t.has_focus()
@@ -880,7 +903,12 @@ pub(super) async fn preflight(
     started: Instant,
 ) -> (Evidence, Option<Target>, Option<String>) {
     let Preflight { pending, phase } = preflight;
-    let (evidence, target) = finish(pending, until).await;
+    let (evidence, mut target) = finish(pending, until).await;
+    if evidence == Evidence::VirtualEdit
+        && let Some(t) = &mut target
+    {
+        t.receipt_stage = phase.clone();
+    }
     let report = phase.map(|stage| {
         let ms = started.elapsed().as_millis().min(9999);
         let step = stage.load(Ordering::Relaxed);
@@ -908,6 +936,7 @@ pub(super) async fn submit(
     // Re-capture the current native caret metadata; the original opaque leaf,
     // process and actual focus child are rechecked independently.
     let fresh = source.returned().ok_or(InsertError::NotDelivered)?;
+    target.stage(1);
     let (result, _) = request(
         Check::Submit(target.clone(), origin, text.clone(), attempt.clone()),
         &fresh,
@@ -931,13 +960,20 @@ pub(super) async fn receipt(
     target: Target,
     expected: String,
 ) -> Evidence {
-    request(
+    let stage = target.receipt_stage.clone();
+    let answer = request(
         Check::Receipt(target, expected),
         identity,
         Instant::now() + BUDGET,
     )
     .await
-    .0
+    .0;
+    if answer == Evidence::Timeout
+        && let Some(stage) = stage
+    {
+        stage.fetch_or(128, Ordering::Relaxed);
+    }
+    answer
 }
 async fn request(
     check: Check,

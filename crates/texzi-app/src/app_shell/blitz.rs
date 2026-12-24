@@ -332,6 +332,8 @@ pub(super) struct Blitz {
     opening_source: RefCell<Option<windows::ShortcutSource>>,
     opening_report: RefCell<Option<String>>,
     #[cfg(windows)]
+    active_report: Cell<Option<Signal<String>>>,
+    #[cfg(windows)]
     switch_pending: Signal<bool>,
     #[cfg(windows)]
     auto_pending: Signal<bool>,
@@ -409,6 +411,8 @@ impl Blitz {
             #[cfg(windows)]
             opening_source: RefCell::default(),
             opening_report: RefCell::default(),
+            #[cfg(windows)]
+            active_report: Cell::default(),
             #[cfg(windows)]
             switch_pending: signal(false),
             #[cfg(windows)]
@@ -1286,6 +1290,7 @@ impl Blitz {
                     return;
                 }
                 let cue = windows::landing::Cue::new(&target, &text);
+                let receipt = target.receipt_stage.clone();
                 let activate = target.clone();
                 let observed = target.clone();
                 let prewrite = blitz.clone();
@@ -1327,6 +1332,14 @@ impl Blitz {
                     },
                 )
                 .await;
+                if result == Err(windows::InsertError::Unconfirmed)
+                    && blitz.generation.get() == attempt.generation
+                    && let (Some(report), Some(stage)) = (blitz.active_report.get(), receipt)
+                    && let Some(line) = untracked(|| report.try_get())
+                {
+                    let code = stage.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = report.try_set(format!("{line}/r{code}"));
+                }
                 blitz.finish_writeback(result, &attempt, cue);
             });
         }
@@ -1517,6 +1530,8 @@ impl Blitz {
         }
         let window = current_window();
         let report = self.opening_report.take().map(signal);
+        #[cfg(windows)]
+        self.active_report.set(report);
         #[cfg(windows)]
         let registration = self.opening_registration.take();
         #[cfg(windows)]
