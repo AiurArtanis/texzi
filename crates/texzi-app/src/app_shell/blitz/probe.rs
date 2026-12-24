@@ -686,6 +686,26 @@ fn start() -> Option<SyncSender<Request>> {
                         }
                     }
                 }
+                // Reading the selection, attributes and caret can itself span
+                // a change between virtual inputs sharing the same HWND.
+                if matches!(&req.check, Check::Bind(_)) && native.is_some() {
+                    // SAFETY: both elements belong to this observer apartment.
+                    let same = current()
+                        && client
+                            .as_ref()
+                            .zip(witness.as_ref())
+                            .is_some_and(|(c, w)| unsafe {
+                                c.GetFocusedElement()
+                                    .and_then(|live| c.CompareElements(&w.leaf, &live))
+                                    .is_ok_and(|matched| matched.as_bool())
+                            })
+                        && current();
+                    if !same {
+                        native = None;
+                        witness = None;
+                        evidence = Evidence::Unrelated;
+                    }
+                }
                 if cfg!(debug_assertions)
                     && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
                         == Some(std::ffi::OsStr::new("1"))
@@ -716,17 +736,31 @@ fn start() -> Option<SyncSender<Request>> {
     Some(send)
 }
 
-pub(super) async fn preflight(
-    identity: &ShortcutSource,
-    until: Instant,
-    started: Instant,
-) -> (Evidence, Option<Target>, Option<String>) {
+type Pending = Result<oneshot::Receiver<(Evidence, Option<Target>)>, Evidence>;
+pub(super) struct Preflight {
+    pending: Pending,
+    phase: Option<Arc<std::sync::atomic::AtomicU8>>,
+}
+// Enqueue at the hotkey, before display lookup and the engine hop. No COM
+// calls or waits here. A dropped notice closes its own single-use reply.
+pub(super) fn begin_preflight(identity: &ShortcutSource, until: Instant) -> Preflight {
     // Per-request, metadata-only diagnostics. A late worker cannot overwrite a
     // subsequent invocation. Never expose a handle, process, text or position.
     let phase = (std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
         == Some(std::ffi::OsStr::new("1")))
     .then(|| Arc::new(std::sync::atomic::AtomicU8::new(0)));
-    let (evidence, target) = request(Check::Bind(phase.clone()), identity, until).await;
+    Preflight {
+        pending: enqueue(Check::Bind(phase.clone()), identity, until),
+        phase,
+    }
+}
+pub(super) async fn preflight(
+    preflight: Preflight,
+    until: Instant,
+    started: Instant,
+) -> (Evidence, Option<Target>, Option<String>) {
+    let Preflight { pending, phase } = preflight;
+    let (evidence, target) = finish(pending, until).await;
     let report = phase.map(|stage| {
         let ms = started.elapsed().as_millis().min(9999);
         let step = stage.load(Ordering::Relaxed);
@@ -786,16 +820,19 @@ async fn request(
     identity: &ShortcutSource,
     until: Instant,
 ) -> (Evidence, Option<Target>) {
+    finish(enqueue(check, identity, until), until).await
+}
+fn enqueue(check: Check, identity: &ShortcutSource, until: Instant) -> Pending {
     if Instant::now() >= until {
-        return (Evidence::Timeout, None);
+        return Err(Evidence::Timeout);
     }
     let Some(queue) = SENDER.get_or_init(start) else {
-        return (Evidence::Unavailable, None);
+        return Err(Evidence::Unavailable);
     };
     if BUSY.swap(true, Ordering::AcqRel) {
-        return (Evidence::Busy, None);
+        return Err(Evidence::Busy);
     }
-    let (reply, mut receive) = oneshot::channel();
+    let (reply, receive) = oneshot::channel();
     if queue
         .try_send(Request {
             check,
@@ -806,8 +843,50 @@ async fn request(
         .is_err()
     {
         BUSY.store(false, Ordering::Release);
-        return (Evidence::Unavailable, None);
+        return Err(Evidence::Unavailable);
     }
+    Ok(receive)
+}
+#[test]
+fn queued_preflight_preserves_deadline_and_cancels_abandoned_notices() {
+    use std::task::{Context, Poll, Waker};
+    for expired in [false, true] {
+        let (tx, rx) = oneshot::channel();
+        assert!(tx.send((Evidence::Protected, None)).is_ok());
+        let until = Instant::now()
+            + if expired {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            };
+        let mut reply = std::pin::pin!(finish(Ok(rx), until));
+        let Poll::Ready((status, None)) =
+            std::future::Future::poll(reply.as_mut(), &mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("expected one bounded reply")
+        };
+        assert_eq!(
+            status,
+            if expired {
+                Evidence::Timeout
+            } else {
+                Evidence::Protected
+            }
+        );
+    }
+    let (tx, rx) = oneshot::channel();
+    drop(Preflight {
+        pending: Ok(rx),
+        phase: None,
+    });
+    assert!(tx.is_closed());
+}
+
+async fn finish(pending: Pending, until: Instant) -> (Evidence, Option<Target>) {
+    let mut receive = match pending {
+        Ok(r) => r,
+        Err(e) => return (e, None),
+    };
     while Instant::now() < until {
         match receive.try_recv() {
             Ok(answer) if Instant::now() < until => return answer,

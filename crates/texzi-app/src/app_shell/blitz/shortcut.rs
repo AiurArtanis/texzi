@@ -92,8 +92,12 @@ pub(super) fn install(
                     continue;
                 }
                 let generation = blitz.generation.get();
-                let (evidence, target, trace) =
-                    probe::preflight(&source.identity, source.until, source.started).await;
+                let (evidence, target, trace) = {
+                    let Some(pending) = source.preflight.take() else {
+                        continue;
+                    };
+                    probe::preflight(pending, source.until, source.started).await
+                };
                 report = trace.map(|line| {
                     format!(
                         "{line}/g{}/e{}",
@@ -264,6 +268,7 @@ async fn register(
 }
 
 struct Source {
+    preflight: Option<probe::Preflight>,
     foreground_grant: bool,
     grant_error: u8,
     started: Instant,
@@ -346,9 +351,11 @@ impl Source {
             return Capture::Changed;
         }
 
+        let preflight = probe::begin_preflight(&identity, started + budget);
         let display = display_for_window(window);
         if identity.is_current() {
             Capture::Bound(Self {
+                preflight: Some(preflight),
                 foreground_grant,
                 grant_error,
                 identity,
