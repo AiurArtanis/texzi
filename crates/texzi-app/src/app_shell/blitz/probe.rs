@@ -293,7 +293,7 @@ impl Caret {
                 })
     }
 
-    fn inserted(&self, pattern: &IUIAutomationTextPattern, expected: &str) -> Option<()> {
+    fn inserted(&self, pattern: &IUIAutomationTextPattern, expected: &str) -> Option<Self> {
         let after = Self::read(pattern)?;
         let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
         // SAFETY: bound a private clone by the original and returned caret.
@@ -323,7 +323,7 @@ impl Caret {
                 }
             }
         }
-        Some(())
+        Some(after)
     }
 }
 
@@ -351,7 +351,17 @@ impl Witness {
         }
         if let Some(caret) = &self.caret {
             while current() {
-                if caret.inserted(self.pattern.as_ref()?, expected).is_some() {
+                if let Some(after) = caret.inserted(self.pattern.as_ref()?, expected) {
+                    // Console echo can lag dispatch. Check the cell of the
+                    // actual matched endpoint, never credit an earlier repaint.
+                    if let Some(before) = self.host.2 {
+                        let cell = console::visible(self.host.0, &after.range, before.unknown)?;
+                        if !console::same_line(Some(before), Some(cell))
+                            || !after.matches(self.pattern.as_ref()?)
+                        {
+                            return None;
+                        }
+                    }
                     // SAFETY: confirm the same UIA receiver after the asynchronous update.
                     let same = unsafe {
                         client
@@ -603,7 +613,7 @@ fn start() -> Option<SyncSender<Request>> {
                         Check::Receipt(t, text) => {
                             if let Some(original) = witness.take()
                                 && original.same(c, &t.token, &leaf, &host)
-                                && console::same_line(original.host.2, host.2)
+                                && console::receipt_start(original.host.2, host.2)
                                 && current()
                             {
                                 let native = t.provider_source().is_none();

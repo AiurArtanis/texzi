@@ -130,6 +130,11 @@ pub(super) fn visible(
     }
 }
 
+// A first sample may still show the original caret, but never another row.
+pub(super) fn receipt_start(old: Option<Cell>, new: Option<Cell>) -> bool {
+    old == new || same_line(old, new)
+}
+
 // Additional veto only. The caller still needs an exact text receipt.
 pub(super) fn same_line(old: Option<Cell>, new: Option<Cell>) -> bool {
     match (old, new) {
@@ -183,6 +188,8 @@ mod tests {
             assert!(!inside(b, viewport));
         }
         assert!(same_line(cell(a), cell([20., 10., 8., 16.])));
+        assert!(receipt_start(cell(a), cell(a)));
+        assert!(!receipt_start(cell(a), cell([20., 26., 8., 16.])));
         assert!(!same_line(cell(a), cell(a)));
         assert!(!same_line(cell(a), None));
         assert!(!same_line(cell(a), cell([20., 26., 8., 16.])));
