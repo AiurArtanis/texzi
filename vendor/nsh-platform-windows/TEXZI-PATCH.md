@@ -369,8 +369,11 @@ For the sole visible Draft, record the result of its existing foreground request
 
 A failed foreground request clears the automatic handoff. Only the same
 registered shortcut can arm the sole visible Draft from the pinned source.
-A direct switch must match the outgoing thread and any reported previous
-HWND, within the original deadline. Reject conflicting focus, deactivation,
+A switch must match any reported outgoing thread and previous HWND.
+If the already active queue has no second activation notification, require
+a fresh observation of the unchanged source, the same sole registered Draft,
+and simultaneous foreground, active HWND and keyboard focus there. A stale
+observation or explicit conflict is terminal. The deadline is unchanged. Reject conflicting focus, deactivation,
 other controls and dialogs. A background WM_SETFOCUS alone is insufficient
 and may never repeat. On the UI thread, bind the draft's precise input once
 after both the foreground and keyboard HWND agree. Neither a new foreground

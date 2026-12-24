@@ -184,6 +184,26 @@ impl ShortcutSource {
         host_label(&process_name(&process.handle)?)
     }
 
+    // The original control is no longer foreground during the handoff.
+    // Check its lifetime and ownership here, then the exact UIA leaf and
+    // caret again after returning, before any delivery.
+    pub(super) fn receiver_alive(&self) -> bool {
+        let root = self.focus.root;
+        let Some(field) = self.focus.focus else {
+            return false;
+        };
+        // SAFETY: identity-only query on the original borrowed child.
+        let parent = unsafe { GetAncestor(field.hwnd as HWND, GA_ROOT) };
+        console::bound(self)
+            && self
+                .processes
+                .iter()
+                .all(|p| process_alive(&p.handle) && process_creation(&p.handle) == Some(p.created))
+            && WindowIdentity::read(root.hwnd as HWND) == Some(root)
+            && WindowIdentity::read(field.hwnd as HWND) == Some(field)
+            && parent as usize == root.hwnd
+    }
+
     pub(super) fn ordinary_peer(&self) -> bool {
         let medium = Some(0x2000);
         self.focus.root.pid != std::process::id() &&

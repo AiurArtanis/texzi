@@ -1753,6 +1753,7 @@ impl Blitz {
                                     _ => timer(Duration::from_millis(8)).await,
                                 }
                             }
+                            let mut last_source = std::time::Instant::now();
                             if source.is_current() {
                                 b.switch_pending.set(true);
                                 b.auto_pending.set(false);
@@ -1794,10 +1795,21 @@ impl Blitz {
                                                 _ => "/dtime",
                                             };
                                         }
-                                        if entry.switched() {
+                                        // The foreground can move without another
+                                        // WM_ACTIVATEAPP on an already-active queue.
+                                        let checked = std::time::Instant::now();
+                                        if !entry.switched() && source.is_current() {
+                                            last_source = checked;
+                                        } else {
+                                            if !source.receiver_alive()
+                                                || windows::active_blitz(b.native_title.get())
+                                                    .is_none()
+                                            {
+                                                break "/dsource";
+                                            }
                                             let pending = entry.clone();
                                             if run_on_main_thread(move || {
-                                                reg.settle_draft(&pending)
+                                                reg.settle_draft(&pending, last_source)
                                             })
                                             .await
                                             .is_err()
@@ -1816,8 +1828,9 @@ impl Blitz {
                                         }
                                         match entry.entered() {
                                             Some(true) => {
-                                                if windows::active_blitz(b.native_title.get())
-                                                    .is_none()
+                                                if !source.receiver_alive()
+                                                    || windows::active_blitz(b.native_title.get())
+                                                        .is_none()
                                                 {
                                                     break "/dfocus";
                                                 }
@@ -1830,12 +1843,6 @@ impl Blitz {
                                                     });
                                                 }
                                                 return;
-                                            }
-                                            _ if !source.is_current()
-                                                && windows::active_blitz(b.native_title.get())
-                                                    .is_none() =>
-                                            {
-                                                break "/dsource";
                                             }
                                             _ => {}
                                         }

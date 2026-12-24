@@ -94,9 +94,9 @@ impl NativeShortcutRegistration {
                 .upgrade()
         })
     }
-    pub fn settle_draft(self, entry: &crate::DraftEntry) {
+    pub fn settle_draft(self, entry: &crate::DraftEntry, last_source: std::time::Instant) {
         if let Some(surface) = self.draft_surface() {
-            crate::app_window::draft_entry::settle(&surface, entry)
+            crate::app_window::draft_entry::settle(&surface, entry, last_source)
         } else {
             entry.cancel()
         }

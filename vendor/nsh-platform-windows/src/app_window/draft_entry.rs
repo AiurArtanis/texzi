@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, atomic::AtomicU8},
     time::Instant,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
 
 #[derive(Clone)]
 pub struct DraftEntry(Arc<AtomicU8>);
@@ -34,6 +34,19 @@ impl DraftEntry {
     }
     pub fn switched(&self) -> bool {
         self.0.load(Ordering::Acquire) == SWITCH
+    }
+    // Missing notification is distinct from a conflicting one. Only use
+    // fresh adjacent source and destination observations for this path.
+    fn direct(&self, fresh: bool, same: bool, active: bool) {
+        let from = self.0.load(Ordering::Acquire);
+        if !matches!(from, WAIT | PRESS) {
+            return;
+        }
+        if !fresh || !same {
+            self.reject(PREVIOUS);
+        } else if active {
+            self.change(from, SWITCH);
+        }
     }
     fn begin(&self, facts: [bool; 3]) -> bool {
         matches!(facts, [true, true, _]) && self.change(SWITCH, BINDING)
@@ -202,6 +215,9 @@ pub(crate) fn first(surface: &Surface, id: NodeId) {
                 entry.state.0.load(Ordering::Acquire),
                 SWITCH | BINDING | READY
             )
+            // A foreground WM_SETFOCUS may precede (or lack) the app
+            // notification. The sampled handoff still has to prove entry.
+            && !facts[0]
             && !(can_arm(Some(facts), w.draft_was_foreground.get())
                 && Instant::now() < entry.until
                 && (entry.original)())
@@ -219,14 +235,16 @@ pub(crate) fn lost(surface: &Surface, id: NodeId) {
 }
 // Called on the registered UI thread after activation messages unwind.
 // Background WM_SETFOCUS may never repeat. Never request foreground here.
-pub(crate) fn settle(surface: &Rc<Surface>, state: &DraftEntry) {
+pub(crate) fn settle(surface: &Rc<Surface>, state: &DraftEntry, last_source: Instant) {
     let target = surface.windows.try_borrow().ok().and_then(|all| {
-        all.iter().find_map(|w| {
-            let slot = w.click.borrow();
-            let e = slot.as_ref()?;
-            (w.role == EditorWindow::Draft && Arc::ptr_eq(&e.state.0, &state.0))
-                .then(|| (w.clone(), e.until))
-        })
+        let mut drafts = all.iter().filter(|w| w.role == EditorWindow::Draft);
+        let w = drafts.next()?;
+        if drafts.next().is_some() {
+            return None;
+        }
+        let slot = w.click.borrow();
+        let e = slot.as_ref()?;
+        Arc::ptr_eq(&e.state.0, &state.0).then(|| (w.clone(), e.until))
     });
     let Some((w, until)) = target else {
         state.cancel();
@@ -240,7 +258,16 @@ pub(crate) fn settle(surface: &Rc<Surface>, state: &DraftEntry) {
         state.reject(FOCUS);
         return;
     }
-    if !state.begin(sample(surface, &w)) {
+    let facts = sample(surface, &w);
+    // SAFETY: the active HWND of this UI thread only, never an activation.
+    let active = unsafe { GetActiveWindow() } == w.hwnd;
+    // Accept at most three 24ms observation periods, never extend the deadline.
+    state.direct(
+        last_source.elapsed() <= std::time::Duration::from_millis(72),
+        facts[0],
+        active && facts[1],
+    );
+    if !active || !state.begin(facts) {
         return;
     }
     let _root = enter(surface, w.id);
@@ -334,4 +361,28 @@ fn background_queue_focus_is_not_an_activation_or_permission() {
     assert_eq!(entry.entered(), None);
     assert!(entry.change(BINDING, READY));
     assert_eq!(entry.entered(), Some(true));
+}
+
+#[test]
+fn observed_switch_needs_both_fresh_source_and_exact_active_draft() {
+    for from in [WAIT, PRESS] {
+        let entry = DraftEntry(Arc::new(AtomicU8::new(from)));
+        entry.direct(true, true, false);
+        assert!(!entry.begin([true, true, true]));
+        entry.direct(true, true, true);
+        assert!(entry.begin([true, true, false]));
+        assert!(!entry.begin([true, true, false]));
+        for (fresh, same) in [(false, true), (true, false)] {
+            let other = DraftEntry(Arc::new(AtomicU8::new(from)));
+            other.direct(fresh, same, true);
+            other.direct(true, true, true);
+            assert!(!other.begin([true, true, true]));
+            assert_eq!(other.failure_tag(), "/dprevious");
+        }
+        let conflict = DraftEntry(Arc::new(AtomicU8::new(from)));
+        conflict.switch(1, 2);
+        conflict.direct(true, true, true);
+        assert!(!conflict.begin([true, true, true]));
+        assert_eq!(conflict.failure_tag(), "/dthread");
+    }
 }
