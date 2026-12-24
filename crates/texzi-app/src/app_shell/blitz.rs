@@ -1322,6 +1322,7 @@ impl Blitz {
             });
         }
         let window = current_window();
+        let report = self.opening_report.take().map(signal);
         #[cfg(windows)]
         if let Some(source) = self.opening_source.take() {
             // A known foreground may have no safe insertion adapter. It still
@@ -1330,30 +1331,44 @@ impl Blitz {
             let blitz = self.clone();
             let draft = window.clone();
             let generation = self.generation.get();
-            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            let requested = std::time::Instant::now();
+            let deadline = requested + Duration::from_millis(200);
             effect(move || {
                 let Some(state) = draft.state().filter(|s| s.visible) else {
                     return;
                 };
                 let Some(source) = source.take() else { return };
-                if !state.focused
-                    && generation == blitz.generation.get()
-                    && !blitz.motion.folding.get_untracked()
-                    && std::time::Instant::now() < deadline
-                    && source.is_current()
-                    && match blitz.invocation.get_untracked() {
-                        Some(Invocation::External(target)) => target.has_focus(),
-                        Some(
-                            Invocation::NoAdapter(..)
-                            | Invocation::Expired(..)
-                            | Invocation::TextArea(..)
-                            | Invocation::UnverifiedHost(..)
-                            | Invocation::Unavailable(_),
-                        ) => true,
-                        _ => false,
-                    }
+                let visible = requested.elapsed().as_millis().min(9999);
+                let result = if state.focused {
+                    "active"
+                } else if generation != blitz.generation.get()
+                    || blitz.motion.folding.get_untracked()
                 {
+                    "stale"
+                } else if std::time::Instant::now() >= deadline {
+                    "late"
+                } else if !source.is_current() {
+                    "changed"
+                } else if !match blitz.invocation.get_untracked() {
+                    Some(Invocation::External(target)) => target.has_focus(),
+                    Some(
+                        Invocation::NoAdapter(..)
+                        | Invocation::Expired(..)
+                        | Invocation::TextArea(..)
+                        | Invocation::UnverifiedHost(..)
+                        | Invocation::Unavailable(_),
+                    ) => true,
+                    _ => false,
+                } {
+                    "guard"
+                } else if std::time::Instant::now() >= deadline {
+                    "late"
+                } else {
                     draft.focus();
+                    "request"
+                };
+                if let Some(report) = report {
+                    report.update(|line| line.push_str(&format!("/v{visible}/{result}")));
                 }
             });
         }
@@ -1436,6 +1451,16 @@ impl Blitz {
                 if !acquired.get() && focused && nsh_core::time::now() >= until.get() {
                     trace("activation", "late_focus");
                     owner.revoke();
+                }
+                if focused
+                    && !acquired.get()
+                    && let Some(report) = report
+                {
+                    let elapsed = nsh_core::time::now()
+                        .saturating_duration_since(opened)
+                        .as_millis()
+                        .min(9999);
+                    report.update(|line| line.push_str(&format!("/f{elapsed}")));
                 }
                 owner.focus_changed(&acquired, focused);
             });
@@ -1533,7 +1558,7 @@ impl Blitz {
                         }
                     })),
             )
-            .child(crate::i18n::chrome(move || footer.actions()));
+            .child(crate::i18n::chrome(move || footer.actions(report)));
         #[cfg(windows)]
         let sheet = {
             let down = self.clone();
@@ -1642,12 +1667,11 @@ impl Blitz {
             )
     }
 
-    fn actions(self: &Rc<Self>) -> impl IntoElement + use<> {
+    fn actions(self: &Rc<Self>, report: Option<Signal<String>>) -> impl IntoElement + use<> {
         let copy = self.clone();
         let send = self.clone();
         let status = self.clone();
         let message = computed(move || status.footer_status());
-        let report = self.opening_report.take();
         let tone = self.clone();
         let empty = self.clone();
         let actions = self.clone();
@@ -1670,7 +1694,7 @@ impl Blitz {
                     .label(move || {
                         let label = message.get();
                         match &report {
-                            Some(report) => format!("{label} · {report}"),
+                            Some(report) => format!("{label} · {}", report.get()),
                             None => label,
                         }
                     })

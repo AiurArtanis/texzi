@@ -1,5 +1,6 @@
 //! Bounded COM apartment. A one-shot provider dispatch requires an explicit
-//! Submit request and the original leaf and caret. Never read Name or Value.
+//! Submit request and the original leaf and caret. Never read an input’s Name or Value.
+mod status;
 use super::windows::{ShortcutSource, Target};
 use std::{
     sync::{
@@ -35,6 +36,7 @@ pub(super) enum Evidence {
     CaretEdit,
     VirtualEdit,
     MissingPosition,
+    AmbiguousProxy,
     NoReceipt,
     Submitted,
     Confirmed,
@@ -54,6 +56,7 @@ impl Evidence {
                 | Self::CaretEdit
                 | Self::VirtualEdit
                 | Self::MissingPosition
+                | Self::AmbiguousProxy
                 | Self::NativeEdit
                 | Self::NoReceipt
                 | Self::ReadOnly
@@ -156,6 +159,7 @@ enum Check {
 // This stays on the MTA. A window handle or a fresh provider with a
 // similar accessibility tree cannot supply the original document witness.
 struct Witness {
+    status: Option<status::Status>,
     token: Weak<()>,
     leaf: IUIAutomationElement,
     pattern: IUIAutomationTextPattern,
@@ -452,6 +456,7 @@ fn start() -> Option<SyncSender<Request>> {
                     Err(_) => break,
                 };
                 let mut leaf = None;
+                let mut status = None;
                 let current = || {
                     !req.reply.is_closed()
                         && Instant::now() < req.until
@@ -470,7 +475,17 @@ fn start() -> Option<SyncSender<Request>> {
                 let mut evidence = if current() && req.identity.ordinary_peer() {
                     client
                         .as_ref()
-                        .and_then(|c| observe(c, &req.identity, &current, &mut leaf, &phase))
+                        .and_then(|c| {
+                            observe(
+                                c,
+                                &req.identity,
+                                &current,
+                                &mut leaf,
+                                &phase,
+                                &mut status,
+                                matches!(req.check, Check::Bind(_) | Check::Submit(..)),
+                            )
+                        })
                         .unwrap_or(Evidence::Unavailable)
                 } else {
                     Evidence::Protected
@@ -505,6 +520,7 @@ fn start() -> Option<SyncSender<Request>> {
                                 witness = eligible(
                                     pattern,
                                     |pattern| Witness {
+                                        status,
                                         token: Arc::downgrade(&t.token),
                                         leaf,
                                         position: if caret {
@@ -549,6 +565,11 @@ fn start() -> Option<SyncSender<Request>> {
                         Check::Submit(t, origin, text, attempt) => {
                             if let Some(w) = &witness
                                 && w.same(c, &t.token, &leaf)
+                                && match (&w.status, &status) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => a.same(c, b),
+                                    _ => false,
+                                }
                                 && current()
                             {
                                 // SAFETY: compare only element identity immediately before dispatch.
@@ -734,6 +755,8 @@ fn observe(
     current: &impl Fn() -> bool,
     original: &mut Option<IUIAutomationElement>,
     phase: &impl Fn(u8),
+    status: &mut Option<status::Status>,
+    before_input: bool,
 ) -> Option<Evidence> {
     // SAFETY: requests are scoped to one element. No COM object leaves the worker.
     unsafe {
@@ -840,8 +863,8 @@ fn observe(
         if text_available == Some(true) {
             // UIA never grants an insertion by itself. Reject contradictory
             // provider state even for the native adapter. Only compare
-            // endpoints; never read content, enclosing ranges or names.
-            {
+            // endpoints; never read input content or names.
+            let (pattern, range) = {
                 let pattern: IUIAutomationTextPattern =
                     leaf.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
                 let ranges = pattern.GetSelection().ok()?;
@@ -881,7 +904,8 @@ fn observe(
                         return Some(Evidence::SelectionConflict);
                     }
                 }
-            }
+                (pattern, range)
+            };
             // A missing/unsupported property value is not an explicit false.
             let text_edit =
                 text_edit_available(&leaf, flag(UIA_IsTextEditPatternAvailablePropertyId))?;
@@ -908,6 +932,22 @@ fn observe(
             let virtual_edit = text_edit
                 && native(&leaf).unwrap_or(0) == 0
                 && flag(UIA_IsTextPattern2AvailablePropertyId) != Some(true);
+            if before_input && virtual_edit && kind == Evidence::FocusedEdit {
+                phase(6);
+                if !current() {
+                    return None;
+                }
+                let start = TextPatternRangeEndpoint_Start;
+                let at_start = range
+                    .CompareEndpoints(start, &pattern.DocumentRange().ok()?, start)
+                    .ok()?
+                    == 0;
+                let Some(guard) = status::guard(client, &host, &leaf, process as i32, at_start)
+                else {
+                    return Some(Evidence::AmbiguousProxy);
+                };
+                *status = guard;
+            }
             *original = Some(leaf);
             current().then_some(if native_edit {
                 Evidence::NativeEdit
