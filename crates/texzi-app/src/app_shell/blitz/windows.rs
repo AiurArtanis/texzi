@@ -357,7 +357,10 @@ fn host_label(stem: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) struct ObservedDelta(pub(super) String);
+pub(super) enum ObservedDelta {
+    Text(String),
+    Proxy(String),
+}
 pub(super) const MAX_RECEIPT_BYTES: usize = 32768;
 
 // Bound the CRLF-expanded UTF-8 needle separately from native UTF-16 capacity.
@@ -624,7 +627,7 @@ impl Target {
             return Err(missing);
         }
         self.stage(3);
-        let receipt = super::probe::receipt(&source, self.clone(), delta.0).await;
+        let receipt = super::probe::receipt(&source, self.clone(), delta).await;
         if !(if self.provider.is_some() {
             source.same_receiver()
         } else {
@@ -719,7 +722,7 @@ impl Target {
             return Err(InsertError::Unconfirmed);
         }
         super::trace("verify", "observed_delta");
-        Ok(ObservedDelta(expected))
+        Ok(ObservedDelta::Text(expected))
     }
 
     pub(super) fn request_focus(&self, origin: Origin) -> bool {

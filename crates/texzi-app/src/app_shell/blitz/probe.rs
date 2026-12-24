@@ -2,7 +2,7 @@
 //! Submit request and the original leaf and caret. Never read an input’s Name or Value.
 mod console;
 mod status;
-use super::windows::{ShortcutSource, Target};
+use super::windows::{ObservedDelta, ShortcutSource, Target};
 use std::{
     sync::{
         Arc, OnceLock, Weak,
@@ -24,6 +24,10 @@ use windows::{
 };
 
 pub(super) const BUDGET: Duration = Duration::from_millis(120);
+// Only after a complete dispatch. Includes the initial render interval and
+// both observations; never used to acquire focus, submit, or extend a ticket.
+const PROXY_RECEIPT: Duration = Duration::from_millis(800);
+const FIRST_SAMPLE: Duration = Duration::from_millis(48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Evidence {
@@ -40,6 +44,7 @@ pub(super) enum Evidence {
     AmbiguousProxy,
     NoReceipt,
     Submitted,
+    SubmittedProxy,
     PlacementObserved,
     Confirmed,
     SelectionConflict,
@@ -408,6 +413,20 @@ impl Witness {
             return None;
         }
         let columns = status::columns(expected)?;
+        // Let the host consume the batch before inspecting its deferred
+        // status and system caret. No input, focus request or deadline reset.
+        let sample_at = Instant::now() + FIRST_SAMPLE;
+        target.stage(6);
+        loop {
+            if !current() {
+                return None;
+            }
+            let left = sample_at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(8)));
+        }
         let mut first = None;
         while current() {
             let step = if first.is_none() { 10 } else { 30 };
@@ -805,7 +824,11 @@ fn start() -> Option<SyncSender<Request>> {
                                 } else if batch.dispatch(attempt, req.until, || {
                                     current() && focused() && current()
                                 }) {
-                                    evidence = Evidence::Submitted;
+                                    evidence = completed_batch(
+                                        evidence,
+                                        w.status.as_ref().map(|s| s.zero_area),
+                                        status.as_ref().map(|s| s.zero_area),
+                                    );
                                 }
                             } else {
                                 super::trace("submit", "leaf_changed");
@@ -952,28 +975,67 @@ pub(super) async fn submit(
         until,
     )
     .await;
-    if result != Evidence::Submitted {
-        return Err(if attempt.cancel() {
-            InsertError::NotDelivered
-        } else {
-            InsertError::Unconfirmed
-        });
+    let delta = match result {
+        Evidence::SubmittedProxy => ObservedDelta::Proxy(text),
+        Evidence::Submitted => ObservedDelta::Text(text),
+        _ if attempt.cancel() => return Err(InsertError::NotDelivered),
+        _ => return Err(InsertError::Unconfirmed),
+    };
+    target.confirm_delta(delta).await
+}
+
+// Called only on a full send. If proxy geometry was unknown or changed,
+// keep the draft locked without inferring either kind of receipt.
+fn completed_batch(kind: Evidence, bound: Option<bool>, submitted: Option<bool>) -> Evidence {
+    match (kind, bound, submitted) {
+        (Evidence::VirtualEdit, Some(true), Some(true)) => Evidence::SubmittedProxy,
+        (_, None, None) => Evidence::Submitted,
+        _ => Evidence::NoReceipt,
     }
-    target
-        .confirm_delta(super::windows::ObservedDelta(text))
-        .await
+}
+
+#[test]
+fn extended_observation_requires_both_zero_area_status_witnesses() {
+    use Evidence::*;
+    assert_eq!(
+        completed_batch(VirtualEdit, Some(true), Some(true)),
+        SubmittedProxy
+    );
+    for kind in [VirtualEdit, CaretEdit, NativeEdit] {
+        assert_eq!(completed_batch(kind, None, None), Submitted);
+        for (a, b) in [
+            (Some(false), Some(true)),
+            (Some(true), Some(false)),
+            (None, Some(true)),
+            (Some(true), None),
+        ] {
+            assert_eq!(completed_batch(kind, a, b), NoReceipt);
+        }
+    }
+    assert_eq!(
+        completed_batch(CaretEdit, Some(true), Some(true)),
+        NoReceipt
+    );
+}
+
+fn receipt_window(delta: ObservedDelta) -> (String, Duration) {
+    match delta {
+        ObservedDelta::Proxy(text) => (text, PROXY_RECEIPT),
+        ObservedDelta::Text(text) => (text, BUDGET),
+    }
 }
 
 pub(super) async fn receipt(
     identity: &ShortcutSource,
     target: Target,
-    expected: String,
+    delta: ObservedDelta,
 ) -> Evidence {
+    let (expected, budget) = receipt_window(delta);
     let stage = target.receipt_stage.clone();
     let answer = request(
         Check::Receipt(target, expected),
         identity,
-        Instant::now() + BUDGET,
+        Instant::now() + budget,
     )
     .await
     .0;
@@ -1016,6 +1078,34 @@ fn enqueue(check: Check, identity: &ShortcutSource, until: Instant) -> Pending {
     }
     Ok(receive)
 }
+#[test]
+fn only_complete_proxy_receipts_can_outlast_the_first_120ms_observation() {
+    use std::task::{Context, Poll, Waker};
+    let start = Instant::now();
+    let elapsed = Duration::from_millis(150);
+    for (kind, expected) in [
+        (ObservedDelta::Text("你好".into()), Evidence::Timeout),
+        (
+            ObservedDelta::Proxy("你好".into()),
+            Evidence::PlacementObserved,
+        ),
+    ] {
+        let (text, budget) = receipt_window(kind);
+        assert_eq!(text, "你好");
+        assert!(budget <= Duration::from_millis(800));
+        let (tx, rx) = oneshot::channel();
+        assert!(tx.send((Evidence::PlacementObserved, None)).is_ok());
+        let mut reply = std::pin::pin!(finish(Ok(rx), start - elapsed + budget));
+        let Poll::Ready((outcome, None)) =
+            std::future::Future::poll(reply.as_mut(), &mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("expected a bounded reply")
+        };
+        assert_eq!(outcome, expected);
+    }
+    assert_eq!(BUDGET, Duration::from_millis(120));
+}
+
 #[test]
 fn queued_preflight_preserves_deadline_and_cancels_abandoned_notices() {
     use std::task::{Context, Poll, Waker};

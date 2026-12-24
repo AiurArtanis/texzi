@@ -9,7 +9,7 @@ const OVERWRITE: &str = "status.editor.inputMode";
 pub(super) struct Status {
     item: IUIAutomationElement,
     location: (u32, u32),
-    zero_area: bool,
+    pub(super) zero_area: bool,
 }
 
 fn location(label: &str) -> Option<(u32, u32)> {
