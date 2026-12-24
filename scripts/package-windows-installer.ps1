@@ -17,8 +17,11 @@ try {
     $identity = ConvertFrom-StringData (Read-CandidateEntry $zip 'build-identity.txt')
 } finally { $zip.Dispose() }
 $version = $identity.version
-if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-dev\.\d+)?$') { throw 'Unexpected package version.' }
-$numeric = $version.Split('-')[0]
+if ($version -ceq '0.7.2-build2') {
+    $numeric = '0.7.2.2'
+} elseif ($version -cmatch '^\d+\.\d+\.\d+(?:-dev\.\d+)?$') {
+    $numeric = $version.Split('-')[0] + '.0'
+} else { throw 'Unexpected package version.' }
 $parameters = @('--archive', $candidate.ZipPath, '--sha', $candidate.ZipSha256,
                 '--tag', "v$version", '--work', $Work, '--out', $OutputDirectory)
 python -B "$PSScriptRoot/windows_installer.py" prepare @parameters

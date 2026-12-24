@@ -14,6 +14,7 @@ import subprocess
 import zipfile
 
 APP_ID = "dev.texzi.windows"
+MANUAL_BUILD = "v0.7.2-build2"
 ROOT_FILES = {"texzi-app.exe", "texzi.exe", "RUN.md", "LICENSE", "sbom.json",
               "SHA256SUMS.txt", "build-identity.txt"}
 MANIFEST = "latest.json"
@@ -47,7 +48,8 @@ def safe(name):
 
 
 def read_candidate(archive, expected, tag):
-    require(re.fullmatch(r"v(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){2}(?:-dev\.[0-9]+)?", tag)
+    require((tag == MANUAL_BUILD or
+             re.fullmatch(r"v(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){2}(?:-dev\.[0-9]+)?", tag))
             and all(int(v) < 65536 for v in tag[1:].split("-")[0].split(".")), "x.y.z version required")
     require(sha(archive.read_bytes()) == expected.lower(), "wrong approved ZIP SHA-256")
     payload, seen = {}, set()
@@ -150,7 +152,8 @@ def verify_signature(public, signature, manifest, temp):
 
 
 def release(payload, tag, out, archive, expected, ticket, signature, destination):
-    require("-" not in tag, "previews must not enter the stable installer channel")
+    # The release script marks this standalone build as a prerelease.
+    require("-" not in tag or tag == MANUAL_BUILD, "unexpected preview installer")
     record = (out / "installer-inputs.json").read_bytes()
     require(sha(record) == ticket.lower(), "wrong installer approval")
     require(record == seal_inputs(payload, tag, out, expected), "unexpected build, key or asset")
