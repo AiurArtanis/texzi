@@ -394,6 +394,7 @@ impl Witness {
         &self,
         client: &IUIAutomation,
         expected: &str,
+        source: &ShortcutSource,
         current: impl Fn() -> bool,
     ) -> Option<()> {
         if expected.is_empty() || expected.len() > super::windows::MAX_RECEIPT_BYTES || !current() {
@@ -405,7 +406,13 @@ impl Witness {
                     // Console echo can lag dispatch. Check the cell of the
                     // actual matched endpoint, never credit an earlier repaint.
                     if let Some(before) = self.host.2 {
-                        let cell = console::visible(self.host.0, &after.range, before.unknown)?;
+                        // The nearest native provider can be a child of the
+                        // foreground root. Use the same client area as at bind.
+                        let cell = console::visible(
+                            source.original_window().0,
+                            &after.range,
+                            before.unknown,
+                        )?;
                         if !console::same_line(Some(before), Some(cell))
                             || !after.matches(self.pattern.as_ref()?)
                         {
@@ -677,7 +684,9 @@ fn start() -> Option<SyncSender<Request>> {
                                 }
                                 if delta
                                     && original
-                                        .confirms(c, text, || current() && t.has_focus())
+                                        .confirms(c, text, &req.identity, || {
+                                            current() && t.has_focus()
+                                        })
                                         .is_some()
                                 {
                                     evidence = Evidence::Confirmed;
