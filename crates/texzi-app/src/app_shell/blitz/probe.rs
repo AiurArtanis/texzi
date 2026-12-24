@@ -1,5 +1,6 @@
 //! Bounded COM apartment. A one-shot provider dispatch requires an explicit
 //! Submit request and the original leaf and caret. Never read an input’s Name or Value.
+mod console;
 mod status;
 use super::windows::{ShortcutSource, Target};
 use std::{
@@ -116,13 +117,20 @@ mod own_provider;
 // Some classic controls omit the cached availability property. Only a
 // successful direct query distinguishes an unsupported pattern from an error.
 fn text_edit_available(leaf: &IUIAutomationElement, cached: Option<bool>) -> Option<bool> {
+    available(leaf, UIA_TextEditPatternId, cached)
+}
+fn available(
+    leaf: &IUIAutomationElement,
+    id: UIA_PATTERN_ID,
+    cached: Option<bool>,
+) -> Option<bool> {
     if cached.is_some() {
         return cached;
     }
     // SAFETY: retain the COM result only long enough to inspect its presence.
     unsafe {
         let mut ptr = std::ptr::null_mut();
-        let hr = (leaf.vtable().GetCurrentPattern)(leaf.as_raw(), UIA_TextEditPatternId, &mut ptr);
+        let hr = (leaf.vtable().GetCurrentPattern)(leaf.as_raw(), id, &mut ptr);
         if !ptr.is_null() {
             drop(windows::core::IUnknown::from_raw(ptr));
         }
@@ -158,7 +166,7 @@ enum Check {
 
 // This stays on the MTA. A window handle or a fresh provider with a
 // similar accessibility tree cannot supply the original document witness.
-struct Host(usize, IUIAutomationElement);
+struct Host(usize, IUIAutomationElement, Option<console::Cell>);
 
 struct Witness {
     host: Host,
@@ -470,7 +478,11 @@ fn start() -> Option<SyncSender<Request>> {
                 {
                     match &req.check {
                         Check::Bind(_) => {
-                            phase(5);
+                            phase(if host.2.is_some_and(|cell| cell.unknown.contains(&true)) {
+                                27
+                            } else {
+                                5
+                            });
                             witness = None;
                             if evidence == Evidence::NativeEdit {
                                 // Never fall through to system keyboard input on
@@ -552,6 +564,7 @@ fn start() -> Option<SyncSender<Request>> {
                         Check::Submit(t, origin, text, attempt) => {
                             if let Some(w) = &witness
                                 && w.same(c, &t.token, &leaf, &host)
+                                && w.host.2 == host.2
                                 && match (&w.status, &status) {
                                     (None, None) => true,
                                     (Some(a), Some(b)) => a.same(c, b),
@@ -590,6 +603,7 @@ fn start() -> Option<SyncSender<Request>> {
                         Check::Receipt(t, text) => {
                             if let Some(original) = witness.take()
                                 && original.same(c, &t.token, &leaf, &host)
+                                && console::same_line(original.host.2, host.2)
                                 && current()
                             {
                                 let native = t.provider_source().is_none();
@@ -767,14 +781,27 @@ fn observe(
         }
         phase(1);
         let leaf = client.GetFocusedElementBuildCache(&cache).ok()?;
-        let field = |node: &IUIAutomationElement, property| {
+        let strict = |node: &IUIAutomationElement, property| {
             let value = node.GetCachedPropertyValueEx(property, true).ok()?;
-            (!client.CheckNotSupported(&value).ok()?.as_bool()).then_some(value)
+            Some((!client.CheckNotSupported(&value).ok()?.as_bool()).then_some(value))
         };
-        let flag = |id| boolean(&field(&leaf, id)?);
-        if flag(UIA_IsPasswordPropertyId) != Some(false)
-            || flag(UIA_IsEnabledPropertyId) != Some(true)
-            || flag(UIA_IsOffscreenPropertyId) != Some(false)
+        let field = |node: &IUIAutomationElement, id| strict(node, id).flatten();
+        let bit = |id| match strict(&leaf, id)? {
+            Some(v) => boolean(&v).map(Some),
+            None => Some(None),
+        };
+        let flag = |id| bit(id).flatten();
+        let mapped = source.console_pair();
+        let Some(unknown) = console::safety(
+            mapped.is_some(),
+            [
+                bit(UIA_IsPasswordPropertyId),
+                bit(UIA_IsOffscreenPropertyId),
+            ],
+        ) else {
+            return Some(Evidence::Protected);
+        };
+        if flag(UIA_IsEnabledPropertyId) != Some(true)
             || flag(UIA_HasKeyboardFocusPropertyId) != Some(true)
         {
             return Some(Evidence::Protected);
@@ -788,7 +815,7 @@ fn observe(
             _ => return Some(Evidence::Unsupported),
         };
         let native =
-            |node: &IUIAutomationElement| match field(node, UIA_NativeWindowHandlePropertyId) {
+            |node: &IUIAutomationElement| match strict(node, UIA_NativeWindowHandlePropertyId)? {
                 Some(value) => i32::try_from(&value).ok().map(|v| v as u32 as usize),
                 None => node.CurrentNativeWindowHandle().ok().map(|h| h.0 as usize),
             };
@@ -828,12 +855,22 @@ fn observe(
             // A classic terminal exposes one focused screen document in
             // the linked provider, not in the mapped HWND owner. Never
             // accept an arbitrary same-window process or another native child.
-            if process != provider || ty != UIA_DocumentControlTypeId {
+            if process != provider
+                || ty != UIA_DocumentControlTypeId
+                || leaf_handle != 0
+                || !leaf.CurrentNativeWindowHandle().ok()?.0.is_null()
+            {
                 return Some(Evidence::Unrelated);
             }
             let root = client
                 .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as _))
                 .ok()?;
+            // Current values can veto, but cannot replace unsupported evidence.
+            if leaf.CurrentIsPassword().ok()?.as_bool() || leaf.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                return Some(Evidence::Protected);
+            }
+            console::only_document(client, &root, &leaf)?;
             let walker = client.RawViewWalker().ok()?;
             let mut node = leaf.clone();
             let mut left = 12;
@@ -903,8 +940,20 @@ fn observe(
         phase(3);
         let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
         let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
-        if source.console_pair().is_some()
-            && (value_available == Some(true) || text_available != Some(true))
+        if mapped.is_some()
+            && (available(
+                &leaf,
+                UIA_ValuePatternId,
+                bit(UIA_IsValuePatternAvailablePropertyId)?,
+            )? || available(
+                &leaf,
+                UIA_TextPattern2Id,
+                bit(UIA_IsTextPattern2AvailablePropertyId)?,
+            )? || available(
+                &leaf,
+                UIA_TextEditPatternId,
+                bit(UIA_IsTextEditPatternAvailablePropertyId)?,
+            )? || text_available != Some(true))
         {
             return Some(Evidence::Unsupported);
         }
@@ -1001,6 +1050,12 @@ fn observe(
                 }
                 (pattern, range)
             };
+            let cell = if let Some((hwnd, ..)) = mapped {
+                phase(26);
+                Some(console::visible(hwnd, &range, unknown)?)
+            } else {
+                None
+            };
             let virtual_edit = text_edit
                 && leaf_handle == 0
                 && flag(UIA_IsTextPattern2AvailablePropertyId) != Some(true);
@@ -1020,7 +1075,7 @@ fn observe(
                 };
                 *status = guard;
             }
-            *original = Some((leaf, Host(handle, host)));
+            *original = Some((leaf, Host(handle, host, cell)));
             current().then_some(if native_edit {
                 Evidence::NativeEdit
             } else if virtual_edit {
@@ -1029,7 +1084,7 @@ fn observe(
                 Evidence::CaretEdit
             })
         } else if native_edit && value_available == Some(true) {
-            *original = Some((leaf, Host(handle, host)));
+            *original = Some((leaf, Host(handle, host, None)));
             current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)
@@ -1048,7 +1103,12 @@ fn console_node(
     hwnd: usize,
     at_root: bool,
 ) -> bool {
-    (who == owner || who == provider) && (hwnd == 0 || (at_root && hwnd == root))
+    (who == owner || who == provider)
+        && if at_root {
+            root != 0 && hwnd == root
+        } else {
+            hwnd == 0
+        }
 }
 
 #[test]
@@ -1068,6 +1128,7 @@ fn a_zero_edit_cache_requires_the_live_original_hwnd_and_element() {
 #[test]
 fn console_ancestry_rejects_unrelated_providers_or_inner_native_windows() {
     assert!(console_node(12, 16, 100, 16, 0, false));
+    assert!(!console_node(12, 16, 100, 16, 0, true));
     assert!(console_node(12, 16, 100, 12, 100, true));
     assert!(console_node(12, 16, 100, 16, 100, true));
     assert!(!console_node(12, 16, 100, 20, 0, false));

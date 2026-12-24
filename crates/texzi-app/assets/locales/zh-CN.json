@@ -51,7 +51,7 @@
   "blitz.internalDraftShort": "内部起草",
   "blitz.originalEditor": "来自 Texzi 正文",
   "blitz.internalDraftCurrentDocumentUnchanged": "内部起草 · 不改动当前文档",
-  "blitz.promptTarget": "仅限空闲、可见回显的普通命令行",
+  "blitz.promptTarget": "口令状态未知，仅限空闲且有回显的提示符",
   "blitz.promptWarning": "排除密码、逐键操作与广播",
   "blitz.confirmPrompt": "已确认普通提示符",
   "blitz.originalField": "回填目标：原输入框",
