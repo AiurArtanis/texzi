@@ -1665,11 +1665,6 @@ fn handle(
                 surface,
                 mouse_event(PointerKind::Down, x, y, button, held, clicks, surface),
             );
-            if msg == WM_LBUTTONDOWN
-                && let Some(id) = data.window
-            {
-                crate::app_window::draft_entry::down(surface, id, x, y);
-            }
             return Some(LRESULT(0));
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {

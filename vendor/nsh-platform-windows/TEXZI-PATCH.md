@@ -365,27 +365,15 @@ controls and external activation/selection scenarios in the workbench.
 
 For the sole visible Draft, record the result of its existing foreground request alongside the focused input state. The ordinary shell, hidden or minimized windows and background mode keep their existing routes. No extra request or activation retry.
 
-### Blitz build2 user click after denied activation
+### Blitz build2 direct switch after denied activation
 
-The same Draft can accept a bounded client-area mouse activation only after
-its one native foreground request failed. Check the pinned source before
-activation, then a system mouse down on the actual body and the foreground,
-keyboard HWND and registered editor input. No second foreground request.
-Keep the three initial focus bits separately for opt-in diagnostics. Wrong
-window, focus loss, other controls, expiry and activation without a body
-click do not authorize the handoff. No dependencies or upstream change.
-
-A direct switch from the original thread may also precede the body click
-or the explicit Continue writing action. Neither foreground nor keyboard
-focus alone completes it. An intervening window, a conflicting previous
-handle, or a stale action cannot supply an editor. The hotkey callback
-requests the same process-only grant before pinning source processes.
-
-A refused foreground request clears its automatic handoff. The outgoing
-thread must match for both a direct client press and a keyboard switch
-before the draft can complete manual entry.
-
-A background WM_SETFOCUS with only thread keyboard focus is not a foreground
-visit. Track actual draft foreground separately and require the direct
-thread switch and explicit action even if WM_SETFOCUS does not recur.
-Only fixed failure categories are exposed for explicit draft entry diagnostics.
+A failed foreground request clears the automatic handoff. Only the same
+registered shortcut can arm the sole visible Draft from the pinned source.
+A direct switch must match the outgoing thread and any reported previous
+HWND, within the original deadline. Reject conflicting focus, deactivation,
+other controls and dialogs. A background WM_SETFOCUS alone is insufficient
+and may never repeat. On the UI thread, bind the draft's precise input once
+after both the foreground and keyboard HWND agree. Neither a new foreground
+request nor an extra button is needed. Text delivery remains a separate
+user action. Keep fixed failure categories and initial focus bits only for
+opt-in diagnostics. No dependency or upstream change.

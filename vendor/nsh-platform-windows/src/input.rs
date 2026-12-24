@@ -1387,22 +1387,6 @@ pub(crate) fn raw_at(surface: &Rc<Surface>, x: f32, y: f32) -> bool {
         .is_some_and(|n| n.item.raw())
 }
 
-pub(crate) fn draft_body_at(surface: &Surface, x: f32, y: f32) -> bool {
-    pick(&surface.input_root(), x, y, true).is_some_and(|hit| {
-        chain(&hit.view)
-            .into_iter()
-            .any(|view| view.state().props.test_id.as_deref() == Some("texzi.blitz.body"))
-    })
-}
-
-pub(crate) fn draft_continue_at(surface: &Surface, x: f32, y: f32) -> bool {
-    pick(&surface.input_root(), x, y, true).is_some_and(|hit| {
-        chain(&hit.view)
-            .into_iter()
-            .any(|view| view.state().props.test_id.as_deref() == Some("texzi.blitz.continue"))
-    })
-}
-
 /// Gives a wheel or touchpad scroll to the raw item (a web view) under the
 /// pointer, or to an item the view under the pointer draws that wants it (a
 /// native component that zooms), unless a scroll of nsh's scroll views is

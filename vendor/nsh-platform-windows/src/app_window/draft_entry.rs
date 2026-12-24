@@ -1,17 +1,14 @@
-//! A real client-area click can complete an unsuccessful hotkey handoff.
+//! A verified direct window switch can complete an unsuccessful hotkey handoff.
 //! No foreground request, event synthesis or input queue manipulation here.
 use super::*;
 use std::{
     sync::{Arc, atomic::AtomicU8},
     time::Instant,
 };
-use windows::Win32::UI::Input::{
-    GetCurrentInputMessageSource, IMDT_MOUSE, IMO_HARDWARE, IMO_INJECTED, INPUT_MESSAGE_SOURCE,
-    KeyboardAndMouse::GetFocus,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
 #[derive(Clone)]
-pub struct DraftClick(Arc<AtomicU8>);
+pub struct DraftEntry(Arc<AtomicU8>);
 const WAIT: u8 = 0;
 const PRESS: u8 = 1;
 const READY: u8 = 2;
@@ -24,42 +21,22 @@ const TIMEOUT: u8 = 15;
 const HIT: u8 = 16;
 const FIRST: u8 = 17;
 const SWITCH: u8 = 4;
-const CONTINUE: u8 = 5;
+const BINDING: u8 = 5;
 
-impl DraftClick {
+impl DraftEntry {
     pub fn entered(&self) -> Option<bool> {
         match self.0.load(Ordering::Acquire) {
             WAIT => Some(false),
-            PRESS | SWITCH => None,
-            READY | CONTINUE => Some(true),
+            PRESS | SWITCH | BINDING => None,
+            READY => Some(true),
             _ => None,
         }
     }
-    pub fn continued(&self) -> bool {
-        self.0.load(Ordering::Acquire) == CONTINUE
+    pub fn switched(&self) -> bool {
+        self.0.load(Ordering::Acquire) == SWITCH
     }
-    // Engine action only. Match this exact one-shot registration, not any
-    // draft that opened while its task was queued.
-    pub fn continue_here(&self) {
-        let Some(surface) = crate::surface::task_surface() else {
-            return;
-        };
-        let target = surface.windows.try_borrow().ok().and_then(|all| {
-            all.iter()
-                .find(|w| {
-                    w.role == EditorWindow::Draft
-                        && w.click
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|e| Arc::ptr_eq(&e.state.0, &self.0))
-                })
-                .cloned()
-        });
-        if let Some(w) = target
-            && let Some(entry) = w.click.take()
-        {
-            complete(&surface, &w, entry, CONTINUE);
-        }
+    fn begin(&self, facts: [bool; 3]) -> bool {
+        matches!(facts, [true, true, _]) && self.change(SWITCH, BINDING)
     }
     fn switch(&self, expected: u32, previous: u32) {
         let from = self.0.load(Ordering::Acquire);
@@ -99,14 +76,14 @@ impl DraftClick {
             HIT => "/dhit",
             FIRST => "/dfirst",
             WAIT => "/dnoswitch",
-            PRESS | SWITCH => "/dnoaction",
+            PRESS | SWITCH | BINDING => "/dnotready",
             _ => "/dcancel",
         }
     }
 }
 
 pub(super) struct Entry {
-    state: DraftClick,
+    state: DraftEntry,
     previous: (usize, u32),
     original: Box<dyn Fn() -> bool>,
     until: Instant,
@@ -131,7 +108,7 @@ pub(crate) fn arm(
     previous: (usize, u32),
     until: Instant,
     original: Box<dyn Fn() -> bool>,
-) -> Option<DraftClick> {
+) -> Option<DraftEntry> {
     let w = {
         let all = surface.windows.try_borrow().ok()?;
         let mut drafts = all.iter().filter(|w| w.role == EditorWindow::Draft);
@@ -152,7 +129,7 @@ pub(crate) fn arm(
     {
         return None;
     }
-    let state = DraftClick(Arc::new(AtomicU8::new(WAIT)));
+    let state = DraftEntry(Arc::new(AtomicU8::new(WAIT)));
     w.click.replace(Some(Entry {
         state: state.clone(),
         previous,
@@ -176,9 +153,7 @@ pub(crate) fn activating(surface: &Surface, id: NodeId, detail: LPARAM) {
     }
 }
 
-// Switching with the keyboard/assistive technology is not itself consent.
-// Require the outgoing thread, reject a conflicting non-null HWND, then
-// require an explicit action in this window before the original deadline.
+// A switch may only bind the draft input. Sending remains a separate action.
 pub(crate) fn switching(surface: &Surface, id: NodeId, active: bool, previous_thread: u32) {
     let Some(w) = draft(surface, id) else { return };
     if crate::window::foreground() == w.hwnd {
@@ -223,7 +198,10 @@ pub(crate) fn first(surface: &Surface, id: NodeId) {
             w.draft_first_focus.set(Some(facts));
         }
         if let Some(entry) = w.click.borrow().as_ref()
-            && entry.state.0.load(Ordering::Acquire) != SWITCH
+            && !matches!(
+                entry.state.0.load(Ordering::Acquire),
+                SWITCH | BINDING | READY
+            )
             && !(can_arm(Some(facts), w.draft_was_foreground.get())
                 && Instant::now() < entry.until
                 && (entry.original)())
@@ -239,81 +217,87 @@ pub(crate) fn lost(surface: &Surface, id: NodeId) {
         entry.state.reject(FOCUS);
     }
 }
-pub(crate) fn down(surface: &Rc<Surface>, id: NodeId, x: f32, y: f32) {
-    let Some(w) = draft(surface, id) else { return };
-    if w.click.borrow().is_none() {
+// Called on the registered UI thread after activation messages unwind.
+// Background WM_SETFOCUS may never repeat. Never request foreground here.
+pub(crate) fn settle(surface: &Rc<Surface>, state: &DraftEntry) {
+    let target = surface.windows.try_borrow().ok().and_then(|all| {
+        all.iter().find_map(|w| {
+            let slot = w.click.borrow();
+            let e = slot.as_ref()?;
+            (w.role == EditorWindow::Draft && Arc::ptr_eq(&e.state.0, &state.0))
+                .then(|| (w.clone(), e.until))
+        })
+    });
+    let Some((w, until)) = target else {
+        state.cancel();
+        return;
+    };
+    if Instant::now() >= until {
+        state.reject(TIMEOUT);
         return;
     }
-    if crate::input::draft_continue_at(surface, x, y) {
+    if !w.opened.get() || w.hidden.get() || w.closed.get() || crate::system::dialog_shown(surface) {
+        state.reject(FOCUS);
         return;
     }
-    let Some(entry) = w.click.take() else { return };
-    let mut source = INPUT_MESSAGE_SOURCE::default();
-    // SAFETY: classify only the current client button message. A posted
-    // message or UIA activation alone is not a system mouse click.
-    if unsafe { GetCurrentInputMessageSource(&mut source) }.is_err()
-        || source.deviceType != IMDT_MOUSE
-        || !matches!(source.originId, IMO_HARDWARE | IMO_INJECTED)
-        || !crate::input::draft_body_at(surface, x, y)
-    {
-        entry.state.reject(HIT);
-        return;
-    }
-    complete(surface, &w, entry, READY);
-}
-fn complete(surface: &Rc<Surface>, w: &AppWindow, entry: Entry, finished: u8) {
-    let from = entry.state.0.load(Ordering::Acquire);
-    if from != SWITCH
-        || w.hidden.get()
-        || w.closed.get()
-        || Instant::now() >= entry.until
-        || crate::system::dialog_shown(surface)
-        || !matches!(sample(surface, &w), [true, true, _])
-    {
-        entry.state.reject(if Instant::now() >= entry.until {
-            TIMEOUT
-        } else {
-            FOCUS
-        });
+    if !state.begin(sample(surface, &w)) {
         return;
     }
     let _root = enter(surface, w.id);
-    // The OS already activated this HWND via the actual click. Target only
-    // this draft's input, never a sibling window or an arbitrary field.
     if let Some(field) = control_with_id(&w.view, "texzi.blitz.keyboard-input")
         && field.kind() == nsh_core::ViewKind::Input
         && field.attached()
         && window_of(surface, &field) == w.id
-        && !crate::text_input::diagnostic_target(surface, &field)
+        && crate::keyboard::focused_in(surface, w.id).is_none()
     {
-        crate::text_input::restore_menu_focus(surface, &field);
-    }
-    match sample(surface, w) {
-        [true, true, true] if Instant::now() >= entry.until => entry.state.reject(TIMEOUT),
-        [true, true, true] => {
-            if !entry.state.change(from, finished) {
-                entry.state.cancel()
+        let previous = crate::text_input::focused(surface);
+        if previous.as_ref() == Some(&field) {
+            if !crate::text_input::diagnostic_target(surface, &field) {
+                crate::text_input::window_focus(surface, true);
+            }
+        } else if previous.as_ref().is_none_or(|v| {
+            get(surface, window_of(surface, v))
+                .is_some_and(|old| old.role == EditorWindow::Workbench)
+        }) {
+            crate::text_input::restore_menu_focus(surface, &field);
+            if crate::text_input::focused(surface).as_ref() == Some(&field)
+                && !crate::text_input::diagnostic_target(surface, &field)
+                && matches!(sample(surface, &w), [true, true, _])
+            {
+                crate::text_input::window_focus(surface, true);
             }
         }
-        [true, true, false] => entry.state.reject(BODY),
-        _ => entry.state.reject(FOCUS),
+    } else {
+        state.reject(BODY);
+        return;
+    }
+    match sample(surface, &w) {
+        [true, true, true] if Instant::now() >= until => state.reject(TIMEOUT),
+        [true, true, true] => {
+            state.change(BINDING, READY);
+        }
+        [true, true, false] => state.reject(BODY),
+        _ => state.reject(FOCUS),
     }
 }
 
 #[test]
-fn manual_entry_is_one_way_and_only_completes_a_real_press() {
-    let click = DraftClick(Arc::new(AtomicU8::new(WAIT)));
+fn direct_activation_binds_once_and_loss_during_binding_wins() {
+    let click = DraftEntry(Arc::new(AtomicU8::new(WAIT)));
     assert!(!click.change(PRESS, READY));
     assert!(click.change(WAIT, PRESS));
     click.switch(11, 11);
-    assert!(click.change(SWITCH, READY));
+    assert!(click.begin([true, true, false]));
+    assert!(!click.begin([true, true, false]));
+    assert!(click.change(BINDING, READY));
     assert_eq!(click.entered(), Some(true));
     assert!(!click.change(WAIT, PRESS));
-    let auxiliary = DraftClick(Arc::new(AtomicU8::new(WAIT)));
+    let auxiliary = DraftEntry(Arc::new(AtomicU8::new(WAIT)));
     assert!(auxiliary.change(WAIT, SWITCH));
     assert_eq!(auxiliary.entered(), None);
+    assert!(auxiliary.begin([true, true, true]));
     auxiliary.cancel();
-    assert!(!auxiliary.change(SWITCH, CONTINUE));
+    assert!(!auxiliary.change(BINDING, READY));
     click.cancel();
     assert!(!click.change(PRESS, READY));
     assert!(click.cancelled());
@@ -323,7 +307,7 @@ fn manual_entry_is_one_way_and_only_completes_a_real_press() {
 fn prior_thread_must_match_even_for_direct_client_click() {
     for initial in [WAIT, PRESS] {
         for previous in [0, 12] {
-            let input = DraftClick(Arc::new(AtomicU8::new(initial)));
+            let input = DraftEntry(Arc::new(AtomicU8::new(initial)));
             input.switch(11, previous);
             assert!(input.cancelled());
             input.cancel();
@@ -340,10 +324,14 @@ fn background_queue_focus_is_not_an_activation_or_permission() {
     assert!(!can_arm(local, true));
     assert!(!can_arm(Some([true, true, false]), false));
     assert!(!can_arm(Some([false, true, true]), false));
-    let entry = DraftClick(Arc::new(AtomicU8::new(WAIT)));
+    let entry = DraftEntry(Arc::new(AtomicU8::new(WAIT)));
     entry.switch(11, 11);
     assert_eq!(entry.entered(), None);
-    // No second WM_SETFOCUS. Only the later verified action completes.
-    assert!(entry.change(SWITCH, CONTINUE));
-    assert!(entry.continued());
+    // No second WM_SETFOCUS. The OS and keyboard must both agree.
+    assert!(!entry.begin([false, true, true]));
+    assert!(!entry.begin([true, false, true]));
+    assert!(entry.begin([true, true, false]));
+    assert_eq!(entry.entered(), None);
+    assert!(entry.change(BINDING, READY));
+    assert_eq!(entry.entered(), Some(true));
 }

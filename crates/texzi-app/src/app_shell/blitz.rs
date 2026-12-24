@@ -332,11 +332,11 @@ pub(super) struct Blitz {
     opening_source: RefCell<Option<windows::ShortcutSource>>,
     opening_report: RefCell<Option<String>>,
     #[cfg(windows)]
-    click_pending: Signal<bool>,
+    switch_pending: Signal<bool>,
     #[cfg(windows)]
     auto_pending: Signal<bool>,
     #[cfg(windows)]
-    continue_entry: RefCell<Option<nsh_platform_windows::DraftClick>>,
+    pending_entry: RefCell<Option<nsh_platform_windows::DraftEntry>>,
     #[cfg(windows)]
     opening_registration: Cell<Option<nsh_platform_windows::NativeShortcutRegistration>>,
     host: WindowRef,
@@ -410,11 +410,11 @@ impl Blitz {
             opening_source: RefCell::default(),
             opening_report: RefCell::default(),
             #[cfg(windows)]
-            click_pending: signal(false),
+            switch_pending: signal(false),
             #[cfg(windows)]
             auto_pending: signal(false),
             #[cfg(windows)]
-            continue_entry: RefCell::default(),
+            pending_entry: RefCell::default(),
             #[cfg(windows)]
             opening_registration: Cell::default(),
             host: current_window(),
@@ -704,7 +704,7 @@ impl Blitz {
         self.submit_keys.reset();
         #[cfg(windows)]
         {
-            self.click_pending.set(false);
+            self.switch_pending.set(false);
             self.auto_pending.set(
                 self.opening_registration.get().is_some()
                     && matches!(invocation, Invocation::External(_)),
@@ -1011,8 +1011,8 @@ impl Blitz {
 
     fn footer_status(&self) -> String {
         #[cfg(windows)]
-        if self.click_pending.get() {
-            return crate::i18n::text("blitz.clickBody").into();
+        if self.switch_pending.get() {
+            return crate::i18n::text("blitz.switchDraft").into();
         }
         if self.sending.get() {
             return crate::i18n::text("blitz.inserting").into();
@@ -1149,7 +1149,7 @@ impl Blitz {
         #[cfg(windows)]
         {
             self.show_insert()
-                && !self.click_pending.get()
+                && !self.switch_pending.get()
                 && !self.auto_pending.get()
                 && !self.motion.folding()
                 && !self.sending.get()
@@ -1363,10 +1363,10 @@ impl Blitz {
     #[cfg(windows)]
     fn revoke(&self) {
         let armed = self.ticket.take().is_some();
-        if let Some(entry) = self.continue_entry.take() {
+        if let Some(entry) = self.pending_entry.take() {
             entry.cancel();
         }
-        let _ = self.click_pending.try_set(false);
+        let _ = self.switch_pending.try_set(false);
         let _ = self.auto_pending.try_set(false);
         if let Some(attempt) = self.pending.take() {
             if !attempt.cancel() {
@@ -1506,7 +1506,7 @@ impl Blitz {
         #[cfg(windows)]
         let registration = self.opening_registration.take();
         #[cfg(windows)]
-        let click_source = registration
+        let switch_source = registration
             .zip(self.opening_source.borrow().clone())
             .filter(|_| {
                 matches!(
@@ -1680,7 +1680,7 @@ impl Blitz {
                         && owner.generation.get() == generation
                         && owner.ticket.borrow().is_some()
                     {
-                        if owner.click_pending.get_untracked() {
+                        if owner.switch_pending.get_untracked() {
                             return;
                         }
                         trace("activation", "presentation_timeout");
@@ -1710,7 +1710,7 @@ impl Blitz {
                     );
                     let weak = Rc::downgrade(&owner);
                     let active = acquired.clone();
-                    let fallback = click_source.clone();
+                    let fallback = switch_source.clone();
                     let limit = until.get();
                     spawn(async move {
                         let Some(b) = weak.upgrade() else { return };
@@ -1751,12 +1751,12 @@ impl Blitz {
                                 }
                             }
                             if source.is_current() {
-                                b.click_pending.set(true);
+                                b.switch_pending.set(true);
                                 b.auto_pending.set(false);
                                 let until = std::time::Instant::now() + Duration::from_secs(6);
                                 let original = source.clone();
                                 let entry = run_on_main_thread(move || {
-                                    reg.allow_draft_click(
+                                    reg.await_draft_entry(
                                         original.original_window(),
                                         until,
                                         move || original.is_current(),
@@ -1772,7 +1772,7 @@ impl Blitz {
                                         entry.cancel();
                                         return;
                                     }
-                                    b.continue_entry.replace(Some(entry.clone()));
+                                    b.pending_entry.replace(Some(entry.clone()));
                                     if let Some(line) = report {
                                         line.update(|v| v.push_str("/wait"));
                                     }
@@ -1787,9 +1787,29 @@ impl Blitz {
                                         if std::time::Instant::now() >= until {
                                             break match entry.failure_tag() {
                                                 "/dnoswitch" => "/dtime-noswitch",
-                                                "/dnoaction" => "/dtime-noaction",
+                                                "/dnotready" => "/dtime-notready",
                                                 _ => "/dtime",
                                             };
+                                        }
+                                        if entry.switched() {
+                                            let pending = entry.clone();
+                                            if run_on_main_thread(move || {
+                                                reg.settle_draft(&pending)
+                                            })
+                                            .await
+                                            .is_err()
+                                            {
+                                                break "/dplatform";
+                                            }
+                                            if b.generation.get() != generation
+                                                || b.ticket.borrow().is_none()
+                                            {
+                                                entry.cancel();
+                                                return;
+                                            }
+                                        }
+                                        if entry.cancelled() {
+                                            break entry.failure_tag();
                                         }
                                         match entry.entered() {
                                             Some(true) => {
@@ -1799,15 +1819,11 @@ impl Blitz {
                                                     break "/dfocus";
                                                 }
                                                 active.set(true);
-                                                b.continue_entry.take();
-                                                b.click_pending.set(false);
+                                                b.pending_entry.take();
+                                                b.switch_pending.set(false);
                                                 if let Some(line) = report {
                                                     line.update(|v| {
-                                                        v.push_str(if entry.continued() {
-                                                            "/continue111"
-                                                        } else {
-                                                            "/body111"
-                                                        })
+                                                        v.push_str("/entry111");
                                                     });
                                                 }
                                                 return;
@@ -1848,7 +1864,7 @@ impl Blitz {
                 if !acquired.get()
                     && focused
                     && nsh_core::time::now() >= until.get()
-                    && !owner.click_pending.get_untracked()
+                    && !owner.switch_pending.get_untracked()
                 {
                     trace("activation", "late_focus");
                     owner.revoke();
@@ -2078,11 +2094,10 @@ impl Blitz {
         let empty = self.clone();
         let actions = self.clone();
         #[cfg(windows)]
-        let click = self.click_pending;
+        let waiting = self.switch_pending;
         #[cfg(not(windows))]
-        let click = signal(false);
-        let resume = self.clone();
-        let insert = computed(move || !click.get() && actions.show_insert());
+        let waiting = signal(false);
+        let insert = computed(move || !waiting.get() && actions.show_insert());
         let prompt = self.clone();
         let confirming = computed(move || insert.get() && prompt.needs_prompt_confirmation());
         let confirm = self.clone();
@@ -2129,29 +2144,6 @@ impl Blitz {
                 },
                 move || !insert.get(),
                 move || copy.copy(),
-            ))
-            .child(when(
-                move || click.get(),
-                move || {
-                    let resume = resume.clone();
-                    action_button(
-                        "texzi.blitz.continue",
-                        crate::i18n::text("blitz.continue"),
-                        || false,
-                        || true,
-                        move || {
-                            #[cfg(windows)]
-                            if resume.click_pending.get_untracked()
-                                && resume.ticket.borrow().is_some()
-                                && !resume.motion.folding.get_untracked()
-                                && windows::active_blitz(resume.native_title.get()).is_some()
-                                && let Some(entry) = resume.continue_entry.borrow().clone()
-                            {
-                                drop(run_on_main_thread(move || entry.continue_here()));
-                            }
-                        },
-                    )
-                },
             ))
             .child(when(
                 move || confirming.get(),
@@ -3641,17 +3633,17 @@ mod tests {
         }
 
         #[test]
-        fn switching_to_a_waiting_draft_or_pressing_continue_without_native_proof_cannot_send() {
+        fn window_focus_without_a_verified_body_handoff_cannot_send() {
             let clock = Clock::manual(SystemTime::UNIX_EPOCH);
             let _clock = clock.enter();
             let target = probe(Ok(()), true);
             let mut mounted = MountedWriteback::new(Some(target.clone()));
             let blitz = mounted.blitz.clone();
-            inspect(&mut mounted.core, move || blitz.click_pending.set(true));
+            inspect(&mut mounted.core, move || blitz.switch_pending.set(true));
             mounted.pump();
             draft_focus(&mut mounted, true);
-            assert!(mounted.footer().contains("继续写入"));
-            mounted.press("继续写入");
+            assert!(!mounted.footer().contains("继续写入"));
+            assert!(!mounted.controls.contains_key("回填"));
             // The binding must consume Ctrl+Enter rather than let Enter
             // fall through to the editor. Check actual effects separately.
             assert!(mounted.ctrl_enter(mounted.window.unwrap()));
