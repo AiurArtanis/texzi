@@ -95,6 +95,7 @@ const PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_ProcessIdPropertyId,
     UIA_NativeWindowHandlePropertyId,
     UIA_HasKeyboardFocusPropertyId,
+    UIA_IsKeyboardFocusablePropertyId,
     UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId,
@@ -818,7 +819,7 @@ fn observe(
         }
         let ty = UIA_CONTROLTYPE_ID(i32::try_from(&field(&leaf, UIA_ControlTypePropertyId)?).ok()?);
         let kind = match ty {
-            UIA_EditControlTypeId => Evidence::FocusedEdit,
+            UIA_EditControlTypeId | UIA_GroupControlTypeId => Evidence::FocusedEdit,
             UIA_DocumentControlTypeId | UIA_CustomControlTypeId | UIA_TextControlTypeId => {
                 Evidence::FocusedDocument
             }
@@ -950,6 +951,29 @@ fn observe(
         phase(3);
         let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
         let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
+        if ty == UIA_GroupControlTypeId {
+            // A contenteditable host may expose Group. Require actual editing
+            // patterns and a writable, owned selection; Group alone says nothing.
+            if !editable_group(
+                leaf_handle,
+                source.renderer_host(handle, process),
+                flag(UIA_IsKeyboardFocusablePropertyId),
+                text_available,
+                flag(UIA_IsTextEditPatternAvailablePropertyId),
+                available(
+                    &leaf,
+                    UIA_ValuePatternId,
+                    bit(UIA_IsValuePatternAvailablePropertyId)?,
+                )?,
+                available(
+                    &leaf,
+                    UIA_TextPattern2Id,
+                    bit(UIA_IsTextPattern2AvailablePropertyId)?,
+                )?,
+            ) {
+                return Some(Evidence::Unsupported);
+            }
+        }
         if mapped.is_some()
             && (available(
                 &leaf,
@@ -1145,4 +1169,36 @@ fn console_ancestry_rejects_unrelated_providers_or_inner_native_windows() {
     assert!(!console_node(12, 16, 100, 16, 101, false));
     assert!(!console_node(12, 16, 100, 16, 101, true));
     assert!(!console_node(12, 16, 100, 16, 100, false));
+}
+
+fn editable_group(
+    leaf: usize,
+    renderer: bool,
+    focusable: Option<bool>,
+    text: Option<bool>,
+    edit: Option<bool>,
+    value: bool,
+    text2: bool,
+) -> bool {
+    leaf == 0
+        && renderer
+        && focusable == Some(true)
+        && text == Some(true)
+        && edit == Some(true)
+        && !value
+        && !text2
+}
+#[test]
+fn group_requires_focused_editable_renderer_evidence_51537994653() {
+    let yes = Some(true);
+    assert!(editable_group(0, true, yes, yes, yes, false, false));
+    for no in [Some(false), None] {
+        assert!(!editable_group(0, true, no, yes, yes, false, false));
+        assert!(!editable_group(0, true, yes, no, yes, false, false));
+        assert!(!editable_group(0, true, yes, yes, no, false, false));
+    }
+    assert!(!editable_group(0, false, yes, yes, yes, false, false));
+    assert!(!editable_group(1, true, yes, yes, yes, false, false));
+    assert!(!editable_group(0, true, yes, yes, yes, true, false));
+    assert!(!editable_group(0, true, yes, yes, yes, false, true));
 }
