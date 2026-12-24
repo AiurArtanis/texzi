@@ -84,9 +84,27 @@ pub struct NativeShortcutRegistration {
 }
 
 impl NativeShortcutRegistration {
+    pub fn allow_draft_click(
+        self,
+        previous: (usize, u32),
+        until: std::time::Instant,
+        original: impl Fn() -> bool + 'static,
+    ) -> Option<crate::DraftClick> {
+        let surface = HOT_KEYS.with(|h| {
+            h.try_borrow()
+                .ok()?
+                .iter()
+                .find(|k| k.registration == self)?
+                .surface
+                .upgrade()
+        })?;
+        crate::app_window::draft_entry::arm(&surface, previous, until, Box::new(original))
+    }
     /// UI thread only. Returns (explicit focus reached platform, foreground,
     /// draft input active, OS activation result) for the sole visible draft.
-    pub fn draft_focus_snapshot(self) -> Option<(bool, bool, bool, Option<bool>)> {
+    pub fn draft_focus_snapshot(
+        self,
+    ) -> Option<(bool, bool, bool, Option<bool>, Option<[bool; 3]>)> {
         let surface = HOT_KEYS.with(|h| {
             h.try_borrow()
                 .ok()?

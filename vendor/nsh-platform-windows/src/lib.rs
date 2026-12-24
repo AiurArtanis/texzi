@@ -81,6 +81,7 @@ mod window_close;
 mod window_state;
 
 pub use crate::access::set_node_accelerator_key;
+pub use crate::app_window::draft_entry::DraftClick;
 pub use crate::app_window::node_has_mica_alt;
 pub use crate::chrome::caption::{
     CaptionArtwork, CaptionButton, CaptionContrast, CaptionMotion, CaptionProvider, CaptionRequest,

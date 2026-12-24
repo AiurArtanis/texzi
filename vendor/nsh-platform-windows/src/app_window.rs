@@ -36,6 +36,7 @@
 //!   (`WindowEvent::TitleBar`): reported as soon as the window is made, so
 //!   the app's first frame reserves it, and again whenever it changes.
 
+pub(crate) mod draft_entry;
 #[cfg(test)]
 mod native_topology_tests;
 mod work_area;
@@ -173,6 +174,8 @@ pub(crate) struct AppWindow {
     draft_focus_pending: Cell<Option<std::time::Instant>>,
     draft_focus_requested: Cell<bool>,
     draft_foreground_result: Cell<Option<bool>>,
+    draft_first_focus: Cell<Option<[bool; 3]>>,
+    click: RefCell<Option<draft_entry::Entry>>,
     /// The app hid it before its first show (`WindowRef.hide()` while its
     /// root rendered): the first show does not show it.
     hidden: Cell<bool>,
@@ -233,7 +236,9 @@ fn draft_can_receive(
         && matches!(previous, None | Some(EditorWindow::Workbench))
 }
 
-pub(crate) fn draft_focus_snapshot(surface: &Surface) -> Option<(bool, bool, bool, Option<bool>)> {
+pub(crate) fn draft_focus_snapshot(
+    surface: &Surface,
+) -> Option<(bool, bool, bool, Option<bool>, Option<[bool; 3]>)> {
     let windows = surface.windows.try_borrow().ok()?;
     let mut drafts = windows.iter().filter(|w| {
         w.role == EditorWindow::Draft && w.opened.get() && !w.closed.get() && !w.hidden.get()
@@ -255,6 +260,7 @@ pub(crate) fn draft_focus_snapshot(surface: &Surface) -> Option<(bool, bool, boo
         foreground,
         field,
         window.draft_foreground_result.get(),
+        window.draft_first_focus.get(),
     ))
 }
 
@@ -725,6 +731,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         draft_focus_pending: Cell::new(None),
         draft_focus_requested: Cell::new(false),
         draft_foreground_result: Cell::new(None),
+        draft_first_focus: Cell::new(None),
+        click: RefCell::default(),
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
@@ -2147,6 +2155,8 @@ mod tests {
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
             draft_foreground_result: Cell::new(None),
+            draft_first_focus: Cell::new(None),
+            click: RefCell::default(),
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
@@ -2210,6 +2220,8 @@ mod tests {
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
             draft_foreground_result: Cell::new(None),
+            draft_first_focus: Cell::new(None),
+            click: RefCell::default(),
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),

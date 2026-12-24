@@ -239,6 +239,10 @@ pub(super) struct Blitz {
     opening_source: RefCell<Option<windows::ShortcutSource>>,
     opening_report: RefCell<Option<String>>,
     #[cfg(windows)]
+    click_pending: Signal<bool>,
+    #[cfg(windows)]
+    continue_entry: RefCell<Option<nsh_platform_windows::DraftClick>>,
+    #[cfg(windows)]
     opening_registration: Cell<Option<nsh_platform_windows::NativeShortcutRegistration>>,
     host: WindowRef,
     window: RefCell<Option<WindowRef>>,
@@ -310,6 +314,10 @@ impl Blitz {
             #[cfg(windows)]
             opening_source: RefCell::default(),
             opening_report: RefCell::default(),
+            #[cfg(windows)]
+            click_pending: signal(false),
+            #[cfg(windows)]
+            continue_entry: RefCell::default(),
             #[cfg(windows)]
             opening_registration: Cell::default(),
             host: current_window(),
@@ -599,6 +607,7 @@ impl Blitz {
         self.submit_keys.reset();
         #[cfg(windows)]
         {
+            self.click_pending.set(false);
             self.draft_open
                 .store(true, std::sync::atomic::Ordering::Release);
             self.ticket.replace(
@@ -900,6 +909,10 @@ impl Blitz {
     }
 
     fn footer_status(&self) -> String {
+        #[cfg(windows)]
+        if self.click_pending.get() {
+            return crate::i18n::text("blitz.clickBody").into();
+        }
         if self.sending.get() {
             return crate::i18n::text("blitz.inserting").into();
         }
@@ -1035,6 +1048,7 @@ impl Blitz {
         #[cfg(windows)]
         {
             self.show_insert()
+                && !self.click_pending.get()
                 && !self.motion.folding()
                 && !self.sending.get()
                 && !self.gate.busy()
@@ -1247,6 +1261,10 @@ impl Blitz {
     #[cfg(windows)]
     fn revoke(&self) {
         let armed = self.ticket.take().is_some();
+        if let Some(entry) = self.continue_entry.take() {
+            entry.cancel();
+        }
+        let _ = self.click_pending.try_set(false);
         if let Some(attempt) = self.pending.take() {
             if !attempt.cancel() {
                 trace("cancel", "already_dispatched");
@@ -1383,11 +1401,22 @@ impl Blitz {
         let window = current_window();
         let report = self.opening_report.take().map(signal);
         #[cfg(windows)]
-        if let (Some(report), Some(registration)) = (report, self.opening_registration.take()) {
+        let registration = self.opening_registration.take();
+        #[cfg(windows)]
+        let click_source = registration
+            .zip(self.opening_source.borrow().clone())
+            .filter(|_| {
+                matches!(
+                    self.invocation.get_untracked(),
+                    Some(Invocation::External(_))
+                )
+            });
+        #[cfg(windows)]
+        if let (Some(report), Some(registration)) = (report, registration) {
             let owner = Rc::downgrade(&self);
             let generation = self.generation.get();
             spawn(async move {
-                for delay in [100, 400, 1100] {
+                for delay in [100, 400, 1100, 2400] {
                     timer(Duration::from_millis(delay)).await;
                     if owner.upgrade().is_none_or(|b| {
                         b.generation.get() != generation || b.window.borrow().is_none()
@@ -1404,9 +1433,14 @@ impl Blitz {
                         return;
                     }
                     let bits = sample
-                        .map(|(requested, foreground, input, result)| {
+                        .map(|(requested, foreground, input, result, first)| {
+                            let first = first
+                                .map(|[f, h, i]| {
+                                    format!("/w{}{}{}", u8::from(f), u8::from(h), u8::from(i))
+                                })
+                                .unwrap_or_default();
                             format!(
-                                "{}{}{}/s{}",
+                                "{}{}{}/s{}{first}",
                                 u8::from(requested),
                                 u8::from(foreground),
                                 u8::from(input),
@@ -1543,6 +1577,9 @@ impl Blitz {
                         && owner.generation.get() == generation
                         && owner.ticket.borrow().is_some()
                     {
+                        if owner.click_pending.get_untracked() {
+                            return;
+                        }
                         trace("activation", "presentation_timeout");
                         owner.revoke();
                     }
@@ -1570,6 +1607,7 @@ impl Blitz {
                     );
                     let weak = Rc::downgrade(&owner);
                     let active = acquired.clone();
+                    let fallback = click_source.clone();
                     spawn(async move {
                         timer(Duration::from_millis(200)).await;
                         if !active.get()
@@ -1577,15 +1615,93 @@ impl Blitz {
                             && b.generation.get() == generation
                             && b.ticket.borrow().is_some()
                         {
-                            trace("activation", "visible_timeout");
-                            b.revoke();
+                            if let Some((reg, source)) = fallback
+                                && source.is_current()
+                                && !b.motion.folding.get_untracked()
+                            {
+                                b.click_pending.set(true);
+                                let until = std::time::Instant::now() + Duration::from_secs(6);
+                                let original = source.clone();
+                                let entry = run_on_main_thread(move || {
+                                    reg.allow_draft_click(
+                                        original.original_window(),
+                                        until,
+                                        move || original.is_current(),
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(entry) = entry {
+                                    if b.generation.get() != generation
+                                        || b.ticket.borrow().is_none()
+                                    {
+                                        entry.cancel();
+                                        return;
+                                    }
+                                    b.continue_entry.replace(Some(entry.clone()));
+                                    if let Some(line) = report {
+                                        line.update(|v| v.push_str("/wait"));
+                                    }
+                                    loop {
+                                        if b.generation.get() != generation
+                                            || b.ticket.borrow().is_none()
+                                        {
+                                            entry.cancel();
+                                            return;
+                                        }
+                                        if entry.cancelled() || std::time::Instant::now() >= until {
+                                            break;
+                                        }
+                                        match entry.entered() {
+                                            Some(true) => {
+                                                if windows::active_blitz(b.native_title.get())
+                                                    .is_none()
+                                                {
+                                                    break;
+                                                }
+                                                active.set(true);
+                                                b.continue_entry.take();
+                                                b.click_pending.set(false);
+                                                if let Some(line) = report {
+                                                    line.update(|v| {
+                                                        v.push_str(if entry.continued() {
+                                                            "/continue111"
+                                                        } else {
+                                                            "/body111"
+                                                        })
+                                                    });
+                                                }
+                                                return;
+                                            }
+                                            _ if !source.is_current()
+                                                && windows::active_blitz(b.native_title.get())
+                                                    .is_none() =>
+                                            {
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                        timer(Duration::from_millis(24)).await;
+                                    }
+                                    entry.cancel();
+                                }
+                            }
+                            if b.generation.get() == generation {
+                                trace("activation", "visible_timeout");
+                                b.revoke();
+                            }
                         }
                     });
                 }
                 if owner.generation.get() != generation {
                     return;
                 }
-                if !acquired.get() && focused && nsh_core::time::now() >= until.get() {
+                if !acquired.get()
+                    && focused
+                    && nsh_core::time::now() >= until.get()
+                    && !owner.click_pending.get_untracked()
+                {
                     trace("activation", "late_focus");
                     owner.revoke();
                 }
@@ -1642,6 +1758,7 @@ impl Blitz {
             ))
             .child(
                 view()
+                    .test_id("texzi.blitz.body")
                     .flex_1()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
@@ -1812,7 +1929,12 @@ impl Blitz {
         let tone = self.clone();
         let empty = self.clone();
         let actions = self.clone();
-        let insert = computed(move || actions.show_insert());
+        #[cfg(windows)]
+        let click = self.click_pending;
+        #[cfg(not(windows))]
+        let click = signal(false);
+        let resume = self.clone();
+        let insert = computed(move || !click.get() && actions.show_insert());
         let prompt = self.clone();
         let confirming = computed(move || insert.get() && prompt.needs_prompt_confirmation());
         let confirm = self.clone();
@@ -1859,6 +1981,29 @@ impl Blitz {
                 },
                 move || !insert.get(),
                 move || copy.copy(),
+            ))
+            .child(when(
+                move || click.get(),
+                move || {
+                    let resume = resume.clone();
+                    action_button(
+                        "texzi.blitz.continue",
+                        crate::i18n::text("blitz.continue"),
+                        || false,
+                        || true,
+                        move || {
+                            #[cfg(windows)]
+                            if resume.click_pending.get_untracked()
+                                && resume.ticket.borrow().is_some()
+                                && !resume.motion.folding.get_untracked()
+                                && windows::active_blitz(resume.native_title.get()).is_some()
+                                && let Some(entry) = resume.continue_entry.borrow().clone()
+                            {
+                                drop(run_on_main_thread(move || entry.continue_here()));
+                            }
+                        },
+                    )
+                },
             ))
             .child(when(
                 move || confirming.get(),
@@ -3045,6 +3190,7 @@ mod tests {
                                         | "复制"
                                         | "回填"
                                         | "已确认普通提示符"
+                                        | "继续写入"
                                 )
                             {
                                 self.controls.insert(
@@ -3325,6 +3471,32 @@ mod tests {
                 &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
             );
             mounted.pump();
+        }
+
+        #[test]
+        fn switching_to_a_waiting_draft_or_pressing_continue_without_native_proof_cannot_send() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || blitz.click_pending.set(true));
+            mounted.pump();
+            draft_focus(&mut mounted, true);
+            assert!(mounted.footer().contains("继续写入"));
+            mounted.press("继续写入");
+            // The binding must consume Ctrl+Enter rather than let Enter
+            // fall through to the editor. Check actual effects separately.
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            clock.advance_to(now() + Duration::from_millis(20));
+            mounted.pump();
+            assert_eq!(target.focus_attempts.get(), 0);
+            assert!(target.insertions.borrow().is_empty());
+            assert!(mounted.blitz.ticket.borrow().is_some());
+            assert!(mounted.blitz.pending.borrow().is_none());
+            assert_eq!(mounted.draft_and_warning(), (DRAFT.into(), None));
+            draft_focus(&mut mounted, false);
+            assert!(mounted.blitz.ticket.borrow().is_none());
         }
 
         #[test]

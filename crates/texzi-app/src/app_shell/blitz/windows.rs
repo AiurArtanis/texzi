@@ -157,6 +157,10 @@ impl ShortcutSource {
         (!source.focus.mapped || source.is_current()).then_some(source)
     }
 
+    pub(super) fn original_window(&self) -> (usize, u32) {
+        (self.focus.root.hwnd, self.focus.root.thread)
+    }
+
     pub(super) fn console_pair(&self) -> Option<(usize, u32, u32)> {
         Some((self.focus.root.hwnd, self.focus.root.pid, self.console_pid?))
     }

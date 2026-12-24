@@ -364,3 +364,19 @@ controls and external activation/selection scenarios in the workbench.
 ### Blitz build2 activation receipt
 
 For the sole visible Draft, record the result of its existing foreground request alongside the focused input state. The ordinary shell, hidden or minimized windows and background mode keep their existing routes. No extra request or activation retry.
+
+### Blitz build2 user click after denied activation
+
+The same Draft can accept a bounded client-area mouse activation only after
+its one native foreground request failed. Check the pinned source before
+activation, then a system mouse down on the actual body and the foreground,
+keyboard HWND and registered editor input. No second foreground request.
+Keep the three initial focus bits separately for opt-in diagnostics. Wrong
+window, focus loss, other controls, expiry and activation without a body
+click do not authorize the handoff. No dependencies or upstream change.
+
+A direct switch from the original thread may also precede the body click
+or the explicit Continue writing action. Neither foreground nor keyboard
+focus alone completes it. An intervening window, a conflicting previous
+handle, or a stale action cannot supply an editor. The hotkey callback
+requests the same process-only grant before pinning source processes.
