@@ -84,6 +84,7 @@ pub(super) fn install(
             if !active() {
                 return;
             }
+            let mut report = None;
             if blitz.window.borrow().is_none()
                 && let Capture::Bound(source) = &mut notice.source
             {
@@ -91,7 +92,9 @@ pub(super) fn install(
                     continue;
                 }
                 let generation = blitz.generation.get();
-                let (evidence, target) = probe::preflight(&source.identity, source.until).await;
+                let (evidence, target, trace) =
+                    probe::preflight(&source.identity, source.until, source.started).await;
+                report = trace;
                 if !active() || generation != blitz.generation.get() {
                     continue;
                 }
@@ -148,6 +151,7 @@ pub(super) fn install(
                 Some(Action::FocusDraft) => blitz.focus_window(),
                 Some(Action::Open(invocation)) => {
                     blitz.opening_source.replace(opening);
+                    blitz.opening_report.replace(report);
                     blitz.open_at(invocation, anchor);
                 }
                 None => {}

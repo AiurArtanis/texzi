@@ -234,6 +234,7 @@ pub(super) struct Blitz {
     native_title: Cell<&'static str>,
     #[cfg(windows)]
     opening_source: RefCell<Option<windows::ShortcutSource>>,
+    opening_report: RefCell<Option<String>>,
     host: WindowRef,
     window: RefCell<Option<WindowRef>>,
 }
@@ -302,6 +303,7 @@ impl Blitz {
             native_title: Cell::new(""),
             #[cfg(windows)]
             opening_source: RefCell::default(),
+            opening_report: RefCell::default(),
             host: current_window(),
             window: RefCell::default(),
         })
@@ -1645,6 +1647,7 @@ impl Blitz {
         let send = self.clone();
         let status = self.clone();
         let message = computed(move || status.footer_status());
+        let report = self.opening_report.take();
         let tone = self.clone();
         let empty = self.clone();
         let actions = self.clone();
@@ -1664,7 +1667,13 @@ impl Blitz {
                     .test_id("texzi.blitz.status")
                     .role(nsh_core::AccessibilityRole::Text)
                     .accessible(true)
-                    .label(move || message.get())
+                    .label(move || {
+                        let label = message.get();
+                        match &report {
+                            Some(report) => format!("{label} · {report}"),
+                            None => label,
+                        }
+                    })
                     .text_color(move || color(tone.footer_ink()))
                     .text_size(px(11.5))
                     .min_w(px(0.))
