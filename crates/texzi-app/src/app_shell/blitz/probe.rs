@@ -40,6 +40,7 @@ pub(super) enum Evidence {
     AmbiguousProxy,
     NoReceipt,
     Submitted,
+    PlacementObserved,
     Confirmed,
     SelectionConflict,
     Composing,
@@ -387,6 +388,71 @@ impl Witness {
         self.host.3==host.3 && self.host.0 == host.0 && unsafe {client.CompareElements(&self.host.1,&host.1).is_ok_and(|v|v.as_bool()) && client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
     }
 
+    // Receipt-only path for an edit proxy whose UIA point stays at zero.
+    // Never infer successful delivery from a status label or a caret alone.
+    fn placement(
+        &self,
+        client: &IUIAutomation,
+        source: &ShortcutSource,
+        target: &Target,
+        expected: &str,
+        current: impl Fn() -> bool,
+    ) -> Option<()> {
+        let status = self.status.as_ref()?;
+        let before = self.position?;
+        let caret = self.caret.as_ref()?;
+        if !caret.at_start
+            || self.host.2.is_some()
+            || expected.len() > super::windows::MAX_RECEIPT_BYTES
+        {
+            return None;
+        }
+        let columns = status::columns(expected)?;
+        let mut first = None;
+        while current() {
+            let mut observed = None;
+            let mut indicator = None;
+            if observe(
+                client,
+                source,
+                &current,
+                &mut observed,
+                &|_| {},
+                &mut indicator,
+                true,
+            )? != Evidence::VirtualEdit
+            {
+                return None;
+            }
+            let (leaf, host) = observed?;
+            if !self.same(client, &target.token, &leaf, &host)
+                || host.2.is_some()
+                || !caret.matches(self.pattern.as_ref()?)
+            {
+                return None;
+            }
+            let point = physical_caret(source)?;
+            // SAFETY: compare the live foreground leaf after the metadata reads.
+            if !current()
+                || !unsafe { client.CompareElements(&self.leaf, &client.GetFocusedElement().ok()?) }
+                    .ok()?
+                    .as_bool()
+            {
+                return None;
+            }
+            match (status.advanced(client, &indicator?, columns)?, first) {
+                (false, None) => {}
+                (true, None) => first = Some(point),
+                (true, Some(prev)) => {
+                    return (status::stable_shift(before, prev, point) && current()).then_some(());
+                }
+                _ => return None,
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        None
+    }
+
     fn confirms(
         &self,
         client: &IUIAutomation,
@@ -715,7 +781,19 @@ fn start() -> Option<SyncSender<Request>> {
                                 if native && delta && original.pattern.is_none() {
                                     super::trace("receipt", "native_delta_only");
                                 }
-                                if delta
+                                if !native
+                                    && evidence == Evidence::VirtualEdit
+                                    && original.status.is_some()
+                                {
+                                    if original
+                                        .placement(c, &req.identity, t, text, || {
+                                            current() && t.has_focus()
+                                        })
+                                        .is_some()
+                                    {
+                                        evidence = Evidence::PlacementObserved;
+                                    }
+                                } else if delta
                                     && original
                                         .confirms(c, text, &req.identity, || {
                                             current() && t.has_focus()
@@ -848,14 +926,18 @@ pub(super) async fn submit(
         .await
 }
 
-pub(super) async fn confirmed(identity: &ShortcutSource, target: Target, expected: String) -> bool {
+pub(super) async fn receipt(
+    identity: &ShortcutSource,
+    target: Target,
+    expected: String,
+) -> Evidence {
     request(
         Check::Receipt(target, expected),
         identity,
         Instant::now() + BUDGET,
     )
     .await
-    .0 == Evidence::Confirmed
+    .0
 }
 async fn request(
     check: Check,

@@ -1416,6 +1416,20 @@ impl Blitz {
                 trace("dispatch", "rejected_prewrite");
                 self.warning.set(Some(DraftWarning::InsertRefused))
             }
+            Err(windows::InsertError::PlacementObserved) => {
+                // The destination only proved placement. Retain the draft and
+                // replay guard even though the writing surface can be dismissed.
+                trace("verify", "placement_only");
+                self.remember_unknown(attempt.fingerprint);
+                if !self.gate.busy()
+                    && self
+                        .source
+                        .snapshot()
+                        .is_ok_and(|s| s.revision == attempt.revision)
+                {
+                    self.close_draft();
+                }
+            }
             Err(windows::InsertError::Unconfirmed) => {
                 trace("verify", "unconfirmed");
                 self.remember_unknown(attempt.fingerprint)
@@ -4256,46 +4270,51 @@ mod tests {
 
         #[test]
         fn closing_and_reopening_does_not_retry_an_unconfirmed_blitz_draft() {
-            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
-            let _clock = clock.enter();
-            let first = probe(Err(InsertError::Unconfirmed), true);
-            let mut mounted = MountedWriteback::new(Some(first.clone()));
-            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
-            clock.advance_to(now() + Duration::from_millis(1));
-            mounted.pump();
-            assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
-            let (draft, warning) = mounted.draft_and_warning();
-            assert_eq!(draft, DRAFT);
-            assert!(warning.is_some());
+            for outcome in [InsertError::Unconfirmed, InsertError::PlacementObserved] {
+                let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+                let _clock = clock.enter();
+                let first = probe(Err(outcome), true);
+                let mut mounted = MountedWriteback::new(Some(first.clone()));
+                assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+                assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
+                let (draft, warning) = mounted.draft_and_warning();
+                assert_eq!(draft, DRAFT);
+                assert!(warning.is_some());
 
-            mounted.press("关闭闪写");
-            assert_eq!(mounted.window, None);
-            assert_eq!(mounted.closed, 1);
-            let reopened = probe(Ok(()), true);
-            let window = mounted.open(Some(reopened.clone()));
-            mounted.ctrl_enter(window);
-            clock.advance_to(now() + Duration::from_millis(1));
-            mounted.pump();
-            assert!(
-                reopened.insertions.borrow().is_empty(),
-                "reopening the retained draft must not dispatch it again"
-            );
-            assert_eq!(reopened.focus_attempts.get(), 0);
-            assert_eq!(mounted.window, Some(window));
-            assert_eq!(mounted.closed, 1);
-            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert_eq!(mounted.footer(), crate::i18n::text("blitz.unknownStatus"));
-            assert!(!mounted.controls.contains_key("回填"));
-            assert!(!mounted.controls["复制"].1, "manual copy is available");
+                if outcome == InsertError::Unconfirmed {
+                    assert!(mounted.window.is_some());
+                    mounted.press("关闭闪写");
+                }
+                assert_eq!(mounted.window, None);
+                assert_eq!(mounted.closed, 1);
+                let reopened = probe(Ok(()), true);
+                let window = mounted.open(Some(reopened.clone()));
+                mounted.ctrl_enter(window);
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+                assert!(
+                    reopened.insertions.borrow().is_empty(),
+                    "reopening the retained draft must not dispatch it again"
+                );
+                assert_eq!(reopened.focus_attempts.get(), 0);
+                assert_eq!(mounted.window, Some(window));
+                assert_eq!(mounted.closed, 1);
+                assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+                assert_eq!(mounted.footer(), crate::i18n::text("blitz.unknownStatus"));
+                assert!(!mounted.controls.contains_key("回填"));
+                assert!(!mounted.controls["复制"].1, "manual copy is available");
 
-            assert_eq!(
-                mounted.open(None),
-                window,
-                "internal entry keeps the same window"
-            );
-            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(!mounted.controls.contains_key("回填"));
-            assert!(!mounted.controls["复制"].1);
+                assert_eq!(
+                    mounted.open(None),
+                    window,
+                    "internal entry keeps the same window"
+                );
+                assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+                assert!(!mounted.controls.contains_key("回填"));
+                assert!(!mounted.controls["复制"].1);
+            }
         }
 
         #[test]

@@ -456,6 +456,7 @@ pub(super) enum InsertError {
     BeforeRestore,
     FocusFailed,
     NotDelivered,
+    PlacementObserved,
     Unconfirmed,
 }
 
@@ -606,18 +607,23 @@ impl Target {
             return Err(missing);
         }
         let source = ShortcutSource::capture(self.window).ok_or(missing)?;
-        if !source.exact_leaf(self.edit, self.pid)
-            || !super::probe::confirmed(&source, self.clone(), delta.0).await
-            || !(if self.provider.is_some() {
-                source.same_receiver()
-            } else {
-                source.is_current()
-            })
-            || !self.has_focus()
+        if !source.exact_leaf(self.edit, self.pid) {
+            return Err(missing);
+        }
+        let receipt = super::probe::receipt(&source, self.clone(), delta.0).await;
+        if !(if self.provider.is_some() {
+            source.same_receiver()
+        } else {
+            source.is_current()
+        }) || !self.has_focus()
         {
             return Err(missing);
         }
-        Ok(())
+        match receipt {
+            super::probe::Evidence::Confirmed => Ok(()),
+            super::probe::Evidence::PlacementObserved => Err(InsertError::PlacementObserved),
+            _ => Err(missing),
+        }
     }
 
     pub(super) fn standard_delta(&self, expected: &str, deadline: Instant) -> bool {

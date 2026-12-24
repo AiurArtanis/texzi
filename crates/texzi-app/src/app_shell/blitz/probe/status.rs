@@ -9,6 +9,7 @@ const OVERWRITE: &str = "status.editor.inputMode";
 pub(super) struct Status {
     item: IUIAutomationElement,
     location: (u32, u32),
+    zero_area: bool,
 }
 
 fn location(label: &str) -> Option<(u32, u32)> {
@@ -44,11 +45,28 @@ impl Status {
         unsafe { client.CompareElements(&self.item, &other.item).is_ok_and(|x| x.as_bool()) }
     }
 
+    // A location can corroborate placement, never the delivered text.
+    pub(super) fn advanced(
+        &self,
+        client: &IUIAutomation,
+        newer: &Self,
+        columns: u32,
+    ) -> Option<bool> {
+        if !self.zero_area || !newer.zero_area
+            // SAFETY: retained status identities in this MTA only.
+            || !unsafe { client.CompareElements(&self.item, &newer.item) }.ok()?.as_bool()
+        {
+            return None;
+        }
+        advance(self.location, newer.location, columns)
+    }
+
     fn read(
         client: &IUIAutomation,
         host: &IUIAutomationElement,
         leaf: &IUIAutomationElement,
         pid: i32,
+        zero_area: bool,
     ) -> Option<Self> {
         // SAFETY: only search below the already verified nearest native host.
         // Never cache Name on a subtree. Read only the exact non-editable
@@ -126,7 +144,11 @@ impl Status {
                 return None;
             }
             let location = location(&String::from_utf16(&label).ok()?)?;
-            Some(Self { item, location })
+            Some(Self {
+                item,
+                location,
+                zero_area,
+            })
         }
     }
 }
@@ -142,12 +164,12 @@ pub(super) fn guard(
         return Some(None);
     }
     // SAFETY: bounds only. A regular visible input has its own editable area.
-    if unsafe { leaf.CurrentBoundingRectangle() }
-        .is_ok_and(|rect| rect.right > rect.left && rect.bottom > rect.top)
-    {
+    let bounds = unsafe { leaf.CurrentBoundingRectangle() }.ok();
+    if bounds.is_some_and(|rect| rect.right > rect.left && rect.bottom > rect.top) {
         return Some(None);
     }
-    Status::read(client, host, leaf, pid).map(Some)
+    let zero_area = bounds.is_some_and(|r| r.right == r.left && r.bottom == r.top);
+    Status::read(client, host, leaf, pid, zero_area).map(Some)
 }
 
 #[test]
@@ -171,5 +193,88 @@ fn hidden_proxy_selection_requires_a_complete_single_position_label() {
         "",
     ] {
         assert_eq!(location(label), None);
+    }
+}
+
+// The selection indicator counts Unicode scalar values, not UTF-16
+// units, graphemes or terminal cells. Exclude tab stops and format controls.
+pub(super) fn columns(text: &str) -> Option<u32> {
+    use unicode_properties::{GeneralCategory::*, UnicodeGeneralCategory};
+    if text.is_empty()
+        || text.chars().any(|ch| {
+            matches!(
+                ch.general_category(),
+                Control | Format | LineSeparator | ParagraphSeparator | PrivateUse | Unassigned
+            )
+        })
+    {
+        return None;
+    }
+    u32::try_from(text.chars().count()).ok()
+}
+
+#[test]
+fn proxy_columns_count_scalars_independently_of_terminal_cell_width() {
+    for (text, n) in [
+        ("nihao", 5),
+        ("你好", 2),
+        ("左🧭", 2),
+        ("e\u{301}", 2),
+        ("甲🧭乙", 3),
+    ] {
+        assert_eq!(columns(text), Some(n));
+        assert_eq!(advance((1, 3), (1, 3 + n), n), Some(true));
+    }
+    for text in [
+        "",
+        "\t",
+        "a\r",
+        "b\n",
+        "\u{2028}",
+        "\u{2029}",
+        "a\u{200d}b",
+        "\u{202e}",
+        "\u{2069}",
+        "\u{feff}",
+    ] {
+        assert_eq!(columns(text), None);
+    }
+}
+
+fn advance((line, col): (u32, u32), now: (u32, u32), n: u32) -> Option<bool> {
+    if now == (line, col) {
+        return Some(false);
+    }
+    (n > 0 && now == (line, col.checked_add(n)?)).then_some(true)
+}
+
+fn right(old: [i32; 4], new: [i32; 4]) -> bool {
+    new[0] > old[0] && old[1..] == new[1..] && old[2] > 0 && old[3] > 0
+}
+
+pub(super) fn stable_shift(old: [i32; 4], first: [i32; 4], second: [i32; 4]) -> bool {
+    first == second && right(old, first)
+}
+
+#[test]
+fn proxy_51573829418_needs_same_line_exact_columns_and_stable_physical_movement() {
+    assert_eq!(advance((1, 3), (1, 8), 5), Some(true));
+    assert_eq!(advance((1, 3), (1, 3), 5), Some(false));
+    for changed in [(1, 2), (1, 7), (1, 9), (2, 8)] {
+        assert_eq!(advance((1, 3), changed, 5), None)
+    }
+    assert_eq!(advance((1, u32::MAX), (1, 4), 5), None);
+    let old = [100, 12, 1, 16];
+    let after = [138, 12, 1, 16];
+    assert!(stable_shift(old, after, after));
+    for bad in [
+        old,
+        [80, 12, 1, 16],
+        [138, 13, 1, 16],
+        [138, 12, 2, 16],
+        [138, 12, 1, 17],
+    ] {
+        assert!(!stable_shift(old, bad, bad));
+        assert!(!stable_shift(old, after, bad));
     }
 }
