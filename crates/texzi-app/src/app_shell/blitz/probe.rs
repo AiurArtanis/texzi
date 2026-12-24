@@ -67,12 +67,61 @@ impl Evidence {
     }
 }
 
+// Only an explicitly unsupported cached property permits a direct
+// availability query. COM failures and malformed flags never imply absence.
+fn checked_value(
+    strict: Option<Option<bool>>,
+    query: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    match strict? {
+        Some(value) => Some(value),
+        None => query(),
+    }
+}
+
+#[test]
+fn native_edit_cannot_substitute_a_writable_range_for_an_unknown_value_provider() {
+    for value in [false, true] {
+        assert_eq!(
+            checked_value(Some(Some(value)), || panic!("cached")),
+            Some(value)
+        );
+        assert_eq!(
+            checked_value(Some(None), || direct_pattern(0, value)),
+            Some(value)
+        );
+    }
+    assert_eq!(checked_value(None, || panic!("property failed")), None);
+    for hr in [-1, 1] {
+        for ptr in [false, true] {
+            assert_eq!(checked_value(Some(None), || direct_pattern(hr, ptr)), None);
+        }
+    }
+    assert!(!can_witness(Some(false), Some(true), None));
+    assert!(!can_witness(Some(false), Some(true), Some(true)));
+}
+
+// A text range alone may be a terminal surface, even without console
+// process mapping. Never promote it to an ordinary input on ReadOnly=false.
+fn needs_prompt(mapped: bool, kind: Evidence, text_edit: bool) -> bool {
+    mapped || (kind == Evidence::FocusedDocument && !text_edit)
+}
+#[test]
+fn text_only_documents_require_explicit_prompt_confirmation() {
+    for mapped in [false, true] {
+        assert!(needs_prompt(mapped, Evidence::FocusedDocument, false));
+    }
+    assert!(!needs_prompt(false, Evidence::FocusedDocument, true));
+    assert!(!needs_prompt(false, Evidence::FocusedEdit, false));
+    assert!(!needs_prompt(false, Evidence::FocusedEdit, true));
+}
 fn can_witness(value: Option<bool>, text: Option<bool>, range_readonly: Option<bool>) -> bool {
     text == Some(true)
         && match value {
             // The caller checked CurrentIsReadOnly on the live Value provider.
             Some(true) => true,
-            Some(false) | None => range_readonly == Some(false),
+            Some(false) => range_readonly == Some(false),
+            None => false,
         }
 }
 
@@ -82,7 +131,7 @@ fn text_only_edit_requires_explicit_writable_range() {
     for missing in [None, Some(true)] {
         assert!(!can_witness(Some(false), Some(true), missing));
     }
-    assert!(can_witness(None, Some(true), Some(false)));
+    assert!(!can_witness(None, Some(true), Some(false)));
     assert!(!can_witness(None, Some(true), None));
     for missing in [None, Some(false)] {
         assert!(!can_witness(Some(true), missing, Some(false)));
@@ -521,7 +570,9 @@ fn start() -> Option<SyncSender<Request>> {
                                 } else {
                                     evidence = Evidence::NoReceipt;
                                 }
-                            } else if let Some(t) = Target::at_caret(&req.identity) {
+                            } else if let Some(t) =
+                                Target::at_caret(&req.identity, host.2.is_some())
+                            {
                                 // SAFETY: same guarded focused leaf, metadata only.
                                 let pattern = unsafe {
                                     leaf.GetCurrentPatternAs::<IUIAutomationTextPattern>(
@@ -949,8 +1000,16 @@ fn observe(
             return None;
         }
         phase(3);
-        let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
-        let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
+        let value_available = Some(checked_value(
+            bit(UIA_IsValuePatternAvailablePropertyId),
+            || available(&leaf, UIA_ValuePatternId, None),
+        )?);
+        let text_available = Some(available(
+            &leaf,
+            UIA_TextPatternId,
+            bit(UIA_IsTextPatternAvailablePropertyId)?,
+        )?);
+        let text_edit = text_edit_available(&leaf, bit(UIA_IsTextEditPatternAvailablePropertyId)?)?;
         if ty == UIA_GroupControlTypeId {
             // A contenteditable host may expose Group. Require actual editing
             // patterns and a writable, owned selection; Group alone says nothing.
@@ -960,11 +1019,7 @@ fn observe(
                 flag(UIA_IsKeyboardFocusablePropertyId),
                 text_available,
                 flag(UIA_IsTextEditPatternAvailablePropertyId),
-                available(
-                    &leaf,
-                    UIA_ValuePatternId,
-                    bit(UIA_IsValuePatternAvailablePropertyId)?,
-                )?,
+                value_available?,
                 available(
                     &leaf,
                     UIA_TextPattern2Id,
@@ -975,19 +1030,14 @@ fn observe(
             }
         }
         if mapped.is_some()
-            && (available(
-                &leaf,
-                UIA_ValuePatternId,
-                bit(UIA_IsValuePatternAvailablePropertyId)?,
-            )? || available(
-                &leaf,
-                UIA_TextPattern2Id,
-                bit(UIA_IsTextPattern2AvailablePropertyId)?,
-            )? || available(
-                &leaf,
-                UIA_TextEditPatternId,
-                bit(UIA_IsTextEditPatternAvailablePropertyId)?,
-            )? || text_available != Some(true))
+            && (value_available?
+                || available(
+                    &leaf,
+                    UIA_TextPattern2Id,
+                    bit(UIA_IsTextPattern2AvailablePropertyId)?,
+                )?
+                || text_edit
+                || text_available != Some(true))
         {
             return Some(Evidence::Unsupported);
         }
@@ -1010,7 +1060,7 @@ fn observe(
         }
         phase(4);
         // A missing/unsupported property value is not an explicit false.
-        let text_edit = text_edit_available(&leaf, flag(UIA_IsTextEditPatternAvailablePropertyId))?;
+
         if text_edit {
             if !current() {
                 return None;
@@ -1084,7 +1134,14 @@ fn observe(
                 }
                 (pattern, range)
             };
-            let cell = if let Some((hwnd, ..)) = mapped {
+            let cell = if needs_prompt(mapped.is_some(), kind, text_edit) {
+                if mapped.is_none()
+                    && (flag(UIA_IsKeyboardFocusablePropertyId) != Some(true)
+                        || value_available != Some(false))
+                {
+                    return Some(Evidence::Unsupported);
+                }
+                let hwnd = source.original_window().0;
                 phase(26);
                 Some(console::visible(hwnd, &range, unknown)?)
             } else {

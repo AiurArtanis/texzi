@@ -54,6 +54,16 @@ impl DraftClick {
             complete(&surface, &w, entry, CONTINUE);
         }
     }
+    fn switch(&self, expected: u32, previous: u32) {
+        let from = self.0.load(Ordering::Acquire);
+        if previous == 0
+            || previous != expected
+            || !matches!(from, WAIT | PRESS)
+            || !self.change(from, SWITCH)
+        {
+            self.cancel();
+        }
+    }
     pub fn cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire) == LOST
     }
@@ -142,12 +152,8 @@ pub(crate) fn switching(surface: &Surface, id: NodeId, active: bool, previous_th
     {
         if !active || Instant::now() >= e.until {
             e.state.cancel();
-        } else if e.state.entered() == Some(false)
-            && (previous_thread == 0
-                || previous_thread != e.previous.1
-                || !e.state.change(WAIT, SWITCH))
-        {
-            e.state.cancel();
+        } else {
+            e.state.switch(e.previous.1, previous_thread);
         }
     }
 }
@@ -175,7 +181,7 @@ pub(crate) fn first(surface: &Surface, id: NodeId) {
     {
         w.draft_first_focus.set(Some(sample(surface, &w)));
         if let Some(entry) = w.click.borrow().as_ref()
-            && entry.state.entered() == Some(false)
+            && entry.state.0.load(Ordering::Acquire) != SWITCH
         {
             entry.state.cancel();
         }
@@ -212,7 +218,7 @@ pub(crate) fn down(surface: &Rc<Surface>, id: NodeId, x: f32, y: f32) {
 }
 fn complete(surface: &Rc<Surface>, w: &AppWindow, entry: Entry, finished: u8) {
     let from = entry.state.0.load(Ordering::Acquire);
-    if !matches!(from, PRESS | SWITCH)
+    if from != SWITCH
         || w.hidden.get()
         || w.closed.get()
         || Instant::now() >= entry.until
@@ -246,7 +252,8 @@ fn manual_entry_is_one_way_and_only_completes_a_real_press() {
     let click = DraftClick(Arc::new(AtomicU8::new(WAIT)));
     assert!(!click.change(PRESS, READY));
     assert!(click.change(WAIT, PRESS));
-    assert!(click.change(PRESS, READY));
+    click.switch(11, 11);
+    assert!(click.change(SWITCH, READY));
     assert_eq!(click.entered(), Some(true));
     assert!(!click.change(WAIT, PRESS));
     let auxiliary = DraftClick(Arc::new(AtomicU8::new(WAIT)));
@@ -257,4 +264,16 @@ fn manual_entry_is_one_way_and_only_completes_a_real_press() {
     click.cancel();
     assert!(!click.change(PRESS, READY));
     assert!(click.cancelled());
+}
+
+#[test]
+fn prior_thread_must_match_even_for_direct_client_click() {
+    for initial in [WAIT, PRESS] {
+        for previous in [0, 12] {
+            let input = DraftClick(Arc::new(AtomicU8::new(initial)));
+            input.switch(11, previous);
+            assert!(input.cancelled());
+            assert!(!input.change(SWITCH, READY));
+        }
+    }
 }

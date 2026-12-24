@@ -371,6 +371,7 @@ pub(super) struct Target {
     process: Arc<OwnedHandle>,
     native: Option<(EditKind, InsertionPoint)>,
     provider: Option<ShortcutSource>,
+    prompt: bool,
     integrity: u32,
     source_name: Option<Arc<str>>,
     display: Option<DisplayId>,
@@ -485,13 +486,14 @@ impl Target {
             process,
             native: Some((kind, anchor)),
             provider: None,
+            prompt: false,
             integrity,
             source_name: None,
             display: None,
         })
     }
 
-    pub(super) fn at_caret(source: &ShortcutSource) -> Option<Self> {
+    pub(super) fn at_caret(source: &ShortcutSource, prompt: bool) -> Option<Self> {
         let root = source.focus.root;
         let edit = source.focus.focus?;
         let host = source.known_host();
@@ -512,6 +514,7 @@ impl Target {
                 .clone(),
             native: None,
             provider: Some(source.clone()),
+            prompt,
             integrity: 0x2000,
             source_name: host.map(Into::into),
             display: None,
@@ -524,6 +527,9 @@ impl Target {
     }
 
     pub(super) fn console(&self) -> bool {
+        self.prompt || self.mapped_console()
+    }
+    fn mapped_console(&self) -> bool {
         self.provider
             .as_ref()
             .is_some_and(|s| s.console_pid.is_some())
@@ -710,7 +716,7 @@ impl Target {
                 TargetFocus::Changed
             };
         }
-        if self.console() {
+        if self.mapped_console() {
             return if self
                 .provider
                 .as_ref()

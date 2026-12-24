@@ -56,6 +56,81 @@ pub(crate) const BLITZ_KEYBOARD_INPUT_ID: &str = "texzi.blitz.keyboard-input";
 #[cfg(windows)]
 const FIRST_PRESENT_LIMIT: Duration = Duration::from_millis(1500);
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryDecision {
+    Pending,
+    Automatic,
+    Manual,
+    Lost,
+}
+
+#[cfg(windows)]
+fn entry_decision(
+    visible_focused: bool,
+    (requested, foreground, body, result, first): (
+        bool,
+        bool,
+        bool,
+        Option<bool>,
+        Option<[bool; 3]>,
+    ),
+) -> EntryDecision {
+    use EntryDecision::*;
+    match (requested, result) {
+        (true, Some(false)) => {
+            if !foreground && first.is_none() {
+                Manual
+            } else {
+                Lost
+            }
+        }
+        (true, Some(true)) if foreground && body => Automatic,
+        (false, None)
+            if visible_focused && foreground && body && matches!(first, Some([true, true, _])) =>
+        {
+            Automatic
+        }
+        _ => Pending,
+    }
+}
+#[cfg(windows)]
+#[test]
+fn a_rejected_activation_never_becomes_automatic_on_early_switch() {
+    use EntryDecision::*;
+    let focus = Some([true; 3]);
+    for early in [true, false] {
+        assert_eq!(
+            entry_decision(early, (true, true, true, Some(false), focus)),
+            Lost
+        );
+        assert_eq!(
+            entry_decision(early, (true, false, false, Some(false), focus)),
+            Lost
+        );
+        assert_eq!(
+            entry_decision(early, (true, false, false, Some(false), None)),
+            Manual
+        );
+        assert_eq!(
+            entry_decision(early, (true, true, false, Some(true), focus)),
+            Pending
+        );
+        assert_eq!(
+            entry_decision(early, (true, true, true, Some(true), focus)),
+            Automatic
+        );
+    }
+    assert_eq!(
+        entry_decision(true, (false, true, true, None, focus)),
+        Automatic
+    );
+    assert_eq!(
+        entry_decision(false, (false, true, true, None, focus)),
+        Pending
+    );
+}
+
+#[cfg(windows)]
 pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
     nsh_platform_windows::WorkAreaWindow {
         window_id: WINDOW_ID,
@@ -241,6 +316,8 @@ pub(super) struct Blitz {
     #[cfg(windows)]
     click_pending: Signal<bool>,
     #[cfg(windows)]
+    auto_pending: Signal<bool>,
+    #[cfg(windows)]
     continue_entry: RefCell<Option<nsh_platform_windows::DraftClick>>,
     #[cfg(windows)]
     opening_registration: Cell<Option<nsh_platform_windows::NativeShortcutRegistration>>,
@@ -316,6 +393,8 @@ impl Blitz {
             opening_report: RefCell::default(),
             #[cfg(windows)]
             click_pending: signal(false),
+            #[cfg(windows)]
+            auto_pending: signal(false),
             #[cfg(windows)]
             continue_entry: RefCell::default(),
             #[cfg(windows)]
@@ -608,6 +687,10 @@ impl Blitz {
         #[cfg(windows)]
         {
             self.click_pending.set(false);
+            self.auto_pending.set(
+                self.opening_registration.get().is_some()
+                    && matches!(invocation, Invocation::External(_)),
+            );
             self.draft_open
                 .store(true, std::sync::atomic::Ordering::Release);
             self.ticket.replace(
@@ -1049,6 +1132,7 @@ impl Blitz {
         {
             self.show_insert()
                 && !self.click_pending.get()
+                && !self.auto_pending.get()
                 && !self.motion.folding()
                 && !self.sending.get()
                 && !self.gate.busy()
@@ -1265,6 +1349,7 @@ impl Blitz {
             entry.cancel();
         }
         let _ = self.click_pending.try_set(false);
+        let _ = self.auto_pending.try_set(false);
         if let Some(attempt) = self.pending.take() {
             if !attempt.cancel() {
                 trace("cancel", "already_dispatched");
@@ -1608,18 +1693,48 @@ impl Blitz {
                     let weak = Rc::downgrade(&owner);
                     let active = acquired.clone();
                     let fallback = click_source.clone();
+                    let limit = until.get();
                     spawn(async move {
-                        timer(Duration::from_millis(200)).await;
-                        if !active.get()
-                            && let Some(b) = weak.upgrade()
-                            && b.generation.get() == generation
-                            && b.ticket.borrow().is_some()
-                        {
-                            if let Some((reg, source)) = fallback
-                                && source.is_current()
-                                && !b.motion.folding.get_untracked()
-                            {
+                        let Some(b) = weak.upgrade() else { return };
+                        let valid =
+                            || b.generation.get() == generation && b.ticket.borrow().is_some();
+                        if let Some((reg, source)) = fallback {
+                            // A window focus event tracks loss only. Authorize the original
+                            // draft input via a fresh native sample, never via that event.
+                            loop {
+                                if !valid() {
+                                    return;
+                                }
+                                let state = run_on_main_thread(move || reg.draft_focus_snapshot())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                if !valid() {
+                                    return;
+                                }
+                                if nsh_core::time::now() >= limit
+                                    || b.motion.folding.get_untracked()
+                                {
+                                    b.revoke();
+                                    return;
+                                }
+                                match state.map(|x| entry_decision(focused, x)) {
+                                    Some(EntryDecision::Automatic) => {
+                                        active.set(true);
+                                        b.auto_pending.set(false);
+                                        return;
+                                    }
+                                    Some(EntryDecision::Manual) => break,
+                                    Some(EntryDecision::Lost) => {
+                                        b.revoke();
+                                        return;
+                                    }
+                                    _ => timer(Duration::from_millis(8)).await,
+                                }
+                            }
+                            if source.is_current() {
                                 b.click_pending.set(true);
+                                b.auto_pending.set(false);
                                 let until = std::time::Instant::now() + Duration::from_secs(6);
                                 let original = source.clone();
                                 let entry = run_on_main_thread(move || {
@@ -1689,6 +1804,11 @@ impl Blitz {
                             }
                             if b.generation.get() == generation {
                                 trace("activation", "visible_timeout");
+                                b.revoke();
+                            }
+                        } else {
+                            timer(Duration::from_millis(200)).await;
+                            if !active.get() && valid() {
                                 b.revoke();
                             }
                         }
@@ -3471,6 +3591,25 @@ mod tests {
                 &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
             );
             mounted.pump();
+        }
+
+        #[test]
+        fn early_window_focus_alone_cannot_release_an_external_ticket() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || blitz.auto_pending.set(true));
+            clock.advance_to(now() + Duration::from_millis(100));
+            draft_focus(&mut mounted, true);
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            mounted.pump();
+            assert_eq!(target.focus_attempts.get(), 0);
+            assert!(target.insertions.borrow().is_empty());
+            assert!(mounted.blitz.ticket.borrow().is_some());
+            draft_focus(&mut mounted, false);
+            assert!(mounted.blitz.ticket.borrow().is_none());
         }
 
         #[test]

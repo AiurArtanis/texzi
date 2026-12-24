@@ -380,3 +380,7 @@ or the explicit Continue writing action. Neither foreground nor keyboard
 focus alone completes it. An intervening window, a conflicting previous
 handle, or a stale action cannot supply an editor. The hotkey callback
 requests the same process-only grant before pinning source processes.
+
+A refused foreground request clears its automatic handoff. The outgoing
+thread must match for both a direct client press and a keyboard switch
+before the draft can complete manual entry.

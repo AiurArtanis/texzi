@@ -598,6 +598,10 @@ pub(crate) fn command(
                         windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd)
                     };
                     window.draft_foreground_result.set(Some(result.as_bool()));
+                    if !result.as_bool() {
+                        // A later switch is not a delayed native handoff.
+                        window.draft_focus_pending.take();
+                    }
                 } else {
                     crate::shell::request(hwnd, request);
                 }
