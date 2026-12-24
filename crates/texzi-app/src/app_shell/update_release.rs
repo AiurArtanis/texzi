@@ -170,7 +170,10 @@ fn read_offer(
     if release.draft || release.prerelease {
         return Err(CheckError::InvalidRelease);
     }
-    if version <= *current {
+    // The manually installed build2 follows the stable base despite SemVer ordering.
+    if version <= *current
+        || (current.to_string() == "0.7.2-build2" && version == semver::Version::new(0, 7, 2))
+    {
         return Ok(None);
     }
     if !cfg!(target_arch = "x86_64") {
@@ -323,6 +326,24 @@ pub(super) fn client(timeout: Duration) -> ureq::Agent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn manual_build_skips_its_base_but_checks_later_stable_assets() {
+        let current = semver::Version::parse("0.7.2-build2").unwrap();
+        let check = |tag: &str| {
+            read_offer(&current, Distribution::Portable, |url, _| {
+                assert_eq!(url, RELEASE_API);
+                Ok(
+                    json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[]})
+                        .to_string()
+                        .into_bytes(),
+                )
+            })
+        };
+        assert_eq!(check("v0.7.2"), Ok(None));
+        assert_eq!(check("v0.7.2-build2"), Err(CheckError::InvalidRelease));
+        assert_eq!(check("v0.7.3"), Err(CheckError::WrongPackage));
+    }
 
     #[test]
     fn installer_does_not_accept_a_portable_or_unsigned_release() {
