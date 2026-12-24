@@ -38,7 +38,7 @@ use windows_sys::Win32::{
 const BYTES: u64 = 81_603_584;
 const IMAGE: &str = "dce658951445a427a69a986f1bfdc78ac84d31665ec71fb7b03d8c2b93adc442";
 
-fn login(process: HANDLE) -> Option<(u32, i32, u32)> {
+pub(in crate::app_shell::blitz) fn login(process: HANDLE) -> Option<(u32, i32, u32)> {
     let mut token = std::ptr::null_mut();
     // SAFETY: query-only token handle is owned on success. Both fixed-size
     // buffers match their token information classes and remain live.

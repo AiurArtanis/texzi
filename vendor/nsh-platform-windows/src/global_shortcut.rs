@@ -84,6 +84,49 @@ pub struct NativeShortcutRegistration {
 }
 
 impl NativeShortcutRegistration {
+    fn draft_surface(self) -> Option<Rc<Surface>> {
+        HOT_KEYS.with(|h| {
+            h.try_borrow()
+                .ok()?
+                .iter()
+                .find(|k| k.registration == self)?
+                .surface
+                .upgrade()
+        })
+    }
+    pub fn settle_draft(self, entry: &crate::DraftEntry, last_source: std::time::Instant) {
+        if let Some(surface) = self.draft_surface() {
+            crate::app_window::draft_entry::settle(&surface, entry, last_source)
+        } else {
+            entry.cancel()
+        }
+    }
+    pub fn await_draft_entry(
+        self,
+        previous: (usize, u32),
+        until: std::time::Instant,
+        original: impl Fn() -> bool + 'static,
+        trace: Option<Arc<[std::sync::atomic::AtomicU8; 2]>>,
+    ) -> Option<crate::DraftEntry> {
+        let surface = self.draft_surface()?;
+        crate::app_window::draft_entry::arm(&surface, previous, until, Box::new(original), trace)
+    }
+    /// UI thread only. Returns (explicit focus reached platform, foreground,
+    /// draft input active, OS activation result) for the sole visible draft.
+    pub fn draft_focus_snapshot(
+        self,
+    ) -> Option<(bool, bool, bool, Option<bool>, Option<[bool; 3]>)> {
+        let surface = HOT_KEYS.with(|h| {
+            h.try_borrow()
+                .ok()?
+                .iter()
+                .find(|k| k.registration == self)?
+                .surface
+                .upgrade()
+        })?;
+        crate::app_window::draft_focus_snapshot(&surface)
+    }
+
     /// Called from WM_HOTKEY before enqueuing a cross-thread activation.
     pub fn foreground_input(self) -> Option<Option<nsh_core::NodeId>> {
         let surface = HOT_KEYS.with(|h| {

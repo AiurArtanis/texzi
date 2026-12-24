@@ -54,6 +54,101 @@ const CLOSE_CONTROL_ID: &str = "texzi.blitz.close";
 #[cfg(windows)]
 pub(crate) const BLITZ_KEYBOARD_INPUT_ID: &str = "texzi.blitz.keyboard-input";
 #[cfg(windows)]
+const FIRST_PRESENT_LIMIT: Duration = Duration::from_millis(1500);
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryDecision {
+    Pending,
+    Automatic,
+    Manual,
+    Lost,
+}
+
+#[cfg(windows)]
+fn entry_decision(
+    visible_focused: bool,
+    (requested, foreground, body, result, first): (
+        bool,
+        bool,
+        bool,
+        Option<bool>,
+        Option<[bool; 3]>,
+    ),
+) -> EntryDecision {
+    use EntryDecision::*;
+    match (requested, result) {
+        (true, Some(false)) => {
+            // WM_SETFOCUS can be local to a background queue (w010).
+            // Only the platform can arm, after rechecking the live source.
+            if !foreground && matches!(first, None | Some([false, true, false])) {
+                Manual
+            } else {
+                Lost
+            }
+        }
+        (true, Some(true)) if foreground && body => Automatic,
+        (false, None)
+            if visible_focused && foreground && body && matches!(first, Some([true, true, _])) =>
+        {
+            Automatic
+        }
+        _ => Pending,
+    }
+}
+#[cfg(windows)]
+#[test]
+fn a_rejected_activation_never_becomes_automatic_on_early_switch() {
+    use EntryDecision::*;
+    let focus = Some([true; 3]);
+    for early in [true, false] {
+        let local = Some([false, true, false]);
+        assert_eq!(
+            entry_decision(early, (true, false, false, Some(false), local)),
+            Manual
+        );
+        assert_eq!(
+            entry_decision(early, (true, true, false, Some(false), local)),
+            Lost
+        );
+        assert_eq!(
+            entry_decision(
+                early,
+                (true, false, false, Some(false), Some([true, true, false]))
+            ),
+            Lost
+        );
+        assert_eq!(
+            entry_decision(early, (true, true, true, Some(false), focus)),
+            Lost
+        );
+        assert_eq!(
+            entry_decision(early, (true, false, false, Some(false), focus)),
+            Lost
+        );
+        assert_eq!(
+            entry_decision(early, (true, false, false, Some(false), None)),
+            Manual
+        );
+        assert_eq!(
+            entry_decision(early, (true, true, false, Some(true), focus)),
+            Pending
+        );
+        assert_eq!(
+            entry_decision(early, (true, true, true, Some(true), focus)),
+            Automatic
+        );
+    }
+    assert_eq!(
+        entry_decision(true, (false, true, true, None, focus)),
+        Automatic
+    );
+    assert_eq!(
+        entry_decision(false, (false, true, true, None, focus)),
+        Pending
+    );
+}
+
+#[cfg(windows)]
 pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
     nsh_platform_windows::WorkAreaWindow {
         window_id: WINDOW_ID,
@@ -211,6 +306,7 @@ pub(super) struct Blitz {
     gate: Rc<ModeGate>,
     invocation: Signal<Option<Invocation>>,
     warning: Signal<Option<DraftWarning>>,
+    prompt_confirmation: Signal<Option<(u64, u64)>>,
     #[cfg(windows)]
     unconfirmed_drafts: Signal<UnconfirmedDrafts>,
     #[cfg(windows)]
@@ -234,6 +330,17 @@ pub(super) struct Blitz {
     native_title: Cell<&'static str>,
     #[cfg(windows)]
     opening_source: RefCell<Option<windows::ShortcutSource>>,
+    opening_report: RefCell<Option<String>>,
+    #[cfg(windows)]
+    active_report: Cell<Option<Signal<String>>>,
+    #[cfg(windows)]
+    switch_pending: Signal<bool>,
+    #[cfg(windows)]
+    auto_pending: Signal<bool>,
+    #[cfg(windows)]
+    pending_entry: RefCell<Option<nsh_platform_windows::DraftEntry>>,
+    #[cfg(windows)]
+    opening_registration: Cell<Option<nsh_platform_windows::NativeShortcutRegistration>>,
     host: WindowRef,
     window: RefCell<Option<WindowRef>>,
 }
@@ -279,6 +386,7 @@ impl Blitz {
             gate,
             invocation: signal_with(None, SignalEquals::Never),
             warning: signal(None),
+            prompt_confirmation: signal(None),
             #[cfg(windows)]
             unconfirmed_drafts,
             #[cfg(windows)]
@@ -302,6 +410,17 @@ impl Blitz {
             native_title: Cell::new(""),
             #[cfg(windows)]
             opening_source: RefCell::default(),
+            opening_report: RefCell::default(),
+            #[cfg(windows)]
+            active_report: Cell::default(),
+            #[cfg(windows)]
+            switch_pending: signal(false),
+            #[cfg(windows)]
+            auto_pending: signal(false),
+            #[cfg(windows)]
+            pending_entry: RefCell::default(),
+            #[cfg(windows)]
+            opening_registration: Cell::default(),
             host: current_window(),
             window: RefCell::default(),
         })
@@ -589,6 +708,11 @@ impl Blitz {
         self.submit_keys.reset();
         #[cfg(windows)]
         {
+            self.switch_pending.set(false);
+            self.auto_pending.set(
+                self.opening_registration.get().is_some()
+                    && matches!(invocation, Invocation::External(_)),
+            );
             self.draft_open
                 .store(true, std::sync::atomic::Ordering::Release);
             self.ticket.replace(
@@ -890,6 +1014,10 @@ impl Blitz {
     }
 
     fn footer_status(&self) -> String {
+        #[cfg(windows)]
+        if self.switch_pending.get() {
+            return crate::i18n::text("blitz.switchDraft").into();
+        }
         if self.sending.get() {
             return crate::i18n::text("blitz.inserting").into();
         }
@@ -922,6 +1050,9 @@ impl Blitz {
                 Some(DraftWarning::Refused) => "blitz.notInserted",
                 Some(DraftWarning::InsertRefused) => "blitz.insertRefused",
                 _ if self.internal_collection() => "blitz.independent",
+                _ if self.show_insert() && self.needs_prompt_confirmation() => {
+                    "blitz.promptWarning"
+                }
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => self.invocation.with(|mode| match mode {
                     Some(Invocation::NoAdapter(..)) => "blitz.noAdapter",
@@ -980,10 +1111,50 @@ impl Blitz {
         false
     }
 
+    fn is_console(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.invocation.with(|i| match i {
+                Some(Invocation::External(t)) => t.console(),
+                #[cfg(test)]
+                Some(Invocation::WritebackProbe(t)) => t.prompt.get(),
+                _ => false,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    fn needs_prompt_confirmation(&self) -> bool {
+        if !self.is_console() {
+            return false;
+        }
+        self.source.track();
+        self.source.snapshot().map_or(true, |s| {
+            self.prompt_confirmation.get() != Some((self.generation.get(), s.revision))
+        })
+    }
+    fn confirm_prompt(&self) {
+        if self.is_console()
+            && self.can_send()
+            && self.needs_prompt_confirmation()
+            && let Ok((snapshot, text)) = self.markdown_payload()
+            && prompt_line(&text)
+        {
+            // This action never sends. Only a separate explicit insertion
+            // can consume this confirmation for the same draft revision.
+            self.prompt_confirmation
+                .set(Some((self.generation.get(), snapshot.revision)));
+        }
+    }
+
     fn can_send(&self) -> bool {
         #[cfg(windows)]
         {
             self.show_insert()
+                && !self.switch_pending.get()
+                && !self.auto_pending.get()
                 && !self.motion.folding()
                 && !self.sending.get()
                 && !self.gate.busy()
@@ -1007,6 +1178,16 @@ impl Blitz {
             let Ok((snapshot, text)) = self.markdown_payload() else {
                 return;
             };
+            if self.is_console()
+                && !prompt_ready(
+                    self.prompt_confirmation.get_untracked(),
+                    self.generation.get(),
+                    snapshot.revision,
+                    &text,
+                )
+            {
+                return;
+            }
             let Some(permit) = self.ticket.take() else {
                 return;
             };
@@ -1109,6 +1290,7 @@ impl Blitz {
                     return;
                 }
                 let cue = windows::landing::Cue::new(&target, &text);
+                let receipt = target.receipt_stage.clone();
                 let activate = target.clone();
                 let observed = target.clone();
                 let prewrite = blitz.clone();
@@ -1129,6 +1311,12 @@ impl Blitz {
                     },
                     move || observed.focus_state(Some(origin)),
                     move || async move {
+                        if target.provider_source().is_some() {
+                            if !prewrite.current_attempt(&writing) {
+                                return Err(windows::InsertError::NotDelivered);
+                            }
+                            return probe::submit(target, origin, text, writing, deadline).await;
+                        }
                         if !prewrite.current_attempt(&writing)
                             || !target.revalidate(deadline).await
                             || !prewrite.current_attempt(&writing)
@@ -1144,6 +1332,14 @@ impl Blitz {
                     },
                 )
                 .await;
+                if result == Err(windows::InsertError::Unconfirmed)
+                    && blitz.generation.get() == attempt.generation
+                    && let (Some(report), Some(stage)) = (blitz.active_report.get(), receipt)
+                    && let Some(line) = untracked(|| report.try_get())
+                {
+                    let code = stage.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = report.try_set(format!("{line}/r{code}"));
+                }
                 blitz.finish_writeback(result, &attempt, cue);
             });
         }
@@ -1180,6 +1376,11 @@ impl Blitz {
     #[cfg(windows)]
     fn revoke(&self) {
         let armed = self.ticket.take().is_some();
+        if let Some(entry) = self.pending_entry.take() {
+            entry.cancel();
+        }
+        let _ = self.switch_pending.try_set(false);
+        let _ = self.auto_pending.try_set(false);
         if let Some(attempt) = self.pending.take() {
             if !attempt.cancel() {
                 trace("cancel", "already_dispatched");
@@ -1227,6 +1428,20 @@ impl Blitz {
             Err(windows::InsertError::NotDelivered) => {
                 trace("dispatch", "rejected_prewrite");
                 self.warning.set(Some(DraftWarning::InsertRefused))
+            }
+            Err(windows::InsertError::PlacementObserved) => {
+                // The destination only proved placement. Retain the draft and
+                // replay guard even though the writing surface can be dismissed.
+                trace("verify", "placement_only");
+                self.remember_unknown(attempt.fingerprint);
+                if !self.gate.busy()
+                    && self
+                        .source
+                        .snapshot()
+                        .is_ok_and(|s| s.revision == attempt.revision)
+                {
+                    self.close_draft();
+                }
             }
             Err(windows::InsertError::Unconfirmed) => {
                 trace("verify", "unconfirmed");
@@ -1314,38 +1529,157 @@ impl Blitz {
             });
         }
         let window = current_window();
+        let report = self.opening_report.take().map(signal);
+        #[cfg(windows)]
+        self.active_report.set(report);
+        #[cfg(windows)]
+        let registration = self.opening_registration.take();
+        #[cfg(windows)]
+        let switch_source = registration
+            .zip(self.opening_source.borrow().clone())
+            .filter(|_| {
+                matches!(
+                    self.invocation.get_untracked(),
+                    Some(Invocation::External(_))
+                )
+            });
+        #[cfg(windows)]
+        if let (Some(report), Some(registration)) = (report, registration) {
+            let owner = Rc::downgrade(&self);
+            let generation = self.generation.get();
+            spawn(async move {
+                for delay in [100, 400, 1100, 2400] {
+                    timer(Duration::from_millis(delay)).await;
+                    if owner.upgrade().is_none_or(|b| {
+                        b.generation.get() != generation || b.window.borrow().is_none()
+                    }) {
+                        return;
+                    }
+                    let sample = run_on_main_thread(move || registration.draft_focus_snapshot())
+                        .await
+                        .ok()
+                        .flatten();
+                    if owner.upgrade().is_none_or(|b| {
+                        b.generation.get() != generation || b.window.borrow().is_none()
+                    }) {
+                        return;
+                    }
+                    let bits = sample
+                        .map(|(requested, foreground, input, result, first)| {
+                            let first = first
+                                .map(|[f, h, i]| {
+                                    format!("/w{}{}{}", u8::from(f), u8::from(h), u8::from(i))
+                                })
+                                .unwrap_or_default();
+                            format!(
+                                "{}{}{}/s{}{first}",
+                                u8::from(requested),
+                                u8::from(foreground),
+                                u8::from(input),
+                                match result {
+                                    Some(true) => "1",
+                                    Some(false) => "0",
+                                    None => "-",
+                                }
+                            )
+                        })
+                        .unwrap_or_else(|| "-".into());
+                    if let Some(line) = untracked(|| report.try_get()) {
+                        let _ = report.try_set(format!("{line}/k{bits}"));
+                    }
+                }
+            });
+        }
         #[cfg(windows)]
         if let Some(source) = self.opening_source.take() {
             // A known foreground may have no safe insertion adapter. It still
             // gets the same normal activation request, only while unchanged.
-            let source = RefCell::new(Some(source));
+            let source = Rc::new(RefCell::new(Some(source)));
             let blitz = self.clone();
             let draft = window.clone();
             let generation = self.generation.get();
-            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            let requested = nsh_core::time::now();
+            let deadline = requested + FIRST_PRESENT_LIMIT;
+            // Native first_show drains and paints before the first visible
+            // report. While waiting, never reacquire a departed source.
+            let early = Rc::new(Cell::new(false));
+            let seen = early.clone();
+            let pending = Rc::downgrade(&source);
+            let owner = Rc::downgrade(&self);
+            spawn(async move {
+                loop {
+                    timer(Duration::from_millis(20)).await;
+                    let (Some(slot), Some(owner)) = (pending.upgrade(), owner.upgrade()) else {
+                        return;
+                    };
+                    if generation != owner.generation.get() || slot.borrow().is_none() {
+                        return;
+                    }
+                    if windows::active_blitz(owner.native_title.get()).is_some() {
+                        seen.set(true);
+                        // Actual activation may precede the engine's state report.
+                        if let Some(report) = report {
+                            report.update(|line| line.push_str("/native"));
+                        }
+                        return;
+                    }
+                    if nsh_core::time::now() >= deadline
+                        || !slot
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(windows::ShortcutSource::is_current)
+                    {
+                        slot.take();
+                        owner.revoke();
+                        if let Some(report) = report {
+                            report.update(|line| line.push_str("/interrupted"));
+                        }
+                        return;
+                    }
+                }
+            });
             effect(move || {
                 let Some(state) = draft.state().filter(|s| s.visible) else {
                     return;
                 };
                 let Some(source) = source.take() else { return };
-                if !state.focused
-                    && generation == blitz.generation.get()
-                    && !blitz.motion.folding.get_untracked()
-                    && std::time::Instant::now() < deadline
-                    && source.is_current()
-                    && match blitz.invocation.get_untracked() {
-                        Some(Invocation::External(target)) => target.has_focus(),
-                        Some(
-                            Invocation::NoAdapter(..)
-                            | Invocation::Expired(..)
-                            | Invocation::TextArea(..)
-                            | Invocation::UnverifiedHost(..)
-                            | Invocation::Unavailable(_),
-                        ) => true,
-                        _ => false,
-                    }
+                let visible = nsh_core::time::now()
+                    .saturating_duration_since(requested)
+                    .as_millis()
+                    .min(9999);
+                let result = if state.focused {
+                    "active"
+                } else if generation != blitz.generation.get()
+                    || blitz.motion.folding.get_untracked()
                 {
+                    "stale"
+                } else if nsh_core::time::now() >= deadline {
+                    "late"
+                } else if early.get() || !source.is_current() {
+                    "changed"
+                } else if !match blitz.invocation.get_untracked() {
+                    Some(Invocation::External(target)) => target.has_focus(),
+                    Some(
+                        Invocation::NoAdapter(..)
+                        | Invocation::Expired(..)
+                        | Invocation::TextArea(..)
+                        | Invocation::UnverifiedHost(..)
+                        | Invocation::Unavailable(_),
+                    ) => true,
+                    _ => false,
+                } {
+                    "guard"
+                } else if nsh_core::time::now() >= deadline {
+                    "late"
+                } else {
                     draft.focus();
+                    "request"
+                };
+                if !matches!(result, "active" | "request" | "stale") {
+                    blitz.revoke();
+                }
+                if let Some(report) = report {
+                    report.update(|line| line.push_str(&format!("/v{visible}/{result}")));
                 }
             });
         }
@@ -1360,16 +1694,9 @@ impl Blitz {
             let acquired = Rc::new(Cell::new(false));
             let generation = self.generation.get();
             let opened = nsh_core::time::now();
-            let local = matches!(
-                self.invocation.get_untracked(),
-                Some(Invocation::Workbench(_))
-            );
-            // Native first_show paints before reporting visible. Keep the original
-            // external bound. A local draft must both present promptly and then
-            // acquire within 200 ms of its first visible signal.
-            let until = Rc::new(Cell::new(
-                opened + Duration::from_millis(if local { 1500 } else { 200 }),
-            ));
+            // The total cap covers presentation and focus. The second
+            // deadline can only shorten it and starts at first visibility.
+            let until = Rc::new(Cell::new(opened + FIRST_PRESENT_LIMIT));
             let presented = Cell::new(false);
             if self.ticket.borrow().is_some() {
                 let cutoff = until.get();
@@ -1382,17 +1709,22 @@ impl Blitz {
                         && owner.generation.get() == generation
                         && owner.ticket.borrow().is_some()
                     {
+                        if owner.switch_pending.get_untracked() {
+                            return;
+                        }
                         trace("activation", "presentation_timeout");
                         owner.revoke();
                     }
                 });
             }
+            // One handoff per mounted draft. A WindowState update disposes
+            // the previous effect run, including any tasks it owns.
+            let draft_owner = Owner::current();
             effect(move || {
                 let state = draft.state();
                 let focused = state.as_ref().is_some_and(|s| s.visible && s.focused);
                 if state.is_some_and(|s| s.visible)
                     && !presented.replace(true)
-                    && local
                     && owner.generation.get() == generation
                 {
                     trace(
@@ -1410,24 +1742,216 @@ impl Blitz {
                     );
                     let weak = Rc::downgrade(&owner);
                     let active = acquired.clone();
-                    spawn(async move {
-                        timer(Duration::from_millis(200)).await;
-                        if !active.get()
-                            && let Some(b) = weak.upgrade()
-                            && b.generation.get() == generation
-                            && b.ticket.borrow().is_some()
-                        {
-                            trace("activation", "visible_timeout");
-                            b.revoke();
+                    let fallback = switch_source.clone();
+                    let limit = until.get();
+                    let handoff = async move {
+                        let Some(b) = weak.upgrade() else { return };
+                        let valid =
+                            || b.generation.get() == generation && b.ticket.borrow().is_some();
+                        if let Some((reg, source)) = fallback {
+                            // A window focus event tracks loss only. Authorize the original
+                            // draft input via a fresh native sample, never via that event.
+                            loop {
+                                if !valid() {
+                                    return;
+                                }
+                                let state = run_on_main_thread(move || reg.draft_focus_snapshot())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                if !valid() {
+                                    return;
+                                }
+                                if nsh_core::time::now() >= limit
+                                    || b.motion.folding.get_untracked()
+                                {
+                                    b.revoke();
+                                    return;
+                                }
+                                match state.map(|x| entry_decision(focused, x)) {
+                                    Some(EntryDecision::Automatic) => {
+                                        active.set(true);
+                                        b.auto_pending.set(false);
+                                        return;
+                                    }
+                                    Some(EntryDecision::Manual) => break,
+                                    Some(EntryDecision::Lost) => {
+                                        b.revoke();
+                                        return;
+                                    }
+                                    _ => timer(Duration::from_millis(8)).await,
+                                }
+                            }
+                            let mut last_source = std::time::Instant::now();
+                            if source.is_current() {
+                                b.switch_pending.set(true);
+                                b.auto_pending.set(false);
+                                let until = std::time::Instant::now() + Duration::from_secs(6);
+                                let original = source.clone();
+                                let lift = report.map(|_| {
+                                    std::sync::Arc::new(
+                                        [const { std::sync::atomic::AtomicU8::new(0) }; 2],
+                                    )
+                                });
+                                let trace_lift = lift.clone();
+                                let entry = run_on_main_thread(move || {
+                                    reg.await_draft_entry(
+                                        original.original_window(),
+                                        until,
+                                        move || original.is_current(),
+                                        trace_lift,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(entry) = entry {
+                                    if b.generation.get() != generation
+                                        || b.ticket.borrow().is_none()
+                                    {
+                                        entry.cancel();
+                                        return;
+                                    }
+                                    b.pending_entry.replace(Some(entry.clone()));
+                                    let mut diagnostic = report.zip(lift);
+                                    if let Some((line, lift)) = &diagnostic {
+                                        let code =
+                                            lift[0].load(std::sync::atomic::Ordering::Relaxed);
+                                        line.update(|v| v.push_str(&format!("/wait/z{code}")));
+                                    }
+                                    // Piggyback on the existing wait. No separate task or
+                                    // extension of the ticket to observe late cleanup.
+                                    let mut withdrawal = || {
+                                        if let Some((line, lift)) = &diagnostic {
+                                            let code =
+                                                lift[1].load(std::sync::atomic::Ordering::Relaxed);
+                                            if code != 0 {
+                                                if let Some(old) = untracked(|| line.try_get()) {
+                                                    let _ = line.try_set(format!("{old}/q{code}"));
+                                                }
+                                                diagnostic = None;
+                                            }
+                                        }
+                                    };
+                                    let reason = loop {
+                                        withdrawal();
+                                        if b.generation.get() != generation {
+                                            entry.cancel();
+                                            return;
+                                        }
+                                        if entry.cancelled() || b.ticket.borrow().is_none() {
+                                            break entry.failure_tag();
+                                        }
+                                        if std::time::Instant::now() >= until {
+                                            break match entry.failure_tag() {
+                                                "/dnoswitch" => "/dtime-noswitch",
+                                                "/dnotready" => "/dtime-notready",
+                                                _ => "/dtime",
+                                            };
+                                        }
+                                        // The foreground can move without another
+                                        // WM_ACTIVATEAPP on an already-active queue.
+                                        let checked = std::time::Instant::now();
+                                        if !entry.switched() && source.is_current() {
+                                            last_source = checked;
+                                        } else {
+                                            if !source.receiver_alive()
+                                                || windows::active_blitz(b.native_title.get())
+                                                    .is_none()
+                                            {
+                                                break "/dsource";
+                                            }
+                                            let pending = entry.clone();
+                                            if run_on_main_thread(move || {
+                                                reg.settle_draft(&pending, last_source)
+                                            })
+                                            .await
+                                            .is_err()
+                                            {
+                                                break "/dplatform";
+                                            }
+                                            if b.generation.get() != generation
+                                                || b.ticket.borrow().is_none()
+                                            {
+                                                entry.cancel();
+                                                return;
+                                            }
+                                        }
+                                        withdrawal();
+                                        if entry.cancelled() {
+                                            break entry.failure_tag();
+                                        }
+                                        match entry.entered() {
+                                            Some(true) => {
+                                                if !source.receiver_alive()
+                                                    || windows::active_blitz(b.native_title.get())
+                                                        .is_none()
+                                                {
+                                                    break "/dfocus";
+                                                }
+                                                active.set(true);
+                                                b.pending_entry.take();
+                                                b.switch_pending.set(false);
+                                                if let Some(line) = report {
+                                                    line.update(|v| {
+                                                        v.push_str("/entry111");
+                                                    });
+                                                }
+                                                return;
+                                            }
+                                            _ => {}
+                                        }
+                                        timer(Duration::from_millis(24)).await;
+                                    };
+                                    if let Some(line) = report
+                                        && let Some(old) = untracked(|| line.try_get())
+                                    {
+                                        let _ = line.try_set(format!("{old}{reason}"));
+                                    }
+                                    entry.cancel();
+                                }
+                            }
+                            if b.generation.get() == generation {
+                                trace("activation", "visible_timeout");
+                                b.revoke();
+                            }
+                        } else {
+                            #[cfg(test)]
+                            let probe = b.invocation.get_untracked();
+                            timer(Duration::from_millis(200)).await;
+                            #[cfg(test)]
+                            if let Some(Invocation::WritebackProbe(probe)) = probe {
+                                probe.wait_completions.update(|n| n + 1);
+                            }
+                            if !active.get() && valid() {
+                                b.revoke();
+                            }
                         }
+                    };
+                    draft_owner.run(|| {
+                        spawn(handoff);
                     });
                 }
                 if owner.generation.get() != generation {
                     return;
                 }
-                if !acquired.get() && focused && nsh_core::time::now() >= until.get() {
+                if !acquired.get()
+                    && focused
+                    && nsh_core::time::now() >= until.get()
+                    && !owner.switch_pending.get_untracked()
+                {
                     trace("activation", "late_focus");
                     owner.revoke();
+                }
+                if focused
+                    && !acquired.get()
+                    && let Some(report) = report
+                {
+                    let elapsed = nsh_core::time::now()
+                        .saturating_duration_since(opened)
+                        .as_millis()
+                        .min(9999);
+                    report.update(|line| line.push_str(&format!("/f{elapsed}")));
                 }
                 owner.focus_changed(&acquired, focused);
             });
@@ -1472,6 +1996,7 @@ impl Blitz {
             ))
             .child(
                 view()
+                    .test_id("texzi.blitz.body")
                     .flex_1()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
@@ -1525,7 +2050,7 @@ impl Blitz {
                         }
                     })),
             )
-            .child(crate::i18n::chrome(move || footer.actions()));
+            .child(crate::i18n::chrome(move || footer.actions(report)));
         #[cfg(windows)]
         let sheet = {
             let down = self.clone();
@@ -1634,7 +2159,7 @@ impl Blitz {
             )
     }
 
-    fn actions(self: &Rc<Self>) -> impl IntoElement + use<> {
+    fn actions(self: &Rc<Self>, report: Option<Signal<String>>) -> impl IntoElement + use<> {
         let copy = self.clone();
         let send = self.clone();
         let status = self.clone();
@@ -1642,7 +2167,14 @@ impl Blitz {
         let tone = self.clone();
         let empty = self.clone();
         let actions = self.clone();
-        let insert = computed(move || actions.show_insert());
+        #[cfg(windows)]
+        let waiting = self.switch_pending;
+        #[cfg(not(windows))]
+        let waiting = signal(false);
+        let insert = computed(move || !waiting.get() && actions.show_insert());
+        let prompt = self.clone();
+        let confirming = computed(move || insert.get() && prompt.needs_prompt_confirmation());
+        let confirm = self.clone();
         view()
             .test_id("texzi.blitz.actions")
             .h(px(38.))
@@ -1658,7 +2190,13 @@ impl Blitz {
                     .test_id("texzi.blitz.status")
                     .role(nsh_core::AccessibilityRole::Text)
                     .accessible(true)
-                    .label(move || message.get())
+                    .label(move || {
+                        let label = message.get();
+                        match &report {
+                            Some(report) => format!("{label} · {}", report.get()),
+                            None => label,
+                        }
+                    })
                     .text_color(move || color(tone.footer_ink()))
                     .text_size(px(11.5))
                     .min_w(px(0.))
@@ -1682,7 +2220,24 @@ impl Blitz {
                 move || copy.copy(),
             ))
             .child(when(
-                move || insert.get(),
+                move || confirming.get(),
+                move || {
+                    let confirm = confirm.clone();
+                    let available = confirm.clone();
+                    action_button(
+                        "texzi.blitz.confirm-prompt",
+                        crate::i18n::text("blitz.confirmPrompt"),
+                        move || {
+                            !available.can_send()
+                                || !available.draft().is_ok_and(|text| prompt_line(&text))
+                        },
+                        || true,
+                        move || confirm.confirm_prompt(),
+                    )
+                },
+            ))
+            .child(when(
+                move || insert.get() && !confirming.get(),
                 move || {
                     let send = send.clone();
                     let availability = send.clone();
@@ -1878,6 +2433,44 @@ where
             }
             windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL.min(remaining)).await,
         }
+    }
+}
+
+fn prompt_line(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32768
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+fn prompt_ready(
+    confirmation: Option<(u64, u64)>,
+    generation: u64,
+    revision: u64,
+    text: &str,
+) -> bool {
+    confirmation == Some((generation, revision)) && prompt_line(text)
+}
+#[test]
+fn console_confirmation_is_local_to_one_opening_and_one_ordinary_line() {
+    let proof = Some((2, 8));
+    assert!(prompt_ready(proof, 2, 8, "nihao"));
+    assert!(prompt_ready(proof, 2, 8, "你好🧭"));
+    assert!(!prompt_ready(None, 2, 8, "nihao"));
+    assert!(!prompt_ready(proof, 3, 8, "nihao"));
+    assert!(!prompt_ready(proof, 2, 9, "nihao"));
+    for unsafe_line in [
+        "",
+        "a\r",
+        "a\n",
+        "a\t",
+        "a\x1b",
+        "a\0",
+        "a\u{85}",
+        "a\u{2028}",
+        "a\u{2029}",
+    ] {
+        assert!(!prompt_ready(proof, 2, 8, unsafe_line));
     }
 }
 
@@ -2605,11 +3198,13 @@ mod tests {
         }
 
         pub(in super::super) struct WritebackProbe {
+            pub(in super::super) prompt: Cell<bool>,
             pub(in super::super) delivery: Result<(), InsertError>,
             pub(in super::super) insertions: RefCell<Vec<String>>,
             focus_restored: bool,
             pub(in super::super) focus: Cell<ProbeFocus>,
             focus_attempts: Cell<usize>,
+            pub(in super::super) wait_completions: Cell<usize>,
             pub(in super::super) write_checks: Cell<usize>,
         }
 
@@ -2803,7 +3398,14 @@ mod tests {
                             if let Some(label) = props.accessibility.label.as_deref()
                                 && matches!(
                                     label,
-                                    "关闭闪写" | "富文本" | "纯文本" | "清空" | "复制" | "回填"
+                                    "关闭闪写"
+                                        | "富文本"
+                                        | "纯文本"
+                                        | "清空"
+                                        | "复制"
+                                        | "回填"
+                                        | "已确认普通提示符"
+                                        | "继续写入"
                                 )
                             {
                                 self.controls.insert(
@@ -2868,11 +3470,13 @@ mod tests {
             focus_restored: bool,
         ) -> Rc<WritebackProbe> {
             Rc::new(WritebackProbe {
+                prompt: Cell::new(false),
                 delivery,
                 insertions: RefCell::default(),
                 focus_restored,
                 focus: Cell::new(ProbeFocus::Ready),
                 focus_attempts: Cell::new(0),
+                wait_completions: Cell::new(0),
                 write_checks: Cell::new(0),
             })
         }
@@ -3071,8 +3675,12 @@ mod tests {
         }
 
         fn draft_focus(mounted: &mut MountedWriteback, focused: bool) {
+            draft_state(mounted, focused, 440.);
+        }
+
+        fn draft_state(mounted: &mut MountedWriteback, focused: bool, width: f32) {
             use nsh_core::desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState};
-            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(440.), px(214.)));
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(width), px(214.)));
             let mut state =
                 WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
             state.visible = true;
@@ -3083,6 +3691,129 @@ mod tests {
                 &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
             );
             mounted.pump();
+        }
+
+        #[test]
+        fn first_visible_wait_survives_window_state_updates_without_restarting() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for resize in [false, true] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                draft_focus(&mut mounted, false);
+                clock.advance_to(now() + Duration::from_millis(120));
+                mounted.pump();
+                if resize {
+                    draft_state(&mut mounted, false, 462.);
+                }
+                assert!(mounted.blitz.ticket.borrow().is_some());
+                clock.advance_to(now() + Duration::from_millis(90));
+                mounted.pump();
+                assert!(
+                    mounted.blitz.ticket.borrow().is_none(),
+                    "lost first-visible deadline on resize={resize}"
+                );
+                assert_eq!(target.focus_attempts.get(), 0);
+                assert!(target.insertions.borrow().is_empty());
+            }
+        }
+
+        #[test]
+        fn focus_rerun_keeps_the_wait_but_closing_the_draft_cancels_it() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for close in [false, true] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                draft_focus(&mut mounted, false);
+                clock.advance_to(now() + Duration::from_millis(75));
+                draft_focus(&mut mounted, true);
+                clock.advance_to(now() + Duration::from_millis(25));
+                draft_focus(&mut mounted, false);
+                assert!(mounted.blitz.ticket.borrow().is_none());
+                if close {
+                    mounted.press("关闭闪写");
+                    assert_eq!(mounted.window, None);
+                }
+                clock.advance_to(now() + Duration::from_millis(250));
+                mounted.pump();
+                assert_eq!(target.wait_completions.get(), usize::from(!close));
+                assert_eq!(target.focus_attempts.get(), 0);
+                assert!(target.insertions.borrow().is_empty());
+            }
+        }
+
+        #[test]
+        fn early_window_focus_alone_cannot_release_an_external_ticket() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || blitz.auto_pending.set(true));
+            clock.advance_to(now() + Duration::from_millis(100));
+            draft_focus(&mut mounted, true);
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            mounted.pump();
+            assert_eq!(target.focus_attempts.get(), 0);
+            assert!(target.insertions.borrow().is_empty());
+            assert!(mounted.blitz.ticket.borrow().is_some());
+            draft_focus(&mut mounted, false);
+            assert!(mounted.blitz.ticket.borrow().is_none());
+        }
+
+        #[test]
+        fn window_focus_without_a_verified_body_handoff_cannot_send() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            let mut mounted = MountedWriteback::new(Some(target.clone()));
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || blitz.switch_pending.set(true));
+            mounted.pump();
+            draft_focus(&mut mounted, true);
+            assert!(!mounted.footer().contains("继续写入"));
+            assert!(!mounted.controls.contains_key("回填"));
+            // The binding must consume Ctrl+Enter rather than let Enter
+            // fall through to the editor. Check actual effects separately.
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            clock.advance_to(now() + Duration::from_millis(20));
+            mounted.pump();
+            assert_eq!(target.focus_attempts.get(), 0);
+            assert!(target.insertions.borrow().is_empty());
+            assert!(mounted.blitz.ticket.borrow().is_some());
+            assert!(mounted.blitz.pending.borrow().is_none());
+            assert_eq!(mounted.draft_and_warning(), (DRAFT.into(), None));
+            draft_focus(&mut mounted, false);
+            assert!(mounted.blitz.ticket.borrow().is_none());
+        }
+
+        #[test]
+        fn paint_before_first_visibility_does_not_spend_the_focus_window() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for (paint, focus, accepted) in [
+                (296, 40, true),
+                (296, 201, false),
+                (1490, 30, false),
+                (1501, 0, false),
+            ] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                clock.advance_to(now() + Duration::from_millis(paint));
+                mounted.pump();
+                draft_focus(&mut mounted, false);
+                clock.advance_to(now() + Duration::from_millis(focus));
+                draft_focus(&mut mounted, true);
+                assert_eq!(
+                    mounted.ctrl_enter(mounted.window.unwrap()),
+                    accepted,
+                    "paint={paint} focus={focus}"
+                );
+                clock.advance_to(now() + Duration::from_millis(10));
+                mounted.pump();
+                assert_eq!(target.insertions.borrow().len(), usize::from(accepted));
+            }
         }
 
         #[test]
@@ -3153,6 +3884,31 @@ mod tests {
             mounted.pump();
             assert_eq!((target.insertions.borrow().len(), mounted.closed), (0, 0));
             assert_eq!(mounted.draft_and_warning().0, format!("X{DRAFT}"));
+        }
+
+        #[test]
+        fn ordinary_prompt_confirmation_does_not_dispatch_until_separate_ctrl_enter() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let probe = probe(Ok(()), true);
+            probe.prompt.set(true);
+            let mut mounted = MountedWriteback::with_draft(Some(probe.clone()), "nihao");
+            let window = mounted.window.unwrap();
+            assert!(!mounted.controls.contains_key("回填"));
+            assert!(mounted.ctrl_enter(window));
+            mounted.pump();
+            assert_eq!(probe.focus_attempts.get(), 0);
+            mounted.press("已确认普通提示符");
+            assert_eq!(probe.focus_attempts.get(), 0);
+            assert!(probe.insertions.borrow().is_empty());
+            assert!(mounted.controls.contains_key("回填"));
+            assert!(mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            clock.advance_to(now() + FOCUS_SETTLE_INTERVAL);
+            mounted.pump();
+            assert_eq!(probe.focus_attempts.get(), 1);
+            assert_eq!(&*probe.insertions.borrow(), &["nihao"]);
         }
 
         #[test]
@@ -3555,46 +4311,51 @@ mod tests {
 
         #[test]
         fn closing_and_reopening_does_not_retry_an_unconfirmed_blitz_draft() {
-            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
-            let _clock = clock.enter();
-            let first = probe(Err(InsertError::Unconfirmed), true);
-            let mut mounted = MountedWriteback::new(Some(first.clone()));
-            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
-            clock.advance_to(now() + Duration::from_millis(1));
-            mounted.pump();
-            assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
-            let (draft, warning) = mounted.draft_and_warning();
-            assert_eq!(draft, DRAFT);
-            assert!(warning.is_some());
+            for outcome in [InsertError::Unconfirmed, InsertError::PlacementObserved] {
+                let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+                let _clock = clock.enter();
+                let first = probe(Err(outcome), true);
+                let mut mounted = MountedWriteback::new(Some(first.clone()));
+                assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+                assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
+                let (draft, warning) = mounted.draft_and_warning();
+                assert_eq!(draft, DRAFT);
+                assert!(warning.is_some());
 
-            mounted.press("关闭闪写");
-            assert_eq!(mounted.window, None);
-            assert_eq!(mounted.closed, 1);
-            let reopened = probe(Ok(()), true);
-            let window = mounted.open(Some(reopened.clone()));
-            mounted.ctrl_enter(window);
-            clock.advance_to(now() + Duration::from_millis(1));
-            mounted.pump();
-            assert!(
-                reopened.insertions.borrow().is_empty(),
-                "reopening the retained draft must not dispatch it again"
-            );
-            assert_eq!(reopened.focus_attempts.get(), 0);
-            assert_eq!(mounted.window, Some(window));
-            assert_eq!(mounted.closed, 1);
-            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert_eq!(mounted.footer(), crate::i18n::text("blitz.unknownStatus"));
-            assert!(!mounted.controls.contains_key("回填"));
-            assert!(!mounted.controls["复制"].1, "manual copy is available");
+                if outcome == InsertError::Unconfirmed {
+                    assert!(mounted.window.is_some());
+                    mounted.press("关闭闪写");
+                }
+                assert_eq!(mounted.window, None);
+                assert_eq!(mounted.closed, 1);
+                let reopened = probe(Ok(()), true);
+                let window = mounted.open(Some(reopened.clone()));
+                mounted.ctrl_enter(window);
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+                assert!(
+                    reopened.insertions.borrow().is_empty(),
+                    "reopening the retained draft must not dispatch it again"
+                );
+                assert_eq!(reopened.focus_attempts.get(), 0);
+                assert_eq!(mounted.window, Some(window));
+                assert_eq!(mounted.closed, 1);
+                assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+                assert_eq!(mounted.footer(), crate::i18n::text("blitz.unknownStatus"));
+                assert!(!mounted.controls.contains_key("回填"));
+                assert!(!mounted.controls["复制"].1, "manual copy is available");
 
-            assert_eq!(
-                mounted.open(None),
-                window,
-                "internal entry keeps the same window"
-            );
-            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
-            assert!(!mounted.controls.contains_key("回填"));
-            assert!(!mounted.controls["复制"].1);
+                assert_eq!(
+                    mounted.open(None),
+                    window,
+                    "internal entry keeps the same window"
+                );
+                assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+                assert!(!mounted.controls.contains_key("回填"));
+                assert!(!mounted.controls["复制"].1);
+            }
         }
 
         #[test]

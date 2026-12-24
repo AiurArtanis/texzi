@@ -1,6 +1,8 @@
-//! A single bounded, observation-only COM apartment. Nothing here activates
-//! a window, requests a value/name, or issues an editing command.
-use super::windows::{ShortcutSource, Target};
+//! Bounded COM apartment. A one-shot provider dispatch requires an explicit
+//! Submit request and the original leaf and caret. Never read an input’s Name or Value.
+mod console;
+mod status;
+use super::windows::{ObservedDelta, ShortcutSource, Target};
 use std::{
     sync::{
         Arc, OnceLock, Weak,
@@ -22,6 +24,10 @@ use windows::{
 };
 
 pub(super) const BUDGET: Duration = Duration::from_millis(120);
+// Only after a complete dispatch. Includes the initial render interval and
+// both observations; never used to acquire focus, submit, or extend a ticket.
+const PROXY_RECEIPT: Duration = Duration::from_millis(800);
+const FIRST_SAMPLE: Duration = Duration::from_millis(48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Evidence {
@@ -32,7 +38,14 @@ pub(super) enum Evidence {
     Unrelated,
     ReadOnly,
     NativeEdit,
+    CaretEdit,
+    VirtualEdit,
+    MissingPosition,
+    AmbiguousProxy,
     NoReceipt,
+    Submitted,
+    SubmittedProxy,
+    PlacementObserved,
     Confirmed,
     SelectionConflict,
     Composing,
@@ -47,6 +60,10 @@ impl Evidence {
             self,
             Self::FocusedEdit
                 | Self::FocusedDocument
+                | Self::CaretEdit
+                | Self::VirtualEdit
+                | Self::MissingPosition
+                | Self::AmbiguousProxy
                 | Self::NativeEdit
                 | Self::NoReceipt
                 | Self::ReadOnly
@@ -56,6 +73,54 @@ impl Evidence {
     }
 }
 
+// Only an explicitly unsupported cached property permits a direct
+// availability query. COM failures and malformed flags never imply absence.
+fn checked_value(
+    strict: Option<Option<bool>>,
+    query: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    match strict? {
+        Some(value) => Some(value),
+        None => query(),
+    }
+}
+
+#[test]
+fn native_edit_cannot_substitute_a_writable_range_for_an_unknown_value_provider() {
+    for value in [false, true] {
+        assert_eq!(
+            checked_value(Some(Some(value)), || panic!("cached")),
+            Some(value)
+        );
+        assert_eq!(
+            checked_value(Some(None), || direct_pattern(0, value)),
+            Some(value)
+        );
+    }
+    assert_eq!(checked_value(None, || panic!("property failed")), None);
+    for hr in [-1, 1] {
+        for ptr in [false, true] {
+            assert_eq!(checked_value(Some(None), || direct_pattern(hr, ptr)), None);
+        }
+    }
+    assert!(!can_witness(Some(false), Some(true), None));
+    assert!(!can_witness(Some(false), Some(true), Some(true)));
+}
+
+// A text range alone may be a terminal surface, even without console
+// process mapping. Never promote it to an ordinary input on ReadOnly=false.
+fn needs_prompt(mapped: bool, kind: Evidence, text_edit: bool) -> bool {
+    mapped || (kind == Evidence::FocusedDocument && !text_edit)
+}
+#[test]
+fn text_only_documents_require_explicit_prompt_confirmation() {
+    for mapped in [false, true] {
+        assert!(needs_prompt(mapped, Evidence::FocusedDocument, false));
+    }
+    assert!(!needs_prompt(false, Evidence::FocusedDocument, true));
+    assert!(!needs_prompt(false, Evidence::FocusedEdit, false));
+    assert!(!needs_prompt(false, Evidence::FocusedEdit, true));
+}
 fn can_witness(value: Option<bool>, text: Option<bool>, range_readonly: Option<bool>) -> bool {
     text == Some(true)
         && match value {
@@ -73,6 +138,7 @@ fn text_only_edit_requires_explicit_writable_range() {
         assert!(!can_witness(Some(false), Some(true), missing));
     }
     assert!(!can_witness(None, Some(true), Some(false)));
+    assert!(!can_witness(None, Some(true), None));
     for missing in [None, Some(false)] {
         assert!(!can_witness(Some(true), missing, Some(false)));
         assert!(!can_witness(Some(false), missing, Some(false)));
@@ -84,6 +150,7 @@ const PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_ProcessIdPropertyId,
     UIA_NativeWindowHandlePropertyId,
     UIA_HasKeyboardFocusPropertyId,
+    UIA_IsKeyboardFocusablePropertyId,
     UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId,
@@ -106,13 +173,20 @@ mod own_provider;
 // Some classic controls omit the cached availability property. Only a
 // successful direct query distinguishes an unsupported pattern from an error.
 fn text_edit_available(leaf: &IUIAutomationElement, cached: Option<bool>) -> Option<bool> {
+    available(leaf, UIA_TextEditPatternId, cached)
+}
+fn available(
+    leaf: &IUIAutomationElement,
+    id: UIA_PATTERN_ID,
+    cached: Option<bool>,
+) -> Option<bool> {
     if cached.is_some() {
         return cached;
     }
     // SAFETY: retain the COM result only long enough to inspect its presence.
     unsafe {
         let mut ptr = std::ptr::null_mut();
-        let hr = (leaf.vtable().GetCurrentPattern)(leaf.as_raw(), UIA_TextEditPatternId, &mut ptr);
+        let hr = (leaf.vtable().GetCurrentPattern)(leaf.as_raw(), id, &mut ptr);
         if !ptr.is_null() {
             drop(windows::core::IUnknown::from_raw(ptr));
         }
@@ -135,79 +209,359 @@ fn only_s_ok_null_confirms_a_missing_pattern() {
 }
 
 enum Check {
-    Bind,
+    Bind(Option<Arc<std::sync::atomic::AtomicU8>>),
     Recheck(Arc<()>),
+    Submit(
+        Target,
+        super::windows::Origin,
+        String,
+        super::delivery::Attempt,
+    ),
     Receipt(Target, String),
 }
 
 // This stays on the MTA. A window handle or a fresh provider with a
 // similar accessibility tree cannot supply the original document witness.
+struct Host(
+    usize,
+    IUIAutomationElement,
+    Option<console::Cell>,
+    UIA_CONTROLTYPE_ID,
+);
+
 struct Witness {
+    host: Host,
+    status: Option<status::Status>,
     token: Weak<()>,
     leaf: IUIAutomationElement,
-    pattern: IUIAutomationTextPattern,
+    pattern: Option<IUIAutomationTextPattern>,
+    caret: Option<Caret>,
+    position: Option<[i32; 4]>,
+}
+
+// Optional physical corroboration for renderers exposing an accessibility
+// proxy. Geometry may veto, but can never establish a selection by itself.
+fn physical_caret(source: &ShortcutSource) -> Option<[i32; 4]> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{CHILDID_SELF, OBJID_CARET},
+    };
+    let hwnd = HWND(source.focused_handle()? as _);
+    let mut raw = std::ptr::null_mut();
+    let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+    // SAFETY: request only the focused window's system caret object. Take
+    // ownership of its COM reference on this apartment, and read no text.
+    unsafe {
+        AccessibleObjectFromWindow(hwnd, OBJID_CARET.0 as u32, &IAccessible::IID, &mut raw).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let caret = IAccessible::from_raw(raw);
+        caret
+            .accLocation(
+                &mut x,
+                &mut y,
+                &mut w,
+                &mut h,
+                &(CHILDID_SELF as i32).into(),
+            )
+            .ok()?;
+    }
+    (w > 0 && h > 0).then_some([x, y, w, h])
+}
+
+// The provider owns its character units. Avoid walking the terminal's
+// scrollback or requiring a particular document start or coordinate system.
+struct Caret {
+    range: IUIAutomationTextRange,
+    at_start: bool,
+}
+
+// Some virtual input proxies always expose a collapsed selection at their
+// start, even while the actual insertion point moves within the editor.
+fn same_position(
+    required: bool,
+    captured: Option<[i32; 4]>,
+    live: impl FnOnce() -> Option<[i32; 4]>,
+) -> bool {
+    match captured {
+        Some(original) => live() == Some(original),
+        None => !required,
+    }
+}
+
+#[test]
+fn proxy_at_start_cannot_hide_a_real_caret_move_or_disappearance() {
+    let origin = Some([42, 13, 1, 20]);
+    assert!(same_position(true, origin, || origin));
+    assert!(!same_position(true, origin, || Some([36, 13, 1, 20])));
+    assert!(!same_position(true, origin, || None));
+    assert!(!same_position(true, None, || origin));
+    assert!(same_position(false, None, || panic!("text-only provider")));
+    assert!(!same_position(false, origin, || None));
+}
+
+// Chromium can return a tree selection even for a different text provider.
+// CompareEndpoints returns an ordering, not a character count.
+fn contains_caret(selection: i32, from_start: i32, from_end: i32) -> bool {
+    selection == 0 && from_start >= 0 && from_end <= 0
+}
+
+#[test]
+fn selection_must_be_collapsed_inside_the_focused_provider() {
+    for (start, end) in [(0, 0), (0, -8), (5, 0), (1, -1)] {
+        assert!(contains_caret(0, start, end));
+        assert!(!contains_caret(-1, start, end));
+    }
+    assert!(!contains_caret(0, -1, -2));
+    assert!(!contains_caret(0, 2, 1));
+}
+
+impl Caret {
+    fn read(pattern: &IUIAutomationTextPattern) -> Option<Self> {
+        let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+        // SAFETY: only clone one actual collapsed selection. Do not call Select.
+        unsafe {
+            let ranges = pattern.GetSelection().ok()?;
+            if ranges.Length().ok()? != 1 {
+                return None;
+            }
+            let range = ranges.GetElement(0).ok()?.Clone().ok()?;
+            let bounds = pattern.DocumentRange().ok()?;
+            let from_start = range.CompareEndpoints(start, &bounds, start).ok()?;
+            contains_caret(
+                range.CompareEndpoints(start, &range, end).ok()?,
+                from_start,
+                range.CompareEndpoints(end, &bounds, end).ok()?,
+            )
+            .then_some(Self {
+                range,
+                at_start: from_start == 0,
+            })
+        }
+    }
+
+    fn matches(&self, pattern: &IUIAutomationTextPattern) -> bool {
+        let Some(point) = Self::read(pattern) else {
+            return false;
+        };
+        // SAFETY: compare the original, still collapsed caret on this provider.
+        self.at_start == point.at_start
+            && [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End]
+                .into_iter()
+                .all(|side| unsafe {
+                    self.range.CompareEndpoints(side, &point.range, side) == Ok(0)
+                })
+    }
+
+    fn delta(&self, pattern: &IUIAutomationTextPattern) -> Option<(Self, IUIAutomationTextRange)> {
+        let after = Self::read(pattern)?;
+        let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+        // SAFETY: bound a private clone by the original and returned caret.
+        // Never select, move the actual caret or retrieve surrounding text.
+        unsafe {
+            if self
+                .range
+                .CompareEndpoints(start, &after.range, start)
+                .ok()?
+                >= 0
+            {
+                return None;
+            }
+            let span = self.range.Clone().ok()?;
+            span.MoveEndpointByRange(end, &after.range, start).ok()?;
+            if span.CompareEndpoints(start, &self.range, start).ok()? != 0
+                || span.CompareEndpoints(end, &after.range, start).ok()? != 0
+            {
+                return None;
+            }
+            Some((after, span))
+        }
+    }
 }
 
 impl Witness {
-    fn empty(&self, client: &IUIAutomation) -> bool {
-        // SAFETY: only opaque ranges and ownership are compared on this MTA.
-        unsafe {
-            let Ok(document) = self.pattern.DocumentRange() else {
-                return false;
-            };
-            document
-                .GetEnclosingElement()
-                .and_then(|owner| client.CompareElements(&self.leaf, &owner))
-                .is_ok_and(|same| same.as_bool())
-                && document.CompareEndpoints(
-                    TextPatternRangeEndpoint_Start,
-                    &document,
-                    TextPatternRangeEndpoint_End,
-                ) == Ok(0)
-        }
-    }
-    fn same(&self, client: &IUIAutomation, token: &Arc<()>, leaf: &IUIAutomationElement) -> bool {
+    fn same(
+        &self,
+        client: &IUIAutomation,
+        token: &Arc<()>,
+        leaf: &IUIAutomationElement,
+        host: &Host,
+    ) -> bool {
         self.token.ptr_eq(&Arc::downgrade(token)) &&
         // SAFETY: both proxies are kept on this MTA.
-        unsafe {client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
+        self.host.3==host.3 && self.host.0 == host.0 && unsafe {client.CompareElements(&self.host.1,&host.1).is_ok_and(|v|v.as_bool()) && client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
+    }
+
+    // Receipt-only path for an edit proxy whose UIA point stays at zero.
+    // Never infer successful delivery from a status label or a caret alone.
+    fn placement(
+        &self,
+        client: &IUIAutomation,
+        source: &ShortcutSource,
+        target: &Target,
+        expected: &str,
+        current: impl Fn() -> bool,
+    ) -> Option<()> {
+        let status = self.status.as_ref()?;
+        let before = self.position?;
+        let caret = self.caret.as_ref()?;
+        if !caret.at_start
+            || self.host.2.is_some()
+            || expected.len() > super::windows::MAX_RECEIPT_BYTES
+        {
+            return None;
+        }
+        let columns = status::columns(expected)?;
+        // Let the host consume the batch before inspecting its deferred
+        // status and system caret. No input, focus request or deadline reset.
+        let sample_at = Instant::now() + FIRST_SAMPLE;
+        target.stage(6);
+        loop {
+            if !current() {
+                return None;
+            }
+            let left = sample_at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(8)));
+        }
+        let mut first = None;
+        while current() {
+            let step = if first.is_none() { 10 } else { 30 };
+            target.stage(step);
+            let mut observed = None;
+            let mut indicator = None;
+            if observe(
+                client,
+                source,
+                &current,
+                &mut observed,
+                &|_| {},
+                &mut indicator,
+                true,
+            )? != Evidence::VirtualEdit
+            {
+                return None;
+            }
+            target.stage(step + 1);
+            let (leaf, host) = observed?;
+            if !self.same(client, &target.token, &leaf, &host) || host.2.is_some() {
+                return None;
+            }
+            target.stage(step + 2);
+            if !caret.matches(self.pattern.as_ref()?) {
+                return None;
+            }
+            target.stage(step + 3);
+            let point = physical_caret(source)?;
+            target.stage(step + 4);
+            // SAFETY: compare the live foreground leaf after the metadata reads.
+            if !current()
+                || !unsafe { client.CompareElements(&self.leaf, &client.GetFocusedElement().ok()?) }
+                    .ok()?
+                    .as_bool()
+            {
+                return None;
+            }
+            target.stage(step + 5);
+            let indicator = indicator?;
+            target.stage(step + 6);
+            let advanced =
+                status.advanced(client, &indicator, columns, || target.stage(step + 7))?;
+            target.stage(step + 8);
+            if status::sample(before, &mut first, point, advanced)? {
+                target.stage(50);
+                return current().then_some(());
+            }
+            target.stage(if first.is_some() {
+                20
+            } else if advanced {
+                21
+            } else {
+                22
+            });
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        None
     }
 
     fn confirms(
         &self,
         client: &IUIAutomation,
         expected: &str,
+        source: &ShortcutSource,
         current: impl Fn() -> bool,
     ) -> Option<()> {
         if expected.is_empty() || expected.len() > super::windows::MAX_RECEIPT_BYTES || !current() {
             return None;
         }
-        // SAFETY: query only the retained pattern of the *original* empty
-        // inbox Edit. No provider found after dispatch gets the draft. Never
-        // fetch its text. Compare the case-sensitive match with BOTH ends.
-        unsafe {
-            let document = self.pattern.DocumentRange().ok()?;
-            if !client
-                .CompareElements(&self.leaf, &document.GetEnclosingElement().ok()?)
-                .ok()?
-                .as_bool()
-                || !current()
-            {
-                return None;
-            }
-            let needle = windows::core::BSTR::from(expected);
-            let found = document.FindText(&needle, false, false).ok()?;
-            for end in [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End] {
-                if document.CompareEndpoints(end, &found, end).ok()? != 0 {
-                    return None;
+        let caret = self.caret.as_ref()?;
+        let pattern = self.pattern.as_ref()?;
+        // SAFETY: compare element identity only on the original apartment.
+        let focused = || {
+            current()
+                && unsafe {
+                    client
+                        .GetFocusedElement()
+                        .and_then(|live| client.CompareElements(&self.leaf, &live))
+                        .is_ok_and(|v| v.as_bool())
+                }
+        };
+        while current() {
+            if let Some((after, span)) = caret.delta(pattern) {
+                let exact = if let Some(before) = self.host.2
+                    && let Some(units) = console::plain_units(expected)
+                {
+                    // Only an explicitly confirmed prompt has a pinned cell.
+                    // FindText can return a one-past endpoint even on a bounded range.
+                    match console::echo(
+                        source.original_window().0,
+                        before,
+                        (&caret.range, &after.range),
+                        &span,
+                        units,
+                        expected,
+                        || after.matches(pattern) && focused() && current(),
+                    ) {
+                        Some(false) => return None,
+                        Some(true) => true,
+                        None => false,
+                    }
+                } else {
+                    // SAFETY: search only the clone between the two actual carets.
+                    unsafe {
+                        span.FindText(&windows::core::BSTR::from(expected), false, false)
+                            .is_ok_and(|found| {
+                                [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End]
+                                    .into_iter()
+                                    .all(|side| found.CompareEndpoints(side, &span, side) == Ok(0))
+                            })
+                    }
+                };
+                if exact {
+                    if let Some(before) = self.host.2 {
+                        let cell = console::visible(
+                            source.original_window().0,
+                            &after.range,
+                            before.unknown,
+                        )?;
+                        if !console::same_line(Some(before), Some(cell)) || !after.matches(pattern)
+                        {
+                            return None;
+                        }
+                    }
+                    return (focused() && current()).then_some(());
                 }
             }
-            current().then_some(())
+            std::thread::sleep(Duration::from_millis(6));
         }
+        None
     }
 }
 
-// Construct a witness only for a present provider with a proved empty
-// range in the original field. There is no length-only fallback.
+// A virtual receiver requires a present provider and explicit selection.
 fn eligible<P, W>(
     pattern: Option<P>,
     bind: impl FnOnce(P) -> W,
@@ -272,28 +626,123 @@ fn start() -> Option<SyncSender<Request>> {
                     Err(_) => break,
                 };
                 let mut leaf = None;
+                let mut status = None;
                 let current = || {
                     !req.reply.is_closed()
                         && Instant::now() < req.until
-                        && req.identity.is_current()
+                        && match &req.check {
+                            Check::Receipt(t, _) if t.provider_source().is_some() => {
+                                req.identity.same_receiver()
+                            }
+                            _ => req.identity.is_current(),
+                        }
                 };
-                let mut evidence = if current() && req.identity.ordinary_peer() {
+                let phase = |value| {
+                    if let Check::Bind(Some(phase)) = &req.check {
+                        phase.store(value, Ordering::Relaxed);
+                    }
+                };
+                // Never let preparing a packet (including the draft title
+                // query) separate a fresh provider observation from dispatch.
+                let prepared = match &req.check {
+                    Check::Submit(t, origin, text, attempt) if current() && attempt.live() => {
+                        t.prepare_unicode(*origin, text)
+                    }
+                    _ => None,
+                };
+                // A bound empty proxy requires two complete samples including
+                // the selection indicator. Do not spend the first round trip
+                // collecting a third sample without that indicator.
+                let mut evidence = if !current()
+                    || !req.identity.ordinary_peer()
+                    || (matches!(&req.check, Check::Submit(..)) && prepared.is_none())
+                {
+                    Evidence::Protected
+                } else if let Check::Receipt(t, text) = &req.check
+                    && witness.as_ref().is_some_and(|w| w.status.is_some())
+                {
+                    t.stage(5);
+                    match (client.as_ref(), witness.take()) {
+                        (Some(c), Some(w))
+                            if t.provider_source().is_some()
+                                && !t.console()
+                                && w.placement(c, &req.identity, t, text, || {
+                                    current() && t.has_focus()
+                                })
+                                .is_some() =>
+                        {
+                            Evidence::PlacementObserved
+                        }
+                        _ => Evidence::NoReceipt,
+                    }
+                } else {
                     client
                         .as_ref()
-                        .and_then(|c| observe(c, &req.identity, &current, &mut leaf))
+                        .and_then(|c| {
+                            observe(
+                                c,
+                                &req.identity,
+                                &current,
+                                &mut leaf,
+                                &phase,
+                                &mut status,
+                                matches!(req.check, Check::Bind(_) | Check::Submit(..)),
+                            )
+                        })
                         .unwrap_or(Evidence::Unavailable)
-                } else {
-                    Evidence::Protected
                 };
                 let mut native = None;
                 if current()
-                    && evidence == Evidence::NativeEdit
-                    && let (Some(c), Some(leaf)) = (&client, leaf)
+                    && matches!(
+                        evidence,
+                        Evidence::NativeEdit | Evidence::CaretEdit | Evidence::VirtualEdit
+                    )
+                    && let (Some(c), Some((leaf, host))) = (&client, leaf)
                 {
                     match &req.check {
-                        Check::Bind => {
+                        Check::Bind(_) => {
+                            phase(if host.2.is_some_and(|cell| cell.unknown.contains(&true)) {
+                                27
+                            } else {
+                                5
+                            });
                             witness = None;
-                            if let Some(t) = req.identity.target(req.until) {
+                            if evidence == Evidence::NativeEdit {
+                                // Never fall through to system keyboard input on
+                                // a refused Standard Edit (selection, capacity...).
+                                if let Some(t) = req.identity.target(req.until)
+                                    && current()
+                                {
+                                    witness = Some(Witness {
+                                        host,
+                                        token: Arc::downgrade(&t.token),
+                                        // SAFETY: hold the original provider for a bounded
+                                        // receipt if it exists; never query Value for text.
+                                        pattern: unsafe {
+                                            leaf.GetCurrentPatternAs(UIA_TextPatternId).ok()
+                                        },
+                                        leaf,
+                                        caret: None,
+                                        position: None,
+                                        status: None,
+                                    });
+                                    if let Some(w) = &mut witness {
+                                        w.caret = w.pattern.as_ref().and_then(Caret::read);
+                                    }
+                                    if witness.as_ref().is_some_and(|w| {
+                                        w.host.3 != UIA_DocumentControlTypeId || w.caret.is_some()
+                                    }) {
+                                        native = Some(t);
+                                    } else {
+                                        witness = None;
+                                        evidence = Evidence::NoReceipt;
+                                    }
+                                } else {
+                                    evidence = Evidence::NoReceipt;
+                                }
+                            } else if let Some(t) =
+                                Target::at_caret(&req.identity, host.2.is_some())
+                            {
                                 // SAFETY: same guarded focused leaf, metadata only.
                                 let pattern = unsafe {
                                     leaf.GetCurrentPatternAs::<IUIAutomationTextPattern>(
@@ -304,13 +753,25 @@ fn start() -> Option<SyncSender<Request>> {
                                 witness = eligible(
                                     pattern,
                                     |pattern| Witness {
+                                        host,
+                                        status,
                                         token: Arc::downgrade(&t.token),
                                         leaf,
-                                        pattern,
+                                        position: physical_caret(&req.identity),
+                                        caret: Caret::read(&pattern),
+                                        pattern: Some(pattern),
                                     },
-                                    |w| current() && w.empty(c) && current(),
+                                    |w| current() && w.caret.is_some(),
                                 );
-                                if witness.is_some() {
+                                if evidence == Evidence::VirtualEdit
+                                    && witness.as_ref().is_some_and(|w| {
+                                        w.position.is_none()
+                                            && w.caret.as_ref().is_some_and(|p| p.at_start)
+                                    })
+                                {
+                                    witness = None;
+                                    evidence = Evidence::MissingPosition;
+                                } else if witness.is_some() {
                                     native = Some(t);
                                 } else {
                                     evidence = Evidence::NoReceipt;
@@ -318,28 +779,127 @@ fn start() -> Option<SyncSender<Request>> {
                             }
                         }
                         Check::Recheck(token) => {
-                            if witness
-                                .as_ref()
-                                .is_some_and(|w| w.same(c, token, &leaf) && current() && w.empty(c))
+                            if let Some(w) = &witness
+                                && w.same(c, token, &leaf, &host)
                                 && current()
                             {
-                                native = req.identity.target(req.until);
+                                if evidence == Evidence::NativeEdit
+                                    && w.pattern.as_ref().is_none_or(|p| {
+                                        w.caret.as_ref().is_some_and(|a| a.matches(p))
+                                    })
+                                    && current()
+                                {
+                                    native = req.identity.target(req.until);
+                                }
+                            }
+                        }
+                        Check::Submit(t, _, _, attempt) => {
+                            if let (Some(w), Some(batch)) = (&witness, prepared)
+                                && w.same(c, &t.token, &leaf, &host)
+                                && w.host.2 == host.2
+                                && match (&w.status, &status) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => a.same(c, b),
+                                    _ => false,
+                                }
+                                && current()
+                            {
+                                // SAFETY: compare only element identity immediately before dispatch.
+                                let focused = || unsafe {
+                                    c.GetFocusedElement()
+                                        .and_then(|live| c.CompareElements(&w.leaf, &live))
+                                        .is_ok_and(|same| same.as_bool())
+                                };
+                                if !same_position(
+                                    evidence == Evidence::VirtualEdit
+                                        && w.caret.as_ref().is_some_and(|p| p.at_start),
+                                    w.position,
+                                    || physical_caret(&req.identity),
+                                ) {
+                                    super::trace("submit", "physical_caret_changed");
+                                } else if !w.caret.as_ref().is_some_and(|point| {
+                                    w.pattern.as_ref().is_some_and(|p| point.matches(p))
+                                }) {
+                                    super::trace("submit", "selection_changed");
+                                } else if batch.dispatch(attempt, req.until, || {
+                                    current() && focused() && current()
+                                }) {
+                                    evidence = completed_batch(
+                                        evidence,
+                                        w.status.as_ref().map(|s| s.zero_area),
+                                        status.as_ref().map(|s| s.zero_area),
+                                    );
+                                }
+                            } else {
+                                super::trace("submit", "leaf_changed");
                             }
                         }
                         Check::Receipt(t, text) => {
                             if let Some(original) = witness.take()
-                                && original.same(c, &t.token, &leaf)
-                                && original
-                                    .confirms(c, text, || current() && t.has_focus())
-                                    .is_some()
+                                && original.same(c, &t.token, &leaf, &host)
+                                && t.console() == original.host.2.is_some()
+                                && console::receipt_start(original.host.2, host.2)
+                                && current()
                             {
-                                evidence = Evidence::Confirmed;
+                                let native = t.provider_source().is_none();
+                                let delta = !native
+                                    || (evidence == Evidence::NativeEdit
+                                        && t.standard_delta(text, req.until));
+                                if native && delta && original.pattern.is_none() {
+                                    super::trace("receipt", "native_delta_only");
+                                }
+                                if delta
+                                    && original
+                                        .confirms(c, text, &req.identity, || {
+                                            current() && t.has_focus()
+                                        })
+                                        .is_some()
+                                {
+                                    evidence = Evidence::Confirmed;
+                                }
                             }
                         }
                     }
                 }
-                let _ = req.reply.send((evidence, native));
+                // Reading the selection, attributes and caret can itself span
+                // a change between virtual inputs sharing the same HWND.
+                if matches!(&req.check, Check::Bind(_)) && native.is_some() {
+                    // SAFETY: both elements belong to this observer apartment.
+                    let same = current()
+                        && client
+                            .as_ref()
+                            .zip(witness.as_ref())
+                            .is_some_and(|(c, w)| unsafe {
+                                c.GetFocusedElement()
+                                    .and_then(|live| c.CompareElements(&w.leaf, &live))
+                                    .is_ok_and(|matched| matched.as_bool())
+                            })
+                        && current();
+                    if !same {
+                        native = None;
+                        witness = None;
+                        evidence = Evidence::Unrelated;
+                    }
+                }
+                if cfg!(debug_assertions)
+                    && std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                {
+                    let stage = match req.check {
+                        Check::Bind(_) => "bind",
+                        Check::Recheck(_) => "recheck",
+                        Check::Submit(..) => "submit",
+                        Check::Receipt(..) => "receipt",
+                    };
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "blitz stage={stage} evidence={evidence:?} physical={}",
+                        witness.as_ref().is_some_and(|w| w.position.is_some())
+                    );
+                }
                 BUSY.store(false, Ordering::Release);
+                let _ = req.reply.send((evidence, native));
             }
             drop(witness);
             drop(client);
@@ -351,11 +911,43 @@ fn start() -> Option<SyncSender<Request>> {
     Some(send)
 }
 
+type Pending = Result<oneshot::Receiver<(Evidence, Option<Target>)>, Evidence>;
+pub(super) struct Preflight {
+    pending: Pending,
+    phase: Option<Arc<std::sync::atomic::AtomicU8>>,
+}
+// Enqueue at the hotkey, before display lookup and the engine hop. No COM
+// calls or waits here. A dropped notice closes its own single-use reply.
+pub(super) fn begin_preflight(identity: &ShortcutSource, until: Instant) -> Preflight {
+    // Per-request, metadata-only diagnostics. A late worker cannot overwrite a
+    // subsequent invocation. Never expose a handle, process, text or position.
+    let phase = (std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+    .then(|| Arc::new(std::sync::atomic::AtomicU8::new(0)));
+    Preflight {
+        pending: enqueue(Check::Bind(phase.clone()), identity, until),
+        phase,
+    }
+}
 pub(super) async fn preflight(
-    identity: &ShortcutSource,
+    preflight: Preflight,
     until: Instant,
-) -> (Evidence, Option<Target>) {
-    request(Check::Bind, identity, until).await
+    started: Instant,
+) -> (Evidence, Option<Target>, Option<String>) {
+    let Preflight { pending, phase } = preflight;
+    let (evidence, mut target) = finish(pending, until).await;
+    if evidence == Evidence::VirtualEdit
+        && let Some(t) = &mut target
+    {
+        t.receipt_stage = phase.clone();
+    }
+    let report = phase.map(|stage| {
+        let ms = started.elapsed().as_millis().min(9999);
+        let step = stage.load(Ordering::Relaxed);
+        let permit = u8::from(target.is_some());
+        format!("B2/{step}/{evidence:?}/{permit}/{ms}")
+    });
+    (evidence, target, report)
 }
 pub(super) async fn recheck(
     identity: &ShortcutSource,
@@ -364,30 +956,114 @@ pub(super) async fn recheck(
 ) -> Option<Target> {
     request(Check::Recheck(token), identity, until).await.1
 }
-pub(super) async fn confirmed(identity: &ShortcutSource, target: Target, expected: String) -> bool {
-    request(
+pub(super) async fn submit(
+    target: Target,
+    origin: super::windows::Origin,
+    text: String,
+    attempt: super::delivery::Attempt,
+    until: Instant,
+) -> Result<(), super::windows::InsertError> {
+    use super::windows::InsertError;
+    let source = target.provider_source().ok_or(InsertError::NotDelivered)?;
+    // Re-capture the current native caret metadata; the original opaque leaf,
+    // process and actual focus child are rechecked independently.
+    let fresh = source.returned().ok_or(InsertError::NotDelivered)?;
+    target.stage(1);
+    let (result, _) = request(
+        Check::Submit(target.clone(), origin, text.clone(), attempt.clone()),
+        &fresh,
+        until,
+    )
+    .await;
+    let delta = match result {
+        Evidence::SubmittedProxy => ObservedDelta::Proxy(text),
+        Evidence::Submitted => ObservedDelta::Text(text),
+        _ if attempt.cancel() => return Err(InsertError::NotDelivered),
+        _ => return Err(InsertError::Unconfirmed),
+    };
+    target.confirm_delta(delta).await
+}
+
+// Called only on a full send. If proxy geometry was unknown or changed,
+// keep the draft locked without inferring either kind of receipt.
+fn completed_batch(kind: Evidence, bound: Option<bool>, submitted: Option<bool>) -> Evidence {
+    match (kind, bound, submitted) {
+        (Evidence::VirtualEdit, Some(true), Some(true)) => Evidence::SubmittedProxy,
+        (_, None, None) => Evidence::Submitted,
+        _ => Evidence::NoReceipt,
+    }
+}
+
+#[test]
+fn extended_observation_requires_both_zero_area_status_witnesses() {
+    use Evidence::*;
+    assert_eq!(
+        completed_batch(VirtualEdit, Some(true), Some(true)),
+        SubmittedProxy
+    );
+    for kind in [VirtualEdit, CaretEdit, NativeEdit] {
+        assert_eq!(completed_batch(kind, None, None), Submitted);
+        for (a, b) in [
+            (Some(false), Some(true)),
+            (Some(true), Some(false)),
+            (None, Some(true)),
+            (Some(true), None),
+        ] {
+            assert_eq!(completed_batch(kind, a, b), NoReceipt);
+        }
+    }
+    assert_eq!(
+        completed_batch(CaretEdit, Some(true), Some(true)),
+        NoReceipt
+    );
+}
+
+fn receipt_window(delta: ObservedDelta) -> (String, Duration) {
+    match delta {
+        ObservedDelta::Proxy(text) => (text, PROXY_RECEIPT),
+        ObservedDelta::Text(text) => (text, BUDGET),
+    }
+}
+
+pub(super) async fn receipt(
+    identity: &ShortcutSource,
+    target: Target,
+    delta: ObservedDelta,
+) -> Evidence {
+    let (expected, budget) = receipt_window(delta);
+    let stage = target.receipt_stage.clone();
+    let answer = request(
         Check::Receipt(target, expected),
         identity,
-        Instant::now() + BUDGET,
+        Instant::now() + budget,
     )
     .await
-    .0 == Evidence::Confirmed
+    .0;
+    if answer == Evidence::Timeout
+        && let Some(stage) = stage
+    {
+        stage.fetch_or(128, Ordering::Relaxed);
+    }
+    answer
 }
 async fn request(
     check: Check,
     identity: &ShortcutSource,
     until: Instant,
 ) -> (Evidence, Option<Target>) {
+    finish(enqueue(check, identity, until), until).await
+}
+fn enqueue(check: Check, identity: &ShortcutSource, until: Instant) -> Pending {
     if Instant::now() >= until {
-        return (Evidence::Timeout, None);
+        return Err(Evidence::Timeout);
     }
     let Some(queue) = SENDER.get_or_init(start) else {
-        return (Evidence::Unavailable, None);
+        return Err(Evidence::Unavailable);
     };
     if BUSY.swap(true, Ordering::AcqRel) {
-        return (Evidence::Busy, None);
+        return Err(Evidence::Busy);
     }
-    let (reply, mut receive) = oneshot::channel();
+    let (reply, receive) = oneshot::channel();
     if queue
         .try_send(Request {
             check,
@@ -398,8 +1074,78 @@ async fn request(
         .is_err()
     {
         BUSY.store(false, Ordering::Release);
-        return (Evidence::Unavailable, None);
+        return Err(Evidence::Unavailable);
     }
+    Ok(receive)
+}
+#[test]
+fn only_complete_proxy_receipts_can_outlast_the_first_120ms_observation() {
+    use std::task::{Context, Poll, Waker};
+    let start = Instant::now();
+    let elapsed = Duration::from_millis(150);
+    for (kind, expected) in [
+        (ObservedDelta::Text("你好".into()), Evidence::Timeout),
+        (
+            ObservedDelta::Proxy("你好".into()),
+            Evidence::PlacementObserved,
+        ),
+    ] {
+        let (text, budget) = receipt_window(kind);
+        assert_eq!(text, "你好");
+        assert!(budget <= Duration::from_millis(800));
+        let (tx, rx) = oneshot::channel();
+        assert!(tx.send((Evidence::PlacementObserved, None)).is_ok());
+        let mut reply = std::pin::pin!(finish(Ok(rx), start - elapsed + budget));
+        let Poll::Ready((outcome, None)) =
+            std::future::Future::poll(reply.as_mut(), &mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("expected a bounded reply")
+        };
+        assert_eq!(outcome, expected);
+    }
+    assert_eq!(BUDGET, Duration::from_millis(120));
+}
+
+#[test]
+fn queued_preflight_preserves_deadline_and_cancels_abandoned_notices() {
+    use std::task::{Context, Poll, Waker};
+    for expired in [false, true] {
+        let (tx, rx) = oneshot::channel();
+        assert!(tx.send((Evidence::Protected, None)).is_ok());
+        let until = Instant::now()
+            + if expired {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            };
+        let mut reply = std::pin::pin!(finish(Ok(rx), until));
+        let Poll::Ready((status, None)) =
+            std::future::Future::poll(reply.as_mut(), &mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("expected one bounded reply")
+        };
+        assert_eq!(
+            status,
+            if expired {
+                Evidence::Timeout
+            } else {
+                Evidence::Protected
+            }
+        );
+    }
+    let (tx, rx) = oneshot::channel();
+    drop(Preflight {
+        pending: Ok(rx),
+        phase: None,
+    });
+    assert!(tx.is_closed());
+}
+
+async fn finish(pending: Pending, until: Instant) -> (Evidence, Option<Target>) {
+    let mut receive = match pending {
+        Ok(r) => r,
+        Err(e) => return (e, None),
+    };
     while Instant::now() < until {
         match receive.try_recv() {
             Ok(answer) if Instant::now() < until => return answer,
@@ -417,78 +1163,223 @@ fn observe(
     client: &IUIAutomation,
     source: &ShortcutSource,
     current: &impl Fn() -> bool,
-    original: &mut Option<IUIAutomationElement>,
+    original: &mut Option<(IUIAutomationElement, Host)>,
+    phase: &impl Fn(u8),
+    status: &mut Option<status::Status>,
+    before_input: bool,
 ) -> Option<Evidence> {
     // SAFETY: requests are scoped to one element. No COM object leaves the worker.
     unsafe {
         let cache = client.CreateCacheRequest().ok()?;
         cache.SetTreeScope(TreeScope_Element).ok()?;
+        cache.SetTreeFilter(&client.RawViewCondition().ok()?).ok()?;
         for &property in PROPERTIES {
             cache.AddProperty(property).ok()?;
         }
         if !current() {
             return None;
         }
+        phase(1);
         let leaf = client.GetFocusedElementBuildCache(&cache).ok()?;
-        let field = |node: &IUIAutomationElement, property| {
+        let strict = |node: &IUIAutomationElement, property| {
             let value = node.GetCachedPropertyValueEx(property, true).ok()?;
-            (!client.CheckNotSupported(&value).ok()?.as_bool()).then_some(value)
+            Some((!client.CheckNotSupported(&value).ok()?.as_bool()).then_some(value))
         };
-        let flag = |id| boolean(&field(&leaf, id)?);
-        if flag(UIA_IsPasswordPropertyId) != Some(false)
-            || flag(UIA_IsEnabledPropertyId) != Some(true)
-            || flag(UIA_IsOffscreenPropertyId) != Some(false)
+        let field = |node: &IUIAutomationElement, id| strict(node, id).flatten();
+        let bit = |id| match strict(&leaf, id)? {
+            Some(v) => boolean(&v).map(Some),
+            None => Some(None),
+        };
+        let flag = |id| bit(id).flatten();
+        let mapped = source.console_pair();
+        let Some(unknown) = console::safety(
+            mapped.is_some(),
+            [
+                bit(UIA_IsPasswordPropertyId),
+                bit(UIA_IsOffscreenPropertyId),
+            ],
+        ) else {
+            return Some(Evidence::Protected);
+        };
+        if flag(UIA_IsEnabledPropertyId) != Some(true)
             || flag(UIA_HasKeyboardFocusPropertyId) != Some(true)
         {
             return Some(Evidence::Protected);
         }
         let ty = UIA_CONTROLTYPE_ID(i32::try_from(&field(&leaf, UIA_ControlTypePropertyId)?).ok()?);
         let kind = match ty {
-            UIA_EditControlTypeId => Evidence::FocusedEdit,
-            UIA_DocumentControlTypeId | UIA_CustomControlTypeId => Evidence::FocusedDocument,
+            UIA_EditControlTypeId | UIA_GroupControlTypeId => Evidence::FocusedEdit,
+            UIA_DocumentControlTypeId | UIA_CustomControlTypeId | UIA_TextControlTypeId => {
+                Evidence::FocusedDocument
+            }
             _ => return Some(Evidence::Unsupported),
         };
-        let native = |node: &IUIAutomationElement| {
-            i32::try_from(&field(node, UIA_NativeWindowHandlePropertyId)?)
-                .ok()
-                .map(|v| v as u32 as usize)
-        };
+        let native =
+            |node: &IUIAutomationElement| match strict(node, UIA_NativeWindowHandlePropertyId)? {
+                Some(value) => i32::try_from(&value).ok().map(|v| v as u32 as usize),
+                None => node.CurrentNativeWindowHandle().ok().map(|h| h.0 as usize),
+            };
         let pid = |node: &IUIAutomationElement| {
             i32::try_from(&field(node, UIA_ProcessIdPropertyId)?)
                 .ok()
                 .map(|v| v as u32)
         };
-        let mut ancestor = leaf.clone();
-        let walker = client.RawViewWalker().ok()?;
-        let only_handle = client.CreateCacheRequest().ok()?;
-        only_handle.SetTreeScope(TreeScope_Element).ok()?;
-        only_handle
-            .AddProperty(UIA_NativeWindowHandlePropertyId)
-            .ok()?;
-        only_handle.AddProperty(UIA_ProcessIdPropertyId).ok()?;
-        for depth in 0..=12 {
+        phase(2);
+        // Ask UIA for the nearest native host, not just any matching root.
+        // An intervening sibling/overlay must veto even within the same PID.
+        // A renderer can nest the focus well below the old 32-parent limit.
+        let process = pid(&leaf)?;
+        let standard = source.standard_edit();
+        let mut leaf_handle = native(&leaf)?;
+        let initial_handle = leaf_handle;
+        if standard {
+            // Classic proxies may cache a missing/zero handle. Only the
+            // actual focused Edit may supply a replacement identity.
+            let expected = source.focused_handle()?;
+            let live = leaf.CurrentNativeWindowHandle().ok()?.0 as usize;
+            let own = client
+                .ElementFromHandle(windows::Win32::Foundation::HWND(expected as _))
+                .ok()?;
+            if !native_identity(
+                expected,
+                leaf_handle,
+                live,
+                client.CompareElements(&own, &leaf).ok()?.as_bool(),
+            ) {
+                phase(41);
+                return Some(Evidence::Unrelated);
+            }
+            leaf_handle = live;
+        }
+        let (handle, host) = if let Some((hwnd, owner, provider)) = source.console_pair() {
+            phase(25);
+            // A classic terminal exposes one focused screen document in
+            // the linked provider, not in the mapped HWND owner. Never
+            // accept an arbitrary same-window process or another native child.
+            if process != provider
+                || ty != UIA_DocumentControlTypeId
+                || leaf_handle != 0
+                || !leaf.CurrentNativeWindowHandle().ok()?.0.is_null()
+            {
+                return Some(Evidence::Unrelated);
+            }
+            let root = client
+                .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as _))
+                .ok()?;
+            // Current values can veto, but cannot replace unsupported evidence.
+            if leaf.CurrentIsPassword().ok()?.as_bool() || leaf.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                return Some(Evidence::Protected);
+            }
+            console::only_document(client, &root, &leaf)?;
+            let walker = client.RawViewWalker().ok()?;
+            let mut node = leaf.clone();
+            let mut left = 12;
+            loop {
+                if !current() || left == 0 {
+                    return None;
+                }
+                left -= 1;
+                let who = pid(&node)?;
+                let h = native(&node)?;
+                let at_root = client.CompareElements(&node, &root).ok()?.as_bool();
+                if !console_node(owner, provider, hwnd, who, h, at_root) {
+                    return Some(Evidence::Unrelated);
+                }
+                if at_root {
+                    break (hwnd, node);
+                }
+                node = walker.GetParentElementBuildCache(&node, &cache).ok()?;
+            }
+        } else if leaf_handle != 0 {
+            let h = leaf_handle;
+            if !source.owns(h, process) {
+                phase(21);
+                return Some(Evidence::Unrelated);
+            }
+            (h, leaf.clone())
+        } else {
+            // Chromium exposes a non-control accessibility host below the
+            // focused root. Ask for the closest nonzero native ancestor in
+            // one trip. A matched property condition alone proves nothing.
+            let zero = client
+                .CreatePropertyCondition(
+                    UIA_NativeWindowHandlePropertyId,
+                    &windows::Win32::System::Variant::VARIANT::from(0i32),
+                )
+                .ok()?;
+            let walker = client
+                .CreateTreeWalker(&client.CreateNotCondition(&zero).ok()?)
+                .ok()?;
+            let cache = client.CreateCacheRequest().ok()?;
+            cache.SetTreeScope(TreeScope_Element).ok()?;
+            cache.SetTreeFilter(&client.RawViewCondition().ok()?).ok()?;
+            cache.AddProperty(UIA_NativeWindowHandlePropertyId).ok()?;
+            cache.AddProperty(UIA_ProcessIdPropertyId).ok()?;
             if !current() {
                 return None;
             }
-            let handle = native(&ancestor)?;
-            if handle != 0 {
-                if !source.owns(handle, pid(&ancestor)?) {
-                    return Some(Evidence::Unrelated);
-                }
-                break;
-            }
-            if depth == 12 {
+            let node = walker.NormalizeElementBuildCache(&leaf, &cache).ok()?;
+            let h = native(&node)?;
+            if h == 0 {
+                phase(22);
                 return Some(Evidence::Unrelated);
             }
-            ancestor = walker
-                .GetParentElementBuildCache(&ancestor, &only_handle)
-                .ok()?;
-        }
+            if pid(&node)? != process {
+                phase(23);
+                return Some(Evidence::Unrelated);
+            }
+            if !source.owns(h, process) && !source.renderer_host(h, process) {
+                phase(24);
+                return Some(Evidence::Unrelated);
+            }
+            (h, node)
+        };
         if !current() {
             return None;
         }
-        let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
-        let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
+        phase(3);
+        let value_available = Some(checked_value(
+            bit(UIA_IsValuePatternAvailablePropertyId),
+            || available(&leaf, UIA_ValuePatternId, None),
+        )?);
+        let text_available = Some(available(
+            &leaf,
+            UIA_TextPatternId,
+            bit(UIA_IsTextPatternAvailablePropertyId)?,
+        )?);
+        let text_edit = text_edit_available(&leaf, bit(UIA_IsTextEditPatternAvailablePropertyId)?)?;
+        if ty == UIA_GroupControlTypeId {
+            // A contenteditable host may expose Group. Require actual editing
+            // patterns and a writable, owned selection; Group alone says nothing.
+            if !editable_group(
+                leaf_handle,
+                source.renderer_host(handle, process),
+                flag(UIA_IsKeyboardFocusablePropertyId),
+                text_available,
+                flag(UIA_IsTextEditPatternAvailablePropertyId),
+                value_available?,
+                available(
+                    &leaf,
+                    UIA_TextPattern2Id,
+                    bit(UIA_IsTextPattern2AvailablePropertyId)?,
+                )?,
+            ) {
+                return Some(Evidence::Unsupported);
+            }
+        }
+        if mapped.is_some()
+            && (value_available?
+                || available(
+                    &leaf,
+                    UIA_TextPattern2Id,
+                    bit(UIA_IsTextPattern2AvailablePropertyId)?,
+                )?
+                || text_edit
+                || text_available != Some(true))
+        {
+            return Some(Evidence::Unsupported);
+        }
         if value_available == Some(true) {
             let value: IUIAutomationValuePattern =
                 leaf.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
@@ -506,19 +1397,76 @@ fn observe(
         {
             return None;
         }
-        // A virtual descendant may establish only L2. The native adapter also
-        // requires the focused leaf itself to be the pinned Edit child.
-        if !source.exact_leaf(native(&leaf)?, pid(&leaf)?) {
-            return Some(Evidence::FocusedDocument);
+        phase(4);
+        // A missing/unsupported property value is not an explicit false.
+
+        if text_edit {
+            if !current() {
+                return None;
+            }
+            let edit: IUIAutomationTextEditPattern =
+                leaf.GetCurrentPatternAs(UIA_TextEditPatternId).ok()?;
+            // GetActiveComposition returns S_OK + null for no composition.
+            // Preserve that distinction from errors at the COM boundary.
+            let mut ptr = std::ptr::null_mut();
+            let hr = (edit.vtable().GetActiveComposition)(edit.as_raw(), &mut ptr);
+            if !ptr.is_null() {
+                drop(IUIAutomationTextRange::from_raw(ptr));
+                return Some(Evidence::Composing);
+            }
+            if hr.0 != 0 {
+                return None;
+            }
         }
-        if kind == Evidence::FocusedEdit
-            && text_available == Some(true)
-            && value_available.is_some()
-        {
+        // CUIAutomation8 can expose a multiline Win32 Edit as Document.
+        // Only the exact Standard child already verified above may use
+        // this adapter. Keep virtual documents and prompt handling separate.
+        let native_document = standard && ty == UIA_DocumentControlTypeId;
+        let native_edit = if standard {
+            let accepted_kind = if native_document
+                && initial_handle != 0
+                && leaf.CurrentControlType().ok()? == ty
+                && standard_document_patterns(
+                    flag(UIA_IsKeyboardFocusablePropertyId),
+                    text_available,
+                    flag(UIA_IsTextPattern2AvailablePropertyId),
+                    value_available,
+                    text_edit,
+                ) {
+                Evidence::FocusedEdit
+            } else {
+                kind
+            };
+            let role = match ty {
+                UIA_DocumentControlTypeId => 42,
+                UIA_CustomControlTypeId => 43,
+                UIA_TextControlTypeId => 44,
+                _ => 45,
+            };
+            let pid_again = pid(&leaf)?;
+            if let Some(reason) = standard_mismatch(
+                accepted_kind,
+                role,
+                source.focused_handle(),
+                leaf_handle,
+                process,
+                pid_again,
+                source.exact_leaf(leaf_handle, pid_again),
+            ) {
+                phase(reason);
+                return Some(Evidence::Unrelated);
+            }
+            true
+        } else {
+            false
+        };
+        // A virtual editor is eligible only through its own retained selection.
+        // The native ancestor above establishes ownership, never editability.
+        if text_available == Some(true) {
             // UIA never grants an insertion by itself. Reject contradictory
             // provider state even for the native adapter. Only compare
-            // endpoints; never read content, enclosing ranges or names.
-            {
+            // endpoints; never read input content or names.
+            let (pattern, range) = {
                 let pattern: IUIAutomationTextPattern =
                     leaf.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
                 let ranges = pattern.GetSelection().ok()?;
@@ -531,7 +1479,7 @@ fn observe(
                 if range.CompareEndpoints(start, &range, end).ok()? != 0 {
                     return Some(Evidence::SelectionConflict);
                 }
-                let read_only = if value_available == Some(false) {
+                let read_only = if native_document || value_available != Some(true) {
                     range
                         .GetAttributeValue(UIA_IsReadOnlyAttributeId)
                         .ok()
@@ -539,7 +1487,9 @@ fn observe(
                 } else {
                     None
                 };
-                if !can_witness(value_available, text_available, read_only) {
+                if (native_document && read_only != Some(false))
+                    || !can_witness(value_available, text_available, read_only)
+                {
                     return Some(if read_only == Some(true) {
                         Evidence::ReadOnly
                     } else {
@@ -558,30 +1508,196 @@ fn observe(
                         return Some(Evidence::SelectionConflict);
                     }
                 }
-            }
-            // A missing/unsupported property value is not an explicit false.
-            if text_edit_available(&leaf, flag(UIA_IsTextEditPatternAvailablePropertyId))? {
+                (pattern, range)
+            };
+            let cell = if !native_edit && needs_prompt(mapped.is_some(), kind, text_edit) {
+                if mapped.is_none()
+                    && (flag(UIA_IsKeyboardFocusablePropertyId) != Some(true)
+                        || value_available != Some(false))
+                {
+                    return Some(Evidence::Unsupported);
+                }
+                let hwnd = source.original_window().0;
+                phase(26);
+                Some(console::visible(hwnd, &range, unknown)?)
+            } else {
+                None
+            };
+            let virtual_edit = text_edit
+                && leaf_handle == 0
+                && flag(UIA_IsTextPattern2AvailablePropertyId) != Some(true);
+            if before_input && virtual_edit && kind == Evidence::FocusedEdit {
+                phase(6);
                 if !current() {
                     return None;
                 }
-                let edit: IUIAutomationTextEditPattern =
-                    leaf.GetCurrentPatternAs(UIA_TextEditPatternId).ok()?;
-                // GetActiveComposition returns S_OK + null for no composition.
-                // Preserve that distinction from errors at the COM boundary.
-                let mut ptr = std::ptr::null_mut();
-                let hr = (edit.vtable().GetActiveComposition)(edit.as_raw(), &mut ptr);
-                if !ptr.is_null() {
-                    drop(IUIAutomationTextRange::from_raw(ptr));
-                    return Some(Evidence::Composing);
-                }
-                if hr.0 != 0 {
-                    return None;
-                }
+                let start = TextPatternRangeEndpoint_Start;
+                let at_start = range
+                    .CompareEndpoints(start, &pattern.DocumentRange().ok()?, start)
+                    .ok()?
+                    == 0;
+                let Some(guard) = status::guard(client, &host, &leaf, process as i32, at_start)
+                else {
+                    return Some(Evidence::AmbiguousProxy);
+                };
+                *status = guard;
             }
-            *original = Some(leaf);
+            *original = Some((leaf, Host(handle, host, cell, ty)));
+            current().then_some(if native_edit {
+                Evidence::NativeEdit
+            } else if virtual_edit {
+                Evidence::VirtualEdit
+            } else {
+                Evidence::CaretEdit
+            })
+        } else if native_edit && value_available == Some(true) {
+            *original = Some((leaf, Host(handle, host, None, ty)));
             current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)
         }
     }
+}
+
+fn standard_document_patterns(
+    focusable: Option<bool>,
+    text: Option<bool>,
+    text2: Option<bool>,
+    value: Option<bool>,
+    text_edit: bool,
+) -> bool {
+    [focusable, text, text2, value] == [Some(true); 4] && !text_edit
+}
+#[test]
+fn classic_multiline_document_requires_the_full_uia8_profile() {
+    let yes = Some(true);
+    assert!(standard_document_patterns(yes, yes, yes, yes, false));
+    assert!(!standard_document_patterns(yes, yes, yes, yes, true));
+    for missing in [None, Some(false)] {
+        assert!(!standard_document_patterns(missing, yes, yes, yes, false));
+        assert!(!standard_document_patterns(yes, missing, yes, yes, false));
+        assert!(!standard_document_patterns(yes, yes, missing, yes, false));
+        assert!(!standard_document_patterns(yes, yes, yes, missing, false));
+    }
+}
+// Report only a classification. Never emit provider IDs or handles.
+fn standard_mismatch(
+    kind: Evidence,
+    role: u8,
+    expected: Option<usize>,
+    leaf: usize,
+    first_pid: u32,
+    current_pid: u32,
+    exact: bool,
+) -> Option<u8> {
+    if expected.is_none() {
+        Some(46)
+    } else if leaf == 0 || expected != Some(leaf) {
+        Some(47)
+    } else if first_pid != current_pid {
+        Some(48)
+    } else if !exact {
+        Some(49)
+    } else if kind != Evidence::FocusedEdit {
+        Some(role)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn standard_rejection_separates_role_handle_and_pid_without_relaxing_identity() {
+    let edit = Evidence::FocusedEdit;
+    let doc = Evidence::FocusedDocument;
+    assert_eq!(standard_mismatch(edit, 45, Some(3), 3, 8, 8, true), None);
+    assert_eq!(standard_mismatch(doc, 42, Some(3), 3, 8, 8, true), Some(42));
+    assert_eq!(standard_mismatch(edit, 45, None, 3, 8, 8, false), Some(46));
+    assert_eq!(
+        standard_mismatch(edit, 45, Some(3), 4, 8, 8, false),
+        Some(47)
+    );
+    assert_eq!(
+        standard_mismatch(edit, 45, Some(3), 3, 8, 9, false),
+        Some(48)
+    );
+    assert_eq!(
+        standard_mismatch(edit, 45, Some(3), 3, 8, 8, false),
+        Some(49)
+    );
+}
+fn native_identity(expected: usize, cached: usize, live: usize, same: bool) -> bool {
+    expected != 0 && live == expected && (cached == 0 || cached == live) && same
+}
+fn console_node(
+    owner: u32,
+    provider: u32,
+    root: usize,
+    who: u32,
+    hwnd: usize,
+    at_root: bool,
+) -> bool {
+    (who == owner || who == provider)
+        && if at_root {
+            root != 0 && hwnd == root
+        } else {
+            hwnd == 0
+        }
+}
+
+#[test]
+fn a_zero_edit_cache_requires_the_live_original_hwnd_and_element() {
+    assert!(native_identity(2, 0, 2, true));
+    assert!(native_identity(2, 2, 2, true));
+    for (cached, live, same) in [
+        (0, 0, true),
+        (1, 2, true),
+        (0, 1, true),
+        (0, 2, false),
+        (2, 2, false),
+    ] {
+        assert!(!native_identity(2, cached, live, same));
+    }
+}
+#[test]
+fn console_ancestry_rejects_unrelated_providers_or_inner_native_windows() {
+    assert!(console_node(12, 16, 100, 16, 0, false));
+    assert!(!console_node(12, 16, 100, 16, 0, true));
+    assert!(console_node(12, 16, 100, 12, 100, true));
+    assert!(console_node(12, 16, 100, 16, 100, true));
+    assert!(!console_node(12, 16, 100, 20, 0, false));
+    assert!(!console_node(12, 16, 100, 16, 101, false));
+    assert!(!console_node(12, 16, 100, 16, 101, true));
+    assert!(!console_node(12, 16, 100, 16, 100, false));
+}
+
+fn editable_group(
+    leaf: usize,
+    renderer: bool,
+    focusable: Option<bool>,
+    text: Option<bool>,
+    edit: Option<bool>,
+    value: bool,
+    text2: bool,
+) -> bool {
+    leaf == 0
+        && renderer
+        && focusable == Some(true)
+        && text == Some(true)
+        && edit == Some(true)
+        && !value
+        && !text2
+}
+#[test]
+fn group_requires_focused_editable_renderer_evidence_51537994653() {
+    let yes = Some(true);
+    assert!(editable_group(0, true, yes, yes, yes, false, false));
+    for no in [Some(false), None] {
+        assert!(!editable_group(0, true, no, yes, yes, false, false));
+        assert!(!editable_group(0, true, yes, no, yes, false, false));
+        assert!(!editable_group(0, true, yes, yes, no, false, false));
+    }
+    assert!(!editable_group(0, false, yes, yes, yes, false, false));
+    assert!(!editable_group(1, true, yes, yes, yes, false, false));
+    assert!(!editable_group(0, true, yes, yes, yes, true, false));
+    assert!(!editable_group(0, true, yes, yes, yes, false, true));
 }

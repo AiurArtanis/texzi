@@ -346,3 +346,54 @@ advances, hit testing and line metrics stay unchanged. No API or dependency
 change. See italic_ink_respects_native_edges_without_changing_text_positions
 for regular/italic, CJK/Latin, sizes and explicit clipping controls. Native
 DPI and screenshot comparisons require independent Windows checks.
+
+### Texzi v0.7.2-build2 — draft keyboard handoff (#164)
+
+Only the declared texzi-blitz draft arms a one-shot input handoff during
+first show or explicit Focus. When activation completes asynchronously,
+WM_SETFOCUS can finish that same request within 200 ms. Consume it before
+input callbacks and drop registry borrows before re-entry. Require the real
+foreground and attached draft input, retaining modal, keyboard and existing
+input ownership checks. No retry, OS focus request or input synthesis from
+the callback. NativeShortcutRegistration::draft_focus_snapshot reports only
+whether a Focus request arrived, the draft is foreground and its own keyboard
+input is active. Called for an explicitly enabled diagnostic on the UI thread.
+Upstream revision and dependencies unchanged. Test with the draft focus
+controls and external activation/selection scenarios in the workbench.
+
+### Blitz build2 activation receipt
+
+For the sole visible Draft, record the result of its existing foreground request alongside the focused input state. The ordinary shell, hidden or minimized windows and background mode keep their existing routes. No extra request or activation retry.
+
+### Blitz build2 direct switch after denied activation
+
+A failed foreground request clears the automatic handoff. Only the same
+registered shortcut can arm the sole visible Draft from the pinned source.
+A switch must match any reported outgoing thread and previous HWND.
+If the already active queue has no second activation notification, require
+a fresh observation of the unchanged source, the same sole registered Draft,
+and simultaneous foreground, active HWND and keyboard focus there. A stale
+observation or explicit conflict is terminal. The deadline is unchanged. Reject conflicting focus, deactivation,
+other controls and dialogs. A background WM_SETFOCUS alone is insufficient
+and may never repeat. On the UI thread, bind the draft's precise input once
+after both the foreground and keyboard HWND agree. Neither a new foreground
+request nor an extra button is needed. Text delivery remains a separate
+user action. Keep fixed failure categories and initial focus bits only for
+opt-in diagnostics. No dependency or upstream change.
+
+### Blitz build2 denied activation visibility
+
+Only the single waiting, unowned Normal draft may temporarily rise while
+the verified source still has focus. Refuse an existing topmost level,
+owned app windows or an enabled popup. Use nonactivating z-order changes
+and release the temporary level on handoff, loss, cancellation, hide or
+expiry. A window-local timer covers dropped engine tasks. No additional
+activation, input, ticket or extension of the original deadline.
+
+A null enabled-popup query cannot establish independence. Require a
+complete current-UI-thread window enumeration containing the same enabled
+draft, with valid ownership and no other enabled window rooted at that
+draft. A positive popup result still vetoes a lift. For the existing
+opt-in Blitz diagnostics only, report the first level
+request outcome and first withdrawal reason as bounded categories. No
+window identifiers, popup details, coordinates or text are recorded.

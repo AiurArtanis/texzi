@@ -70,6 +70,38 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pkg.read_candidate(self.archive, self.sha, "v0.7.1")
 
+    def test_manual_build_identity_and_preview_exclusion(self):
+        tag = "v0.7.2-build2"
+        archive = self.root / "manual.zip"
+        with zipfile.ZipFile(self.archive) as base, zipfile.ZipFile(archive, "x") as z:
+            for name in base.namelist():
+                data = base.read(name)
+                if name == "build-identity.txt":
+                    data = data.replace(b"0.7.0", b"0.7.2-build2")
+                z.writestr(name, data)
+        digest = pkg.sha(archive.read_bytes())
+        payload = pkg.read_candidate(archive, digest, tag)
+        self.assertEqual(payload[pkg.INDEX].splitlines()[2], b"0.7.2-build2")
+        out = self.root / "build2"
+        pkg.prepare(payload, tag, self.root / "manual", out)
+        setup = "texzi-v0.7.2-build2-win-x64-setup.exe"
+        (out / setup).write_bytes(b"synthetic setup marker")
+        seal = pkg.seal_inputs(payload, tag, out, digest)
+        (out / "installer-inputs.json").write_bytes(seal)
+        manifest = json.loads((out / pkg.MANIFEST).read_bytes())
+        self.assertEqual(manifest["version"], "0.7.2-build2")
+        self.assertTrue(manifest["platforms"]["windows-x86_64"]["url"].endswith(
+            "/v0.7.2-build2/texzi-v0.7.2-build2-win-x64.nsh.zip"))
+        pkg.release(payload, tag, out, archive, digest, pkg.sha(seal), "", self.dest)
+        self.assertEqual({x.name for x in self.dest.iterdir()}, {setup, "SHA256SUMS.txt"})
+        with self.assertRaisesRegex(ValueError, "wrong version"):
+            pkg.read_candidate(archive, digest, "v0.7.2")
+        for other in ("v0.7.2-build02", "v0.7.3-build2", "v0.7.2-build3"):
+            with self.assertRaisesRegex(ValueError, "version required"):
+                pkg.read_candidate(archive, digest, other)
+        with self.assertRaisesRegex(ValueError, "unexpected preview"):
+            pkg.release(payload, "v0.7.2-dev.1", out, archive, digest, pkg.sha(seal), "", self.dest)
+
     def test_installer_inventory_has_exact_portable_file_set_and_hashes(self):
         rows = self.payload[pkg.INDEX].decode("ascii").splitlines()
         self.assertEqual(rows[:3], [pkg.APP_ID, pkg.TARGET, "0.7.0"])

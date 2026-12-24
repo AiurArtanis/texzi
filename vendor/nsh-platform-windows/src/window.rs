@@ -1520,6 +1520,11 @@ fn handle(
             crate::tray::message(surface, hwnd, wparam, lparam);
             return Some(LRESULT(0));
         }
+        WM_MOUSEACTIVATE => {
+            if let Some(id) = data.window {
+                crate::app_window::draft_entry::activating(surface, id, lparam);
+            }
+        }
         WM_HOTKEY => {
             crate::global_shortcut::pressed(hwnd, wparam, lparam);
             return Some(LRESULT(0));
@@ -1866,7 +1871,13 @@ fn handle(
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
         WM_SETFOCUS => {
+            if let Some(id) = data.window {
+                crate::app_window::draft_got_focus(surface, id);
+            }
             crate::text_input::window_focus(surface, true);
+            if let Some(id) = data.window {
+                crate::app_window::draft_entry::first(surface, id);
+            }
             // The picker or a save can finish while the workbench is inactive.
             // Announce the current save choice when the OS gives it focus.
             if let Some(window) = data.window
@@ -1876,7 +1887,12 @@ fn handle(
                 crate::access::recovery_focus_changed(surface, window);
             }
         }
-        WM_KILLFOCUS => crate::text_input::window_focus(surface, false),
+        WM_KILLFOCUS => {
+            if let Some(id) = data.window {
+                crate::app_window::draft_entry::lost(surface, id);
+            }
+            crate::text_input::window_focus(surface, false)
+        }
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
         WM_SETTINGCHANGE
@@ -1890,7 +1906,17 @@ fn handle(
                 crate::window_state::displays_changed(surface);
             }
         }
-        WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
+        WM_ACTIVATEAPP => {
+            if let Some(id) = data.window {
+                crate::app_window::draft_entry::switching(
+                    surface,
+                    id,
+                    wparam.0 != 0,
+                    lparam.0 as u32,
+                );
+            }
+            crate::system::app_activated(surface, wparam.0 != 0)
+        }
         // Shown, hidden, minimized or restored (before default handling
         // sends `WM_SIZE`).
         WM_WINDOWPOSCHANGED if data.top_level => {
@@ -2021,6 +2047,12 @@ fn window_api(
             }
             match data.window {
                 Some(id) => {
+                    crate::app_window::draft_entry::switched(
+                        surface,
+                        id,
+                        active,
+                        lparam.0 as usize,
+                    );
                     crate::app_window::state_changed(surface, id);
                     if !active && shell.attrs().close_on_blur {
                         // Read once the activation settled: the window

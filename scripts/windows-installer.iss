@@ -4,7 +4,7 @@
 AppId=Texzi.Windows.x64
 AppName=Texzi
 AppVersion={#TexziVersion}
-VersionInfoVersion={#TexziNumeric}.0
+VersionInfoVersion={#TexziNumeric}
 AppPublisher=AiurArtanis
 AppPublisherURL=https://github.com/AiurArtanis/texzi
 AppUpdatesURL=https://github.com/AiurArtanis/texzi/releases/latest
@@ -145,10 +145,15 @@ begin
   if Incoming and (Rows[2] <> '{#TexziVersion}') then exit;
   if not Removing then begin
     Current := Rows[2];
-    if Pos('-dev.', Current) > 0 then
-      Current := Copy(Current, 1, Pos('-dev.', Current) - 1);
-    if not StrToVersion(Current + '.0', Installed) or
-       not StrToVersion('{#TexziNumeric}.0', Requested) then exit;
+    if Current = '0.7.2-build2' then
+      Current := '0.7.2.2'
+    else begin
+      if Pos('-dev.', Current) > 0 then
+        Current := Copy(Current, 1, Pos('-dev.', Current) - 1);
+      Current := Current + '.0';
+    end;
+    if not StrToVersion(Current, Installed) or
+       not StrToVersion('{#TexziNumeric}', Requested) then exit;
     if ComparePackedVersion(Installed, Requested) > 0 then exit;
     if (ComparePackedVersion(Installed, Requested) = 0) and
        (Pos('-dev.', '{#TexziVersion}') > 0) and (Rows[2] <> '{#TexziVersion}') then exit;

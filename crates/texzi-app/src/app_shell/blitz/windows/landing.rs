@@ -40,7 +40,8 @@ fn end_offset(text: &str) -> Option<usize> {
 
 impl Cue {
     pub(in crate::app_shell::blitz) fn new(target: &Target, text: &str) -> Option<Self> {
-        if target.kind != EditKind::Standard || target.anchor.facts.length != 0 {
+        let (kind, anchor) = target.native.as_ref()?;
+        if *kind != EditKind::Standard || anchor.facts.length != 0 {
             return None;
         }
         Some(Self {

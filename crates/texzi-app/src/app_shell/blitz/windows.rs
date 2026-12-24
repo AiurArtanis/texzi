@@ -1,6 +1,6 @@
-//! Guarded insertion into a verified single-document native Edit. No synthetic keys
-//! or clipboard writes are used. Other providers can keep the draft for Copy.
+//! Guarded native Edit and retained UIA caret delivery. No clipboard access.
 
+mod console;
 pub(super) mod landing;
 
 use std::{
@@ -30,12 +30,12 @@ use windows_sys::Win32::{
     UI::{
         Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
         WindowsAndMessaging::{
-            ES_LOWERCASE, ES_MULTILINE, ES_NUMBER, ES_PASSWORD, ES_READONLY, ES_UPPERCASE, GA_ROOT,
-            GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUITHREADINFO, GWL_STYLE,
-            GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
-            GetWindowTextW, GetWindowThreadProcessId, IsWindowUnicode, IsWindowVisible,
-            SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW,
-            SetForegroundWindow, WM_GETTEXTLENGTH, WS_DISABLED,
+            ES_LOWERCASE, ES_MULTILINE, ES_NUMBER, ES_OEMCONVERT, ES_PASSWORD, ES_READONLY,
+            ES_UPPERCASE, GA_ROOT, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
+            GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+            GetGUIThreadInfo, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowUnicode, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
+            SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXTLENGTH, WS_DISABLED,
         },
     },
 };
@@ -63,6 +63,7 @@ impl WindowIdentity {
 
 #[derive(Clone, PartialEq, Eq)]
 struct FocusIdentity {
+    mapped: bool,
     root: WindowIdentity,
     focus: Option<WindowIdentity>,
     caret: Option<WindowIdentity>,
@@ -79,7 +80,7 @@ impl FocusIdentity {
         if unsafe { GetAncestor(window, GA_ROOT) } != window {
             return None;
         }
-        let info = gui_thread(root.thread)?;
+        let (info, mapped) = console::queue(root)?;
         if info.hwndActive != window
             || info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0
         {
@@ -94,6 +95,7 @@ impl FocusIdentity {
         };
         let caret = optional(info.hwndCaret)?;
         let result = Self {
+            mapped,
             root,
             focus: optional(info.hwndFocus)?,
             caret,
@@ -115,6 +117,7 @@ struct ProcessIdentity {
 
 #[derive(Clone)]
 pub(super) struct ShortcutSource {
+    console_pid: Option<u32>,
     focus: FocusIdentity,
     processes: Vec<ProcessIdentity>,
 }
@@ -138,14 +141,37 @@ impl ShortcutSource {
                 created,
             });
         }
-        Some(Self { focus, processes })
+        let console_pid = if focus.mapped {
+            let provider = console::pin(processes.first()?)?;
+            let pid = provider.pid;
+            processes.push(provider);
+            Some(pid)
+        } else {
+            None
+        };
+        let source = Self {
+            focus,
+            processes,
+            console_pid,
+        };
+        (!source.focus.mapped || source.is_current()).then_some(source)
+    }
+
+    pub(super) fn original_window(&self) -> (usize, u32) {
+        (self.focus.root.hwnd, self.focus.root.thread)
+    }
+
+    pub(super) fn console_pair(&self) -> Option<(usize, u32, u32)> {
+        Some((self.focus.root.hwnd, self.focus.root.pid, self.console_pid?))
     }
 
     pub(super) fn is_current(&self) -> bool {
-        self.processes.iter().all(|process| {
-            process_alive(&process.handle)
-                && process_creation(&process.handle) == Some(process.created)
-        }) && FocusIdentity::read(self.focus.root.hwnd as HWND).as_ref() == Some(&self.focus)
+        console::bound(self)
+            && self.processes.iter().all(|process| {
+                process_alive(&process.handle)
+                    && process_creation(&process.handle) == Some(process.created)
+            })
+            && FocusIdentity::read(self.focus.root.hwnd as HWND).as_ref() == Some(&self.focus)
     }
 
     pub(super) fn known_host(&self) -> Option<&'static str> {
@@ -156,6 +182,26 @@ impl ShortcutSource {
             .iter()
             .find(|p| p.pid == self.focus.root.pid)?;
         host_label(&process_name(&process.handle)?)
+    }
+
+    // The original control is no longer foreground during the handoff.
+    // Check its lifetime and ownership here, then the exact UIA leaf and
+    // caret again after returning, before any delivery.
+    pub(super) fn receiver_alive(&self) -> bool {
+        let root = self.focus.root;
+        let Some(field) = self.focus.focus else {
+            return false;
+        };
+        // SAFETY: identity-only query on the original borrowed child.
+        let parent = unsafe { GetAncestor(field.hwnd as HWND, GA_ROOT) };
+        console::bound(self)
+            && self
+                .processes
+                .iter()
+                .all(|p| process_alive(&p.handle) && process_creation(&p.handle) == Some(p.created))
+            && WindowIdentity::read(root.hwnd as HWND) == Some(root)
+            && WindowIdentity::read(field.hwnd as HWND) == Some(field)
+            && parent as usize == root.hwnd
     }
 
     pub(super) fn ordinary_peer(&self) -> bool {
@@ -170,14 +216,134 @@ impl ShortcutSource {
         (root.hwnd == hwnd && root.pid == pid) || self.exact_leaf(hwnd, pid)
     }
 
+    // Only for a host reached through the focused provider's own raw
+    // ancestry. Placement and native Edit still require their exact handles.
+    pub(super) fn renderer_host(&self, handle: usize, pid: u32) -> bool {
+        let Some(focus) = self.focus.focus else {
+            return false;
+        };
+        let root = self.focus.root;
+        let Some(host) = WindowIdentity::read(handle as HWND) else {
+            return false;
+        };
+        // SAFETY: non-mutating queries on borrowed handles. Reject popups,
+        // sibling branches and windows whose owner or GUI thread changed.
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::IsChild;
+            IsWindowVisible(handle as HWND) != 0
+                && renderer_branch(
+                    root,
+                    focus,
+                    host,
+                    pid,
+                    GetAncestor(handle as HWND, GA_ROOT) as usize,
+                    IsChild(focus.hwnd as HWND, handle as HWND) != 0,
+                )
+        }
+    }
+
     pub(super) fn exact_leaf(&self, hwnd: usize, pid: u32) -> bool {
         self.focus
             .focus
             .is_some_and(|f| f.hwnd == hwnd && f.pid == pid)
     }
 
+    // After dispatch the expected edit itself moves the native caret.
+    // Only the receipt may tolerate this; it still needs the same focused
+    // child and the independently checked original UIA leaf and endpoints.
+    pub(super) fn same_receiver(&self) -> bool {
+        console::bound(self)
+            && self.processes.iter().all(|p| process_alive(&p.handle))
+            && FocusIdentity::read(self.focus.root.hwnd as HWND).is_some_and(|f| {
+                f.root == self.focus.root
+                    && f.focus == self.focus.focus
+                    && f.mapped == self.focus.mapped
+            })
+    }
+
+    pub(super) fn returned(&self) -> Option<Self> {
+        let fresh = Self::capture(self.focus.root.hwnd)?;
+        (console::bound(self)
+            && self.console_pid == fresh.console_pid
+            && self.focus.root == fresh.focus.root
+            && self.focus.focus == fresh.focus.focus
+            && self.processes.iter().all(|p| process_alive(&p.handle)))
+        .then_some(fresh)
+    }
+    pub(super) fn focused_handle(&self) -> Option<usize> {
+        Some(self.focus.focus?.hwnd)
+    }
+
+    pub(super) fn standard_edit(&self) -> bool {
+        let root = self.focus.root;
+        self.focus.focus.is_some_and(|field| {
+            field != root
+                && verify_window(root.hwnd as HWND, field.hwnd as HWND, root.thread, root.pid)
+                    == Some(EditKind::Standard)
+        })
+    }
+
     pub(super) fn target(&self, until: Instant) -> Option<Target> {
         Target::capture(self, until.min(Instant::now() + SHORTCUT_READ_BUDGET))
+    }
+}
+
+fn renderer_branch(
+    root: WindowIdentity,
+    focus: WindowIdentity,
+    host: WindowIdentity,
+    provider_pid: u32,
+    actual_root: usize,
+    under_focus: bool,
+) -> bool {
+    root == focus
+        && under_focus
+        && actual_root == root.hwnd
+        && host.pid == provider_pid
+        && host.pid == focus.pid
+        && focus.pid == root.pid
+        && host.thread == focus.thread
+        && focus.thread == root.thread
+}
+
+#[test]
+fn raw_renderer_must_descend_from_the_focused_branch_of_the_same_window() {
+    let root = WindowIdentity {
+        hwnd: 10,
+        pid: 20,
+        thread: 30,
+    };
+    let field = WindowIdentity { hwnd: 11, ..root };
+    let renderer = WindowIdentity { hwnd: 12, ..root };
+    assert!(!renderer_branch(root, field, renderer, 20, 10, true));
+    let focus = root;
+    {
+        assert!(renderer_branch(root, focus, renderer, 20, 10, true));
+        assert!(!renderer_branch(root, focus, renderer, 20, 10, false));
+        assert!(!renderer_branch(root, focus, renderer, 20, 13, true));
+        assert!(!renderer_branch(root, focus, renderer, 21, 10, true));
+        assert!(!renderer_branch(
+            root,
+            focus,
+            WindowIdentity {
+                thread: 31,
+                ..renderer
+            },
+            20,
+            10,
+            true
+        ));
+        assert!(!renderer_branch(
+            root,
+            focus,
+            WindowIdentity {
+                pid: 21,
+                ..renderer
+            },
+            21,
+            10,
+            true
+        ));
     }
 }
 
@@ -191,7 +357,10 @@ fn host_label(stem: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) struct ObservedDelta(String);
+pub(super) enum ObservedDelta {
+    Text(String),
+    Proxy(String),
+}
 pub(super) const MAX_RECEIPT_BYTES: usize = 32768;
 
 // Bound the CRLF-expanded UTF-8 needle separately from native UTF-16 capacity.
@@ -218,13 +387,15 @@ fn receipt_budget_checks_expanded_bytes_before_any_native_write() {
 #[derive(Clone)]
 pub(super) struct Target {
     pub(super) token: Arc<()>,
+    pub(super) receipt_stage: Option<Arc<std::sync::atomic::AtomicU8>>,
     window: usize,
     edit: usize,
     thread: u32,
     pid: u32,
     process: Arc<OwnedHandle>,
-    kind: EditKind,
-    anchor: EmptyDocument,
+    native: Option<(EditKind, InsertionPoint)>,
+    provider: Option<ShortcutSource>,
+    prompt: bool,
     integrity: u32,
     source_name: Option<Arc<str>>,
     display: Option<DisplayId>,
@@ -289,6 +460,7 @@ pub(super) enum InsertError {
     BeforeRestore,
     FocusFailed,
     NotDelivered,
+    PlacementObserved,
     Unconfirmed,
 }
 
@@ -300,6 +472,15 @@ pub(super) enum TargetFocus {
 }
 
 impl Target {
+    // Only the explicit synthetic trace owns a stage cell. No coordinates,
+    // identities, length or text leave the observer.
+    pub(super) fn stage(&self, step: u8) {
+        if let Some(stage) = &self.receipt_stage {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _ = stage.fetch_update(Relaxed, Relaxed, |prior| (prior < 128).then_some(step));
+        }
+    }
+
     fn capture(source: &ShortcutSource, deadline: Instant) -> Option<Self> {
         let WindowIdentity { hwnd, thread, pid } = source.focus.root;
         let window = hwnd as HWND;
@@ -326,21 +507,52 @@ impl Target {
         if integrity_of(&process)? != integrity {
             return None;
         }
-        if !classic_notepad(&process, window, edit, kind) {
+        if edit == window || kind != EditKind::Standard || !source.ordinary_peer() {
             return None;
         }
-        let anchor = empty_document(edit, deadline)?;
+        let anchor = insertion_point(edit, deadline)?;
         Some(Self {
             token: Arc::new(()),
+            receipt_stage: None,
             window: window as usize,
             edit: edit as usize,
             thread,
             pid,
             process,
-            kind,
-            anchor,
+            native: Some((kind, anchor)),
+            provider: None,
+            prompt: false,
             integrity,
             source_name: None,
+            display: None,
+        })
+    }
+
+    pub(super) fn at_caret(source: &ShortcutSource, prompt: bool) -> Option<Self> {
+        let root = source.focus.root;
+        let edit = source.focus.focus?;
+        let host = source.known_host();
+        if !source.ordinary_peer() || !source.is_current() || edit.pid != root.pid {
+            return None;
+        }
+        Some(Self {
+            token: Arc::new(()),
+            receipt_stage: None,
+            window: root.hwnd,
+            edit: edit.hwnd,
+            thread: root.thread,
+            pid: root.pid,
+            process: source
+                .processes
+                .iter()
+                .find(|p| p.pid == root.pid)?
+                .handle
+                .clone(),
+            native: None,
+            provider: Some(source.clone()),
+            prompt,
+            integrity: 0x2000,
+            source_name: host.map(Into::into),
             display: None,
         })
     }
@@ -350,7 +562,19 @@ impl Target {
         self
     }
 
+    pub(super) fn console(&self) -> bool {
+        self.prompt || self.mapped_console()
+    }
+    fn mapped_console(&self) -> bool {
+        self.provider
+            .as_ref()
+            .is_some_and(|s| s.console_pid.is_some())
+    }
+
     pub(super) fn caption(&self) -> String {
+        if self.console() {
+            return crate::i18n::text("blitz.promptTarget").into();
+        }
         self.source_name.as_deref().map_or_else(
             || crate::i18n::text("blitz.originalField").to_owned(),
             |name| crate::i18n::format("blitz.target", &[("name", &name)]),
@@ -359,6 +583,10 @@ impl Target {
 
     pub(super) fn display(&self) -> Option<DisplayId> {
         self.display
+    }
+
+    pub(super) fn provider_source(&self) -> Option<&ShortcutSource> {
+        self.provider.as_ref()
     }
 
     pub(super) async fn revalidate(&self, deadline: Instant) -> bool {
@@ -382,26 +610,79 @@ impl Target {
                 && t.window == self.window
                 && t.thread == self.thread
                 && t.pid == self.pid
-                && t.anchor == self.anchor
+                && t.native == self.native
                 && source.is_current()
                 && self.has_focus()
         })
     }
 
     pub(super) async fn confirm_delta(&self, delta: ObservedDelta) -> Result<(), InsertError> {
+        self.stage(2);
         let missing = InsertError::Unconfirmed;
         if !self.has_focus() {
             return Err(missing);
         }
         let source = ShortcutSource::capture(self.window).ok_or(missing)?;
-        if !source.exact_leaf(self.edit, self.pid)
-            || !super::probe::confirmed(&source, self.clone(), delta.0).await
-            || !source.is_current()
-            || !self.has_focus()
-        {
+        if !source.exact_leaf(self.edit, self.pid) {
             return Err(missing);
         }
-        Ok(())
+        self.stage(3);
+        let receipt = super::probe::receipt(&source, self.clone(), delta).await;
+        if !(if self.provider.is_some() {
+            source.same_receiver()
+        } else {
+            source.is_current()
+        }) || !self.has_focus()
+        {
+            self.stage(4);
+            return Err(missing);
+        }
+        match receipt {
+            super::probe::Evidence::Confirmed => Ok(()),
+            super::probe::Evidence::PlacementObserved => Err(InsertError::PlacementObserved),
+            _ => Err(missing),
+        }
+    }
+
+    pub(super) fn standard_delta(&self, expected: &str, deadline: Instant) -> bool {
+        let Some((EditKind::Standard, anchor)) = &self.native else {
+            return false;
+        };
+        let edit = self.edit as HWND;
+        let query = |msg, w, l| {
+            message_with_timeout(edit, msg, w, l, message_budget(deadline, Instant::now())?)
+        };
+        self.has_focus()
+            && edit_facts_with(edit, query).is_some_and(|after| {
+                let units = expected.encode_utf16().count();
+                after.capacity == anchor.facts.capacity
+                    && after.multiline == anchor.facts.multiline
+                    && after.caret.checked_sub(anchor.facts.caret) == Some(units)
+                    && after.length.checked_sub(anchor.facts.length) == Some(units)
+            })
+            && self.has_focus()
+            && Instant::now() < deadline
+    }
+
+    // GetWindowTextW can synchronously consult our window thread. Finish
+    // that call and all allocation before the worker re-reads the UIA leaf.
+    pub(super) fn prepare_unicode(
+        &self,
+        origin: Origin,
+        text: &str,
+    ) -> Option<PreparedUnicode<'_>> {
+        if self.native.is_some()
+            || self.provider.is_none()
+            || !is_blitz(origin.hwnd as HWND, origin.title)
+            || !self.has_focus()
+        {
+            return None;
+        }
+        receipt_text(text)?;
+        Some(PreparedUnicode {
+            target: self,
+            inputs: unicode_batch(text)?,
+        })
     }
 
     pub(super) fn insert(
@@ -417,10 +698,11 @@ impl Target {
             return Err(not_sent);
         }
         let expected = receipt_text(text).ok_or(not_sent)?;
-        let payload = replacement(text, self.anchor.facts).ok_or(not_sent)?;
+        let (kind, anchor) = self.native.as_ref().ok_or(not_sent)?;
+        let payload = replacement(text, anchor.facts).ok_or(not_sent)?;
         let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
-        self.anchor.dispatch(
-            empty_document(edit, deadline),
+        anchor.dispatch(
+            insertion_point(edit, deadline),
             || {
                 self.has_focus()
                     && super::delivery::released()
@@ -430,25 +712,17 @@ impl Target {
             // EM_REPLACESEL is a system-range message. User32 marshals its
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
-            || {
-                super::trace("dispatch", "single_replace_selection");
-                message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize)
-            },
+            || message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize),
         )?;
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
         let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;
         if !self.has_focus()
-            || !self.kind.confirms(
-                self.anchor.facts,
-                &payload[..payload.len() - 1],
-                caret,
-                length,
-            )
+            || !kind.confirms(anchor.facts, &payload[..payload.len() - 1], caret, length)
         {
             return Err(InsertError::Unconfirmed);
         }
         super::trace("verify", "observed_delta");
-        Ok(ObservedDelta(expected))
+        Ok(ObservedDelta::Text(expected))
     }
 
     pub(super) fn request_focus(&self, origin: Origin) -> bool {
@@ -480,30 +754,207 @@ impl Target {
                 TargetFocus::Changed
             };
         }
+        if self.mapped_console() {
+            return if self
+                .provider
+                .as_ref()
+                .is_some_and(ShortcutSource::same_receiver)
+            {
+                TargetFocus::Ready
+            } else {
+                TargetFocus::Changed
+            };
+        }
         let Some(focus) = gui_thread(self.thread) else {
             return TargetFocus::Changed;
         };
         if foreground() != window {
             return TargetFocus::Changed;
         }
-        classify_edit_focus(self.kind, window, edit, &focus, origin.is_some())
+        if let Some((kind, _)) = &self.native {
+            return classify_edit_focus(*kind, window, edit, &focus, origin.is_some());
+        }
+        if focus.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0 {
+            return TargetFocus::Changed;
+        }
+        if focus.hwndActive != window
+            || focus.hwndFocus.is_null()
+            || (focus.hwndFocus == window && window != edit)
+        {
+            return TargetFocus::Waiting;
+        }
+        if self
+            .provider
+            .as_ref()
+            .is_some_and(ShortcutSource::same_receiver)
+        {
+            TargetFocus::Ready
+        } else {
+            TargetFocus::Changed
+        }
     }
 
     fn verify_identity(&self) -> bool {
+        let Some((kind, _)) = &self.native else {
+            return self.provider.as_ref().is_some_and(|s| {
+                // SAFETY: both handles are only borrowed for identity checks.
+                let owner = unsafe { GetAncestor(self.edit as HWND, GA_ROOT) };
+                s.ordinary_peer()
+                    && console::bound(s)
+                    && s.processes.iter().all(|p| process_alive(&p.handle))
+                    && WindowIdentity::read(self.window as HWND) == Some(s.focus.root)
+                    && WindowIdentity::read(self.edit as HWND) == s.focus.focus
+                    && owner == self.window as HWND
+            });
+        };
         process_alive(&self.process)
-            && classic_notepad(
-                &self.process,
-                self.window as HWND,
-                self.edit as HWND,
-                self.kind,
-            )
+            && *kind == EditKind::Standard
             && integrity_of(&self.process) == Some(self.integrity)
             && verify_window(
                 self.window as HWND,
                 self.edit as HWND,
                 self.thread,
                 self.pid,
-            ) == Some(self.kind)
+            ) == Some(*kind)
+    }
+}
+
+// Borrow the exact request's receiver; never keep a prepared batch on a ticket.
+pub(super) struct PreparedUnicode<'a> {
+    target: &'a Target,
+    inputs: Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>,
+}
+
+impl PreparedUnicode<'_> {
+    pub(super) fn dispatch(
+        self,
+        attempt: &super::delivery::Attempt,
+        until: Instant,
+        same_leaf: impl FnOnce() -> bool,
+    ) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+        claim_batch(
+            attempt,
+            until,
+            same_leaf,
+            || super::delivery::released() && self.target.has_focus(),
+            || {
+                // SAFETY: no intermediate logging or waits after the one claim.
+                // A short send consumes the claim too; submit reports it as uncertain.
+                let sent = unsafe {
+                    SendInput(
+                        self.inputs.len() as u32,
+                        self.inputs.as_ptr(),
+                        size_of::<INPUT>() as i32,
+                    )
+                };
+                sent as usize == self.inputs.len()
+            },
+        )
+    }
+}
+
+fn claim_batch(
+    attempt: &super::delivery::Attempt,
+    until: Instant,
+    same_leaf: impl FnOnce() -> bool,
+    ready: impl FnOnce() -> bool,
+    send: impl FnOnce() -> bool,
+) -> bool {
+    same_leaf() && ready() && Instant::now() < until && attempt.begin() && send()
+}
+
+#[test]
+fn prepared_packets_cannot_outlive_the_leaf_deadline_or_permit() {
+    use super::delivery::{Attempt, Permit};
+    use std::cell::Cell;
+    let start = || {
+        let attempt = Attempt::new(Permit { generation: 1 }, 1, [0; 32]);
+        assert!(attempt.start_restore());
+        attempt
+    };
+    let leaf = Cell::new(1);
+    let until = Instant::now() + Duration::from_secs(2);
+    let attempt = start();
+    let original = leaf.get();
+    let batch = unicode_batch("你好").unwrap();
+    assert_eq!(batch.len(), 4);
+    leaf.set(2); // Same native host, different UIA input after preparation.
+    let yes = || true;
+    let never = || panic!("refused batch reached delivery");
+    let same = || leaf.get() == original;
+    assert!(!claim_batch(&attempt, until, same, never, never));
+    assert!(attempt.live());
+    assert!(!claim_batch(&attempt, until, yes, || false, never));
+    assert!(!claim_batch(&attempt, Instant::now(), yes, yes, never));
+    assert!(attempt.cancel());
+    assert!(!claim_batch(&attempt, until, yes, yes, never));
+
+    let partial = start();
+    let sent = Cell::new(0);
+    let short_send = || {
+        sent.set(sent.get() + 1);
+        false
+    };
+    assert!(!claim_batch(&partial, until, yes, yes, short_send));
+    assert_eq!(sent.get(), 1);
+    assert!(!partial.cancel());
+    assert!(!claim_batch(&partial, until, yes, yes, never));
+}
+
+fn unicode_batch(
+    text: &str,
+) -> Option<Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    if text.is_empty()
+        || text.len() > MAX_RECEIPT_BYTES
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    Some(
+        text.encode_utf16()
+            .flat_map(|unit| {
+                [0, KEYEVENTF_KEYUP].map(|flag| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | flag,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn provider_batch_contains_only_paired_unicode_and_no_shortcuts() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    for refused in [
+        "", "\r", "a\nb", "\t", "\0", "\u{1b}", "\u{2028}", "\u{2029}",
+    ] {
+        assert!(unicode_batch(refused).is_none());
+    }
+    let draft = "nihao你好🧭";
+    let packets = unicode_batch(draft).unwrap();
+    assert_eq!(packets.len(), draft.encode_utf16().count() * 2);
+    for (pair, unit) in packets.chunks_exact(2).zip(draft.encode_utf16()) {
+        for (p, flag) in pair.iter().zip([0, KEYEVENTF_KEYUP]) {
+            assert_eq!(p.r#type, INPUT_KEYBOARD);
+            // SAFETY: checked keyboard variant above.
+            let key = unsafe { p.Anonymous.ki };
+            assert_eq!(
+                (key.wVk, key.wScan, key.dwFlags),
+                (0, unit, KEYEVENTF_UNICODE | flag)
+            );
+        }
     }
 }
 
@@ -630,48 +1081,16 @@ fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<Edit
     EditKind::from_class(&class[..count as usize])
 }
 
-// A length/selection pair cannot prove a non-empty revision. Only the classic
-// inbox Notepad's direct, single-document Edit can use this empty-state proof.
-// A tabbed RichEdit, a Find box, or an arbitrary HWND with the same class fails.
-fn classic_notepad(process: &OwnedHandle, window: HWND, edit: HWND, kind: EditKind) -> bool {
-    use windows_sys::Win32::{
-        System::SystemInformation::GetSystemDirectoryW,
-        UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent},
-    };
-    if kind != EditKind::Standard {
-        return false;
-    }
-    let mut system = [0u16; 512];
-    let mut class = [0u16; 32];
-    // SAFETY: both buffers have explicit bounds and the handles are borrowed.
-    unsafe {
-        let n = GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) as usize;
-        if n == 0 || n >= system.len() || GetParent(edit) != window || GetDlgCtrlID(edit) != 15 {
-            return false;
-        }
-        let Some(path) = process_path(process) else {
-            return false;
-        };
-        let class_len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
-        class_len > 0
-            && String::from_utf16_lossy(&class[..class_len as usize])
-                .eq_ignore_ascii_case("Notepad")
-            && path.eq_ignore_ascii_case(&format!(
-                r"{}\notepad.exe",
-                String::from_utf16_lossy(&system[..n])
-            ))
-    }
-}
-
+// One focused standard Unicode Edit, including non-empty fields. This
+// identifies an insertion point and size, never a document revision.
 #[derive(Clone, PartialEq, Eq)]
-struct EmptyDocument {
+struct InsertionPoint {
     facts: EditFacts,
 }
 
-impl EmptyDocument {
+impl InsertionPoint {
     fn prove(facts: EditFacts) -> Option<Self> {
-        (facts.multiline && facts.caret == 0 && facts.length == 0 && facts.capacity > 0)
-            .then_some(Self { facts })
+        (facts.caret <= facts.length && facts.length < facts.capacity).then_some(Self { facts })
     }
     fn dispatch(
         &self,
@@ -686,11 +1105,11 @@ impl EmptyDocument {
     }
 }
 
-fn empty_document(edit: HWND, deadline: Instant) -> Option<EmptyDocument> {
+fn insertion_point(edit: HWND, deadline: Instant) -> Option<InsertionPoint> {
     let query = |msg, w, l| {
         message_with_timeout(edit, msg, w, l, message_budget(deadline, Instant::now())?)
     };
-    let anchor = EmptyDocument::prove(edit_facts_with(edit, query)?)?;
+    let anchor = InsertionPoint::prove(edit_facts_with(edit, query)?)?;
     (edit_facts_with(edit, query)? == anchor.facts && Instant::now() < deadline).then_some(anchor)
 }
 
@@ -791,7 +1210,9 @@ fn edit_facts_for_style(
     style: u32,
     query: impl Fn(u32, usize, isize) -> Option<usize>,
 ) -> Option<EditFacts> {
-    let forbidden = (ES_PASSWORD | ES_READONLY | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE) as u32;
+    let forbidden =
+        (ES_PASSWORD | ES_READONLY | ES_OEMCONVERT | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE)
+            as u32;
     if style == 0 || style & (forbidden | WS_DISABLED) != 0 || query(EM_GETPASSWORDCHAR, 0, 0)? != 0
     {
         return None;
@@ -1088,22 +1509,32 @@ mod tests {
             assert_eq!(anchor.facts.length, text.encode_utf16().count());
             anchor
         };
-        let empty = empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET)
+        let empty = insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET)
             .expect("empty synthetic control");
         let initial = replacement("甲\n😀", empty.facts).unwrap();
         empty
             .dispatch(
-                empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET),
+                insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET),
                 || true,
                 || message(edit, EM_REPLACESEL, 1, initial.as_ptr() as isize),
             )
             .unwrap();
         assert_eq!(read(), "甲\r\n😀");
-        assert!(empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET).is_none());
+        assert_ne!(
+            insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET)
+                .unwrap()
+                .facts,
+            empty.facts
+        );
         assert_ne!(message(edit, EM_UNDO, 0, 0).unwrap(), 0);
         assert_eq!(read(), "");
         let before = seed("左尾");
-        assert!(empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET).is_none());
+        assert_ne!(
+            insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET)
+                .unwrap()
+                .facts,
+            empty.facts
+        );
         let payload = replacement("甲\n😀", before.facts).unwrap();
         let writes = std::cell::Cell::new(0);
         let dispatch = || {
@@ -1291,7 +1722,12 @@ mod tests {
         for invalid in [None, Some((3, 4)), Some((8, 8))] {
             assert!(facts(multiline, invalid).is_none());
         }
-        for forbidden in [ES_READONLY as u32, ES_PASSWORD as u32, WS_DISABLED] {
+        for forbidden in [
+            ES_READONLY as u32,
+            ES_PASSWORD as u32,
+            ES_OEMCONVERT as u32,
+            WS_DISABLED,
+        ] {
             assert!(facts(multiline | forbidden, Some((3, 3))).is_none());
         }
     }
@@ -1313,6 +1749,82 @@ mod tests {
         assert!(!EditKind::Rich.confirms(before, units, (7, 7), 10));
         assert!(EditKind::Standard.confirms(before, units, (8, 8), 12));
         assert!(!EditKind::Standard.confirms(before, units, (7, 7), 11));
+    }
+
+    #[test]
+    fn standard_edit_pins_middle_or_empty_and_never_dispatches_a_stale_point() {
+        for multiline in [false, true] {
+            for (caret, length) in [(0, 0), (3, 5), (5, 5)] {
+                let facts = EditFacts {
+                    caret,
+                    length,
+                    capacity: 10,
+                    multiline,
+                };
+                let anchor = InsertionPoint::prove(facts).unwrap();
+                for changed in [
+                    EditFacts {
+                        caret: caret + 1,
+                        ..facts
+                    },
+                    EditFacts {
+                        length: length + 1,
+                        ..facts
+                    },
+                    EditFacts {
+                        capacity: 9,
+                        ..facts
+                    },
+                    EditFacts {
+                        multiline: !multiline,
+                        ..facts
+                    },
+                ] {
+                    assert_eq!(
+                        anchor.dispatch(InsertionPoint::prove(changed), || panic!(), || panic!()),
+                        Err(InsertError::NotDelivered)
+                    );
+                }
+                let mut sends = 0;
+                anchor
+                    .dispatch(
+                        InsertionPoint::prove(facts),
+                        || true,
+                        || {
+                            sends += 1;
+                            Some(0)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(sends, 1);
+                let payload = replacement("nihao", facts).unwrap();
+                assert!(EditKind::Standard.confirms(
+                    facts,
+                    &payload[..5],
+                    (caret + 5, caret + 5),
+                    length + 5
+                ));
+                assert!(!EditKind::Standard.confirms(
+                    facts,
+                    &payload[..5],
+                    (caret + 4, caret + 4),
+                    length + 5
+                ));
+                assert!(!EditKind::Standard.confirms(
+                    facts,
+                    &payload[..5],
+                    (caret + 5, caret + 5),
+                    length + 4
+                ));
+                assert!(
+                    InsertionPoint::prove(EditFacts {
+                        capacity: length,
+                        ..facts
+                    })
+                    .is_none()
+                );
+            }
+        }
     }
 
     #[test]
