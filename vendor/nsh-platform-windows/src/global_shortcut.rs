@@ -84,6 +84,20 @@ pub struct NativeShortcutRegistration {
 }
 
 impl NativeShortcutRegistration {
+    /// UI thread only. Returns (explicit focus reached platform, foreground,
+    /// current keyboard input is the draft body) for the sole visible draft.
+    pub fn draft_focus_snapshot(self) -> Option<(bool, bool, bool)> {
+        let surface = HOT_KEYS.with(|h| {
+            h.try_borrow()
+                .ok()?
+                .iter()
+                .find(|k| k.registration == self)?
+                .surface
+                .upgrade()
+        })?;
+        crate::app_window::draft_focus_snapshot(&surface)
+    }
+
     /// Called from WM_HOTKEY before enqueuing a cross-thread activation.
     pub fn foreground_input(self) -> Option<Option<nsh_core::NodeId>> {
         let surface = HOT_KEYS.with(|h| {

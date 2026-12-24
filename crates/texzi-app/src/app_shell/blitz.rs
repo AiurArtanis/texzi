@@ -54,6 +54,8 @@ const CLOSE_CONTROL_ID: &str = "texzi.blitz.close";
 #[cfg(windows)]
 pub(crate) const BLITZ_KEYBOARD_INPUT_ID: &str = "texzi.blitz.keyboard-input";
 #[cfg(windows)]
+const FIRST_PRESENT_LIMIT: Duration = Duration::from_millis(1500);
+#[cfg(windows)]
 pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
     nsh_platform_windows::WorkAreaWindow {
         window_id: WINDOW_ID,
@@ -235,6 +237,8 @@ pub(super) struct Blitz {
     #[cfg(windows)]
     opening_source: RefCell<Option<windows::ShortcutSource>>,
     opening_report: RefCell<Option<String>>,
+    #[cfg(windows)]
+    opening_registration: Cell<Option<nsh_platform_windows::NativeShortcutRegistration>>,
     host: WindowRef,
     window: RefCell<Option<WindowRef>>,
 }
@@ -304,6 +308,8 @@ impl Blitz {
             #[cfg(windows)]
             opening_source: RefCell::default(),
             opening_report: RefCell::default(),
+            #[cfg(windows)]
+            opening_registration: Cell::default(),
             host: current_window(),
             window: RefCell::default(),
         })
@@ -1324,30 +1330,108 @@ impl Blitz {
         let window = current_window();
         let report = self.opening_report.take().map(signal);
         #[cfg(windows)]
+        if let (Some(report), Some(registration)) = (report, self.opening_registration.take()) {
+            let owner = Rc::downgrade(&self);
+            let generation = self.generation.get();
+            spawn(async move {
+                for delay in [100, 400, 1100] {
+                    timer(Duration::from_millis(delay)).await;
+                    if owner.upgrade().is_none_or(|b| {
+                        b.generation.get() != generation || b.window.borrow().is_none()
+                    }) {
+                        return;
+                    }
+                    let sample = run_on_main_thread(move || registration.draft_focus_snapshot())
+                        .await
+                        .ok()
+                        .flatten();
+                    if owner.upgrade().is_none_or(|b| {
+                        b.generation.get() != generation || b.window.borrow().is_none()
+                    }) {
+                        return;
+                    }
+                    let bits = sample
+                        .map(|(requested, foreground, input)| {
+                            format!(
+                                "{}{}{}",
+                                u8::from(requested),
+                                u8::from(foreground),
+                                u8::from(input)
+                            )
+                        })
+                        .unwrap_or_else(|| "-".into());
+                    if let Some(line) = untracked(|| report.try_get()) {
+                        let _ = report.try_set(format!("{line}/k{bits}"));
+                    }
+                }
+            });
+        }
+        #[cfg(windows)]
         if let Some(source) = self.opening_source.take() {
             // A known foreground may have no safe insertion adapter. It still
             // gets the same normal activation request, only while unchanged.
-            let source = RefCell::new(Some(source));
+            let source = Rc::new(RefCell::new(Some(source)));
             let blitz = self.clone();
             let draft = window.clone();
             let generation = self.generation.get();
-            let requested = std::time::Instant::now();
-            let deadline = requested + Duration::from_millis(200);
+            let requested = nsh_core::time::now();
+            let deadline = requested + FIRST_PRESENT_LIMIT;
+            // Native first_show drains and paints before the first visible
+            // report. While waiting, never reacquire a departed source.
+            let early = Rc::new(Cell::new(false));
+            let seen = early.clone();
+            let pending = Rc::downgrade(&source);
+            let owner = Rc::downgrade(&self);
+            spawn(async move {
+                loop {
+                    timer(Duration::from_millis(20)).await;
+                    let (Some(slot), Some(owner)) = (pending.upgrade(), owner.upgrade()) else {
+                        return;
+                    };
+                    if generation != owner.generation.get() || slot.borrow().is_none() {
+                        return;
+                    }
+                    if windows::active_blitz(owner.native_title.get()).is_some() {
+                        seen.set(true);
+                        // Actual activation may precede the engine's state report.
+                        if let Some(report) = report {
+                            report.update(|line| line.push_str("/native"));
+                        }
+                        return;
+                    }
+                    if nsh_core::time::now() >= deadline
+                        || !slot
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(windows::ShortcutSource::is_current)
+                    {
+                        slot.take();
+                        owner.revoke();
+                        if let Some(report) = report {
+                            report.update(|line| line.push_str("/interrupted"));
+                        }
+                        return;
+                    }
+                }
+            });
             effect(move || {
                 let Some(state) = draft.state().filter(|s| s.visible) else {
                     return;
                 };
                 let Some(source) = source.take() else { return };
-                let visible = requested.elapsed().as_millis().min(9999);
+                let visible = nsh_core::time::now()
+                    .saturating_duration_since(requested)
+                    .as_millis()
+                    .min(9999);
                 let result = if state.focused {
                     "active"
                 } else if generation != blitz.generation.get()
                     || blitz.motion.folding.get_untracked()
                 {
                     "stale"
-                } else if std::time::Instant::now() >= deadline {
+                } else if nsh_core::time::now() >= deadline {
                     "late"
-                } else if !source.is_current() {
+                } else if early.get() || !source.is_current() {
                     "changed"
                 } else if !match blitz.invocation.get_untracked() {
                     Some(Invocation::External(target)) => target.has_focus(),
@@ -1361,12 +1445,15 @@ impl Blitz {
                     _ => false,
                 } {
                     "guard"
-                } else if std::time::Instant::now() >= deadline {
+                } else if nsh_core::time::now() >= deadline {
                     "late"
                 } else {
                     draft.focus();
                     "request"
                 };
+                if !matches!(result, "active" | "request" | "stale") {
+                    blitz.revoke();
+                }
                 if let Some(report) = report {
                     report.update(|line| line.push_str(&format!("/v{visible}/{result}")));
                 }
@@ -1383,16 +1470,9 @@ impl Blitz {
             let acquired = Rc::new(Cell::new(false));
             let generation = self.generation.get();
             let opened = nsh_core::time::now();
-            let local = matches!(
-                self.invocation.get_untracked(),
-                Some(Invocation::Workbench(_))
-            );
-            // Native first_show paints before reporting visible. Keep the original
-            // external bound. A local draft must both present promptly and then
-            // acquire within 200 ms of its first visible signal.
-            let until = Rc::new(Cell::new(
-                opened + Duration::from_millis(if local { 1500 } else { 200 }),
-            ));
+            // The total cap covers presentation and focus. The second
+            // deadline can only shorten it and starts at first visibility.
+            let until = Rc::new(Cell::new(opened + FIRST_PRESENT_LIMIT));
             let presented = Cell::new(false);
             if self.ticket.borrow().is_some() {
                 let cutoff = until.get();
@@ -1415,7 +1495,6 @@ impl Blitz {
                 let focused = state.as_ref().is_some_and(|s| s.visible && s.focused);
                 if state.is_some_and(|s| s.visible)
                     && !presented.replace(true)
-                    && local
                     && owner.generation.get() == generation
                 {
                     trace(
@@ -3122,6 +3201,34 @@ mod tests {
                 &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
             );
             mounted.pump();
+        }
+
+        #[test]
+        fn paint_before_first_visibility_does_not_spend_the_focus_window() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for (paint, focus, accepted) in [
+                (296, 40, true),
+                (296, 201, false),
+                (1490, 30, false),
+                (1501, 0, false),
+            ] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                clock.advance_to(now() + Duration::from_millis(paint));
+                mounted.pump();
+                draft_focus(&mut mounted, false);
+                clock.advance_to(now() + Duration::from_millis(focus));
+                draft_focus(&mut mounted, true);
+                assert_eq!(
+                    mounted.ctrl_enter(mounted.window.unwrap()),
+                    accepted,
+                    "paint={paint} focus={focus}"
+                );
+                clock.advance_to(now() + Duration::from_millis(10));
+                mounted.pump();
+                assert_eq!(target.insertions.borrow().len(), usize::from(accepted));
+            }
         }
 
         #[test]

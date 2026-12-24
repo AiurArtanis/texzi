@@ -1866,6 +1866,9 @@ fn handle(
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
         WM_SETFOCUS => {
+            if let Some(id) = data.window {
+                crate::app_window::draft_got_focus(surface, id);
+            }
             crate::text_input::window_focus(surface, true);
             // The picker or a save can finish while the workbench is inactive.
             // Announce the current save choice when the OS gives it focus.

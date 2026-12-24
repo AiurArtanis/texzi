@@ -170,6 +170,8 @@ pub(crate) struct AppWindow {
     reported: Cell<Option<Size<Points>>>,
     /// It was shown once (its first frame drawn).
     opened: Cell<bool>,
+    draft_focus_pending: Cell<Option<std::time::Instant>>,
+    draft_focus_requested: Cell<bool>,
     /// The app hid it before its first show (`WindowRef.hide()` while its
     /// root rendered): the first show does not show it.
     hidden: Cell<bool>,
@@ -230,10 +232,55 @@ fn draft_can_receive(
         && matches!(previous, None | Some(EditorWindow::Workbench))
 }
 
-// auto_focus can run before the draft owns keyboard focus. Only complete the
-// handoff on first show or an explicit Focus request, never on later paints.
+pub(crate) fn draft_focus_snapshot(surface: &Surface) -> Option<(bool, bool, bool)> {
+    let windows = surface.windows.try_borrow().ok()?;
+    let mut drafts = windows.iter().filter(|w| {
+        w.role == EditorWindow::Draft && w.opened.get() && !w.closed.get() && !w.hidden.get()
+    });
+    let window = drafts.next()?;
+    if drafts.next().is_some() {
+        return None;
+    }
+    let foreground = crate::window::foreground() == window.hwnd;
+    // SAFETY: read only this UI thread's actual OS keyboard target.
+    let field = foreground
+        && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == window.hwnd
+        && control_with_id(&window.view, "texzi.blitz.keyboard-input").is_some_and(|v| {
+            v.kind() == nsh_core::ViewKind::Input
+                && crate::text_input::diagnostic_target(surface, &v)
+        });
+    Some((window.draft_focus_requested.get(), foreground, field))
+}
+
+// A cross-thread foreground request may finish after ShowWindow and
+// SetForegroundWindow return. Complete only the pending handoff, never an
+// ordinary later activation, and never switch the foreground from here.
+pub(crate) fn draft_got_focus(surface: &Rc<Surface>, id: NodeId) {
+    // WM_SETFOCUS may be synchronous during window creation/destruction.
+    // Release the registry borrow before the input can dispatch any events.
+    let draft = surface.windows.try_borrow().ok().and_then(|windows| {
+        windows
+            .iter()
+            .find(|w| {
+                w.id == id && w.role == EditorWindow::Draft && w.draft_focus_pending.get().is_some()
+            })
+            .cloned()
+    });
+    if let Some(window) = draft {
+        focus_draft_input(surface, &window);
+    }
+}
+
 fn focus_draft_input(surface: &Rc<Surface>, window: &AppWindow) {
-    if window.role != EditorWindow::Draft || window.hidden.get() || window.closed.get() {
+    if window.role != EditorWindow::Draft
+        || window.hidden.get()
+        || window.closed.get()
+        || crate::window::foreground() != window.hwnd
+        || !window
+            .draft_focus_pending
+            .take()
+            .is_some_and(|since| since.elapsed() < std::time::Duration::from_millis(200))
+    {
         return;
     }
     let previous = crate::text_input::focused(surface)
@@ -518,6 +565,12 @@ pub(crate) fn command(
                 window.closed.set(false);
                 window.hidden.set(false);
                 hold_owner(&window);
+                if matches!(request, WindowRequest::Focus) && window.role == EditorWindow::Draft {
+                    window.draft_focus_requested.set(true);
+                    window
+                        .draft_focus_pending
+                        .set(Some(std::time::Instant::now()));
+                }
                 crate::shell::request(hwnd, request);
                 if matches!(request, WindowRequest::Focus) {
                     focus_draft_input(surface, &window);
@@ -646,6 +699,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         positioned: Cell::new(false),
         reported: Cell::new(None),
         opened: Cell::new(false),
+        draft_focus_pending: Cell::new(None),
+        draft_focus_requested: Cell::new(false),
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
@@ -762,6 +817,11 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
     // What the engine sent so far, then a frame of it.
     surface.drain();
     paint(surface, window);
+    if window.role == EditorWindow::Draft {
+        window
+            .draft_focus_pending
+            .set(Some(std::time::Instant::now()));
+    }
     crate::window::show(window.hwnd);
     focus_draft_input(surface, window);
     if let Some(trace) = &surface.performance {
@@ -2060,6 +2120,8 @@ mod tests {
             positioned: Cell::new(true),
             reported: Cell::new(None),
             opened: Cell::new(false),
+            draft_focus_pending: Cell::new(None),
+            draft_focus_requested: Cell::new(false),
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
@@ -2120,6 +2182,8 @@ mod tests {
             positioned: Cell::new(true),
             reported: Cell::new(None),
             opened: Cell::new(false),
+            draft_focus_pending: Cell::new(None),
+            draft_focus_requested: Cell::new(false),
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),

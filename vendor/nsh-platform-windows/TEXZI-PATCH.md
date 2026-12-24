@@ -346,3 +346,17 @@ advances, hit testing and line metrics stay unchanged. No API or dependency
 change. See italic_ink_respects_native_edges_without_changing_text_positions
 for regular/italic, CJK/Latin, sizes and explicit clipping controls. Native
 DPI and screenshot comparisons require independent Windows checks.
+
+### Texzi v0.7.2-build2 — draft keyboard handoff (#164)
+
+Only the declared texzi-blitz draft arms a one-shot input handoff during
+first show or explicit Focus. When activation completes asynchronously,
+WM_SETFOCUS can finish that same request within 200 ms. Consume it before
+input callbacks and drop registry borrows before re-entry. Require the real
+foreground and attached draft input, retaining modal, keyboard and existing
+input ownership checks. No retry, OS focus request or input synthesis from
+the callback. NativeShortcutRegistration::draft_focus_snapshot reports only
+whether a Focus request arrived, the draft is foreground and its own keyboard
+input is active. Called for an explicitly enabled diagnostic on the UI thread.
+Upstream revision and dependencies unchanged. Test with the draft focus
+controls and external activation/selection scenarios in the workbench.

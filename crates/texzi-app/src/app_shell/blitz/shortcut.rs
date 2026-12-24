@@ -151,6 +151,9 @@ pub(super) fn install(
                 Some(Action::FocusDraft) => blitz.focus_window(),
                 Some(Action::Open(invocation)) => {
                     blitz.opening_source.replace(opening);
+                    blitz
+                        .opening_registration
+                        .set(report.as_ref().map(|_| registration));
                     blitz.opening_report.replace(report);
                     blitz.open_at(invocation, anchor);
                 }

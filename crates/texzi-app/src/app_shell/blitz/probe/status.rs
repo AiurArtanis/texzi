@@ -44,7 +44,12 @@ impl Status {
         unsafe { client.CompareElements(&self.item, &other.item).is_ok_and(|x| x.as_bool()) }
     }
 
-    fn read(client: &IUIAutomation, host: &IUIAutomationElement, pid: i32) -> Option<Self> {
+    fn read(
+        client: &IUIAutomation,
+        host: &IUIAutomationElement,
+        leaf: &IUIAutomationElement,
+        pid: i32,
+    ) -> Option<Self> {
         // SAFETY: only search below the already verified nearest native host.
         // Never cache Name on a subtree. Read only the exact non-editable
         // status item after its identity, role and visibility are verified.
@@ -58,11 +63,44 @@ impl Status {
             let filter = client
                 .CreateOrCondition(&selector(SELECTION).ok()?, &selector(OVERWRITE).ok()?)
                 .ok()?;
+            // An unrelated search box or another editor cannot borrow the
+            // window's selection label. Require the sole visible Edit to be
+            // our original focused leaf, alongside exactly one status item.
+            let edit = client
+                .CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &windows::Win32::System::Variant::VARIANT::from(UIA_EditControlTypeId.0),
+                )
+                .ok()?;
+            let filter = client.CreateOrCondition(&filter, &edit).ok()?;
             let items = host.FindAll(TreeScope_Descendants, &filter).ok()?;
-            if items.Length().ok()? != 1 {
+            let count = items.Length().ok()?;
+            if !(2..=16).contains(&count) {
                 return None;
             }
-            let item = items.GetElement(0).ok()?;
+            let mut matched = false;
+            let mut status = None;
+            for index in 0..count {
+                let item = items.GetElement(index).ok()?;
+                if item.CurrentControlType().ok()? == UIA_EditControlTypeId {
+                    if item.CurrentIsOffscreen().ok()?.as_bool() {
+                        continue;
+                    }
+                    if matched
+                        || !client.CompareElements(&item, leaf).ok()?.as_bool()
+                        || !item.CurrentHasKeyboardFocus().ok()?.as_bool()
+                    {
+                        return None;
+                    }
+                    matched = true;
+                } else if status.replace(item).is_some() {
+                    return None;
+                }
+            }
+            if !matched {
+                return None;
+            }
+            let item = status?;
             let bounds = item.CurrentBoundingRectangle().ok()?;
             let role = item.CurrentControlType().ok()?;
             if item.CurrentProcessId().ok()? != pid
@@ -109,7 +147,7 @@ pub(super) fn guard(
     {
         return Some(None);
     }
-    Status::read(client, host, pid).map(Some)
+    Status::read(client, host, leaf, pid).map(Some)
 }
 
 #[test]
