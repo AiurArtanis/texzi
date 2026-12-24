@@ -661,6 +661,27 @@ impl Target {
             && Instant::now() < deadline
     }
 
+    // GetWindowTextW can synchronously consult our window thread. Finish
+    // that call and all allocation before the worker re-reads the UIA leaf.
+    pub(super) fn prepare_unicode(
+        &self,
+        origin: Origin,
+        text: &str,
+    ) -> Option<PreparedUnicode<'_>> {
+        if self.native.is_some()
+            || self.provider.is_none()
+            || !is_blitz(origin.hwnd as HWND, origin.title)
+            || !self.has_focus()
+        {
+            return None;
+        }
+        receipt_text(text)?;
+        Some(PreparedUnicode {
+            target: self,
+            inputs: unicode_batch(text)?,
+        })
+    }
+
     pub(super) fn insert(
         &self,
         origin: Origin,
@@ -674,31 +695,7 @@ impl Target {
             return Err(not_sent);
         }
         let expected = receipt_text(text).ok_or(not_sent)?;
-        let Some((kind, anchor)) = &self.native else {
-            let inputs = unicode_batch(text).ok_or(not_sent)?;
-            if !super::delivery::released()
-                || !self.has_focus()
-                || Instant::now() >= until
-                || !attempt.begin()
-            {
-                return Err(not_sent);
-            }
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
-            // SAFETY: one contiguous batch of Unicode packets, no virtual key,
-            // modifier or control characters. Never retry a partial dispatch.
-            super::trace("dispatch", "unicode_once");
-            let sent = unsafe {
-                SendInput(
-                    inputs.len() as u32,
-                    inputs.as_ptr(),
-                    size_of::<INPUT>() as i32,
-                )
-            };
-            if sent as usize != inputs.len() {
-                return Err(InsertError::Unconfirmed);
-            }
-            return Ok(ObservedDelta(expected));
-        };
+        let (kind, anchor) = self.native.as_ref().ok_or(not_sent)?;
         let payload = replacement(text, anchor.facts).ok_or(not_sent)?;
         let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
         anchor.dispatch(
@@ -712,10 +709,7 @@ impl Target {
             // EM_REPLACESEL is a system-range message. User32 marshals its
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
-            || {
-                super::trace("dispatch", "single_replace_selection");
-                message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize)
-            },
+            || message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize),
         )?;
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
         let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;
@@ -820,6 +814,89 @@ impl Target {
                 self.pid,
             ) == Some(*kind)
     }
+}
+
+// Borrow the exact request's receiver; never keep a prepared batch on a ticket.
+pub(super) struct PreparedUnicode<'a> {
+    target: &'a Target,
+    inputs: Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>,
+}
+
+impl PreparedUnicode<'_> {
+    pub(super) fn dispatch(
+        self,
+        attempt: &super::delivery::Attempt,
+        until: Instant,
+        same_leaf: impl FnOnce() -> bool,
+    ) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+        claim_batch(
+            attempt,
+            until,
+            same_leaf,
+            || super::delivery::released() && self.target.has_focus(),
+            || {
+                // SAFETY: no intermediate logging or waits after the one claim.
+                // A short send consumes the claim too; submit reports it as uncertain.
+                let sent = unsafe {
+                    SendInput(
+                        self.inputs.len() as u32,
+                        self.inputs.as_ptr(),
+                        size_of::<INPUT>() as i32,
+                    )
+                };
+                sent as usize == self.inputs.len()
+            },
+        )
+    }
+}
+
+fn claim_batch(
+    attempt: &super::delivery::Attempt,
+    until: Instant,
+    same_leaf: impl FnOnce() -> bool,
+    ready: impl FnOnce() -> bool,
+    send: impl FnOnce() -> bool,
+) -> bool {
+    same_leaf() && ready() && Instant::now() < until && attempt.begin() && send()
+}
+
+#[test]
+fn prepared_packets_cannot_outlive_the_leaf_deadline_or_permit() {
+    use super::delivery::{Attempt, Permit};
+    use std::cell::Cell;
+    let start = || {
+        let attempt = Attempt::new(Permit { generation: 1 }, 1, [0; 32]);
+        assert!(attempt.start_restore());
+        attempt
+    };
+    let leaf = Cell::new(1);
+    let until = Instant::now() + Duration::from_secs(2);
+    let attempt = start();
+    let original = leaf.get();
+    let batch = unicode_batch("你好").unwrap();
+    assert_eq!(batch.len(), 4);
+    leaf.set(2); // Same native host, different UIA input after preparation.
+    let yes = || true;
+    let never = || panic!("refused batch reached delivery");
+    let same = || leaf.get() == original;
+    assert!(!claim_batch(&attempt, until, same, never, never));
+    assert!(attempt.live());
+    assert!(!claim_batch(&attempt, until, yes, || false, never));
+    assert!(!claim_batch(&attempt, Instant::now(), yes, yes, never));
+    assert!(attempt.cancel());
+    assert!(!claim_batch(&attempt, until, yes, yes, never));
+
+    let partial = start();
+    let sent = Cell::new(0);
+    let short_send = || {
+        sent.set(sent.get() + 1);
+        false
+    };
+    assert!(!claim_batch(&partial, until, yes, yes, short_send));
+    assert_eq!(sent.get(), 1);
+    assert!(!partial.cancel());
+    assert!(!claim_batch(&partial, until, yes, yes, never));
 }
 
 fn unicode_batch(

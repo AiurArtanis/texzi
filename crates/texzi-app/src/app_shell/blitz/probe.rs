@@ -623,10 +623,21 @@ fn start() -> Option<SyncSender<Request>> {
                         phase.store(value, Ordering::Relaxed);
                     }
                 };
+                // Never let preparing a packet (including the draft title
+                // query) separate a fresh provider observation from dispatch.
+                let prepared = match &req.check {
+                    Check::Submit(t, origin, text, attempt) if current() && attempt.live() => {
+                        t.prepare_unicode(*origin, text)
+                    }
+                    _ => None,
+                };
                 // A bound empty proxy requires two complete samples including
                 // the selection indicator. Do not spend the first round trip
                 // collecting a third sample without that indicator.
-                let mut evidence = if !current() || !req.identity.ordinary_peer() {
+                let mut evidence = if !current()
+                    || !req.identity.ordinary_peer()
+                    || (matches!(&req.check, Check::Submit(..)) && prepared.is_none())
+                {
                     Evidence::Protected
                 } else if let Check::Receipt(t, text) = &req.check
                     && witness.as_ref().is_some_and(|w| w.status.is_some())
@@ -763,8 +774,8 @@ fn start() -> Option<SyncSender<Request>> {
                                 }
                             }
                         }
-                        Check::Submit(t, origin, text, attempt) => {
-                            if let Some(w) = &witness
+                        Check::Submit(t, _, _, attempt) => {
+                            if let (Some(w), Some(batch)) = (&witness, prepared)
                                 && w.same(c, &t.token, &leaf, &host)
                                 && w.host.2 == host.2
                                 && match (&w.status, &status) {
@@ -791,11 +802,9 @@ fn start() -> Option<SyncSender<Request>> {
                                     w.pattern.as_ref().is_some_and(|p| point.matches(p))
                                 }) {
                                     super::trace("submit", "selection_changed");
-                                } else if current()
-                                    && focused()
-                                    && current()
-                                    && t.insert(*origin, text, attempt, req.until).is_ok()
-                                {
+                                } else if batch.dispatch(attempt, req.until, || {
+                                    current() && focused() && current()
+                                }) {
                                     evidence = Evidence::Submitted;
                                 }
                             } else {
