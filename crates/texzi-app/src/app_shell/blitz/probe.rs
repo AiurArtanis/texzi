@@ -348,7 +348,7 @@ impl Caret {
                 })
     }
 
-    fn inserted(&self, pattern: &IUIAutomationTextPattern, expected: &str) -> Option<Self> {
+    fn delta(&self, pattern: &IUIAutomationTextPattern) -> Option<(Self, IUIAutomationTextRange)> {
         let after = Self::read(pattern)?;
         let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
         // SAFETY: bound a private clone by the original and returned caret.
@@ -369,16 +369,8 @@ impl Caret {
             {
                 return None;
             }
-            let found = span
-                .FindText(&windows::core::BSTR::from(expected), false, false)
-                .ok()?;
-            for side in [start, end] {
-                if found.CompareEndpoints(side, &span, side).ok()? != 0 {
-                    return None;
-                }
-            }
+            Some((after, span))
         }
-        Some(after)
     }
 }
 
@@ -405,37 +397,65 @@ impl Witness {
         if expected.is_empty() || expected.len() > super::windows::MAX_RECEIPT_BYTES || !current() {
             return None;
         }
-        if let Some(caret) = &self.caret {
-            while current() {
-                if let Some(after) = caret.inserted(self.pattern.as_ref()?, expected) {
-                    // Console echo can lag dispatch. Check the cell of the
-                    // actual matched endpoint, never credit an earlier repaint.
+        let caret = self.caret.as_ref()?;
+        let pattern = self.pattern.as_ref()?;
+        // SAFETY: compare element identity only on the original apartment.
+        let focused = || {
+            current()
+                && unsafe {
+                    client
+                        .GetFocusedElement()
+                        .and_then(|live| client.CompareElements(&self.leaf, &live))
+                        .is_ok_and(|v| v.as_bool())
+                }
+        };
+        while current() {
+            if let Some((after, span)) = caret.delta(pattern) {
+                let exact = if let Some(before) = self.host.2
+                    && let Some(units) = console::plain_units(expected)
+                {
+                    // Only an explicitly confirmed prompt has a pinned cell.
+                    // FindText can return a one-past endpoint even on a bounded range.
+                    match console::echo(
+                        source.original_window().0,
+                        before,
+                        (&caret.range, &after.range),
+                        &span,
+                        units,
+                        expected,
+                        || after.matches(pattern) && focused() && current(),
+                    ) {
+                        Some(false) => return None,
+                        Some(true) => true,
+                        None => false,
+                    }
+                } else {
+                    // SAFETY: search only the clone between the two actual carets.
+                    unsafe {
+                        span.FindText(&windows::core::BSTR::from(expected), false, false)
+                            .is_ok_and(|found| {
+                                [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End]
+                                    .into_iter()
+                                    .all(|side| found.CompareEndpoints(side, &span, side) == Ok(0))
+                            })
+                    }
+                };
+                if exact {
                     if let Some(before) = self.host.2 {
-                        // The nearest native provider can be a child of the
-                        // foreground root. Use the same client area as at bind.
                         let cell = console::visible(
                             source.original_window().0,
                             &after.range,
                             before.unknown,
                         )?;
-                        if !console::same_line(Some(before), Some(cell))
-                            || !after.matches(self.pattern.as_ref()?)
+                        if !console::same_line(Some(before), Some(cell)) || !after.matches(pattern)
                         {
                             return None;
                         }
                     }
-                    // SAFETY: confirm the same UIA receiver after the asynchronous update.
-                    let same = unsafe {
-                        client
-                            .GetFocusedElement()
-                            .and_then(|live| client.CompareElements(&self.leaf, &live))
-                            .is_ok_and(|v| v.as_bool())
-                    };
-                    return (same && current()).then_some(());
+                    return (focused() && current()).then_some(());
                 }
-                std::thread::sleep(Duration::from_millis(6));
             }
-            return None;
+            std::thread::sleep(Duration::from_millis(6));
         }
         None
     }
@@ -684,6 +704,7 @@ fn start() -> Option<SyncSender<Request>> {
                         Check::Receipt(t, text) => {
                             if let Some(original) = witness.take()
                                 && original.same(c, &t.token, &leaf, &host)
+                                && t.console() == original.host.2.is_some()
                                 && console::receipt_start(original.host.2, host.2)
                                 && current()
                             {
