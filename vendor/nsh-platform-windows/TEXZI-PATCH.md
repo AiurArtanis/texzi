@@ -388,3 +388,4 @@ before the draft can complete manual entry.
 A background WM_SETFOCUS with only thread keyboard focus is not a foreground
 visit. Track actual draft foreground separately and require the direct
 thread switch and explicit action even if WM_SETFOCUS does not recur.
+Only fixed failure categories are exposed for explicit draft entry diagnostics.

@@ -1776,22 +1776,27 @@ impl Blitz {
                                     if let Some(line) = report {
                                         line.update(|v| v.push_str("/wait"));
                                     }
-                                    loop {
-                                        if b.generation.get() != generation
-                                            || b.ticket.borrow().is_none()
-                                        {
+                                    let reason = loop {
+                                        if b.generation.get() != generation {
                                             entry.cancel();
                                             return;
                                         }
-                                        if entry.cancelled() || std::time::Instant::now() >= until {
-                                            break;
+                                        if entry.cancelled() || b.ticket.borrow().is_none() {
+                                            break entry.failure_tag();
+                                        }
+                                        if std::time::Instant::now() >= until {
+                                            break match entry.failure_tag() {
+                                                "/dnoswitch" => "/dtime-noswitch",
+                                                "/dnoaction" => "/dtime-noaction",
+                                                _ => "/dtime",
+                                            };
                                         }
                                         match entry.entered() {
                                             Some(true) => {
                                                 if windows::active_blitz(b.native_title.get())
                                                     .is_none()
                                                 {
-                                                    break;
+                                                    break "/dfocus";
                                                 }
                                                 active.set(true);
                                                 b.continue_entry.take();
@@ -1811,11 +1816,16 @@ impl Blitz {
                                                 && windows::active_blitz(b.native_title.get())
                                                     .is_none() =>
                                             {
-                                                break;
+                                                break "/dsource";
                                             }
                                             _ => {}
                                         }
                                         timer(Duration::from_millis(24)).await;
+                                    };
+                                    if let Some(line) = report
+                                        && let Some(old) = untracked(|| line.try_get())
+                                    {
+                                        let _ = line.try_set(format!("{old}{reason}"));
                                     }
                                     entry.cancel();
                                 }

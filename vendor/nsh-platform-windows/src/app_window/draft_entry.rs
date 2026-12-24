@@ -15,7 +15,14 @@ pub struct DraftClick(Arc<AtomicU8>);
 const WAIT: u8 = 0;
 const PRESS: u8 = 1;
 const READY: u8 = 2;
-const LOST: u8 = 3;
+const LOST: u8 = 10;
+const THREAD: u8 = 11;
+const PREVIOUS: u8 = 12;
+const FOCUS: u8 = 13;
+const BODY: u8 = 14;
+const TIMEOUT: u8 = 15;
+const HIT: u8 = 16;
+const FIRST: u8 = 17;
 const SWITCH: u8 = 4;
 const CONTINUE: u8 = 5;
 
@@ -56,16 +63,14 @@ impl DraftClick {
     }
     fn switch(&self, expected: u32, previous: u32) {
         let from = self.0.load(Ordering::Acquire);
-        if previous == 0
-            || previous != expected
-            || !matches!(from, WAIT | PRESS)
-            || !self.change(from, SWITCH)
-        {
+        if previous == 0 || previous != expected {
+            self.reject(THREAD);
+        } else if !matches!(from, WAIT | PRESS) || !self.change(from, SWITCH) {
             self.cancel();
         }
     }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == LOST
+        self.0.load(Ordering::Acquire) >= LOST
     }
     fn change(&self, from: u8, to: u8) -> bool {
         self.0
@@ -73,7 +78,30 @@ impl DraftClick {
             .is_ok()
     }
     pub fn cancel(&self) {
-        self.0.store(LOST, Ordering::Release);
+        self.reject(LOST);
+    }
+    fn reject(&self, reason: u8) {
+        // Keep the first failure even when engine cleanup also cancels.
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                (s < LOST).then_some(reason)
+            });
+    }
+    /// Fixed diagnostic categories only. They never grant entry.
+    pub fn failure_tag(&self) -> &'static str {
+        match self.0.load(Ordering::Acquire) {
+            THREAD => "/dthread",
+            PREVIOUS => "/dprevious",
+            FOCUS => "/dfocus",
+            BODY => "/dbody",
+            TIMEOUT => "/dtime",
+            HIT => "/dhit",
+            FIRST => "/dfirst",
+            WAIT => "/dnoswitch",
+            PRESS | SWITCH => "/dnoaction",
+            _ => "/dcancel",
+        }
     }
 }
 
@@ -144,7 +172,7 @@ pub(crate) fn activating(surface: &Surface, id: NodeId, detail: LPARAM) {
         || !(entry.original)()
         || !entry.state.change(WAIT, PRESS)
     {
-        entry.state.cancel();
+        entry.state.reject(HIT);
     }
 }
 
@@ -158,7 +186,7 @@ pub(crate) fn switching(surface: &Surface, id: NodeId, active: bool, previous_th
     }
     if let Some(e) = w.click.borrow().as_ref() {
         if !active || Instant::now() >= e.until {
-            e.state.cancel();
+            e.state.reject(if active { TIMEOUT } else { FOCUS });
         } else {
             e.state.switch(e.previous.1, previous_thread);
         }
@@ -172,7 +200,7 @@ pub(crate) fn switched(surface: &Surface, id: NodeId, active: bool, previous: us
     if let Some(e) = w.click.borrow().as_ref()
         && (!active || (previous != 0 && previous != e.previous.0))
     {
-        e.state.cancel();
+        e.state.reject(if active { PREVIOUS } else { FOCUS });
     }
 }
 fn sample(surface: &Surface, w: &AppWindow) -> [bool; 3] {
@@ -200,7 +228,7 @@ pub(crate) fn first(surface: &Surface, id: NodeId) {
                 && Instant::now() < entry.until
                 && (entry.original)())
         {
-            entry.state.cancel();
+            entry.state.reject(FIRST);
         }
     }
 }
@@ -208,7 +236,7 @@ pub(crate) fn lost(surface: &Surface, id: NodeId) {
     if let Some(w) = draft(surface, id)
         && let Some(entry) = w.click.borrow().as_ref()
     {
-        entry.state.cancel();
+        entry.state.reject(FOCUS);
     }
 }
 pub(crate) fn down(surface: &Rc<Surface>, id: NodeId, x: f32, y: f32) {
@@ -228,7 +256,7 @@ pub(crate) fn down(surface: &Rc<Surface>, id: NodeId, x: f32, y: f32) {
         || !matches!(source.originId, IMO_HARDWARE | IMO_INJECTED)
         || !crate::input::draft_body_at(surface, x, y)
     {
-        entry.state.cancel();
+        entry.state.reject(HIT);
         return;
     }
     complete(surface, &w, entry, READY);
@@ -242,7 +270,11 @@ fn complete(surface: &Rc<Surface>, w: &AppWindow, entry: Entry, finished: u8) {
         || crate::system::dialog_shown(surface)
         || !matches!(sample(surface, &w), [true, true, _])
     {
-        entry.state.cancel();
+        entry.state.reject(if Instant::now() >= entry.until {
+            TIMEOUT
+        } else {
+            FOCUS
+        });
         return;
     }
     let _root = enter(surface, w.id);
@@ -256,11 +288,15 @@ fn complete(surface: &Rc<Surface>, w: &AppWindow, entry: Entry, finished: u8) {
     {
         crate::text_input::restore_menu_focus(surface, &field);
     }
-    if sample(surface, &w) != [true; 3]
-        || Instant::now() >= entry.until
-        || !entry.state.change(from, finished)
-    {
-        entry.state.cancel();
+    match sample(surface, w) {
+        [true, true, true] if Instant::now() >= entry.until => entry.state.reject(TIMEOUT),
+        [true, true, true] => {
+            if !entry.state.change(from, finished) {
+                entry.state.cancel()
+            }
+        }
+        [true, true, false] => entry.state.reject(BODY),
+        _ => entry.state.reject(FOCUS),
     }
 }
 
@@ -290,6 +326,8 @@ fn prior_thread_must_match_even_for_direct_client_click() {
             let input = DraftClick(Arc::new(AtomicU8::new(initial)));
             input.switch(11, previous);
             assert!(input.cancelled());
+            input.cancel();
+            assert_eq!(input.failure_tag(), "/dthread");
             assert!(!input.change(SWITCH, READY));
         }
     }

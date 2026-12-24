@@ -216,7 +216,12 @@ enum Check {
 
 // This stays on the MTA. A window handle or a fresh provider with a
 // similar accessibility tree cannot supply the original document witness.
-struct Host(usize, IUIAutomationElement, Option<console::Cell>);
+struct Host(
+    usize,
+    IUIAutomationElement,
+    Option<console::Cell>,
+    UIA_CONTROLTYPE_ID,
+);
 
 struct Witness {
     host: Host,
@@ -387,7 +392,7 @@ impl Witness {
     ) -> bool {
         self.token.ptr_eq(&Arc::downgrade(token)) &&
         // SAFETY: both proxies are kept on this MTA.
-        self.host.0 == host.0 && unsafe {client.CompareElements(&self.host.1,&host.1).is_ok_and(|v|v.as_bool()) && client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
+        self.host.3==host.3 && self.host.0 == host.0 && unsafe {client.CompareElements(&self.host.1,&host.1).is_ok_and(|v|v.as_bool()) && client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
     }
 
     fn confirms(
@@ -573,7 +578,14 @@ fn start() -> Option<SyncSender<Request>> {
                                     if let Some(w) = &mut witness {
                                         w.caret = w.pattern.as_ref().and_then(Caret::read);
                                     }
-                                    native = Some(t);
+                                    if witness.as_ref().is_some_and(|w| {
+                                        w.host.3 != UIA_DocumentControlTypeId || w.caret.is_some()
+                                    }) {
+                                        native = Some(t);
+                                    } else {
+                                        witness = None;
+                                        evidence = Evidence::NoReceipt;
+                                    }
                                 } else {
                                     evidence = Evidence::NoReceipt;
                                 }
@@ -981,6 +993,7 @@ fn observe(
         let process = pid(&leaf)?;
         let standard = source.standard_edit();
         let mut leaf_handle = native(&leaf)?;
+        let initial_handle = leaf_handle;
         if standard {
             // Classic proxies may cache a missing/zero handle. Only the
             // actual focused Edit may supply a replacement identity.
@@ -1167,7 +1180,25 @@ fn observe(
                 return None;
             }
         }
+        // CUIAutomation8 can expose a multiline Win32 Edit as Document.
+        // Only the exact Standard child already verified above may use
+        // this adapter. Keep virtual documents and prompt handling separate.
+        let native_document = standard && ty == UIA_DocumentControlTypeId;
         let native_edit = if standard {
+            let accepted_kind = if native_document
+                && initial_handle != 0
+                && leaf.CurrentControlType().ok()? == ty
+                && standard_document_patterns(
+                    flag(UIA_IsKeyboardFocusablePropertyId),
+                    text_available,
+                    flag(UIA_IsTextPattern2AvailablePropertyId),
+                    value_available,
+                    text_edit,
+                ) {
+                Evidence::FocusedEdit
+            } else {
+                kind
+            };
             let role = match ty {
                 UIA_DocumentControlTypeId => 42,
                 UIA_CustomControlTypeId => 43,
@@ -1176,7 +1207,7 @@ fn observe(
             };
             let pid_again = pid(&leaf)?;
             if let Some(reason) = standard_mismatch(
-                kind,
+                accepted_kind,
                 role,
                 source.focused_handle(),
                 leaf_handle,
@@ -1210,7 +1241,7 @@ fn observe(
                 if range.CompareEndpoints(start, &range, end).ok()? != 0 {
                     return Some(Evidence::SelectionConflict);
                 }
-                let read_only = if value_available != Some(true) {
+                let read_only = if native_document || value_available != Some(true) {
                     range
                         .GetAttributeValue(UIA_IsReadOnlyAttributeId)
                         .ok()
@@ -1218,7 +1249,9 @@ fn observe(
                 } else {
                     None
                 };
-                if !can_witness(value_available, text_available, read_only) {
+                if (native_document && read_only != Some(false))
+                    || !can_witness(value_available, text_available, read_only)
+                {
                     return Some(if read_only == Some(true) {
                         Evidence::ReadOnly
                     } else {
@@ -1239,7 +1272,7 @@ fn observe(
                 }
                 (pattern, range)
             };
-            let cell = if needs_prompt(mapped.is_some(), kind, text_edit) {
+            let cell = if !native_edit && needs_prompt(mapped.is_some(), kind, text_edit) {
                 if mapped.is_none()
                     && (flag(UIA_IsKeyboardFocusablePropertyId) != Some(true)
                         || value_available != Some(false))
@@ -1271,7 +1304,7 @@ fn observe(
                 };
                 *status = guard;
             }
-            *original = Some((leaf, Host(handle, host, cell)));
+            *original = Some((leaf, Host(handle, host, cell, ty)));
             current().then_some(if native_edit {
                 Evidence::NativeEdit
             } else if virtual_edit {
@@ -1280,7 +1313,7 @@ fn observe(
                 Evidence::CaretEdit
             })
         } else if native_edit && value_available == Some(true) {
-            *original = Some((leaf, Host(handle, host, None)));
+            *original = Some((leaf, Host(handle, host, None, ty)));
             current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)
@@ -1288,6 +1321,27 @@ fn observe(
     }
 }
 
+fn standard_document_patterns(
+    focusable: Option<bool>,
+    text: Option<bool>,
+    text2: Option<bool>,
+    value: Option<bool>,
+    text_edit: bool,
+) -> bool {
+    [focusable, text, text2, value] == [Some(true); 4] && !text_edit
+}
+#[test]
+fn classic_multiline_document_requires_the_full_uia8_profile() {
+    let yes = Some(true);
+    assert!(standard_document_patterns(yes, yes, yes, yes, false));
+    assert!(!standard_document_patterns(yes, yes, yes, yes, true));
+    for missing in [None, Some(false)] {
+        assert!(!standard_document_patterns(missing, yes, yes, yes, false));
+        assert!(!standard_document_patterns(yes, missing, yes, yes, false));
+        assert!(!standard_document_patterns(yes, yes, missing, yes, false));
+        assert!(!standard_document_patterns(yes, yes, yes, missing, false));
+    }
+}
 // Report only a classification. Never emit provider IDs or handles.
 fn standard_mismatch(
     kind: Evidence,
