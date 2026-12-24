@@ -1,5 +1,6 @@
 //! Guarded native Edit and retained UIA caret delivery. No clipboard access.
 
+mod console;
 pub(super) mod landing;
 
 use std::{
@@ -62,6 +63,7 @@ impl WindowIdentity {
 
 #[derive(Clone, PartialEq, Eq)]
 struct FocusIdentity {
+    mapped: bool,
     root: WindowIdentity,
     focus: Option<WindowIdentity>,
     caret: Option<WindowIdentity>,
@@ -78,7 +80,7 @@ impl FocusIdentity {
         if unsafe { GetAncestor(window, GA_ROOT) } != window {
             return None;
         }
-        let info = gui_thread(root.thread)?;
+        let (info, mapped) = console::queue(root)?;
         if info.hwndActive != window
             || info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0
         {
@@ -93,6 +95,7 @@ impl FocusIdentity {
         };
         let caret = optional(info.hwndCaret)?;
         let result = Self {
+            mapped,
             root,
             focus: optional(info.hwndFocus)?,
             caret,
@@ -114,6 +117,7 @@ struct ProcessIdentity {
 
 #[derive(Clone)]
 pub(super) struct ShortcutSource {
+    console_pid: Option<u32>,
     focus: FocusIdentity,
     processes: Vec<ProcessIdentity>,
 }
@@ -137,14 +141,33 @@ impl ShortcutSource {
                 created,
             });
         }
-        Some(Self { focus, processes })
+        let console_pid = if focus.mapped {
+            let provider = console::pin(processes.first()?)?;
+            let pid = provider.pid;
+            processes.push(provider);
+            Some(pid)
+        } else {
+            None
+        };
+        let source = Self {
+            focus,
+            processes,
+            console_pid,
+        };
+        (!source.focus.mapped || source.is_current()).then_some(source)
+    }
+
+    pub(super) fn console_pair(&self) -> Option<(usize, u32, u32)> {
+        Some((self.focus.root.hwnd, self.focus.root.pid, self.console_pid?))
     }
 
     pub(super) fn is_current(&self) -> bool {
-        self.processes.iter().all(|process| {
-            process_alive(&process.handle)
-                && process_creation(&process.handle) == Some(process.created)
-        }) && FocusIdentity::read(self.focus.root.hwnd as HWND).as_ref() == Some(&self.focus)
+        console::bound(self)
+            && self.processes.iter().all(|process| {
+                process_alive(&process.handle)
+                    && process_creation(&process.handle) == Some(process.created)
+            })
+            && FocusIdentity::read(self.focus.root.hwnd as HWND).as_ref() == Some(&self.focus)
     }
 
     pub(super) fn known_host(&self) -> Option<&'static str> {
@@ -205,14 +228,20 @@ impl ShortcutSource {
     // Only the receipt may tolerate this; it still needs the same focused
     // child and the independently checked original UIA leaf and endpoints.
     pub(super) fn same_receiver(&self) -> bool {
-        self.processes.iter().all(|p| process_alive(&p.handle))
-            && FocusIdentity::read(self.focus.root.hwnd as HWND)
-                .is_some_and(|f| f.root == self.focus.root && f.focus == self.focus.focus)
+        console::bound(self)
+            && self.processes.iter().all(|p| process_alive(&p.handle))
+            && FocusIdentity::read(self.focus.root.hwnd as HWND).is_some_and(|f| {
+                f.root == self.focus.root
+                    && f.focus == self.focus.focus
+                    && f.mapped == self.focus.mapped
+            })
     }
 
     pub(super) fn returned(&self) -> Option<Self> {
         let fresh = Self::capture(self.focus.root.hwnd)?;
-        (self.focus.root == fresh.focus.root
+        (console::bound(self)
+            && self.console_pid == fresh.console_pid
+            && self.focus.root == fresh.focus.root
             && self.focus.focus == fresh.focus.focus
             && self.processes.iter().all(|p| process_alive(&p.handle)))
         .then_some(fresh)
@@ -490,7 +519,16 @@ impl Target {
         self
     }
 
+    pub(super) fn console(&self) -> bool {
+        self.provider
+            .as_ref()
+            .is_some_and(|s| s.console_pid.is_some())
+    }
+
     pub(super) fn caption(&self) -> String {
+        if self.console() {
+            return crate::i18n::text("blitz.promptTarget").into();
+        }
         self.source_name.as_deref().map_or_else(
             || crate::i18n::text("blitz.originalField").to_owned(),
             |name| crate::i18n::format("blitz.target", &[("name", &name)]),
@@ -668,6 +706,17 @@ impl Target {
                 TargetFocus::Changed
             };
         }
+        if self.console() {
+            return if self
+                .provider
+                .as_ref()
+                .is_some_and(ShortcutSource::same_receiver)
+            {
+                TargetFocus::Ready
+            } else {
+                TargetFocus::Changed
+            };
+        }
         let Some(focus) = gui_thread(self.thread) else {
             return TargetFocus::Changed;
         };
@@ -703,6 +752,7 @@ impl Target {
                 // SAFETY: both handles are only borrowed for identity checks.
                 let owner = unsafe { GetAncestor(self.edit as HWND, GA_ROOT) };
                 s.ordinary_peer()
+                    && console::bound(s)
                     && s.processes.iter().all(|p| process_alive(&p.handle))
                     && WindowIdentity::read(self.window as HWND) == Some(s.focus.root)
                     && WindowIdentity::read(self.edit as HWND) == s.focus.focus

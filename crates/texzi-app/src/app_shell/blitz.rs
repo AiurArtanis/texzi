@@ -213,6 +213,7 @@ pub(super) struct Blitz {
     gate: Rc<ModeGate>,
     invocation: Signal<Option<Invocation>>,
     warning: Signal<Option<DraftWarning>>,
+    prompt_confirmation: Signal<Option<(u64, u64)>>,
     #[cfg(windows)]
     unconfirmed_drafts: Signal<UnconfirmedDrafts>,
     #[cfg(windows)]
@@ -284,6 +285,7 @@ impl Blitz {
             gate,
             invocation: signal_with(None, SignalEquals::Never),
             warning: signal(None),
+            prompt_confirmation: signal(None),
             #[cfg(windows)]
             unconfirmed_drafts,
             #[cfg(windows)]
@@ -930,6 +932,9 @@ impl Blitz {
                 Some(DraftWarning::Refused) => "blitz.notInserted",
                 Some(DraftWarning::InsertRefused) => "blitz.insertRefused",
                 _ if self.internal_collection() => "blitz.independent",
+                _ if self.show_insert() && self.needs_prompt_confirmation() => {
+                    "blitz.promptWarning"
+                }
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => self.invocation.with(|mode| match mode {
                     Some(Invocation::NoAdapter(..)) => "blitz.noAdapter",
@@ -988,6 +993,44 @@ impl Blitz {
         false
     }
 
+    fn is_console(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.invocation.with(|i| match i {
+                Some(Invocation::External(t)) => t.console(),
+                #[cfg(test)]
+                Some(Invocation::WritebackProbe(t)) => t.prompt.get(),
+                _ => false,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    fn needs_prompt_confirmation(&self) -> bool {
+        if !self.is_console() {
+            return false;
+        }
+        self.source.track();
+        self.source.snapshot().map_or(true, |s| {
+            self.prompt_confirmation.get() != Some((self.generation.get(), s.revision))
+        })
+    }
+    fn confirm_prompt(&self) {
+        if self.is_console()
+            && self.can_send()
+            && self.needs_prompt_confirmation()
+            && let Ok((snapshot, text)) = self.markdown_payload()
+            && prompt_line(&text)
+        {
+            // This action never sends. Only a separate explicit insertion
+            // can consume this confirmation for the same draft revision.
+            self.prompt_confirmation
+                .set(Some((self.generation.get(), snapshot.revision)));
+        }
+    }
+
     fn can_send(&self) -> bool {
         #[cfg(windows)]
         {
@@ -1015,6 +1058,16 @@ impl Blitz {
             let Ok((snapshot, text)) = self.markdown_payload() else {
                 return;
             };
+            if self.is_console()
+                && !prompt_ready(
+                    self.prompt_confirmation.get_untracked(),
+                    self.generation.get(),
+                    snapshot.revision,
+                    &text,
+                )
+            {
+                return;
+            }
             let Some(permit) = self.ticket.take() else {
                 return;
             };
@@ -1760,6 +1813,9 @@ impl Blitz {
         let empty = self.clone();
         let actions = self.clone();
         let insert = computed(move || actions.show_insert());
+        let prompt = self.clone();
+        let confirming = computed(move || insert.get() && prompt.needs_prompt_confirmation());
+        let confirm = self.clone();
         view()
             .test_id("texzi.blitz.actions")
             .h(px(38.))
@@ -1805,7 +1861,24 @@ impl Blitz {
                 move || copy.copy(),
             ))
             .child(when(
-                move || insert.get(),
+                move || confirming.get(),
+                move || {
+                    let confirm = confirm.clone();
+                    let available = confirm.clone();
+                    action_button(
+                        "texzi.blitz.confirm-prompt",
+                        crate::i18n::text("blitz.confirmPrompt"),
+                        move || {
+                            !available.can_send()
+                                || !available.draft().is_ok_and(|text| prompt_line(&text))
+                        },
+                        || true,
+                        move || confirm.confirm_prompt(),
+                    )
+                },
+            ))
+            .child(when(
+                move || insert.get() && !confirming.get(),
                 move || {
                     let send = send.clone();
                     let availability = send.clone();
@@ -2001,6 +2074,44 @@ where
             }
             windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL.min(remaining)).await,
         }
+    }
+}
+
+fn prompt_line(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32768
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+fn prompt_ready(
+    confirmation: Option<(u64, u64)>,
+    generation: u64,
+    revision: u64,
+    text: &str,
+) -> bool {
+    confirmation == Some((generation, revision)) && prompt_line(text)
+}
+#[test]
+fn console_confirmation_is_local_to_one_opening_and_one_ordinary_line() {
+    let proof = Some((2, 8));
+    assert!(prompt_ready(proof, 2, 8, "nihao"));
+    assert!(prompt_ready(proof, 2, 8, "你好🧭"));
+    assert!(!prompt_ready(None, 2, 8, "nihao"));
+    assert!(!prompt_ready(proof, 3, 8, "nihao"));
+    assert!(!prompt_ready(proof, 2, 9, "nihao"));
+    for unsafe_line in [
+        "",
+        "a\r",
+        "a\n",
+        "a\t",
+        "a\x1b",
+        "a\0",
+        "a\u{85}",
+        "a\u{2028}",
+        "a\u{2029}",
+    ] {
+        assert!(!prompt_ready(proof, 2, 8, unsafe_line));
     }
 }
 
@@ -2728,6 +2839,7 @@ mod tests {
         }
 
         pub(in super::super) struct WritebackProbe {
+            pub(in super::super) prompt: Cell<bool>,
             pub(in super::super) delivery: Result<(), InsertError>,
             pub(in super::super) insertions: RefCell<Vec<String>>,
             focus_restored: bool,
@@ -2926,7 +3038,13 @@ mod tests {
                             if let Some(label) = props.accessibility.label.as_deref()
                                 && matches!(
                                     label,
-                                    "关闭闪写" | "富文本" | "纯文本" | "清空" | "复制" | "回填"
+                                    "关闭闪写"
+                                        | "富文本"
+                                        | "纯文本"
+                                        | "清空"
+                                        | "复制"
+                                        | "回填"
+                                        | "已确认普通提示符"
                                 )
                             {
                                 self.controls.insert(
@@ -2991,6 +3109,7 @@ mod tests {
             focus_restored: bool,
         ) -> Rc<WritebackProbe> {
             Rc::new(WritebackProbe {
+                prompt: Cell::new(false),
                 delivery,
                 insertions: RefCell::default(),
                 focus_restored,
@@ -3304,6 +3423,31 @@ mod tests {
             mounted.pump();
             assert_eq!((target.insertions.borrow().len(), mounted.closed), (0, 0));
             assert_eq!(mounted.draft_and_warning().0, format!("X{DRAFT}"));
+        }
+
+        #[test]
+        fn ordinary_prompt_confirmation_does_not_dispatch_until_separate_ctrl_enter() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let probe = probe(Ok(()), true);
+            probe.prompt.set(true);
+            let mut mounted = MountedWriteback::with_draft(Some(probe.clone()), "nihao");
+            let window = mounted.window.unwrap();
+            assert!(!mounted.controls.contains_key("回填"));
+            assert!(mounted.ctrl_enter(window));
+            mounted.pump();
+            assert_eq!(probe.focus_attempts.get(), 0);
+            mounted.press("已确认普通提示符");
+            assert_eq!(probe.focus_attempts.get(), 0);
+            assert!(probe.insertions.borrow().is_empty());
+            assert!(mounted.controls.contains_key("回填"));
+            assert!(mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            clock.advance_to(now() + FOCUS_SETTLE_INTERVAL);
+            mounted.pump();
+            assert_eq!(probe.focus_attempts.get(), 1);
+            assert_eq!(&*probe.insertions.borrow(), &["nihao"]);
         }
 
         #[test]

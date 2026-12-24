@@ -802,8 +802,58 @@ fn observe(
         // An intervening sibling/overlay must veto even within the same PID.
         // A renderer can nest the focus well below the old 32-parent limit.
         let process = pid(&leaf)?;
-        let leaf_handle = native(&leaf)?;
-        let (handle, host) = if leaf_handle != 0 {
+        let standard = source.standard_edit();
+        let mut leaf_handle = native(&leaf)?;
+        if standard {
+            // Classic proxies may cache a missing/zero handle. Only the
+            // actual focused Edit may supply a replacement identity.
+            let expected = source.focused_handle()?;
+            let live = leaf.CurrentNativeWindowHandle().ok()?.0 as usize;
+            let own = client
+                .ElementFromHandle(windows::Win32::Foundation::HWND(expected as _))
+                .ok()?;
+            if !native_identity(
+                expected,
+                leaf_handle,
+                live,
+                client.CompareElements(&own, &leaf).ok()?.as_bool(),
+            ) {
+                phase(41);
+                return Some(Evidence::Unrelated);
+            }
+            leaf_handle = live;
+        }
+        let (handle, host) = if let Some((hwnd, owner, provider)) = source.console_pair() {
+            phase(25);
+            // A classic terminal exposes one focused screen document in
+            // the linked provider, not in the mapped HWND owner. Never
+            // accept an arbitrary same-window process or another native child.
+            if process != provider || ty != UIA_DocumentControlTypeId {
+                return Some(Evidence::Unrelated);
+            }
+            let root = client
+                .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as _))
+                .ok()?;
+            let walker = client.RawViewWalker().ok()?;
+            let mut node = leaf.clone();
+            let mut left = 12;
+            loop {
+                if !current() || left == 0 {
+                    return None;
+                }
+                left -= 1;
+                let who = pid(&node)?;
+                let h = native(&node)?;
+                let at_root = client.CompareElements(&node, &root).ok()?.as_bool();
+                if !console_node(owner, provider, hwnd, who, h, at_root) {
+                    return Some(Evidence::Unrelated);
+                }
+                if at_root {
+                    break (hwnd, node);
+                }
+                node = walker.GetParentElementBuildCache(&node, &cache).ok()?;
+            }
+        } else if leaf_handle != 0 {
             let h = leaf_handle;
             if !source.owns(h, process) {
                 phase(21);
@@ -853,6 +903,11 @@ fn observe(
         phase(3);
         let value_available = flag(UIA_IsValuePatternAvailablePropertyId);
         let text_available = flag(UIA_IsTextPatternAvailablePropertyId);
+        if source.console_pair().is_some()
+            && (value_available == Some(true) || text_available != Some(true))
+        {
+            return Some(Evidence::Unsupported);
+        }
         if value_available == Some(true) {
             let value: IUIAutomationValuePattern =
                 leaf.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
@@ -891,11 +946,11 @@ fn observe(
                 return None;
             }
         }
-        let standard = source.standard_edit();
         let native_edit = standard
             && kind == Evidence::FocusedEdit
             && source.exact_leaf(leaf_handle, pid(&leaf)?);
         if standard && !native_edit {
+            phase(42);
             return Some(Evidence::Unrelated);
         }
         // A virtual editor is eligible only through its own retained selection.
@@ -980,4 +1035,43 @@ fn observe(
             Some(kind)
         }
     }
+}
+
+fn native_identity(expected: usize, cached: usize, live: usize, same: bool) -> bool {
+    expected != 0 && live == expected && (cached == 0 || cached == live) && same
+}
+fn console_node(
+    owner: u32,
+    provider: u32,
+    root: usize,
+    who: u32,
+    hwnd: usize,
+    at_root: bool,
+) -> bool {
+    (who == owner || who == provider) && (hwnd == 0 || (at_root && hwnd == root))
+}
+
+#[test]
+fn a_zero_edit_cache_requires_the_live_original_hwnd_and_element() {
+    assert!(native_identity(2, 0, 2, true));
+    assert!(native_identity(2, 2, 2, true));
+    for (cached, live, same) in [
+        (0, 0, true),
+        (1, 2, true),
+        (0, 1, true),
+        (0, 2, false),
+        (2, 2, false),
+    ] {
+        assert!(!native_identity(2, cached, live, same));
+    }
+}
+#[test]
+fn console_ancestry_rejects_unrelated_providers_or_inner_native_windows() {
+    assert!(console_node(12, 16, 100, 16, 0, false));
+    assert!(console_node(12, 16, 100, 12, 100, true));
+    assert!(console_node(12, 16, 100, 16, 100, true));
+    assert!(!console_node(12, 16, 100, 20, 0, false));
+    assert!(!console_node(12, 16, 100, 16, 101, false));
+    assert!(!console_node(12, 16, 100, 16, 101, true));
+    assert!(!console_node(12, 16, 100, 16, 100, false));
 }

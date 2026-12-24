@@ -1,6 +1,6 @@
 //! A Windows hot key binds to the source observed by the native dispatch.
 
-mod migration;
+pub(super) mod migration;
 use super::{probe, trace};
 use std::{
     future::Future,
