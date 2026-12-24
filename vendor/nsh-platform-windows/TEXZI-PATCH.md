@@ -380,3 +380,12 @@ after both the foreground and keyboard HWND agree. Neither a new foreground
 request nor an extra button is needed. Text delivery remains a separate
 user action. Keep fixed failure categories and initial focus bits only for
 opt-in diagnostics. No dependency or upstream change.
+
+### Blitz build2 denied activation visibility
+
+Only the single waiting, unowned Normal draft may temporarily rise while
+the verified source still has focus. Refuse an existing topmost level,
+owned app windows or an enabled popup. Use nonactivating z-order changes
+and release the temporary level on handoff, loss, cancellation, hide or
+expiry. A window-local timer covers dropped engine tasks. No additional
+activation, input, ticket or extension of the original deadline.

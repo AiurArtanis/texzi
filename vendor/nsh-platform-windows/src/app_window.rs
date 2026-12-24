@@ -176,7 +176,7 @@ pub(crate) struct AppWindow {
     draft_foreground_result: Cell<Option<bool>>,
     draft_first_focus: Cell<Option<[bool; 3]>>,
     draft_was_foreground: Cell<bool>,
-    click: RefCell<Option<draft_entry::Entry>>,
+    click: RefCell<Option<Rc<draft_entry::Entry>>>,
     /// The app hid it before its first show (`WindowRef.hide()` while its
     /// root rendered): the first show does not show it.
     hidden: Cell<bool>,
@@ -569,6 +569,7 @@ pub(crate) fn command(
             WindowRequest::Hide => {
                 // Asked before its first show: it opens hidden.
                 window.hidden.set(true);
+                draft_entry::withdraw(surface, &window);
                 if let Some(tracking) = &window.work_area {
                     tracking.layout.borrow_mut().cancel_dpi_drag();
                 }
@@ -1168,6 +1169,7 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if window.closed.replace(true) {
         return;
     }
+    draft_entry::withdraw(surface, &window);
     if let Some(trace) = &surface.performance {
         trace.display_end(&window.view, window.hwnd);
     }
@@ -1787,6 +1789,11 @@ pub(crate) fn handle(
         WM_TIMER => {
             if let Some(window) = &window {
                 match wparam.0 {
+                    draft_entry::LIFT_TIMER
+                        if window.hwnd == hwnd && window.role == EditorWindow::Draft =>
+                    {
+                        draft_entry::check_lift(surface, window)
+                    }
                     SHOW_TIMER => first_show(surface, window),
                     STATE_TIMER => report_now(surface, window),
                     _ => return Some(None),

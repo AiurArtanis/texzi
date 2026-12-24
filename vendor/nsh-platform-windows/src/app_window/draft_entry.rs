@@ -97,6 +97,7 @@ impl DraftEntry {
 
 pub(super) struct Entry {
     state: DraftEntry,
+    lifted: Cell<bool>,
     previous: (usize, u32),
     original: Box<dyn Fn() -> bool>,
     until: Instant,
@@ -143,19 +144,169 @@ pub(crate) fn arm(
         return None;
     }
     let state = DraftEntry(Arc::new(AtomicU8::new(WAIT)));
-    w.click.replace(Some(Entry {
+    let e = Rc::new(Entry {
         state: state.clone(),
+        lifted: Cell::new(false),
         previous,
         original,
         until,
-    }));
+    });
+    w.click.replace(Some(e.clone()));
+    offer(surface, &w, &e);
     Some(state)
+}
+
+// A rejected activation can leave an otherwise ready draft completely
+// covered. This lease changes only z-order, never focus or entry permission.
+pub(super) const LIFT_TIMER: usize = 0x4e53_4844;
+
+fn pending_lift(state: u8, expired: bool, source_current: bool) -> bool {
+    matches!(state, WAIT | PRESS) && !expired && source_current
+}
+
+fn normal(w: &AppWindow) -> bool {
+    w.role == EditorWindow::Draft
+        && w.owner.is_none()
+        && !w.modal
+        && crate::window::shell(w.hwnd).is_some_and(|shell| {
+            shell.kind.get() == WindowKind::Normal
+                && shell.attrs().level == nsh_core::desktop::WindowLevel::Normal
+        })
+}
+
+fn topmost(hwnd: HWND) -> bool {
+    // SAFETY: read only our UI thread's window style.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+fn listed(surface: &Surface, w: &AppWindow) -> bool {
+    surface
+        .windows
+        .try_borrow()
+        .is_ok_and(|all| all.iter().any(|x| std::ptr::eq(x.as_ref(), w)))
+}
+
+fn eligible(surface: &Surface, w: &AppWindow, e: &Entry) -> bool {
+    if !listed(surface, w)
+        || !w.opened.get()
+        || w.hidden.get()
+        || w.closed.get()
+        || !normal(w)
+        || w.draft_was_foreground.get()
+        || w.draft_foreground_result.get() != Some(false)
+        || crate::window::in_background()
+        || !surface.windows.try_borrow().is_ok_and(|all| {
+            !all.iter().any(|x| {
+                x.owner == Some(w.hwnd)
+                    || (x.role == EditorWindow::Draft && !std::ptr::eq(x.as_ref(), w))
+            })
+        })
+    {
+        return false;
+    }
+    // SAFETY: no child HWND, owner chain or enabled owned popup may
+    // participate in the level change. Only inspect the registered draft.
+    let independent = unsafe {
+        IsWindowVisible(w.hwnd).as_bool()
+            && !IsIconic(w.hwnd).as_bool()
+            && GetAncestor(w.hwnd, GA_ROOTOWNER) == w.hwnd
+            && GetWindow(w.hwnd, GW_ENABLEDPOPUP).is_ok_and(|popup| popup == w.hwnd)
+    };
+    let _root = enter(surface, w.id);
+    independent
+        && !crate::system::dialog_shown(surface)
+        && pending_lift(
+            e.state.0.load(Ordering::Acquire),
+            Instant::now() >= e.until,
+            (e.original)(),
+        )
+}
+
+fn order(hwnd: HWND, after: HWND) -> bool {
+    // SAFETY: no registry or entry borrow crosses the synchronous messages.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+        .is_ok()
+    }
+}
+
+fn offer(surface: &Surface, w: &AppWindow, e: &Entry) {
+    if !eligible(surface, w, e) || topmost(w.hwnd) {
+        return;
+    }
+    // Establish independent UI-thread cleanup before changing z-order. A
+    // dropped engine task cannot strand the window at the floating level.
+    if unsafe { SetTimer(Some(w.hwnd), LIFT_TIMER, 24, None) } == 0 {
+        return;
+    }
+    // Match shell::set_level. Revalidate after synchronous window messages.
+    if order(w.hwnd, HWND_TOP) && eligible(surface, w, e) && !topmost(w.hwnd) {
+        let raised = order(w.hwnd, HWND_TOPMOST);
+        if !listed(surface, w) {
+            return;
+        }
+        e.lifted.set(topmost(w.hwnd));
+        if raised && e.lifted.get() && eligible(surface, w, e) {
+            return;
+        }
+    }
+    if listed(surface, w) {
+        if e.lifted.get() {
+            withdraw(surface, w);
+        } else {
+            let _ = unsafe { KillTimer(Some(w.hwnd), LIFT_TIMER) };
+        }
+    }
+}
+
+pub(super) fn check_lift(surface: &Surface, w: &AppWindow) {
+    let pending = w.click.borrow().clone();
+    if let Some(e) = pending
+        && e.lifted.get()
+        && (Arc::strong_count(&e.state.0) == 1 || !eligible(surface, w, &e) || !topmost(w.hwnd))
+    {
+        withdraw(surface, w);
+    }
+}
+
+pub(super) fn withdraw(surface: &Surface, w: &AppWindow) {
+    if w.role != EditorWindow::Draft {
+        return;
+    }
+    let Some(e) = w.click.borrow().clone() else {
+        return;
+    };
+    if !e.lifted.replace(false) {
+        return;
+    }
+    if normal(w) && topmost(w.hwnd) {
+        order(w.hwnd, HWND_NOTOPMOST);
+        if !listed(surface, w) {
+            return;
+        }
+        if normal(w) && topmost(w.hwnd) {
+            // Retain cleanup responsibility if Windows refused demotion.
+            e.lifted.set(true);
+            return;
+        }
+    }
+    // SAFETY: this timer is private to this draft and this UI thread.
+    let _ = unsafe { KillTimer(Some(w.hwnd), LIFT_TIMER) };
 }
 
 pub(crate) fn activating(surface: &Surface, id: NodeId, detail: LPARAM) {
     let Some(w) = draft(surface, id) else { return };
-    let slot = w.click.borrow();
-    let Some(entry) = slot.as_ref() else { return };
+    let Some(entry) = w.click.borrow().clone() else {
+        return;
+    };
     let client = (detail.0 as u16 as u32) == HTCLIENT && (detail.0 as u32 >> 16) == WM_LBUTTONDOWN;
     if !client
         || Instant::now() >= entry.until
@@ -210,7 +361,8 @@ pub(crate) fn first(surface: &Surface, id: NodeId) {
         if w.draft_first_focus.get().is_none() {
             w.draft_first_focus.set(Some(facts));
         }
-        if let Some(entry) = w.click.borrow().as_ref()
+        let pending = w.click.borrow().clone();
+        if let Some(entry) = pending
             && !matches!(
                 entry.state.0.load(Ordering::Acquire),
                 SWITCH | BINDING | READY
@@ -250,6 +402,11 @@ pub(crate) fn settle(surface: &Rc<Surface>, state: &DraftEntry, last_source: Ins
         state.cancel();
         return;
     };
+    withdraw(surface, &w);
+    if !listed(surface, &w) {
+        state.cancel();
+        return;
+    }
     if Instant::now() >= until {
         state.reject(TIMEOUT);
         return;
@@ -384,5 +541,20 @@ fn observed_switch_needs_both_fresh_source_and_exact_active_draft() {
         conflict.direct(true, true, true);
         assert!(!conflict.begin([true, true, true]));
         assert_eq!(conflict.failure_tag(), "/dthread");
+    }
+}
+
+#[test]
+fn denied_activation_only_offers_the_window_while_the_same_source_waits() {
+    for state in [
+        WAIT, PRESS, SWITCH, BINDING, READY, LOST, PREVIOUS, FOCUS, TIMEOUT, HIT, THREAD, FIRST,
+        BODY,
+    ] {
+        assert_eq!(
+            pending_lift(state, false, true),
+            matches!(state, WAIT | PRESS)
+        );
+        assert!(!pending_lift(state, true, true));
+        assert!(!pending_lift(state, false, false));
     }
 }
