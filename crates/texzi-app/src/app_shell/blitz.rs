@@ -1688,6 +1688,9 @@ impl Blitz {
                     }
                 });
             }
+            // One handoff per mounted draft. A WindowState update disposes
+            // the previous effect run, including any tasks it owns.
+            let draft_owner = Owner::current();
             effect(move || {
                 let state = draft.state();
                 let focused = state.as_ref().is_some_and(|s| s.visible && s.focused);
@@ -1712,7 +1715,7 @@ impl Blitz {
                     let active = acquired.clone();
                     let fallback = switch_source.clone();
                     let limit = until.get();
-                    spawn(async move {
+                    let handoff = async move {
                         let Some(b) = weak.upgrade() else { return };
                         let valid =
                             || b.generation.get() == generation && b.ticket.borrow().is_some();
@@ -1851,11 +1854,20 @@ impl Blitz {
                                 b.revoke();
                             }
                         } else {
+                            #[cfg(test)]
+                            let probe = b.invocation.get_untracked();
                             timer(Duration::from_millis(200)).await;
+                            #[cfg(test)]
+                            if let Some(Invocation::WritebackProbe(probe)) = probe {
+                                probe.wait_completions.update(|n| n + 1);
+                            }
                             if !active.get() && valid() {
                                 b.revoke();
                             }
                         }
+                    };
+                    draft_owner.run(|| {
+                        spawn(handoff);
                     });
                 }
                 if owner.generation.get() != generation {
@@ -3130,6 +3142,7 @@ mod tests {
             focus_restored: bool,
             pub(in super::super) focus: Cell<ProbeFocus>,
             focus_attempts: Cell<usize>,
+            pub(in super::super) wait_completions: Cell<usize>,
             pub(in super::super) write_checks: Cell<usize>,
         }
 
@@ -3401,6 +3414,7 @@ mod tests {
                 focus_restored,
                 focus: Cell::new(ProbeFocus::Ready),
                 focus_attempts: Cell::new(0),
+                wait_completions: Cell::new(0),
                 write_checks: Cell::new(0),
             })
         }
@@ -3599,8 +3613,12 @@ mod tests {
         }
 
         fn draft_focus(mounted: &mut MountedWriteback, focused: bool) {
+            draft_state(mounted, focused, 440.);
+        }
+
+        fn draft_state(mounted: &mut MountedWriteback, focused: bool, width: f32) {
             use nsh_core::desktop::{WindowEvent, WindowMode, WindowPlacement, WindowState};
-            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(440.), px(214.)));
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(width), px(214.)));
             let mut state =
                 WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
             state.visible = true;
@@ -3611,6 +3629,56 @@ mod tests {
                 &EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
             );
             mounted.pump();
+        }
+
+        #[test]
+        fn first_visible_wait_survives_window_state_updates_without_restarting() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for resize in [false, true] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                draft_focus(&mut mounted, false);
+                clock.advance_to(now() + Duration::from_millis(120));
+                mounted.pump();
+                if resize {
+                    draft_state(&mut mounted, false, 462.);
+                }
+                assert!(mounted.blitz.ticket.borrow().is_some());
+                clock.advance_to(now() + Duration::from_millis(90));
+                mounted.pump();
+                assert!(
+                    mounted.blitz.ticket.borrow().is_none(),
+                    "lost first-visible deadline on resize={resize}"
+                );
+                assert_eq!(target.focus_attempts.get(), 0);
+                assert!(target.insertions.borrow().is_empty());
+            }
+        }
+
+        #[test]
+        fn focus_rerun_keeps_the_wait_but_closing_the_draft_cancels_it() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for close in [false, true] {
+                let target = probe(Ok(()), true);
+                let mut mounted = MountedWriteback::new(Some(target.clone()));
+                draft_focus(&mut mounted, false);
+                clock.advance_to(now() + Duration::from_millis(75));
+                draft_focus(&mut mounted, true);
+                clock.advance_to(now() + Duration::from_millis(25));
+                draft_focus(&mut mounted, false);
+                assert!(mounted.blitz.ticket.borrow().is_none());
+                if close {
+                    mounted.press("关闭闪写");
+                    assert_eq!(mounted.window, None);
+                }
+                clock.advance_to(now() + Duration::from_millis(250));
+                mounted.pump();
+                assert_eq!(target.wait_completions.get(), usize::from(!close));
+                assert_eq!(target.focus_attempts.get(), 0);
+                assert!(target.insertions.borrow().is_empty());
+            }
         }
 
         #[test]
