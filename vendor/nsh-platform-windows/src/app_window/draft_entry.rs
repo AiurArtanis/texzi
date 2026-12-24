@@ -98,6 +98,7 @@ impl DraftEntry {
 pub(super) struct Entry {
     state: DraftEntry,
     lifted: Cell<bool>,
+    trace: Option<Arc<[AtomicU8; 2]>>,
     previous: (usize, u32),
     original: Box<dyn Fn() -> bool>,
     until: Instant,
@@ -122,6 +123,7 @@ pub(crate) fn arm(
     previous: (usize, u32),
     until: Instant,
     original: Box<dyn Fn() -> bool>,
+    trace: Option<Arc<[AtomicU8; 2]>>,
 ) -> Option<DraftEntry> {
     let w = {
         let all = surface.windows.try_borrow().ok()?;
@@ -147,6 +149,7 @@ pub(crate) fn arm(
     let e = Rc::new(Entry {
         state: state.clone(),
         lifted: Cell::new(false),
+        trace,
         previous,
         original,
         until,
@@ -164,14 +167,27 @@ fn pending_lift(state: u8, expired: bool, source_current: bool) -> bool {
     matches!(state, WAIT | PRESS) && !expired && source_current
 }
 
-fn normal(w: &AppWindow) -> bool {
-    w.role == EditorWindow::Draft
-        && w.owner.is_none()
-        && !w.modal
-        && crate::window::shell(w.hwnd).is_some_and(|shell| {
-            shell.kind.get() == WindowKind::Normal
-                && shell.attrs().level == nsh_core::desktop::WindowLevel::Normal
-        })
+impl Entry {
+    // Per invocation, opt-in only. Preserve initial outcome and first release.
+    fn note(&self, index: usize, code: u8) {
+        if let Some(trace) = &self.trace {
+            let _ = trace[index].compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+}
+
+fn normal(w: &AppWindow) -> Result<(), u8> {
+    if w.role != EditorWindow::Draft || w.owner.is_some() || w.modal {
+        return Err(3);
+    }
+    let shell = crate::window::shell(w.hwnd).ok_or(4u8)?;
+    if shell.kind.get() != WindowKind::Normal {
+        return Err(5);
+    }
+    if shell.attrs().level != nsh_core::desktop::WindowLevel::Normal {
+        return Err(6);
+    }
+    Ok(())
 }
 
 fn topmost(hwnd: HWND) -> bool {
@@ -186,40 +202,123 @@ fn listed(surface: &Surface, w: &AppWindow) -> bool {
         .is_ok_and(|all| all.iter().any(|x| std::ptr::eq(x.as_ref(), w)))
 }
 
-fn eligible(surface: &Surface, w: &AppWindow, e: &Entry) -> bool {
-    if !listed(surface, w)
-        || !w.opened.get()
-        || w.hidden.get()
-        || w.closed.get()
-        || !normal(w)
-        || w.draft_was_foreground.get()
-        || w.draft_foreground_result.get() != Some(false)
-        || crate::window::in_background()
-        || !surface.windows.try_borrow().is_ok_and(|all| {
-            !all.iter().any(|x| {
-                x.owner == Some(w.hwnd)
-                    || (x.role == EditorWindow::Draft && !std::ptr::eq(x.as_ref(), w))
-            })
-        })
-    {
-        return false;
-    }
-    // SAFETY: no child HWND, owner chain or enabled owned popup may
-    // participate in the level change. Only inspect the registered draft.
-    let independent = unsafe {
-        IsWindowVisible(w.hwnd).as_bool()
-            && !IsIconic(w.hwnd).as_bool()
-            && GetAncestor(w.hwnd, GA_ROOTOWNER) == w.hwnd
-            && GetWindow(w.hwnd, GW_ENABLEDPOPUP).is_ok_and(|popup| popup == w.hwnd)
+// GW_ENABLEDPOPUP can return NULL even for the isolated draft. A missing
+// handle is not evidence of absence. Walk only this UI thread's non-child
+// windows; require a complete pass containing this exact enabled draft.
+fn check_popups(draft: HWND) -> Result<(), u8> {
+    use windows::{
+        Win32::{
+            System::Threading::GetCurrentThreadId, UI::Input::KeyboardAndMouse::IsWindowEnabled,
+        },
+        core::BOOL,
     };
+    struct Scan {
+        draft: HWND,
+        seen: bool,
+        veto: Option<u8>,
+    }
+    unsafe extern "system" fn inspect(hwnd: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: EnumThreadWindows calls synchronously on this thread;
+        // the pointer belongs to this invocation and never escapes.
+        let scan = unsafe { &mut *(data.0 as *mut Scan) };
+        if hwnd == scan.draft {
+            scan.seen = true;
+        } else {
+            // Query the owner relationship, never a title or window content.
+            let root = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+            if root.is_invalid() {
+                scan.veto = Some(15);
+            } else if root == scan.draft && unsafe { IsWindowEnabled(hwnd).as_bool() } {
+                scan.veto = Some(if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                    17
+                } else {
+                    16
+                });
+            }
+        }
+        BOOL::from(scan.veto.is_none())
+    }
+    let mut scan = Scan {
+        draft,
+        seen: false,
+        veto: None,
+    };
+    // SAFETY: this is our window and thread. A positive popup result
+    // outside the scan (e.g. another thread) still vetoes promotion.
+    unsafe {
+        if !IsWindowEnabled(draft).as_bool() {
+            return Err(28);
+        }
+        let reported = GetWindow(draft, GW_ENABLEDPOPUP).is_ok_and(|popup| popup != draft);
+        let complete = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(inspect),
+            LPARAM(std::ptr::from_mut(&mut scan) as isize),
+        );
+        if !complete.as_bool() || !scan.seen || scan.veto.is_some() {
+            return Err(scan.veto.unwrap_or(15));
+        }
+        if reported {
+            return Err(29);
+        }
+    }
+    Ok(())
+}
+
+fn eligible(surface: &Surface, w: &AppWindow, e: &Entry) -> Result<(), u8> {
+    if !listed(surface, w) {
+        return Err(1);
+    }
+    if !w.opened.get() || w.hidden.get() || w.closed.get() {
+        return Err(2);
+    }
+    normal(w)?;
+    if w.draft_was_foreground.get() || w.draft_foreground_result.get() != Some(false) {
+        return Err(7);
+    }
+    if crate::window::in_background() {
+        return Err(8);
+    }
+    {
+        let all = surface.windows.try_borrow().map_err(|_| 9u8)?;
+        if all.iter().any(|x| x.owner == Some(w.hwnd)) {
+            return Err(10);
+        }
+        if all
+            .iter()
+            .any(|x| x.role == EditorWindow::Draft && !std::ptr::eq(x.as_ref(), w))
+        {
+            return Err(11);
+        }
+    }
+    // SAFETY: only the registered draft itself.
+    unsafe {
+        if !IsWindowVisible(w.hwnd).as_bool() {
+            return Err(12);
+        }
+        if IsIconic(w.hwnd).as_bool() {
+            return Err(13);
+        }
+        if GetAncestor(w.hwnd, GA_ROOTOWNER) != w.hwnd {
+            return Err(14);
+        }
+    }
+    check_popups(w.hwnd)?;
     let _root = enter(surface, w.id);
-    independent
-        && !crate::system::dialog_shown(surface)
-        && pending_lift(
-            e.state.0.load(Ordering::Acquire),
-            Instant::now() >= e.until,
-            (e.original)(),
-        )
+    if crate::system::dialog_shown(surface) {
+        return Err(18);
+    }
+    let state = e.state.0.load(Ordering::Acquire);
+    let expired = Instant::now() >= e.until;
+    if pending_lift(state, expired, (e.original)()) {
+        Ok(())
+    } else if !matches!(state, WAIT | PRESS) {
+        Err(19)
+    } else if expired {
+        Err(20)
+    } else {
+        Err(21)
+    }
 }
 
 fn order(hwnd: HWND, after: HWND) -> bool {
@@ -239,28 +338,42 @@ fn order(hwnd: HWND, after: HWND) -> bool {
 }
 
 fn offer(surface: &Surface, w: &AppWindow, e: &Entry) {
-    if !eligible(surface, w, e) || topmost(w.hwnd) {
-        return;
+    if let Err(reason) = eligible(surface, w, e) {
+        return e.note(0, reason);
     }
-    // Establish independent UI-thread cleanup before changing z-order. A
-    // dropped engine task cannot strand the window at the floating level.
+    if topmost(w.hwnd) {
+        return e.note(0, 22);
+    }
+    // SAFETY: establish independent UI-thread cleanup before raising.
     if unsafe { SetTimer(Some(w.hwnd), LIFT_TIMER, 24, None) } == 0 {
-        return;
+        return e.note(0, 23);
     }
-    // Match shell::set_level. Revalidate after synchronous window messages.
-    if order(w.hwnd, HWND_TOP) && eligible(surface, w, e) && !topmost(w.hwnd) {
+    if !order(w.hwnd, HWND_TOP) {
+        e.note(0, 24);
+    } else if let Err(reason) = eligible(surface, w, e) {
+        e.note(0, 25);
+        e.note(1, reason);
+    } else if topmost(w.hwnd) {
+        e.note(0, 26);
+    } else {
         let raised = order(w.hwnd, HWND_TOPMOST);
         if !listed(surface, w) {
-            return;
+            return e.note(0, 27);
         }
         e.lifted.set(topmost(w.hwnd));
-        if raised && e.lifted.get() && eligible(surface, w, e) {
-            return;
+        e.note(0, 30 + 2 * u8::from(raised) + u8::from(e.lifted.get()));
+        if raised && e.lifted.get() {
+            match eligible(surface, w, e) {
+                Ok(()) => return,
+                Err(reason) => e.note(1, reason),
+            }
+        } else {
+            e.note(1, 38);
         }
     }
     if listed(surface, w) {
         if e.lifted.get() {
-            withdraw(surface, w);
+            withdraw(surface, w, 38);
         } else {
             let _ = unsafe { KillTimer(Some(w.hwnd), LIFT_TIMER) };
         }
@@ -269,15 +382,22 @@ fn offer(surface: &Surface, w: &AppWindow, e: &Entry) {
 
 pub(super) fn check_lift(surface: &Surface, w: &AppWindow) {
     let pending = w.click.borrow().clone();
-    if let Some(e) = pending
-        && e.lifted.get()
-        && (Arc::strong_count(&e.state.0) == 1 || !eligible(surface, w, &e) || !topmost(w.hwnd))
-    {
-        withdraw(surface, w);
-    }
+    let Some(e) = pending.filter(|e| e.lifted.get()) else {
+        return;
+    };
+    let reason = if Arc::strong_count(&e.state.0) == 1 {
+        34
+    } else if let Err(reason) = eligible(surface, w, &e) {
+        reason
+    } else if !topmost(w.hwnd) {
+        35
+    } else {
+        return;
+    };
+    withdraw(surface, w, reason);
 }
 
-pub(super) fn withdraw(surface: &Surface, w: &AppWindow) {
+pub(super) fn withdraw(surface: &Surface, w: &AppWindow, reason: u8) {
     if w.role != EditorWindow::Draft {
         return;
     }
@@ -287,12 +407,13 @@ pub(super) fn withdraw(surface: &Surface, w: &AppWindow) {
     if !e.lifted.replace(false) {
         return;
     }
-    if normal(w) && topmost(w.hwnd) {
+    e.note(1, reason);
+    if normal(w).is_ok() && topmost(w.hwnd) {
         order(w.hwnd, HWND_NOTOPMOST);
         if !listed(surface, w) {
             return;
         }
-        if normal(w) && topmost(w.hwnd) {
+        if normal(w).is_ok() && topmost(w.hwnd) {
             // Retain cleanup responsibility if Windows refused demotion.
             e.lifted.set(true);
             return;
@@ -402,7 +523,7 @@ pub(crate) fn settle(surface: &Rc<Surface>, state: &DraftEntry, last_source: Ins
         state.cancel();
         return;
     };
-    withdraw(surface, &w);
+    withdraw(surface, &w, 36);
     if !listed(surface, &w) {
         state.cancel();
         return;

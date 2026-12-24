@@ -106,9 +106,10 @@ impl NativeShortcutRegistration {
         previous: (usize, u32),
         until: std::time::Instant,
         original: impl Fn() -> bool + 'static,
+        trace: Option<Arc<[std::sync::atomic::AtomicU8; 2]>>,
     ) -> Option<crate::DraftEntry> {
         let surface = self.draft_surface()?;
-        crate::app_window::draft_entry::arm(&surface, previous, until, Box::new(original))
+        crate::app_window::draft_entry::arm(&surface, previous, until, Box::new(original), trace)
     }
     /// UI thread only. Returns (explicit focus reached platform, foreground,
     /// draft input active, OS activation result) for the sole visible draft.

@@ -389,3 +389,11 @@ owned app windows or an enabled popup. Use nonactivating z-order changes
 and release the temporary level on handoff, loss, cancellation, hide or
 expiry. A window-local timer covers dropped engine tasks. No additional
 activation, input, ticket or extension of the original deadline.
+
+A null enabled-popup query cannot establish independence. Require a
+complete current-UI-thread window enumeration containing the same enabled
+draft, with valid ownership and no other enabled window rooted at that
+draft. A positive popup result still vetoes a lift. For the existing
+opt-in Blitz diagnostics only, report the first level
+request outcome and first withdrawal reason as bounded categories. No
+window identifiers, popup details, coordinates or text are recorded.

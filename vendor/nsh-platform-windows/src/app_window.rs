@@ -569,7 +569,7 @@ pub(crate) fn command(
             WindowRequest::Hide => {
                 // Asked before its first show: it opens hidden.
                 window.hidden.set(true);
-                draft_entry::withdraw(surface, &window);
+                draft_entry::withdraw(surface, &window, 37);
                 if let Some(tracking) = &window.work_area {
                     tracking.layout.borrow_mut().cancel_dpi_drag();
                 }
@@ -1169,7 +1169,7 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if window.closed.replace(true) {
         return;
     }
-    draft_entry::withdraw(surface, &window);
+    draft_entry::withdraw(surface, &window, 37);
     if let Some(trace) = &surface.performance {
         trace.display_end(&window.view, window.hwnd);
     }

@@ -1788,11 +1788,18 @@ impl Blitz {
                                 b.auto_pending.set(false);
                                 let until = std::time::Instant::now() + Duration::from_secs(6);
                                 let original = source.clone();
+                                let lift = report.map(|_| {
+                                    std::sync::Arc::new(
+                                        [const { std::sync::atomic::AtomicU8::new(0) }; 2],
+                                    )
+                                });
+                                let trace_lift = lift.clone();
                                 let entry = run_on_main_thread(move || {
                                     reg.await_draft_entry(
                                         original.original_window(),
                                         until,
                                         move || original.is_current(),
+                                        trace_lift,
                                     )
                                 })
                                 .await
@@ -1806,10 +1813,28 @@ impl Blitz {
                                         return;
                                     }
                                     b.pending_entry.replace(Some(entry.clone()));
-                                    if let Some(line) = report {
-                                        line.update(|v| v.push_str("/wait"));
+                                    let mut diagnostic = report.zip(lift);
+                                    if let Some((line, lift)) = &diagnostic {
+                                        let code =
+                                            lift[0].load(std::sync::atomic::Ordering::Relaxed);
+                                        line.update(|v| v.push_str(&format!("/wait/z{code}")));
                                     }
+                                    // Piggyback on the existing wait. No separate task or
+                                    // extension of the ticket to observe late cleanup.
+                                    let mut withdrawal = || {
+                                        if let Some((line, lift)) = &diagnostic {
+                                            let code =
+                                                lift[1].load(std::sync::atomic::Ordering::Relaxed);
+                                            if code != 0 {
+                                                if let Some(old) = untracked(|| line.try_get()) {
+                                                    let _ = line.try_set(format!("{old}/q{code}"));
+                                                }
+                                                diagnostic = None;
+                                            }
+                                        }
+                                    };
                                     let reason = loop {
+                                        withdrawal();
                                         if b.generation.get() != generation {
                                             entry.cancel();
                                             return;
@@ -1852,6 +1877,7 @@ impl Blitz {
                                                 return;
                                             }
                                         }
+                                        withdrawal();
                                         if entry.cancelled() {
                                             break entry.failure_tag();
                                         }
