@@ -93,6 +93,11 @@ fn draft(surface: &Surface, id: NodeId) -> Option<Rc<AppWindow>> {
         .find(|w| w.id == id && w.role == EditorWindow::Draft && !w.hidden.get() && !w.closed.get())
         .cloned()
 }
+// WM_SETFOCUS alone is local to an input queue. A background w010
+// may be the only such message even after a later foreground switch.
+fn can_arm(first: Option<[bool; 3]>, was_foreground: bool) -> bool {
+    !was_foreground && matches!(first, None | Some([false, true, false]))
+}
 pub(crate) fn arm(
     surface: &Surface,
     previous: (usize, u32),
@@ -111,7 +116,7 @@ pub(crate) fn arm(
     if !w.opened.get()
         || w.hidden.get()
         || w.closed.get()
-        || w.draft_first_focus.get().is_some()
+        || !can_arm(w.draft_first_focus.get(), w.draft_was_foreground.get())
         || w.draft_foreground_result.get() != Some(false)
         || w.click.borrow().is_some()
         || Instant::now() >= until
@@ -147,9 +152,11 @@ pub(crate) fn activating(surface: &Surface, id: NodeId, detail: LPARAM) {
 // Require the outgoing thread, reject a conflicting non-null HWND, then
 // require an explicit action in this window before the original deadline.
 pub(crate) fn switching(surface: &Surface, id: NodeId, active: bool, previous_thread: u32) {
-    if let Some(w) = draft(surface, id)
-        && let Some(e) = w.click.borrow().as_ref()
-    {
+    let Some(w) = draft(surface, id) else { return };
+    if crate::window::foreground() == w.hwnd {
+        w.draft_was_foreground.set(true);
+    }
+    if let Some(e) = w.click.borrow().as_ref() {
         if !active || Instant::now() >= e.until {
             e.state.cancel();
         } else {
@@ -158,8 +165,11 @@ pub(crate) fn switching(surface: &Surface, id: NodeId, active: bool, previous_th
     }
 }
 pub(crate) fn switched(surface: &Surface, id: NodeId, active: bool, previous: usize) {
-    if let Some(w) = draft(surface, id)
-        && let Some(e) = w.click.borrow().as_ref()
+    let Some(w) = draft(surface, id) else { return };
+    if crate::window::foreground() == w.hwnd {
+        w.draft_was_foreground.set(true);
+    }
+    if let Some(e) = w.click.borrow().as_ref()
         && (!active || (previous != 0 && previous != e.previous.0))
     {
         e.state.cancel();
@@ -176,12 +186,19 @@ fn sample(surface: &Surface, w: &AppWindow) -> [bool; 3] {
     [foreground, keyboard, input]
 }
 pub(crate) fn first(surface: &Surface, id: NodeId) {
-    if let Some(w) = draft(surface, id)
-        && w.draft_first_focus.get().is_none()
-    {
-        w.draft_first_focus.set(Some(sample(surface, &w)));
+    if let Some(w) = draft(surface, id) {
+        let facts = sample(surface, &w);
+        if facts[0] {
+            w.draft_was_foreground.set(true);
+        }
+        if w.draft_first_focus.get().is_none() {
+            w.draft_first_focus.set(Some(facts));
+        }
         if let Some(entry) = w.click.borrow().as_ref()
             && entry.state.0.load(Ordering::Acquire) != SWITCH
+            && !(can_arm(Some(facts), w.draft_was_foreground.get())
+                && Instant::now() < entry.until
+                && (entry.original)())
         {
             entry.state.cancel();
         }
@@ -276,4 +293,19 @@ fn prior_thread_must_match_even_for_direct_client_click() {
             assert!(!input.change(SWITCH, READY));
         }
     }
+}
+
+#[test]
+fn background_queue_focus_is_not_an_activation_or_permission() {
+    let local = Some([false, true, false]);
+    assert!(can_arm(local, false));
+    assert!(!can_arm(local, true));
+    assert!(!can_arm(Some([true, true, false]), false));
+    assert!(!can_arm(Some([false, true, true]), false));
+    let entry = DraftClick(Arc::new(AtomicU8::new(WAIT)));
+    entry.switch(11, 11);
+    assert_eq!(entry.entered(), None);
+    // No second WM_SETFOCUS. Only the later verified action completes.
+    assert!(entry.change(SWITCH, CONTINUE));
+    assert!(entry.continued());
 }

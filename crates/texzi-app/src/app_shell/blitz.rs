@@ -78,7 +78,9 @@ fn entry_decision(
     use EntryDecision::*;
     match (requested, result) {
         (true, Some(false)) => {
-            if !foreground && first.is_none() {
+            // WM_SETFOCUS can be local to a background queue (w010).
+            // Only the platform can arm, after rechecking the live source.
+            if !foreground && matches!(first, None | Some([false, true, false])) {
                 Manual
             } else {
                 Lost
@@ -99,6 +101,22 @@ fn a_rejected_activation_never_becomes_automatic_on_early_switch() {
     use EntryDecision::*;
     let focus = Some([true; 3]);
     for early in [true, false] {
+        let local = Some([false, true, false]);
+        assert_eq!(
+            entry_decision(early, (true, false, false, Some(false), local)),
+            Manual
+        );
+        assert_eq!(
+            entry_decision(early, (true, true, false, Some(false), local)),
+            Lost
+        );
+        assert_eq!(
+            entry_decision(
+                early,
+                (true, false, false, Some(false), Some([true, true, false]))
+            ),
+            Lost
+        );
         assert_eq!(
             entry_decision(early, (true, true, true, Some(false), focus)),
             Lost

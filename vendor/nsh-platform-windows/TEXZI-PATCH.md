@@ -384,3 +384,7 @@ requests the same process-only grant before pinning source processes.
 A refused foreground request clears its automatic handoff. The outgoing
 thread must match for both a direct client press and a keyboard switch
 before the draft can complete manual entry.
+
+A background WM_SETFOCUS with only thread keyboard focus is not a foreground
+visit. Track actual draft foreground separately and require the direct
+thread switch and explicit action even if WM_SETFOCUS does not recur.

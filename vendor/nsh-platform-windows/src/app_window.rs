@@ -175,6 +175,7 @@ pub(crate) struct AppWindow {
     draft_focus_requested: Cell<bool>,
     draft_foreground_result: Cell<Option<bool>>,
     draft_first_focus: Cell<Option<[bool; 3]>>,
+    draft_was_foreground: Cell<bool>,
     click: RefCell<Option<draft_entry::Entry>>,
     /// The app hid it before its first show (`WindowRef.hide()` while its
     /// root rendered): the first show does not show it.
@@ -248,6 +249,9 @@ pub(crate) fn draft_focus_snapshot(
         return None;
     }
     let foreground = crate::window::foreground() == window.hwnd;
+    if foreground {
+        window.draft_was_foreground.set(true);
+    }
     // SAFETY: read only this UI thread's actual OS keyboard target.
     let field = foreground
         && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == window.hwnd
@@ -736,6 +740,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         draft_focus_requested: Cell::new(false),
         draft_foreground_result: Cell::new(None),
         draft_first_focus: Cell::new(None),
+        draft_was_foreground: Cell::new(false),
         click: RefCell::default(),
         closed: Cell::new(false),
         hidden: Cell::new(false),
@@ -2160,6 +2165,7 @@ mod tests {
             draft_focus_requested: Cell::new(false),
             draft_foreground_result: Cell::new(None),
             draft_first_focus: Cell::new(None),
+            draft_was_foreground: Cell::new(false),
             click: RefCell::default(),
             closed: Cell::new(false),
             hidden: Cell::new(false),
@@ -2225,6 +2231,7 @@ mod tests {
             draft_focus_requested: Cell::new(false),
             draft_foreground_result: Cell::new(None),
             draft_first_focus: Cell::new(None),
+            draft_was_foreground: Cell::new(false),
             click: RefCell::default(),
             closed: Cell::new(false),
             hidden: Cell::new(false),

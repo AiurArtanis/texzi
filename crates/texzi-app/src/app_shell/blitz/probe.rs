@@ -1167,13 +1167,30 @@ fn observe(
                 return None;
             }
         }
-        let native_edit = standard
-            && kind == Evidence::FocusedEdit
-            && source.exact_leaf(leaf_handle, pid(&leaf)?);
-        if standard && !native_edit {
-            phase(42);
-            return Some(Evidence::Unrelated);
-        }
+        let native_edit = if standard {
+            let role = match ty {
+                UIA_DocumentControlTypeId => 42,
+                UIA_CustomControlTypeId => 43,
+                UIA_TextControlTypeId => 44,
+                _ => 45,
+            };
+            let pid_again = pid(&leaf)?;
+            if let Some(reason) = standard_mismatch(
+                kind,
+                role,
+                source.focused_handle(),
+                leaf_handle,
+                process,
+                pid_again,
+                source.exact_leaf(leaf_handle, pid_again),
+            ) {
+                phase(reason);
+                return Some(Evidence::Unrelated);
+            }
+            true
+        } else {
+            false
+        };
         // A virtual editor is eligible only through its own retained selection.
         // The native ancestor above establishes ownership, never editability.
         if text_available == Some(true) {
@@ -1271,6 +1288,51 @@ fn observe(
     }
 }
 
+// Report only a classification. Never emit provider IDs or handles.
+fn standard_mismatch(
+    kind: Evidence,
+    role: u8,
+    expected: Option<usize>,
+    leaf: usize,
+    first_pid: u32,
+    current_pid: u32,
+    exact: bool,
+) -> Option<u8> {
+    if expected.is_none() {
+        Some(46)
+    } else if leaf == 0 || expected != Some(leaf) {
+        Some(47)
+    } else if first_pid != current_pid {
+        Some(48)
+    } else if !exact {
+        Some(49)
+    } else if kind != Evidence::FocusedEdit {
+        Some(role)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn standard_rejection_separates_role_handle_and_pid_without_relaxing_identity() {
+    let edit = Evidence::FocusedEdit;
+    let doc = Evidence::FocusedDocument;
+    assert_eq!(standard_mismatch(edit, 45, Some(3), 3, 8, 8, true), None);
+    assert_eq!(standard_mismatch(doc, 42, Some(3), 3, 8, 8, true), Some(42));
+    assert_eq!(standard_mismatch(edit, 45, None, 3, 8, 8, false), Some(46));
+    assert_eq!(
+        standard_mismatch(edit, 45, Some(3), 4, 8, 8, false),
+        Some(47)
+    );
+    assert_eq!(
+        standard_mismatch(edit, 45, Some(3), 3, 8, 9, false),
+        Some(48)
+    );
+    assert_eq!(
+        standard_mismatch(edit, 45, Some(3), 3, 8, 8, false),
+        Some(49)
+    );
+}
 fn native_identity(expected: usize, cached: usize, live: usize, same: bool) -> bool {
     expected != 0 && live == expected && (cached == 0 || cached == live) && same
 }
