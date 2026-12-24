@@ -29,12 +29,12 @@ use windows_sys::Win32::{
     UI::{
         Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
         WindowsAndMessaging::{
-            ES_LOWERCASE, ES_MULTILINE, ES_NUMBER, ES_PASSWORD, ES_READONLY, ES_UPPERCASE, GA_ROOT,
-            GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUITHREADINFO, GWL_STYLE,
-            GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
-            GetWindowTextW, GetWindowThreadProcessId, IsWindowUnicode, IsWindowVisible,
-            SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW,
-            SetForegroundWindow, WM_GETTEXTLENGTH, WS_DISABLED,
+            ES_LOWERCASE, ES_MULTILINE, ES_NUMBER, ES_OEMCONVERT, ES_PASSWORD, ES_READONLY,
+            ES_UPPERCASE, GA_ROOT, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
+            GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+            GetGUIThreadInfo, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowUnicode, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
+            SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXTLENGTH, WS_DISABLED,
         },
     },
 };
@@ -195,6 +195,15 @@ impl ShortcutSource {
         Some(self.focus.focus?.hwnd)
     }
 
+    pub(super) fn standard_edit(&self) -> bool {
+        let root = self.focus.root;
+        self.focus.focus.is_some_and(|field| {
+            field != root
+                && verify_window(root.hwnd as HWND, field.hwnd as HWND, root.thread, root.pid)
+                    == Some(EditKind::Standard)
+        })
+    }
+
     pub(super) fn target(&self, until: Instant) -> Option<Target> {
         Target::capture(self, until.min(Instant::now() + SHORTCUT_READ_BUDGET))
     }
@@ -242,7 +251,7 @@ pub(super) struct Target {
     thread: u32,
     pid: u32,
     process: Arc<OwnedHandle>,
-    native: Option<(EditKind, EmptyDocument)>,
+    native: Option<(EditKind, InsertionPoint)>,
     provider: Option<ShortcutSource>,
     integrity: u32,
     source_name: Option<Arc<str>>,
@@ -345,10 +354,10 @@ impl Target {
         if integrity_of(&process)? != integrity {
             return None;
         }
-        if !classic_notepad(&process, window, edit, kind) {
+        if edit == window || kind != EditKind::Standard || !source.ordinary_peer() {
             return None;
         }
-        let anchor = empty_document(edit, deadline)?;
+        let anchor = insertion_point(edit, deadline)?;
         Some(Self {
             token: Arc::new(()),
             window: window as usize,
@@ -458,6 +467,26 @@ impl Target {
         Ok(())
     }
 
+    pub(super) fn standard_delta(&self, expected: &str, deadline: Instant) -> bool {
+        let Some((EditKind::Standard, anchor)) = &self.native else {
+            return false;
+        };
+        let edit = self.edit as HWND;
+        let query = |msg, w, l| {
+            message_with_timeout(edit, msg, w, l, message_budget(deadline, Instant::now())?)
+        };
+        self.has_focus()
+            && edit_facts_with(edit, query).is_some_and(|after| {
+                let units = expected.encode_utf16().count();
+                after.capacity == anchor.facts.capacity
+                    && after.multiline == anchor.facts.multiline
+                    && after.caret.checked_sub(anchor.facts.caret) == Some(units)
+                    && after.length.checked_sub(anchor.facts.length) == Some(units)
+            })
+            && self.has_focus()
+            && Instant::now() < deadline
+    }
+
     pub(super) fn insert(
         &self,
         origin: Origin,
@@ -499,7 +528,7 @@ impl Target {
         let payload = replacement(text, anchor.facts).ok_or(not_sent)?;
         let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
         anchor.dispatch(
-            empty_document(edit, deadline),
+            insertion_point(edit, deadline),
             || {
                 self.has_focus()
                     && super::delivery::released()
@@ -596,7 +625,7 @@ impl Target {
             });
         };
         process_alive(&self.process)
-            && classic_notepad(&self.process, self.window as HWND, self.edit as HWND, *kind)
+            && *kind == EditKind::Standard
             && integrity_of(&self.process) == Some(self.integrity)
             && verify_window(
                 self.window as HWND,
@@ -786,48 +815,16 @@ fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<Edit
     EditKind::from_class(&class[..count as usize])
 }
 
-// A length/selection pair cannot prove a non-empty revision. Only the classic
-// inbox Notepad's direct, single-document Edit can use this empty-state proof.
-// A tabbed RichEdit, a Find box, or an arbitrary HWND with the same class fails.
-fn classic_notepad(process: &OwnedHandle, window: HWND, edit: HWND, kind: EditKind) -> bool {
-    use windows_sys::Win32::{
-        System::SystemInformation::GetSystemDirectoryW,
-        UI::WindowsAndMessaging::{GetDlgCtrlID, GetParent},
-    };
-    if kind != EditKind::Standard {
-        return false;
-    }
-    let mut system = [0u16; 512];
-    let mut class = [0u16; 32];
-    // SAFETY: both buffers have explicit bounds and the handles are borrowed.
-    unsafe {
-        let n = GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) as usize;
-        if n == 0 || n >= system.len() || GetParent(edit) != window || GetDlgCtrlID(edit) != 15 {
-            return false;
-        }
-        let Some(path) = process_path(process) else {
-            return false;
-        };
-        let class_len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
-        class_len > 0
-            && String::from_utf16_lossy(&class[..class_len as usize])
-                .eq_ignore_ascii_case("Notepad")
-            && path.eq_ignore_ascii_case(&format!(
-                r"{}\notepad.exe",
-                String::from_utf16_lossy(&system[..n])
-            ))
-    }
-}
-
+// One focused standard Unicode Edit, including non-empty fields. This
+// identifies an insertion point and size, never a document revision.
 #[derive(Clone, PartialEq, Eq)]
-struct EmptyDocument {
+struct InsertionPoint {
     facts: EditFacts,
 }
 
-impl EmptyDocument {
+impl InsertionPoint {
     fn prove(facts: EditFacts) -> Option<Self> {
-        (facts.multiline && facts.caret == 0 && facts.length == 0 && facts.capacity > 0)
-            .then_some(Self { facts })
+        (facts.caret <= facts.length && facts.length < facts.capacity).then_some(Self { facts })
     }
     fn dispatch(
         &self,
@@ -842,11 +839,11 @@ impl EmptyDocument {
     }
 }
 
-fn empty_document(edit: HWND, deadline: Instant) -> Option<EmptyDocument> {
+fn insertion_point(edit: HWND, deadline: Instant) -> Option<InsertionPoint> {
     let query = |msg, w, l| {
         message_with_timeout(edit, msg, w, l, message_budget(deadline, Instant::now())?)
     };
-    let anchor = EmptyDocument::prove(edit_facts_with(edit, query)?)?;
+    let anchor = InsertionPoint::prove(edit_facts_with(edit, query)?)?;
     (edit_facts_with(edit, query)? == anchor.facts && Instant::now() < deadline).then_some(anchor)
 }
 
@@ -947,7 +944,9 @@ fn edit_facts_for_style(
     style: u32,
     query: impl Fn(u32, usize, isize) -> Option<usize>,
 ) -> Option<EditFacts> {
-    let forbidden = (ES_PASSWORD | ES_READONLY | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE) as u32;
+    let forbidden =
+        (ES_PASSWORD | ES_READONLY | ES_OEMCONVERT | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE)
+            as u32;
     if style == 0 || style & (forbidden | WS_DISABLED) != 0 || query(EM_GETPASSWORDCHAR, 0, 0)? != 0
     {
         return None;
@@ -1244,22 +1243,32 @@ mod tests {
             assert_eq!(anchor.facts.length, text.encode_utf16().count());
             anchor
         };
-        let empty = empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET)
+        let empty = insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET)
             .expect("empty synthetic control");
         let initial = replacement("甲\n😀", empty.facts).unwrap();
         empty
             .dispatch(
-                empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET),
+                insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET),
                 || true,
                 || message(edit, EM_REPLACESEL, 1, initial.as_ptr() as isize),
             )
             .unwrap();
         assert_eq!(read(), "甲\r\n😀");
-        assert!(empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET).is_none());
+        assert_ne!(
+            insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET)
+                .unwrap()
+                .facts,
+            empty.facts
+        );
         assert_ne!(message(edit, EM_UNDO, 0, 0).unwrap(), 0);
         assert_eq!(read(), "");
         let before = seed("左尾");
-        assert!(empty_document(edit, Instant::now() + SHORTCUT_READ_BUDGET).is_none());
+        assert_ne!(
+            insertion_point(edit, Instant::now() + SHORTCUT_READ_BUDGET)
+                .unwrap()
+                .facts,
+            empty.facts
+        );
         let payload = replacement("甲\n😀", before.facts).unwrap();
         let writes = std::cell::Cell::new(0);
         let dispatch = || {
@@ -1447,7 +1456,12 @@ mod tests {
         for invalid in [None, Some((3, 4)), Some((8, 8))] {
             assert!(facts(multiline, invalid).is_none());
         }
-        for forbidden in [ES_READONLY as u32, ES_PASSWORD as u32, WS_DISABLED] {
+        for forbidden in [
+            ES_READONLY as u32,
+            ES_PASSWORD as u32,
+            ES_OEMCONVERT as u32,
+            WS_DISABLED,
+        ] {
             assert!(facts(multiline | forbidden, Some((3, 3))).is_none());
         }
     }
@@ -1469,6 +1483,82 @@ mod tests {
         assert!(!EditKind::Rich.confirms(before, units, (7, 7), 10));
         assert!(EditKind::Standard.confirms(before, units, (8, 8), 12));
         assert!(!EditKind::Standard.confirms(before, units, (7, 7), 11));
+    }
+
+    #[test]
+    fn standard_edit_pins_middle_or_empty_and_never_dispatches_a_stale_point() {
+        for multiline in [false, true] {
+            for (caret, length) in [(0, 0), (3, 5), (5, 5)] {
+                let facts = EditFacts {
+                    caret,
+                    length,
+                    capacity: 10,
+                    multiline,
+                };
+                let anchor = InsertionPoint::prove(facts).unwrap();
+                for changed in [
+                    EditFacts {
+                        caret: caret + 1,
+                        ..facts
+                    },
+                    EditFacts {
+                        length: length + 1,
+                        ..facts
+                    },
+                    EditFacts {
+                        capacity: 9,
+                        ..facts
+                    },
+                    EditFacts {
+                        multiline: !multiline,
+                        ..facts
+                    },
+                ] {
+                    assert_eq!(
+                        anchor.dispatch(InsertionPoint::prove(changed), || panic!(), || panic!()),
+                        Err(InsertError::NotDelivered)
+                    );
+                }
+                let mut sends = 0;
+                anchor
+                    .dispatch(
+                        InsertionPoint::prove(facts),
+                        || true,
+                        || {
+                            sends += 1;
+                            Some(0)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(sends, 1);
+                let payload = replacement("nihao", facts).unwrap();
+                assert!(EditKind::Standard.confirms(
+                    facts,
+                    &payload[..5],
+                    (caret + 5, caret + 5),
+                    length + 5
+                ));
+                assert!(!EditKind::Standard.confirms(
+                    facts,
+                    &payload[..5],
+                    (caret + 4, caret + 4),
+                    length + 5
+                ));
+                assert!(!EditKind::Standard.confirms(
+                    facts,
+                    &payload[..5],
+                    (caret + 5, caret + 5),
+                    length + 4
+                ));
+                assert!(
+                    InsertionPoint::prove(EditFacts {
+                        capacity: length,
+                        ..facts
+                    })
+                    .is_none()
+                );
+            }
+        }
     }
 
     #[test]

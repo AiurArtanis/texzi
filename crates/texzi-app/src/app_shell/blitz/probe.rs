@@ -162,7 +162,7 @@ struct Witness {
     status: Option<status::Status>,
     token: Weak<()>,
     leaf: IUIAutomationElement,
-    pattern: IUIAutomationTextPattern,
+    pattern: Option<IUIAutomationTextPattern>,
     caret: Option<Caret>,
     position: Option<[i32; 4]>,
 }
@@ -317,23 +317,6 @@ impl Caret {
 }
 
 impl Witness {
-    fn empty(&self, client: &IUIAutomation) -> bool {
-        // SAFETY: only opaque ranges and ownership are compared on this MTA.
-        unsafe {
-            let Ok(document) = self.pattern.DocumentRange() else {
-                return false;
-            };
-            document
-                .GetEnclosingElement()
-                .and_then(|owner| client.CompareElements(&self.leaf, &owner))
-                .is_ok_and(|same| same.as_bool())
-                && document.CompareEndpoints(
-                    TextPatternRangeEndpoint_Start,
-                    &document,
-                    TextPatternRangeEndpoint_End,
-                ) == Ok(0)
-        }
-    }
     fn same(&self, client: &IUIAutomation, token: &Arc<()>, leaf: &IUIAutomationElement) -> bool {
         self.token.ptr_eq(&Arc::downgrade(token)) &&
         // SAFETY: both proxies are kept on this MTA.
@@ -351,7 +334,7 @@ impl Witness {
         }
         if let Some(caret) = &self.caret {
             while current() {
-                if caret.inserted(&self.pattern, expected).is_some() {
+                if caret.inserted(self.pattern.as_ref()?, expected).is_some() {
                     // SAFETY: confirm the same UIA receiver after the asynchronous update.
                     let same = unsafe {
                         client
@@ -365,33 +348,11 @@ impl Witness {
             }
             return None;
         }
-        // SAFETY: query only the retained pattern of the *original* empty
-        // inbox Edit. No provider found after dispatch gets the draft. Never
-        // fetch its text. Compare the case-sensitive match with BOTH ends.
-        unsafe {
-            let document = self.pattern.DocumentRange().ok()?;
-            if !client
-                .CompareElements(&self.leaf, &document.GetEnclosingElement().ok()?)
-                .ok()?
-                .as_bool()
-                || !current()
-            {
-                return None;
-            }
-            let needle = windows::core::BSTR::from(expected);
-            let found = document.FindText(&needle, false, false).ok()?;
-            for end in [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End] {
-                if document.CompareEndpoints(end, &found, end).ok()? != 0 {
-                    return None;
-                }
-            }
-            current().then_some(())
-        }
+        None
     }
 }
 
-// Construct a witness only for a present provider with a proved empty
-// range in the original field. There is no length-only fallback.
+// A virtual receiver requires a present provider and explicit selection.
 fn eligible<P, W>(
     pattern: Option<P>,
     bind: impl FnOnce(P) -> W,
@@ -502,14 +463,32 @@ fn start() -> Option<SyncSender<Request>> {
                         Check::Bind(_) => {
                             phase(5);
                             witness = None;
-                            // Only a verified native leaf may use Edit messages.
-                            let classic = if evidence == Evidence::NativeEdit {
-                                req.identity.target(req.until)
-                            } else {
-                                None
-                            };
-                            let caret = classic.is_none();
-                            if let Some(t) = classic.or_else(|| Target::at_caret(&req.identity)) {
+                            if evidence == Evidence::NativeEdit {
+                                // Never fall through to system keyboard input on
+                                // a refused Standard Edit (selection, capacity...).
+                                if let Some(t) = req.identity.target(req.until)
+                                    && current()
+                                {
+                                    witness = Some(Witness {
+                                        token: Arc::downgrade(&t.token),
+                                        // SAFETY: hold the original provider for a bounded
+                                        // receipt if it exists; never query Value for text.
+                                        pattern: unsafe {
+                                            leaf.GetCurrentPatternAs(UIA_TextPatternId).ok()
+                                        },
+                                        leaf,
+                                        caret: None,
+                                        position: None,
+                                        status: None,
+                                    });
+                                    if let Some(w) = &mut witness {
+                                        w.caret = w.pattern.as_ref().and_then(Caret::read);
+                                    }
+                                    native = Some(t);
+                                } else {
+                                    evidence = Evidence::NoReceipt;
+                                }
+                            } else if let Some(t) = Target::at_caret(&req.identity) {
                                 // SAFETY: same guarded focused leaf, metadata only.
                                 let pattern = unsafe {
                                     leaf.GetCurrentPatternAs::<IUIAutomationTextPattern>(
@@ -523,19 +502,11 @@ fn start() -> Option<SyncSender<Request>> {
                                         status,
                                         token: Arc::downgrade(&t.token),
                                         leaf,
-                                        position: if caret {
-                                            physical_caret(&req.identity)
-                                        } else {
-                                            None
-                                        },
-                                        caret: if caret { Caret::read(&pattern) } else { None },
-                                        pattern,
+                                        position: physical_caret(&req.identity),
+                                        caret: Caret::read(&pattern),
+                                        pattern: Some(pattern),
                                     },
-                                    |w| {
-                                        current()
-                                            && (if caret { w.caret.is_some() } else { w.empty(c) })
-                                            && current()
-                                    },
+                                    |w| current() && w.caret.is_some(),
                                 );
                                 if evidence == Evidence::VirtualEdit
                                     && witness.as_ref().is_some_and(|w| {
@@ -557,7 +528,12 @@ fn start() -> Option<SyncSender<Request>> {
                                 && w.same(c, token, &leaf)
                                 && current()
                             {
-                                if w.caret.is_none() && w.empty(c) && current() {
+                                if evidence == Evidence::NativeEdit
+                                    && w.pattern.as_ref().is_none_or(|p| {
+                                        w.caret.as_ref().is_some_and(|a| a.matches(p))
+                                    })
+                                    && current()
+                                {
                                     native = req.identity.target(req.until);
                                 }
                             }
@@ -585,11 +561,9 @@ fn start() -> Option<SyncSender<Request>> {
                                     || physical_caret(&req.identity),
                                 ) {
                                     super::trace("submit", "physical_caret_changed");
-                                } else if !w
-                                    .caret
-                                    .as_ref()
-                                    .is_some_and(|point| point.matches(&w.pattern))
-                                {
+                                } else if !w.caret.as_ref().is_some_and(|point| {
+                                    w.pattern.as_ref().is_some_and(|p| point.matches(p))
+                                }) {
                                     super::trace("submit", "selection_changed");
                                 } else if current()
                                     && focused()
@@ -605,11 +579,22 @@ fn start() -> Option<SyncSender<Request>> {
                         Check::Receipt(t, text) => {
                             if let Some(original) = witness.take()
                                 && original.same(c, &t.token, &leaf)
-                                && original
-                                    .confirms(c, text, || current() && t.has_focus())
-                                    .is_some()
+                                && current()
                             {
-                                evidence = Evidence::Confirmed;
+                                let native = t.provider_source().is_none();
+                                let delta = !native
+                                    || (evidence == Evidence::NativeEdit
+                                        && t.standard_delta(text, req.until));
+                                if native && delta && original.pattern.is_none() {
+                                    super::trace("receipt", "native_delta_only");
+                                }
+                                if delta
+                                    && original
+                                        .confirms(c, text, || current() && t.has_focus())
+                                        .is_some()
+                                {
+                                    evidence = Evidence::Confirmed;
+                                }
                             }
                         }
                     }
@@ -858,6 +843,33 @@ fn observe(
             return None;
         }
         phase(4);
+        // A missing/unsupported property value is not an explicit false.
+        let text_edit = text_edit_available(&leaf, flag(UIA_IsTextEditPatternAvailablePropertyId))?;
+        if text_edit {
+            if !current() {
+                return None;
+            }
+            let edit: IUIAutomationTextEditPattern =
+                leaf.GetCurrentPatternAs(UIA_TextEditPatternId).ok()?;
+            // GetActiveComposition returns S_OK + null for no composition.
+            // Preserve that distinction from errors at the COM boundary.
+            let mut ptr = std::ptr::null_mut();
+            let hr = (edit.vtable().GetActiveComposition)(edit.as_raw(), &mut ptr);
+            if !ptr.is_null() {
+                drop(IUIAutomationTextRange::from_raw(ptr));
+                return Some(Evidence::Composing);
+            }
+            if hr.0 != 0 {
+                return None;
+            }
+        }
+        let standard = source.standard_edit();
+        let native_edit = standard
+            && kind == Evidence::FocusedEdit
+            && source.exact_leaf(native(&leaf).unwrap_or(0), pid(&leaf)?);
+        if standard && !native_edit {
+            return Some(Evidence::Unrelated);
+        }
         // A virtual editor is eligible only through its own retained selection.
         // The native ancestor above establishes ownership, never editability.
         if text_available == Some(true) {
@@ -906,29 +918,6 @@ fn observe(
                 }
                 (pattern, range)
             };
-            // A missing/unsupported property value is not an explicit false.
-            let text_edit =
-                text_edit_available(&leaf, flag(UIA_IsTextEditPatternAvailablePropertyId))?;
-            if text_edit {
-                if !current() {
-                    return None;
-                }
-                let edit: IUIAutomationTextEditPattern =
-                    leaf.GetCurrentPatternAs(UIA_TextEditPatternId).ok()?;
-                // GetActiveComposition returns S_OK + null for no composition.
-                // Preserve that distinction from errors at the COM boundary.
-                let mut ptr = std::ptr::null_mut();
-                let hr = (edit.vtable().GetActiveComposition)(edit.as_raw(), &mut ptr);
-                if !ptr.is_null() {
-                    drop(IUIAutomationTextRange::from_raw(ptr));
-                    return Some(Evidence::Composing);
-                }
-                if hr.0 != 0 {
-                    return None;
-                }
-            }
-            let native_edit = kind == Evidence::FocusedEdit
-                && source.exact_leaf(native(&leaf).unwrap_or(0), pid(&leaf)?);
             let virtual_edit = text_edit
                 && native(&leaf).unwrap_or(0) == 0
                 && flag(UIA_IsTextPattern2AvailablePropertyId) != Some(true);
@@ -956,6 +945,9 @@ fn observe(
             } else {
                 Evidence::CaretEdit
             })
+        } else if native_edit && value_available == Some(true) {
+            *original = Some(leaf);
+            current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)
         }
