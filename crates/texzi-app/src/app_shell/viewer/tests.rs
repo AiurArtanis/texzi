@@ -68,6 +68,9 @@ thread_local! {
 fn ViewerFixture() -> impl IntoElement {
     let s = Shell::new();
     let (path, rich) = NOTE.with_borrow(Clone::clone);
+    // Match Shell::open for the note as well as the pictures. Windows TEMP
+    // can use a short name or different casing for the same directory.
+    let path = path.canonicalize().unwrap();
     let source = NativeView::open_file(&path).unwrap();
     s.add_with_mode(source, Some(path), Some(rich));
     SHELL.with(|slot| slot.replace(Some(s.clone())));
