@@ -4,6 +4,7 @@ use nsh_platform_windows::DWriteTextEngine;
 
 const LINES: u32 = 500_000;
 thread_local! {
+    static PROOFS: Cell<usize> = const { Cell::new(0) };
     static NATIVE_ADVANCE: Cell<bool> = const { Cell::new(false) };
     static SAMPLE: RefCell<String> = const { RefCell::new(String::new()) };
 }
@@ -11,9 +12,12 @@ thread_local! {
 #[component]
 fn SourceScaleFixture() -> impl IntoElement {
     if NATIVE_ADVANCE.take() {
-        provide_context(nsh_base::editor::EditorTextWindow(
-            DWriteTextEngine::source_window,
-        ));
+        if std::env::var_os("TEXZI_TEST_NATIVE_FULL").is_none() {
+            provide_context(nsh_base::editor::EditorTextWindow(|font, text| {
+                PROOFS.set(PROOFS.get() + 1);
+                DWriteTextEngine::source_window(font, text)
+            }));
+        }
         provide_context(nsh_base::editor::EditorTextAdvance(|font, text| {
             thread_local! {
                 static ENGINE: DWriteTextEngine = DWriteTextEngine::default();
@@ -592,6 +596,7 @@ fn native_source_end_hit_on_long_rows() {
                 latest = Some((id, text, layout));
             }
         };
+        PROOFS.set(0);
         let t = Instant::now();
         core.mount_root(&Root::of::<SourceScaleFixture>());
         settle_layout(&mut core, &mut observe);
@@ -601,7 +606,8 @@ fn native_source_end_hit_on_long_rows() {
         let mut leaf = latest.expect("initial row");
         let start_x = core.measure(leaf.0).unwrap().page.x.0;
         let half = raw.encode_utf16().count() as u32 / 2;
-        for step in 0..6 {
+        eprintln!("PROOFS name={name} mount={}", PROOFS.take());
+        for step in 0..7 {
             let file = doc.clone();
             let t = Instant::now();
             inspect(&mut core, move || {
@@ -616,7 +622,8 @@ fn native_source_end_hit_on_long_rows() {
                         api.reveal_position(position, true);
                     }
                     4 => api.run(EditorCommand::MoveLineStart),
-                    _ => api.run(EditorCommand::DeleteForward),
+                    5 => api.run(EditorCommand::DeleteForward),
+                    _ => api.reveal_position(EditorPosition::new(0, half), true),
                 }
             });
             settle_layout(&mut core, |item| {
@@ -662,7 +669,13 @@ fn native_source_end_hit_on_long_rows() {
                     .origin
                     .x
                     .0;
-                let bounds = api.caret_bounds().unwrap().page_bounds;
+                let bounds = if step == 6 {
+                    let target = EditorPosition::new(0, half);
+                    api.range_bounds(nsh_base::editor::EditorRange::new(target, target))[0]
+                        .page_bounds
+                } else {
+                    api.caret_bounds().unwrap().page_bounds
+                };
                 let caret = bounds.origin.x.0 + bounds.size.width.0 / 2. - x0;
                 (
                     file.source.snapshot().unwrap(),
@@ -691,23 +704,32 @@ fn native_source_end_hit_on_long_rows() {
                 )
                 .offset;
             let n = text.text.encode_utf16().count() as u32;
+            let proofs = PROOFS.take();
             eprintln!(
-                "SOURCE_NATIVE name={name} step={step} mount_us={mounted} elapsed_us={elapsed} units={units} paint_units={n} line_end={} x={right} scroll={scroll} caret={probe} hit={hit} end_hit={end_hit}",
+                "SOURCE_NATIVE name={name} step={step} mount_us={mounted} elapsed_us={elapsed} units={units} paint_units={n} line_end={} x={right} scroll={scroll} caret={probe} hit={hit} end_hit={end_hit} proofs={proofs}",
                 line.end
             );
             if step < 3 {
                 assert!(raw.ends_with(text.text.as_str()));
-                if !(760.0..=960.0).contains(&right) || n != line.end || end_hit != n || hit != n {
+                // DirectWrite's line.width excludes trailing ASCII spaces.
+                // Probe the visible ink and the position after all spaces.
+                let ink_end = text.text.trim_end_matches(' ').encode_utf16().count() as u32;
+                if !(760.0..=960.0).contains(&right)
+                    || n != line.end
+                    || end_hit != ink_end
+                    || hit != n
+                {
                     misses.push((name, step));
                 }
-            } else if step == 3 {
+            } else if step == 3 || step == 6 {
                 let logical = raw.encode_utf16().collect::<Vec<_>>();
                 let painted = text.text.encode_utf16().collect::<Vec<_>>();
-                let at = units.checked_sub(hit).expect("no hit before start") as usize;
-                assert!(
-                    logical[at..].starts_with(&painted),
-                    "wrong midpoint hit {name} at {at}"
-                );
+                if !half
+                    .checked_sub(hit)
+                    .is_some_and(|at| logical[at as usize..].starts_with(&painted))
+                {
+                    misses.push((name, step));
+                }
                 assert!((320.0..=960.0).contains(&probe));
             } else {
                 assert_eq!(hit, 0);
@@ -717,4 +739,56 @@ fn native_source_end_hit_on_long_rows() {
         }
     }
     assert!(misses.is_empty(), "last glyph not reachable at {misses:?}");
+}
+
+#[test]
+fn source_reveal_refreshes_an_actually_unfolded_row() {
+    use nsh_base::editor::EditorFoldRange;
+    let raw = "start\nfold\nhidden target\nend";
+    SAMPLE.with(|s| s.replace(raw.to_owned()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let window = Size::new(px(960.), px(640.));
+    let mut core = Core::new(DWriteTextEngine::default(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::of::<SourceScaleFixture>());
+    settle_layout(&mut core, |_| {});
+    SAMPLE.with(|s| s.take());
+    let (_shell, doc) = MOUNTED.with(|s| s.take().unwrap());
+    let d = doc.clone();
+    inspect(&mut core, move || {
+        let api = d.reference.api::<EditorApi>().unwrap();
+        api.fold_range(EditorFoldRange::new(1, 2));
+        assert_eq!(api.folds(), [EditorFoldRange::new(1, 2)]);
+    });
+    settle_layout(&mut core, |_| {});
+    let d = doc.clone();
+    inspect(&mut core, move || {
+        d.reference
+            .api::<EditorApi>()
+            .unwrap()
+            .reveal_position(EditorPosition::new(2, 3), true)
+    });
+    let mut drawn = false;
+    settle_layout(&mut core, |item| {
+        if let MountItem::Text { text, .. } = item
+            && text.text == "hidden target"
+        {
+            drawn = true;
+        }
+    });
+    assert!(drawn);
+    inspect(&mut core, move || {
+        let api = doc.reference.api::<EditorApi>().unwrap();
+        assert!(api.folds().is_empty());
+        assert!(doc.source.snapshot().unwrap().rope == raw);
+    });
 }
