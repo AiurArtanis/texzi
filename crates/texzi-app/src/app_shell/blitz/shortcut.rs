@@ -1,6 +1,13 @@
 //! A Windows hot key binds to the source observed by the native dispatch.
 
 pub(super) mod migration;
+mod panel_trial;
+
+#[derive(Default)]
+pub(super) struct FirstClaim {
+    pub(super) used: AtomicBool,
+    pub(super) trial: Option<Arc<panel_trial::Trial>>,
+}
 use super::{probe, trace};
 use std::{
     future::Future,
@@ -158,6 +165,10 @@ pub(super) fn install(
                 Capture::Bound(source) if report.is_some() => Some(source.started),
                 _ => None,
             };
+            let trial = match &notice.source {
+                Capture::Bound(source) => source.trial.clone(),
+                _ => None,
+            };
             let action = notice.consume(
                 &owner,
                 registration,
@@ -196,16 +207,26 @@ pub(super) fn install(
                     {
                         let target = target.clone();
                         let expires = Instant::now() + super::FIRST_PRESENT_LIMIT;
-                        let claimed = Arc::new(AtomicBool::new(false));
+                        let claimed = Arc::new(FirstClaim {
+                            trial,
+                            ..Default::default()
+                        });
                         let used = claimed.clone();
                         let active = Arc::downgrade(&owner);
                         let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                            Instant::now() < expires
-                                && source.is_current()
-                                && target.has_focus()
-                                && active.upgrade().is_some_and(|r| r.is_active())
-                                && Instant::now() < expires
-                                && !used.swap(true, Ordering::AcqRel)
+                            let current = || {
+                                Instant::now() < expires
+                                    && source.is_current()
+                                    && target.has_focus()
+                                    && active.upgrade().is_some_and(|r| r.is_active())
+                                    && Instant::now() < expires
+                            };
+                            current()
+                                && used
+                                    .trial
+                                    .as_ref()
+                                    .is_none_or(|t| t.allow(Some(source.clone()), current))
+                                && !used.used.swap(true, Ordering::AcqRel)
                         });
                         owner.arm_first_draft(&guard);
                         blitz.first_focus.replace(Some(guard));
@@ -285,6 +306,7 @@ async fn register(
     let (transmit, queued) = mpsc::channel(1);
     let observe =
         std::env::var_os("TEXZI_TRACE_BLITZ").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let trial_enabled = panel_trial::enabled(observe, shortcut);
     let result = run_on_main_thread(move || {
         register_native_shortcut(owner.clone(), &shortcut, move |registration| {
             // SAFETY: only the current WM_HOTKEY message timestamp is queried.
@@ -298,17 +320,32 @@ async fn register(
                 return;
             }
             let started = observe.then(Instant::now);
+            let trial = trial_enabled.then(|| {
+                panel_trial::Trial::capture(
+                    &owner,
+                    Instant::now() + (probe::BUDGET - Duration::from_millis(age.into())),
+                )
+            });
             let mut eligible = false;
             if open.load(Ordering::Acquire) && ready.load(Ordering::Acquire) {
                 eligible = true;
                 let Ok(slot) = transmit.try_reserve() else {
                     return;
                 };
-                if registration.recall_visible_draft(|| {
+                let current = || {
                     owner.is_active()
                         && open.load(Ordering::Acquire)
                         && ready.load(Ordering::Acquire)
-                }) {
+                };
+                let direct = registration.recall_visible_draft(|| {
+                    current()
+                        && trial.as_ref().is_none_or(|t| {
+                            let source = windows::foreground_window()
+                                .and_then(windows::ShortcutSource::capture);
+                            t.allow(source, current)
+                        })
+                });
+                if direct || trial.as_ref().is_some_and(|t| t.stage() != 0) {
                     if let Some(start) = started {
                         let elapsed = start.elapsed().as_millis().min(9999);
                         let outcome = registration
@@ -332,7 +369,14 @@ async fn register(
                             registration,
                             source: Capture::Recall {
                                 direct: true,
-                                sample: format!("/hot2/a{age}/t{elapsed}{outcome}"),
+                                sample: format!(
+                                    "/hot{}/a{age}/t{elapsed}{outcome}{}",
+                                    if direct { 2 } else { 3 },
+                                    trial
+                                        .as_ref()
+                                        .map(|t| format!("/p{}", t.stage()))
+                                        .unwrap_or_default()
+                                ),
                             },
                         });
                     }
@@ -363,7 +407,7 @@ async fn register(
                             Instant::now() + budget,
                         )
                     } else {
-                        Source::capture(budget)
+                        Source::capture(budget, trial)
                     }
                 }
             });
@@ -375,6 +419,7 @@ async fn register(
 }
 
 struct Source {
+    trial: Option<Arc<panel_trial::Trial>>,
     preflight: Option<probe::Preflight>,
     foreground_grant: bool,
     grant_error: u8,
@@ -411,7 +456,7 @@ pub(super) fn declined(
 }
 
 impl Source {
-    fn capture(budget: Duration) -> Capture<Self> {
+    fn capture(budget: Duration, trial: Option<Arc<panel_trial::Trial>>) -> Capture<Self> {
         let started = Instant::now();
         let Some(window) = windows::foreground_window() else {
             return Capture::CopyOnly {
@@ -462,6 +507,7 @@ impl Source {
         let display = display_for_window(window);
         if identity.is_current() {
             Capture::Bound(Self {
+                trial,
                 preflight: Some(preflight),
                 foreground_grant,
                 grant_error,
