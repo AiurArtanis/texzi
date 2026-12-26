@@ -2,7 +2,7 @@
 //! the UI and the `data-emoji-id` attribute on paste both read it.
 
 /// One line per emoji: category, id, char, zh name, en name, keywords, emoticons.
-pub const TSV: &str = include_str!("emoji.tsv");
+pub static TSV: &str = include_str!("emoji.tsv");
 
 /// The character for an emoji-mart id (`chestnut` → 🌰).
 pub fn by_id(id: &str) -> Option<&'static str> {
