@@ -41,6 +41,9 @@ use windows_sys::Win32::{
 };
 
 const TIMEOUT_MS: u32 = 180;
+// A standard Edit can synchronously notify its owner after inserting but
+// before returning. Bound this single worker call independently of admission.
+const EDIT_REPLY_MS: u32 = 600;
 const SHORTCUT_READ_BUDGET: Duration = Duration::from_millis(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -867,7 +870,13 @@ impl Target {
             // EM_REPLACESEL is a system-range message. User32 marshals its
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
-            || message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize),
+            || {
+                let timeout = match kind {
+                    EditKind::Standard => EDIT_REPLY_MS,
+                    EditKind::Rich => TIMEOUT_MS,
+                };
+                message_with_timeout(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize, timeout)
+            },
         )?;
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
         let length = message(edit, WM_GETTEXTLENGTH, 0, 0).ok_or(InsertError::Unconfirmed)?;
@@ -2015,6 +2024,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn missing_edit_reply_consumes_the_attempt_without_claiming_delivery() {
+        use super::super::delivery::{Attempt, Permit};
+        let anchor = InsertionPoint::prove(EditFacts {
+            caret: 0,
+            length: 0,
+            capacity: 64,
+            multiline: true,
+        })
+        .unwrap();
+        let attempt = Attempt::new(Permit { generation: 1 }, 1, [0; 32]);
+        assert!(attempt.start_restore());
+        assert_eq!(
+            anchor.dispatch(Some(anchor.clone()), || attempt.begin(), || None),
+            Err(InsertError::Unconfirmed)
+        );
+        assert!(!attempt.cancel());
+        assert_eq!(
+            anchor.dispatch(
+                Some(anchor.clone()),
+                || attempt.begin(),
+                || panic!("second write")
+            ),
+            Err(InsertError::NotDelivered)
+        );
     }
 
     #[test]
