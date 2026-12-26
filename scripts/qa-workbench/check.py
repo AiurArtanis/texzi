@@ -14,7 +14,7 @@ import zipfile
 
 HEAD = "c3417302a2cc786e96ef8edaa5020d0b19fd53bc"
 TREE = "ad580569feed3b46ba1c14f92116a85d21ca613a"
-SCENES = ("conflict", "compare", "receipt", "locate")
+SCENES = ("conflict", "compare", "receipt", "locate", "moderate", "compact", "marks", "links", "groups")
 api = "https://api.github.com/repos/AiurArtanis/texzi"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
@@ -609,7 +609,19 @@ clock = re.compile(r"\d\d:\d\d:\d\d")
 
 
 def fixture():
-    global prefs
+    global prefs,original,peer
+    scene=report["scene"]
+    options={"markdown.defaultView":"source"} if scene in ("conflict","marks","links") else {}
+    caret=6
+    if scene=="links":
+        original="# 中文标题\n\n[链接]()\n"
+        caret=len(original.split(")")[0].encode())
+    if scene in views:
+        options.update({"markdown.richListSpacing":scene, "markdown.headingNumbers":True,
+                        "markdown.outlineRange":[2,4],"markdown.fitTables":True})
+        peer=article
+        expected["check.sql"]=sql.encode()
+        expected["list.md"]=wrapped.encode()
     expected.update({"alpha.md":original.encode(), "beta.md":peer.encode(),
                      "A/other/beta.md":b"decoy\n", conflict:b"keep\n","B/guard.md":b"guard\n"})
     for name, data in expected.items():
@@ -623,10 +635,14 @@ def fixture():
         "updates.checkOnStartup":False, "blitz.globalShortcut":"",
         "appearance.theme":"light", "appearance.uiLanguage":"zh-CN",
         "files.autoSave":"off", "workbench.layout":"modern",
-        **({"markdown.defaultView":"source"} if report["scene"]=="conflict" else {})})),encoding="ascii")
+        **options})),encoding="ascii")
     tabs = [dict(id=i, path=list(map(ord,str(FIX/name))), draft=None, blank=None,
-                 view=dict(rich=False, selection=[[[pos,pos]],0]))
-            for i,name,pos in ((1,"alpha.md",6),(2,"beta.md",0))]
+                 view=dict(rich=(scene in views and i==2), selection=[[[pos,pos]],0]))
+            for i,name,pos in ((1,"alpha.md",caret),(2,"beta.md",0))]
+    if scene in views:
+        for i,name in ((3,"check.sql"),(4,"list.md")):
+            tabs.append(dict(id=i,path=list(map(ord,str(FIX/name))),draft=None,blank=None,
+                             view=dict(rich=i==4,selection=[[[0,0]],0])))
     data = dict(version=1,folder=list(map(ord,str(FIX))),active=1,tabs=tabs,
                 sidebar=True,sidebar_width=240,split=None)
     (recovery/"900000001.json").write_text(json.dumps(data),encoding="ascii")
@@ -649,7 +665,8 @@ def crop(tag, rows, xy):
     # Encode only synthetic subregions. No path, file list or outer desktop.
     require(tag in ("name","collision","valid","second","recovered","saved","resaved",
                     "gone","dirty","stale1","stale2","refresh1","refresh2","reselect",
-                    "two","one","zero","first","other","repeat","draft","retried"))
+                    "two","one","zero","first","other","repeat","draft","retried","returned","suggest0","suggest1",
+                    "after0","after1","groups","active","peer","read","expanded","code","list"))
     x,y,u,v = xy
     require(0<=x<u<=len(rows[0])//3 and 0<=y<v<=len(rows))
     payload = b"".join(b"\0"+row[x*3:u*3] for row in rows[y:v])
@@ -723,11 +740,11 @@ def send(tag,t,method,**args):
     if method=="press_key":
         require(args["key"] in ("enter","escape","home","end","up","down"))
     if method=="hotkey":
-        require(args["keys"] in (["ctrl","s"],["ctrl","z"],["ctrl","end"]))
+        require(args["keys"] in (["ctrl","s"],["ctrl","z"],["ctrl","end"],["ctrl","w"]))
     if method=="type_text":
-        require(args["text"] in ("L","R","X","Y"))
+        require(args["text"] in ("L","R","X","Y","#"))
     if method=="set_value":
-        require(args["value"] in ("同名.md","draft.md","主动比较文稿"))
+        require(args["value"] in ("同名.md","draft.md","主动比较文稿","书签 +校订","书签"))
     require(set(args)<=schema[method].keys())
     if "ui_tree_revision" in schema[method]:
         args["ui_tree_revision"]=t["ui_tree_revision"]
@@ -748,7 +765,7 @@ def send(tag,t,method,**args):
 def click(tag,t,label):
     allowed={"A","下层",plus,"知道了","命令面板（Spotlight）","主动比较文稿","另一标签",
              "beta.md","重新比较","关闭比较","beta.md（已保存）","alpha.md（已保存）"}
-    require(label in allowed)
+    require(label in allowed or label in special or label=="list.md（已保存）")
     rr=[x for x in t["elements"] if x.get("label")==label and x.get("enabled")
         and "invoke" in x.get("actions",[]) and not x.get("offscreen") and
         (label!="beta.md" or x["screenshot_frame"]["w"]>450)]
@@ -960,6 +977,142 @@ def check_receipt(t):
     passed("content")
 
 
+views=("moderate","compact")
+sql="--历史\n-- 历史记录，中文斜体 ABC\nSELECT 1;\nSELECT 2; --ABC历史\n--中文ABC历史\n"
+article=("# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n##### 五级\n\n###### 六级\n\n"
+         "####### 普通文本\n\n历史记录 ABC *历史记录 ABC*\n")
+wrapped=("- 历史记录，中文斜体 ABC "+("文稿内容需要换行。" * 7)+"\n"
+         "- 第二条目\n  - 里面条目\n  - 里面次项\n- 第三条目\n\n末段\n")
+command="命令面板（Spotlight）"
+add_label="添加书签 · 书签 +校订"
+go_label="书签 · alpha.md:3 · 校订"
+remove_label="移除书签 · alpha.md:3 · 校订"
+special=("在 A 中新建文件","beta.md（未保存）","check.sql（已保存）","向右拆分编辑组",
+         "文档大纲","设置","收起侧边栏",add_label,go_label,remove_label)
+
+
+def area(tag,kind="page"):
+    time.sleep(.35)
+    t,pic=state(True)
+    w,h=len(pic[0])//3,len(pic)
+    box={"page":(292,74,w-3,h-27),"clock":(0,h-24,215,h),"short":(294,77,w-5,270),
+         "wide":(6,74,w-3,h-27),"rail":(w-55,78,w-3,h-30)}[kind]
+    crop(tag,pic,box)
+    return t
+
+
+def check_views(t):
+    require(inventory())
+    t=click("sql",t,"check.sql（已保存）")
+    require("check.sql" in t["window_title"] and body(t,sql),"sql-view")
+    t=area("code","short")
+    report["minimap"]=dict(active=has(t,"缩略图滚动位置"),trigger=has(t,"代码缩略图"))
+    passed("code")
+    t=click("page",t,"beta.md（已保存）")
+    require("beta.md" in t["window_title"] and "●" not in t["window_title"])
+    t=area("read")
+    report["page"]={k:has(t,k) for k in ("文档大纲","收起编辑器辅助区","展开至层级",
+                       "富文本模式","切换到纯文本","缩略图滚动位置")}
+    require(inventory())
+    if has(t,"文档大纲") and not has(t,"收起编辑器辅助区"):
+        t=click("outline",t,"文档大纲")
+    t=area("expanded")
+    report["outline"]={k:sum(x["role"]=="Button" and x.get("label","").startswith(k)
+                        for x in t["elements"]) for k in ("H1","H2","H3","H4","H5","H6","H7")}
+    report["levels"]=has(t,"展开至层级")
+    require(inventory() and "beta.md" in t["window_title"] and "●" not in t["window_title"])
+    passed("view-samples")
+    t=click("list",t,"list.md（已保存）")
+    require("list.md" in t["window_title"] and "●" not in t["window_title"])
+    area("list")
+    passed("list-sample")
+
+
+def check_marks(t):
+    require(pos(t,3,1) and writable(t,original))
+    def query(tag,text):
+        out=click("open"+tag,t,command)
+        return edit("search"+tag,out,command,text)
+    def mark_status(t):
+        return {k:has(t,k) for k in (add_label,go_label,remove_label,"上一处书签","下一处书签",
+               "已添加书签","未能保存书签，请检查本地设置。","无法唯一确认书签位置。可从书签列表移除后重新添加。")}
+    def marks():
+        return json.loads(prefs.read_bytes()).get("readingBookmarks",[])
+    t=query("add","书签 +校订")
+    report["add"]=mark_status(t)
+    t=click("add",t,add_label)
+    t=observed("saved-mark",lambda s:writable(s,original) and len(marks())==1)
+    mark,=marks()
+    require(Path(mark["path"]).samefile(FIX/"alpha.md") and mark["note"]=="校订"
+            and mark["place"]["line"]==2 and inventory())
+    require("●" not in t["window_title"] and has(t,"alpha.md（已保存）","beta.md（已保存）"))
+    t=send("close-alpha",t,"hotkey",keys=["ctrl","w"])
+    require("beta.md" in t["window_title"] and not has(t,"alpha.md（已保存）") and body(t,peer))
+    passed("closed-mark")
+    t=query("goto","书签")
+    report["goto"]=mark_status(t)
+    t=click("goto",t,go_label)
+    t=observed("reopened",lambda s:writable(s,original) and pos(s,3,1))
+    require(has(t,"alpha.md（已保存）") and inventory())
+    t=area("returned","short")
+    t=query("remove","书签")
+    t=click("remove",t,remove_label)
+    t=observed("removed",lambda s:not marks() and writable(s,original))
+    require(inventory() and has(t,"alpha.md（已保存）"))
+    passed("bookmark-readback")
+
+
+def check_links(t):
+    require(pos(t,3,6) and writable(t,original))
+    typed=original.replace("()","(#)")
+    expanded=original.replace("()","(#中文标题)")
+    for i,action in enumerate(("escape","enter")):
+        require(writable(t,original) and pos(t,3,6))
+        t=send("hash"+str(i),t,"type_text",text="#")
+        require(writable(t,typed) and pos(t,3,7) and inventory(),"hash-at-caret")
+        t=area("suggest"+str(i),"short")
+        report["suggest"+str(i)]=dict(exact=has(t,"#中文标题"),matches=sum("#中文标题" in v for v in strings(t)))
+        require(has(t,"#中文标题"),"provider-no-item")
+        t=send(action,t,"press_key",key=action)
+        require(writable(t,typed if i==0 else expanded) and not has(t,"#中文标题")
+                and inventory(),"completion-response")
+        t=area("after"+str(i),"short")
+        t=send("undo-"+str(i),t,"hotkey",keys=["ctrl","z"])
+        require(writable(t,original if i==0 else typed) and inventory(),"single-undo")
+    passed("typed-accepted-once")
+
+
+def check_groups(t):
+    require(writable(t,original) and inventory())
+    t=click("peer",t,"beta.md（已保存）")
+    require(body(t,peer) and pos(t,1,1))
+    t=send("peer-dirty",t,"type_text",text="Y")
+    require(body(t,"Y"+peer) and has(t,"beta.md（未保存）") and inventory())
+    t=click("main",t,"alpha.md（已保存）")
+    require(writable(t,original) and pos(t,3,1) and has(t,"向右拆分编辑组"))
+    t=click("split",t,"向右拆分编辑组")
+    t=area("groups")
+    def panes(t,text):
+        return sum(x["role"]=="Button" and x.get("label")==" ".join(text.split()) for x in t["elements"])
+    report["panes"]=panes(t,original)
+    require(report["panes"]==2 and writable(t,original) and pos(t,3,1),"split")
+    changed=original.replace("a3","Xa3")
+    t=send("group-edit",t,"type_text",text="X")
+    require(writable(t,changed) and panes(t,changed)==2 and pos(t,3,2) and inventory(),"both-panes")
+    t=send("group-save",t,"hotkey",keys=["ctrl","s"])
+    t=observed("active-saved",lambda s:writable(s,changed) and local_clock(s)
+               and guard.read_bytes()==changed.encode())
+    expected["alpha.md"]=changed.encode()
+    t=area("active","clock")
+    require(local_clock(t) and inventory())
+    t=click("dirty-tab",t,"beta.md（未保存）")
+    t=area("peer","clock")
+    require("beta.md" in t["window_title"] and "●" in t["window_title"] and
+            body(t,"Y"+peer) and local_clock(t) is None and inventory(),"dirty-attribution")
+    passed("split-dirty-separate")
+
+
+
 def exercise(launch_returned):
     global owner_thread
     owner_thread=user.GetWindowThreadProcessId(P(main),None)
@@ -977,7 +1130,9 @@ def exercise(launch_returned):
     t=state()
     require(writable(t,original))
     passed("owned-focus")
-    {"conflict":check_conflict, "compare":check_compare, "receipt":check_receipt}[report["scene"]](t)
+    {"conflict":check_conflict, "compare":check_compare, "receipt":check_receipt,
+     "moderate":check_views,"compact":check_views,"marks":check_marks,
+     "links":check_links,"groups":check_groups}[report["scene"]](t)
     require(inventory())
     focus()
     passed("scene-complete")
