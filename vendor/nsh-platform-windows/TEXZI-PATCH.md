@@ -420,7 +420,17 @@ native layouts from 768 Ki UTF-16 units. Include ASCII punctuation and a
 bounded set of Chinese punctuation. Require at least 32 Ki units in each
 accepted fragment, including the last. Short tails can resolve fallback
 runs differently. Wrapped joins require a measured space break and matching
-overlap. Leave unwrapped text on its existing path, including long single
+overlap. Skip impossible tails when there cannot be two lexical breaks
+for the last probe. Keep recording the complete accepted fragments, but
+limit temporary overlap recordings to those three lines, preserving the
+running text offset even for discarded glyph runs.
+
+Within a single call at a fixed width, only if the entire next non-final
+probe (including overlap) equals the current probe in UTF-16, carry its
+two DirectWrite layouts forward for that iteration. This uses the same
+single span and native format. Recheck both joins, run positions and
+widths as usual. The two temporary layouts do not escape this call.
+Leave unwrapped text on its existing path, including long single
 lines. Fall back to the whole layout for custom spacing, complex context,
 clipping, uncertain joins and native call failures. Storage is confined to one prepared text. Never retain an
 unrelated document, a previous revision or a previous soft-wrap width.

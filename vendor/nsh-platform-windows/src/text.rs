@@ -802,6 +802,8 @@ struct Recorder {
     /// The attachments' inline objects (their pointers), in order.
     placeholders: Vec<usize>,
     out: RefCell<Recording>,
+    /// For join probes, retain only the three lines around the candidate.
+    band: Option<(f32, f32)>,
     /// While an ellipsis sign draws: the offset its glyphs stand for.
     sign: Cell<Option<u32>>,
 }
@@ -855,13 +857,27 @@ impl IDWriteTextRenderer_Impl for Recorder_Impl {
             let Some(run) = run.as_ref() else {
                 return Ok(());
             };
-            let Some(face) = (*run.fontFace).clone() else {
+            let Some(face) = (*run.fontFace).as_ref() else {
                 return Ok(());
             };
             let n = run.glyphCount as usize;
             if n == 0 {
                 return Ok(());
             }
+            if self
+                .band
+                .is_some_and(|(low, high)| !(low <= y && y <= high))
+            {
+                // A later run without a cluster map inherits this offset.
+                if let (None, Some(d)) = (self.sign.get(), description.as_ref())
+                    && !d.clusterMap.is_null()
+                {
+                    let mut out = self.out.borrow_mut();
+                    out.next = out.next.max(d.textPosition + d.stringLength);
+                }
+                return Ok(());
+            }
+            let face = face.clone();
             let glyphs = std::slice::from_raw_parts(run.glyphIndices, n).to_vec();
             let advances = if run.glyphAdvances.is_null() {
                 vec![0.0; n]
@@ -1790,10 +1806,19 @@ impl DWriteTextEngine {
         layout: &IDWriteTextLayout,
         placeholders: &[IDWriteInlineObject],
     ) -> (Recording, bool) {
+        Self::record_band(layout, placeholders, None)
+    }
+
+    fn record_band(
+        layout: &IDWriteTextLayout,
+        placeholders: &[IDWriteInlineObject],
+        band: Option<(f32, f32)>,
+    ) -> (Recording, bool) {
         #[cfg(test)]
         RECORDINGS.with(|count| count.set(count.get() + 1));
         let _sample = nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Record, 1);
         let recorder = windows_core::ComObject::new(Recorder {
+            band,
             placeholders: placeholders.iter().map(|p| p.as_raw() as usize).collect(),
             out: RefCell::default(),
             sign: Cell::new(None),

@@ -63,13 +63,15 @@ fn strong(c: u16) -> bool {
     han(c) || u8::try_from(c).is_ok_and(|c| c.is_ascii_alphabetic())
 }
 
+type Local = (IDWriteTextLayout, Vec<DWRITE_LINE_METRICS>, f32);
+
 fn local(
     engine: &DWriteTextEngine,
     p: &Prepared,
     from: usize,
     to: usize,
     width: f32,
-) -> Option<(IDWriteTextLayout, Vec<DWRITE_LINE_METRICS>, f32)> {
+) -> Option<Local> {
     let format = p.format.as_ref()?;
     // One full span, with exactly the format's family, weight, size and
     // native fallback. No typography override or inline objects.
@@ -122,6 +124,19 @@ fn window_end(text: &[u16], from: usize) -> Option<usize> {
     ((from + WINDOW)..(from + WINDOW + LOOKAHEAD)).find(|&k| text[k - 1] == 32 && strong(text[k]))
 }
 
+// The last non-final probe must cut within one final window of the
+// end. Its lexical end precedes the minimum tail, and the overlap has
+// at least three nonempty lines. Two boundaries are necessary, never
+// sufficient: DirectWrite must still validate every actual join.
+fn possible_tail(text: &[u16]) -> bool {
+    let end = text.len() - MIN_WINDOW;
+    let start = end - WINDOW - LOOKAHEAD;
+    let boundary = |k: &usize| text[*k - 1] == 32 && strong(text[*k]);
+    (start..end)
+        .find(boundary)
+        .is_some_and(|first| (first + 3..end).any(|k| boundary(&k)))
+}
+
 pub(super) fn plan(engine: &DWriteTextEngine, p: &Prepared, width: f32) -> Option<Plan> {
     if !width.is_finite() || width < 96. || width > 4096. {
         return None;
@@ -133,12 +148,22 @@ pub(super) fn plan(engine: &DWriteTextEngine, p: &Prepared, width: f32) -> Optio
         recording: Recording::default(),
         lines: Vec::new(),
     };
+    // One plan, one width and one format. Only carry layouts to the
+    // immediate next iteration after proving the whole probe identical.
+    let mut repeated: Option<(Local, Local)> = None;
     let mut from = 0;
     let mut lookahead = Vec::new();
     let mut seam = Vec::new();
     while from < p.text.len() {
         let end = window_end(&p.text, from)?;
-        let (layout, lines, w) = local(engine, p, from, end, width)?;
+        if from == 0 && end < p.text.len() && !possible_tail(&p.text) {
+            return None;
+        }
+        let (probe, prefix) = match repeated.take() {
+            Some((probe, prefix)) => (probe, Some(prefix)),
+            None => (local(engine, p, from, end, width)?, None),
+        };
+        let (layout, lines, w) = probe;
         if !same_lines(&lookahead, lines.get(..lookahead.len())?) {
             return None;
         }
@@ -164,15 +189,12 @@ pub(super) fn plan(engine: &DWriteTextEngine, p: &Prepared, width: f32) -> Optio
             let (i, to) = cut?;
             lookahead = lines[i..i + 2].to_vec();
             // The same run geometry must survive the join on both sides.
-            let (probe, true) = DWriteTextEngine::record_checked(&layout, &[]) else {
+            let edge = (i - 1) as f32 * PITCH + PITCH_BASELINE;
+            let band = Some((edge, edge + 2. * PITCH));
+            let (probe, true) = DWriteTextEngine::record_band(&layout, &[], band) else {
                 return None;
             };
-            let edge = (i - 1) as f32 * PITCH + PITCH_BASELINE;
-            for mut run in probe
-                .runs
-                .into_iter()
-                .filter(|r| r.y >= edge && r.y <= edge + 2. * PITCH)
-            {
+            for mut run in probe.runs {
                 for index in &mut run.indices {
                     *index += from as u32;
                 }
@@ -184,11 +206,21 @@ pub(super) fn plan(engine: &DWriteTextEngine, p: &Prepared, width: f32) -> Optio
             }
             // Do not count any width or trailing spaces from a probe's
             // artificial tail. Native metrics on the exact prefix win.
-            let (kept, fixed, w) = local(engine, p, from, to, width)?;
-            if !same_lines(&lines[..i], &fixed) {
+            let kept = match prefix {
+                Some(kept) => kept,
+                None => local(engine, p, from, to, width)?,
+            };
+            if !same_lines(&lines[..i], &kept.1) {
                 return None;
             }
-            (to, kept, fixed, w)
+            // The cut depends only on the probe's own native lines and
+            // characters. The next probe must have the same full extent
+            // including its overlap. A final layout has different edges.
+            let next_end = window_end(&p.text, to)?;
+            if next_end != p.text.len() && p.text[from..end] == p.text[to..next_end] {
+                repeated = Some(((layout, lines, w), kept.clone()));
+            }
+            (to, kept.0, kept.1, kept.2)
         };
         let (recording, true) = DWriteTextEngine::record_checked(&layout, &[]) else {
             return None;
@@ -259,6 +291,7 @@ mod tests {
         let n = s.len();
         for suffix in [
             "e\u{301}",
+            "o\u{fb03}ce",
             "👨\u{200d}👩",
             "א",
             "ع",
@@ -288,6 +321,9 @@ mod tests {
         t.max_lines = 1;
         assert!(!eligible(&t, false, len));
         t.max_lines = 0;
+        t.spans[0].style.font_variant.0 = 1;
+        assert!(!eligible(&t, false, len));
+        t.spans[0].style.font_variant.0 = 0;
         t.spans[0].style.italic = true;
         assert!(!eligible(&t, false, len));
     }
@@ -309,6 +345,82 @@ mod tests {
             lines,
             engine.lines(&engine.layout(&whole, Size::new(px(586.), px(1000.))))
         );
+    }
+
+    #[test]
+    fn last_probe_needs_two_independent_boundaries() {
+        let mut units = vec![0x6c49; MIN];
+        let k = MIN - MIN_WINDOW - WINDOW - LOOKAHEAD;
+        units[k - 1] = 32;
+        assert!(!possible_tail(&units));
+        units[k + 1] = 32;
+        assert!(!possible_tail(&units));
+        units[k + 1] = 0x6c49;
+        units[k + 2] = 32;
+        assert!(possible_tail(&units));
+        units[k + 2] = 0x6c49;
+        units[MIN - MIN_WINDOW - 1] = 32;
+        assert!(!possible_tail(&units));
+    }
+
+    #[test]
+    fn filtered_probe_matches_whole_recording_and_end_offset() {
+        let engine = DWriteTextEngine::default();
+        let text = sample(&"中文 Eng 😀   ".repeat(1024), 16., false);
+        let p = engine.prepare(&text);
+        let (layout, lines, _) = local(&engine, &p, 0, p.text.len(), 586.).unwrap();
+        assert!(lines.len() > 8);
+        let edge = 5. * PITCH + PITCH_BASELINE;
+        let high = edge + 2. * PITCH;
+        let (all, ok) = DWriteTextEngine::record_checked(&layout, &[]);
+        assert!(ok);
+        let (band, ok) = DWriteTextEngine::record_band(&layout, &[], Some((edge, high)));
+        assert!(ok);
+        assert_eq!(band.next, all.next);
+        let want: Vec<_> = all
+            .runs
+            .iter()
+            .filter(|r| edge <= r.y && r.y <= high)
+            .collect();
+        assert!(!want.is_empty() && want.len() < all.runs.len());
+        assert_eq!(want.len(), band.runs.len());
+        for (r, b) in want.into_iter().zip(&band.runs) {
+            assert_eq!((r.x, r.y, r.sign), (b.x, b.y, b.sign));
+            assert!(matches_run(r, b));
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in varying mixed prose and non-joining tail"]
+    fn mixed_office_log_and_distant_last_word() {
+        use std::fmt::Write;
+        let engine = DWriteTextEngine::default();
+        let mut body = String::new();
+        let mut state = 129u32;
+        for i in 0..13_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (who, what) = match state >> 30 {
+                0 => ("上海", "Check the file and confirm delivery."),
+                1 => ("合肥", "I left a note in the office. 😀"),
+                2 => ("苏州", "Review official traffic figures."),
+                _ => ("南京", "The figures differ by about ten percent."),
+            };
+            write!(
+                body,
+                "第{i}条，来自{who}。 {what} 下一次会议之前，请核对材料并标出问题。 ID: {state} "
+            )
+            .unwrap();
+        }
+        let mut t = sample(&body, 14.5, false);
+        t.spans[0].style.font_family = Some(nsh_core::FontFamily::new("system-ui"));
+        oracle(&engine, &t, 586., true);
+        body.push('X');
+        body.push_str(&"汉".repeat(82_433));
+        let p = engine.prepare(&sample(&body, 14.5, false));
+        assert!(p.long_ltr);
+        assert!(window_end(&p.text, 0).is_some());
+        assert!(!possible_tail(&p.text));
+        assert!(plan(&engine, &p, 586.).is_none());
     }
 
     fn oracle(engine: &DWriteTextEngine, t: &AttributedText, width: f32, require_join: bool) {
@@ -433,6 +545,16 @@ mod tests {
             721.25,
             true,
         );
+        eprintln!("CASE tail");
+        let suffix = format!("{text}X{}", "汉".repeat(82_433));
+        oracle(&engine, &sample(&suffix, 14.5, false), 586., false);
+        eprintln!("CASE evolving");
+        let mut varying = String::new();
+        for i in 0..20_000 {
+            use std::fmt::Write;
+            write!(varying, "中文 English 😀 | {i:010} {}  ", "x".repeat(24)).unwrap();
+        }
+        oracle(&engine, &sample(&varying, 14.5, false), 586., false);
         let para = "清晨，江边起了雾。 Last night, I left my notebook on the desk. 我在窗边写下今天的日程：沿江走一段，回家整理照片，再给朋友写信。 At noon I will take the train and call home. ";
         for (id, signature, n, expect) in [
             ("brief", "", 3000, false),
