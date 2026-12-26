@@ -5,8 +5,12 @@ use crate::table_controls::{
 };
 use nsh_base::rich_editor::{
     commands::{BoxCommand, command},
+    model::ResolvedPos,
     state::{EditorState, TextSelection, Transaction, TransactionOrigin},
-    tables::{TableRect, cell_around, selected_rect},
+    tables::{
+        TableRect, cell_around, colspan, commands::go_to_next_cell, in_same_table, rowspan,
+        selected_rect,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,43 @@ fn single_text_cell(state: &EditorState) -> Option<TableRect> {
         && rect.rect.right == rect.rect.left + 1
         && rect.rect.bottom == rect.rect.top + 1)
         .then_some(rect)
+}
+
+/// Markdown cells have one paragraph. Leave nested blocks, spanning cells
+/// and explicit selections to their existing commands.
+fn paragraph_cell(at: &ResolvedPos) -> Option<ResolvedPos> {
+    let cell = cell_around(at)?;
+    if at.depth != cell.depth + 2 || at.parent().ty().name() != "paragraph" {
+        return None;
+    }
+    let node = at.node(at.depth - 1);
+    (node.child_count() == 1 && colspan(node) == 1 && rowspan(node) == 1).then_some(cell)
+}
+
+/// #307. Let NSH determine the adjacent cell in reading order, including
+/// row transitions. Its text range ends after the last inline atom in either
+/// direction. Collapse it *before* dispatch, so no transient selection is
+/// published. The non-appending command declines at either outer boundary.
+pub(crate) fn adjacent_end(state: &EditorState, backward: bool) -> Option<Transaction> {
+    let from = paragraph_cell(state.selection().cursor()?)?;
+    let navigate = go_to_next_cell(if backward { -1 } else { 1 });
+    let mut moved = None;
+    navigate(state, Some(&mut |tr| moved = Some(tr)));
+    let mut tr = moved?;
+    let selection = tr.selection();
+    let range = selection.as_text()?;
+    let end = range.head();
+    let to = paragraph_cell(end)?;
+    if tr.doc_changed()
+        || !in_same_table(&from, &to)
+        || !range.anchor().same_parent(end)
+        || end.pos != end.end(end.depth)
+    {
+        return None;
+    }
+    tr.set_selection(TextSelection::new(end.clone(), end.clone()).into());
+    tr.set_add_to_history(false);
+    Some(tr)
 }
 
 pub(crate) struct NestedTableTab {

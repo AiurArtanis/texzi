@@ -209,6 +209,15 @@ impl PluginSpec for QuietInput {
             }
             return true;
         }
+        if event.key == "Tab"
+            && !(event.ctrl || event.mod_key || event.alt || event.meta)
+            && let Some(tr) = crate::table_navigation::adjacent_end(state, event.shift)
+        {
+            if !self.composing() {
+                dispatch(tr);
+            }
+            return true;
+        }
         if event.alt || event.meta || self.composing() {
             return false;
         }
