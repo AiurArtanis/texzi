@@ -648,7 +648,7 @@ def crop(tag, rows, xy):
     # Encode only synthetic subregions. No path, file list or outer desktop.
     require(tag in ("name","collision","valid","second","recovered","saved","resaved",
                     "gone","dirty","stale1","stale2","refresh1","refresh2","reselect",
-                    "two","one","zero","first","other"))
+                    "two","one","zero","first","other","repeat"))
     x,y,u,v = xy
     require(0<=x<u<=len(rows[0])//3 and 0<=y<v<=len(rows))
     payload = b"".join(b"\0"+row[x*3:u*3] for row in rows[y:v])
@@ -791,8 +791,18 @@ def check_conflict(t):
     for i in (1,2):
         t=click("new"+str(i),t,plus)
         naming(t,("name" if i==1 else "second"),"同名.md")
-        t=observed("rejected"+str(i),lambda t:has(t,"知道了") and
-                   any("目标文件已存在" in x for x in strings(t)))
+        stage("dialog"+str(i))
+        t,pic=state(True)
+        w,h=len(pic[0])//3,len(pic)
+        crop("collision" if i==1 else "repeat",pic,(w//2-240,h//2-122,w//2+240,h//2+122))
+        report["dialog"+str(i)]=dict(
+            ack=has(t,"知道了"), detail=any("目标文件已存在" in x for x in strings(t)),
+            title=any("文件操作失败" in x or "保存失败" in x for x in strings(t)),
+            buttons=sum(x["role"]=="Button" and x.get("enabled")==True for x in t["elements"]),
+            field=has(t,"新建文件"),cancel=has(t,"取消"))
+        # FullDescription is not part of the driver's label/value columns.
+        # Retain both dialog crops for independent message verification.
+        t=observed("rejected"+str(i),lambda t:has(t,"知道了") and not has(t,"取消"))
         require(inventory(),"conflict-wrote")
         t=click("ack"+str(i),t,"知道了")
         t=observed("unlocked"+str(i),lambda t:not has(t,"知道了") and enabled(t) and has(t,"同名.md"))
