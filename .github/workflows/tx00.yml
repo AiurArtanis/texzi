@@ -1,20 +1,21 @@
-name: Isolated Win32 dual event baseline
+name: Isolated first focus observation
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: Two local synthetic Win32 hosts. No Texzi.
+        description: One isolated check for Blitz and one synthetic input
         required: true
         type: choice
-        options: [native-both]
-        default: native-both
+        options: [pad-empty]
+        default: pad-empty
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'native-both' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'pad-empty' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
@@ -28,6 +29,7 @@ jobs:
         shell: pwsh
         env:
           RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
+          GH_READ: ${{ github.token }}
           SCENE: ${{ inputs.scene }}
         run: python -I -B scripts/native-qa/check.py prepare
       - name: Observe one synthetic scene via Cua stdio
