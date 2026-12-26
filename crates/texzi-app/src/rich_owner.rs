@@ -581,6 +581,7 @@ impl RichOwner {
             .get_meta(equations::typed::PREFIX)
             .and_then(|v| usize::try_from(v.as_u64()?).ok());
         let finish = tr.get_meta(equations::typed::FINISH).is_some();
+        quiet_edit::inherit_selected_code(&old, &mut tr)?;
         self.projection.borrow().inherit_replacement_link(&mut tr)?;
         let rule_input = tr.get_meta("inputRule$").cloned();
         let code_tick = tr.get_meta("texziCodeTick").is_some();

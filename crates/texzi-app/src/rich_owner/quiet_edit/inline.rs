@@ -62,6 +62,71 @@ fn rich(content: &Fragment, schema: &Schema) -> Option<RichText> {
     Some(rich)
 }
 
+/// NSH's marks_across drops a non-inclusive mark at its right edge. An
+/// explicit selection of code is still an edit *inside* that one run.
+/// Never infer this from a caret after a freshly closed or reopened span.
+pub(crate) fn inherit_selected_code(
+    state: &EditorState,
+    tr: &mut Transaction,
+) -> Result<(), String> {
+    use nsh_base::rich_editor::transform::ReplaceStep;
+    let selection = state.selection();
+    if selection.as_text().is_none()
+        || selection.empty() && state.stored_marks().is_none()
+        || !matches!(tr.origin(), None | Some(TransactionOrigin::Input))
+        || tr.stored_marks_set()
+        || tr.get_meta("inputRule$").is_some()
+        || tr.get_meta("paste").is_some()
+        || tr.steps.len() != 1
+        || tr.docs.first() != Some(state.doc())
+    {
+        return Ok(());
+    }
+    let Some(step) = tr.steps[0].as_any().downcast_ref::<ReplaceStep>() else {
+        return Ok(());
+    };
+    if step.structure
+        || (step.from, step.to) != (selection.from(), selection.to())
+        || step.slice.open_start != 0
+        || step.slice.open_end != 0
+        || step.slice.content.child_count() != 1
+    {
+        return Ok(());
+    }
+    let inserted = step.slice.content.child(0);
+    let from = step.from;
+    let end = from + inserted.node_size();
+    if !inserted.is_text() || !tr.selection().empty() || tr.selection().head() != end {
+        return Ok(());
+    }
+    if selection.empty() {
+        // Continue the active typing marks only while the input retained
+        // them. An explicit caret move resets them in the normal NSH path.
+        if let Some([mark]) = state.stored_marks()
+            && mark.ty.name() == "code"
+            && inserted.marks() == [mark.clone()]
+            && selection
+                .resolved_from()
+                .node_before()
+                .is_some_and(|n| mark.is_in_set(n.marks()))
+        {
+            tr.set_stored_marks(Some(vec![mark.clone()]));
+        }
+    } else if state.stored_marks().is_none()
+        && inserted.marks().is_empty()
+        && let Some(old) = selection.resolved_from().node_after()
+        && old.is_text()
+        && old.node_size() == step.to - from
+        && let [mark] = old.marks()
+        && mark.ty.name() == "code"
+    {
+        tr.add_mark(from, end, mark.clone())
+            .map_err(|e| e.to_string())?;
+        tr.set_stored_marks(Some(vec![mark.clone()]));
+    }
+    Ok(())
+}
+
 pub(super) fn byte_offset(text: &str, units: usize) -> Option<usize> {
     let mut left = units;
     for (byte, ch) in text.char_indices() {

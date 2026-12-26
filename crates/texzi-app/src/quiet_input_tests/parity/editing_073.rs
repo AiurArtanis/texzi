@@ -65,6 +65,34 @@ fn only_new_spaces_can_become_literal_after_more_input() {
 }
 
 #[test]
+fn replacing_selected_code_keeps_delimiters_but_an_outside_caret_does_not() {
+    for (id, source, expected) in [
+        (
+            "289-repeat",
+            "**repeat** repeat _repeat_ `‹repeat›`",
+            "**repeat** repeat _repeat_ `repeaT`",
+        ),
+        ("289-suffix", "前``A`‹𠀀B›``后", "前``A`repeaT``后"),
+    ] {
+        for reverse in [false, true] {
+            let case = json!({"id":id,"source":format!("{source}{TAIL}"),"bom":true,
+                "reverseSelection":reverse,"steps":keys("repeaT"),"requiresEdit":true,
+                "final":format!("{expected}{TAIL}"),"untouchedSuffix":TAIL});
+            for eol in ["\n", "\r\n"] {
+                run_case(&case, eol);
+            }
+        }
+    }
+    check(
+        "289-after",
+        "前``A`B``|后",
+        keys("中文"),
+        "前``A`B``中文后",
+        false,
+    );
+}
+
+#[test]
 fn code_delimiters_and_command_trigger_keep_separate_ownership() {
     for command in [false, true] {
         for (id, start, input, expected) in [

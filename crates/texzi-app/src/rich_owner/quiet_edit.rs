@@ -23,6 +23,7 @@ mod table_align;
 mod tests;
 pub(super) mod todo;
 mod typed_spacing;
+pub(super) use inline::inherit_selected_code;
 #[cfg(all(test, windows))]
 mod visual_navigation_tests;
 
