@@ -54,7 +54,7 @@ pub(super) fn directory_row(
 }
 
 fn blocked(shell: &Shell) -> bool {
-    tab_actions::interactions_blocked(shell)
+    tab_actions::workbench_blocked(shell)
         || shell.settings_active()
         || shell.saving_explicitly.get()
         || shell.auto_saving.get().is_some()
@@ -66,7 +66,7 @@ fn current_workspace(shell: &Shell, root: &Path) -> bool {
 }
 
 fn start(shell: &Rc<Shell>, root: PathBuf, folder: PathBuf, trigger: ElementRef) {
-    if blocked(shell) || !current_workspace(shell, &root) {
+    if shell.modal.get() || blocked(shell) || !current_workspace(shell, &root) {
         return;
     }
     shell.saving_explicitly.set(true);

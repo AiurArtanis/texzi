@@ -1,6 +1,6 @@
 {
   "search.jump": "Open match ↵",
-  "search.rules": "Settings → Folder · Up to {max} files. Excludes .git, node_modules, target and custom patterns {globs}. Supported UTF-8 files only. ↑/↓ to preview, Enter to open, Esc to close.",
+  "search.rules": "Settings → Folder · Up to {max} files. Excludes .git, node_modules, target and custom patterns {globs}. Searches text in recognized encodings. See skipped files for details. ↑/↓ to preview, Enter to open, Esc to close.",
   "folders.quickDetail": "Excluded by rules: {count}. ",
   "folders.mute": "Don’t show again",
   "folders.save": "Save folder rules",
@@ -255,6 +255,8 @@
   "compare.refresh": "Compare again",
   "compare.choose": "Choose a reference. Clipboard text is read once on request. Neither document will be modified.",
   "compare.busy": "Reading and comparing…",
+  "compare.peerClosed": "The reference tab was closed. Choose another tab.",
+  "compare.peerBusy": "The reference tab is unavailable. Try selecting it again later.",
   "compare.error": "Cannot compare. Check the files, selection or clipboard text and try again.",
   "compare.clip": "Clipboard snapshot",
   "compare.swap": "Swap sides",
