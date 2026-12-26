@@ -1232,6 +1232,77 @@ mod tests {
     }
 
     #[test]
+    fn original_save_reopens_through_the_existing_profile_spelling() {
+        with_file("profile-spelling", |root, worker| {
+            let mut failures = Vec::new();
+            for (index, folder) in [
+                None,
+                Some("texzi"),
+                Some("Texzi"),
+                Some("TEXZI"),
+                Some("TeXzi"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let profile = root.join(format!("profile-{index}"));
+                fs::create_dir(&profile).unwrap();
+                if let Some(name) = folder {
+                    fs::create_dir(profile.join(name)).unwrap();
+                }
+                let original = profile.join("draft.md");
+                fs::write(&original, b"A").unwrap();
+                NativeView::with_shared_save_profile(&profile, || {
+                    let doc = NativeView::open_file(&original).unwrap();
+                    append(&doc, "x");
+                    assert!(doc.is_dirty().unwrap());
+                    if let Err(error) =
+                        worker.block_on(doc.save_file(original.clone(), true, false))
+                    {
+                        assert!(doc.is_dirty().unwrap());
+                        assert_eq!(doc.current_body().unwrap().to_utf8(), b"Ax");
+                        assert_eq!(fs::read(&original).unwrap(), b"A");
+                        failures.push((folder, error));
+                        return;
+                    }
+                    assert!(!doc.is_dirty().unwrap());
+                    drop(doc);
+                    assert_eq!(fs::read(&original).unwrap(), b"Ax");
+                    let reopened = NativeView::open_file(&original).unwrap();
+                    assert!(!reopened.is_dirty().unwrap());
+                    assert_eq!(reopened.current_body().unwrap().to_utf8(), b"Ax");
+                    let lock_dir = profile.join("texzi/shared-saves-v1");
+                    assert_eq!(fs::read_dir(lock_dir).unwrap().count(), 1);
+                });
+            }
+            assert!(failures.is_empty(), "{failures:?}");
+        });
+    }
+
+    #[test]
+    fn original_save_refuses_a_profile_file_and_keeps_the_draft() {
+        with_file("invalid-profile", |root, worker| {
+            let occupied = root.join("texzi");
+            fs::write(&occupied, b"not a directory").unwrap();
+            let file = root.join("draft.md");
+            fs::write(&file, b"A").unwrap();
+            NativeView::with_shared_save_profile(root, || {
+                let doc = NativeView::open_file(&file).unwrap();
+                append(&doc, "x");
+                assert!(
+                    worker
+                        .block_on(doc.save_file(file.clone(), true, false))
+                        .is_err()
+                );
+                assert!(doc.is_dirty().unwrap());
+                assert_eq!(doc.current_body().unwrap().to_utf8(), b"Ax");
+                assert_eq!(fs::read(file).unwrap(), b"A");
+                assert_eq!(fs::read(occupied).unwrap(), b"not a directory");
+            });
+        });
+    }
+
+    #[test]
     fn shared_saves_keep_the_stale_draft_and_seed_a_fresh_open_from_the_real_publish() {
         with_file("shared-save", |root, worker| {
             let file = root.join("draft.md");
