@@ -868,6 +868,8 @@ mod tests {
             log.sort_unstable();
             log
         };
+        // Mount and record receipt before advancing the simulated clock.
+        assert!(at(0).is_empty());
         assert!(at(5).is_empty());
         assert_eq!(at(24), [(1, false), (3, false)]);
         assert_eq!(at(47), [(1, false), (3, false)]);
