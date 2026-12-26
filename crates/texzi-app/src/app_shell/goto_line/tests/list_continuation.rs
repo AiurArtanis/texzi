@@ -5,6 +5,8 @@ mod heading_gutter;
 mod reading_tests;
 #[path = "source_edits.rs"]
 mod source_edits;
+#[path = "templates.rs"]
+mod template_tests;
 use crate::{app_shell::session_recovery::EditorView, rich_projection::Projection};
 use nsh_core::element::{RustCall, RustOp, ToJs};
 use std::{

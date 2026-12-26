@@ -63,6 +63,7 @@ mod tab_scroll_tests;
 #[cfg(all(test, windows))]
 mod table_header_fill_tests;
 mod table_hud;
+mod templates;
 mod text_transform_panel;
 mod title_menu;
 mod toolbox;
@@ -743,6 +744,7 @@ struct Shell {
     results: results::State,
     viewer: viewer::State,
     language_picker: language_picker::State,
+    templates: templates::State,
     text_transform: text_transform_panel::State,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
@@ -1307,6 +1309,7 @@ impl Shell {
             results: results::State::new(),
             viewer: viewer::State::new(),
             language_picker: language_picker::State::new(),
+            templates: templates::State::new(),
             text_transform: text_transform_panel::State::new(),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
@@ -1435,6 +1438,7 @@ impl Shell {
         goto_line::install(&s);
         compare_docs::install(&s);
         language_picker::install(&s);
+        templates::install(&s);
         text_transform_panel::install(&s);
         let title_shell = Rc::downgrade(&s);
         effect(move || {
@@ -3778,6 +3782,7 @@ impl Shell {
             || (is_quick_panel(&panel) && self.quick_composing.get())
             || (panel == goto_line::PANEL && self.goto_line.composing())
             || (panel == language_picker::PANEL && self.language_picker.composing())
+            || (panel == templates::PANEL && self.templates.composing.get())
             || (panel == text_transform_panel::PANEL && self.text_transform.composing())
             || (panel == "folder" && self.search_composing.get())
             || (find_panel::is_open(&panel) && self.find_panel.editing())
@@ -3873,6 +3878,7 @@ impl Shell {
                 panel.as_str(),
                 compare_docs::PANEL
                     | goto_line::PANEL
+                    | templates::PANEL
                     | text_transform_panel::PANEL
                     | language_picker::PANEL
             );
@@ -3903,6 +3909,7 @@ impl Shell {
                             panel.as_str(),
                             compare_docs::PANEL
                                 | goto_line::PANEL
+                                | templates::PANEL
                                 | text_transform_panel::PANEL
                                 | language_picker::PANEL
                         ) || shell.goto_line.focus_epoch() == focus_epoch)
@@ -5548,6 +5555,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             content,
                         ))
                         .child(find_panel::overlay(s.clone(), doc, toolbar_inset))
+                        .child(templates::overlay(s.clone(), second))
                         .child(text_transform_panel::overlay(s, second)),
                 )
                 .child(when(
@@ -8737,6 +8745,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
         "" | "folder"
             | compare_docs::PANEL
             | goto_line::PANEL
+            | templates::PANEL
             | text_transform_panel::PANEL
             | language_picker::PANEL
     ) || is_quick_panel(&mode)
