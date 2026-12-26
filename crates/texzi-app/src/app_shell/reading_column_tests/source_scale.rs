@@ -407,3 +407,111 @@ fn large_source_viewport_steps_preserve_the_full_draft() {
     assert!(snapshot.rope == raw.as_str());
     assert_eq!(snapshot.selections.ranges, [(1, 1)]);
 }
+
+/// QA279's exact LF-joined rows. Exercise both sides of the lazy-width
+/// threshold without substituting the space-joined, single-line sample.
+#[test]
+#[ignore = "opt-in source width feedback and first-edit timings"]
+fn source_width_feedback_around_eager_threshold() {
+    let rows = (1..=20_000)
+        .map(|j| format!("B{j:05} EDITOR279   0123456789 abcdefghijklmnopqrstuvwxyz   测试 end"))
+        .collect::<Vec<_>>();
+    let short = rows[..240].join("\n");
+    let long = rows.join("\n");
+    assert_eq!((short.len(), long.len()), (16_799, 1_399_999));
+    measure_source(short, &[0, 119, 239], 0);
+    measure_source(long.clone(), &[0, 9999, 19_999], 0);
+    measure_source(format!("{long}\n"), &[0, 9999, 19_999, 20_000], 0);
+}
+
+/// The only wide row starts well below the viewport. Keep its entire ink,
+/// horizontal range, model and history across the plain width feedback.
+#[test]
+#[ignore = "opt-in native wide last row on an unwrapped source"]
+fn source_width_feedback_preserves_offscreen_longest_row() {
+    use nsh_core::TextEngine;
+    let end = format!("{} 测试 end", "wide279 ".repeat(320));
+    let raw = "real\t编辑 e\u{301} 😀\n".repeat(19_999) + &end;
+    let tail = EditorPosition::new(19_999, end.encode_utf16().count() as u32);
+    SAMPLE.with(|s| s.replace(raw.clone()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let env = |w| Environment {
+        os: Os::Windows,
+        window: Size::new(px(w), px(720.)),
+        ..Default::default()
+    };
+    let mut core = Core::new(DWriteTextEngine::default(), env(960.).window);
+    core.set_environment(env(960.));
+    core.set_task_runtime(rt.handle().clone());
+    core.mount_root(&Root::of::<SourceScaleFixture>());
+    settle_layout(&mut core, |_| {});
+    SAMPLE.with(|s| s.take());
+    let (shell, doc) = MOUNTED.with(|f| f.take().unwrap());
+    for w in [1120., 960.] {
+        core.set_viewport(env(w).window);
+        core.set_environment(env(w));
+        settle_layout(&mut core, |_| {});
+    }
+    let file = doc.clone();
+    inspect(&mut core, move || {
+        let api = file.reference.api::<EditorApi>().unwrap();
+        api.set_selections(vec![EditorSelection::caret(tail)]);
+        api.reveal_position(tail, true);
+    });
+    let engine = DWriteTextEngine::default();
+    let mut original = None;
+    for step in 0..3 {
+        if step > 0 {
+            let file = doc.clone();
+            let editor = shell.clone();
+            inspect(&mut core, move || {
+                if step == 1 {
+                    file.reference
+                        .api::<EditorApi>()
+                        .unwrap()
+                        .insert("X".into());
+                } else {
+                    editor.run("texzi.edit.undo");
+                }
+            });
+        }
+        let mut item = None;
+        settle_layout(&mut core, |op| {
+            if let MountItem::Text {
+                id, text, layout, ..
+            } = op
+                && text.text.starts_with("wide279 ")
+            {
+                let lines = engine.lines(&layout);
+                assert_eq!(lines.len(), 1);
+                item = Some((id, lines[0].clone()));
+            }
+        });
+        let (id, line) = item.unwrap();
+        let expected = if step == 1 { "X" } else { "" };
+        assert_eq!(line.text, format!("{end}{expected}"));
+        let page = core.measure(id).unwrap().page;
+        let file = doc.clone();
+        let (offset, snapshot) = inspect(&mut core, move || {
+            let api = file.reference.api::<EditorApi>().unwrap();
+            let expected = EditorPosition::new(tail.line, tail.column + u32::from(step == 1));
+            assert_eq!(api.selections(), [EditorSelection::caret(expected)]);
+            (api.scroll_offset(), file.source.snapshot().unwrap())
+        });
+        assert!(snapshot.rope == format!("{raw}{expected}").as_str());
+        assert!(offset.x.0 > 10_000.);
+        let right = page.x.0 + line.x.0 + line.width.0;
+        eprintln!(
+            "WIDE step={step} units={} width={} page={} right={right} scroll={}",
+            line.end, line.width.0, page.x.0, offset.x.0
+        );
+        assert!((750.0..=960.).contains(&right));
+        if step != 1 {
+            assert_eq!(line, *original.get_or_insert_with(|| line.clone()));
+        }
+    }
+}
