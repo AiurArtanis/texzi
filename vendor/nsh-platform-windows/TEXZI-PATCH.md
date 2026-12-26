@@ -470,3 +470,5 @@ including End, insertion and deletion, middle hit, Home and first deletion.
 Expose the registered virtual key and modifier mask from the existing native
 registration. This keeps the application from remapping a key under a changed
 keyboard layout. No change to registration, delivery, or window activation.
+
+For #252 the request STA checks readiness for at most 1.5 seconds after Shell acceptance, capped at four seconds from capture, retaining the original input tick throughout.

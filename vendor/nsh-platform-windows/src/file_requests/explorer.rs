@@ -49,17 +49,27 @@ fn input_tick() -> Option<u32> {
     unsafe { GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime) }
 }
 
+// A cold Explorer can spend more than two seconds inside SHOpenFolderAndSelectItems.
+// Give the view its own readiness interval without renewing the initial input ticket.
+const TOTAL_LIMIT: Duration = Duration::from_secs(4);
+const VIEW_LIMIT: Duration = Duration::from_millis(1500);
+
+fn view_deadline(captured: Instant, accepted: Instant) -> Instant {
+    (captured + TOTAL_LIMIT).min(accepted + VIEW_LIMIT)
+}
+
 pub(super) struct Guard<'a> {
     path: &'a Path,
     file: File,
     folder: File,
     source: HWND,
     input: u32,
-    until: Instant,
+    captured: Instant,
 }
 
 impl<'a> Guard<'a> {
     pub(super) fn capture(owner: HWND, path: &'a Path) -> Option<Self> {
+        let captured = Instant::now();
         let source = unsafe { GetForegroundWindow() };
         if source.0.is_null() || source != owner {
             return None;
@@ -67,19 +77,20 @@ impl<'a> Guard<'a> {
         Some(Self {
             source,
             input: input_tick()?,
-            until: Instant::now() + Duration::from_millis(1500),
+            captured,
             path,
             file: pin(path).ok()?,
             folder: pin(path.parent()?).ok()?,
         })
     }
 
-    fn live(&self) -> bool {
-        Instant::now() < self.until && input_tick() == Some(self.input)
-    }
-
     /// The caller owns the absolute item PIDL for this entire STA request.
     pub(super) unsafe fn complete(self, item: *const ITEMIDLIST) -> Result<()> {
+        let until = view_deadline(self.captured, Instant::now());
+        let live = || input_tick() == Some(self.input) && Instant::now() < until;
+        if !live() {
+            return Ok(());
+        }
         // SAFETY: all COM objects are local to this initialized request thread.
         unsafe {
             let Ok(windows) =
@@ -93,7 +104,7 @@ impl<'a> Guard<'a> {
             }
             let mut destination = None;
             let mut ready = None;
-            while self.live() {
+            while live() {
                 let foreground = GetForegroundWindow();
                 if foreground == self.source && destination.is_none() {
                     std::thread::sleep(Duration::from_millis(40));
@@ -126,7 +137,7 @@ impl<'a> Guard<'a> {
                         }
                         if matching_folder(&view, foreground, item).is_some()
                             && folder.ItemCount(SVGIO_SELECTION)? == 0
-                            && self.live()
+                            && live()
                             && GetForegroundWindow() == foreground
                         {
                             // Never deselect another item or switch windows.
@@ -194,6 +205,16 @@ unsafe fn matching_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_selection_uses_a_bounded_view_interval_after_shell_dispatch() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(view_deadline(start, at(0)), at(1500));
+        assert_eq!(view_deadline(start, at(2419)), at(3919));
+        assert_eq!(view_deadline(start, at(3900)), at(4000));
+        assert!(view_deadline(start, at(4100)) < at(4100));
+    }
 
     #[test]
     fn replacement_at_the_same_name_or_in_a_replaced_folder_cancels_selection() {
