@@ -18,12 +18,15 @@ const SEEDS: [(&str, &str, &str, &str, &str); 3] = [
 #[test]
 fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
     for (id, left, marker, siblings, lifted) in SEEDS {
-        let suffix = format!("{siblings}\n\nQA-tail\n");
-        let source = format!("{left}|ta{suffix}");
-        for (hard, outdent) in [(false, false), (true, false), (false, true)] {
-            if outdent && id != "bullet" {
+        for action in ["split", "hard", "outdent", "loose"] {
+            let hard = action == "hard";
+            let outdent = action == "outdent";
+            let loose = action == "loose";
+            if (outdent || loose) && id != "bullet" {
                 continue;
             }
+            let suffix = format!("{}{siblings}\n\nQA-tail\n", if loose { "\n" } else { "" });
+            let source = format!("{left}|ta{suffix}");
             let separator = if hard {
                 format!("\\\n{}", " ".repeat(marker.len()))
             } else {
@@ -71,7 +74,7 @@ fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
                 12
             };
             let case = json!({
-                "id":format!("286-{id}-{}", if hard {"hard"} else if outdent {"outdent"} else {"split"}),
+                "id":format!("286-{id}-{action}"),
                 "source":source,"switchFromSource":true,"exactKeySequence":true,
                 "untouchedSuffix":suffix,"final":output,
                 "steps":[
