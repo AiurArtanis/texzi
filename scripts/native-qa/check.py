@@ -14,7 +14,6 @@ import zipfile
 
 HEAD = "2c746bc189d46538e5bb4ee502723a5e976b9ce0"
 TREE = "bed78149318f956a663f4fe5b45f08829e9911f1"
-SCENES = ("png-gesture",)
 api = "https://api.github.com/repos/AiurArtanis/texzi"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
@@ -218,88 +217,194 @@ def rpc(method, params, notify=False):
         timer.cancel()
 
 
-def step_receipt(data):
-    # In Cua 0.73.7 a failed action can count as executed. Never infer a
-    # successful write from that count or serialize the error text/options.
-    if not isinstance(data, dict):
-        return {"reply": "no-structure"}
-    rows = data.get("steps")
-    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
-    count = data.get("executed")
-    failed = data.get("failed_step")
-    phase = row.get("phase")
-    code = row.get("code", data.get("code"))
-    return {
-        "reply": "structured",
-        "executed": count if type(count) is int and count in (0, 1) else None,
-        "failed": "first" if type(failed) is int and failed == 0 else "none" if failed is None else "unknown",
-        "phase": phase if phase in ("find", "wait_for", "action", "expect", "time_budget") else "other",
-        "code": code if code in ("invalid_batch", "option_not_found", "time_budget") else "other",
-        "ok": data.get("ok") is True,
-    }
+def scroll_intervals(events, frequency, start, end):
+    """A notch opens a burst. A motion can have several queued paint offsets."""
+    previous = start
+    notch = last = None
+    pending = False
+    frames = 0
+    gaps = []
+    for kind, a, b in events:
+        if a != 0 or not previous < b < end:
+            raise ValueError("invalid wheel/scroll timestamp")
+        previous = b
+        if kind in ("wheel", "notch"):
+            # Only input is bounded by the delivery phase. A legitimate
+            # last notch may generate motion and Presents during the drain.
+            if b - start >= 8 * frequency:
+                raise ValueError("wheel input outside delivery window")
+            new = notch is None or (b - notch) * 4 >= frequency
+            if (kind == "wheel") != new:
+                raise ValueError("incorrect wheel boundary")
+            if pending:
+                raise ValueError("interrupted wheel movement")
+            if new:
+                if notch is not None and (frames < 2 or last < notch):
+                    raise ValueError("unfinished wheel burst")
+                last = None
+                frames = 0
+            notch = b
+        elif notch is None or (b - notch) * 4 >= frequency:
+            raise ValueError("unarmed or stale scroll")
+        elif kind == "motion" and not pending:
+            pending = True
+        elif kind in ("scroll", "scroll_more") and pending:
+            if last is not None:
+                gaps.append((b - last) * 1000 / frequency)
+            pending = kind == "scroll_more"
+            frames += 1
+            last = b
+        else:
+            raise ValueError("unmatched motion or scroll")
+    if frames < 2 or pending or last is None or last < notch or (end - last) * 4 < frequency:
+        raise ValueError("missing intervals or unfinished wheel burst")
+    return gaps
 
 
-def delivery(data, tool):
-    # Never persist the driver's free-form message. In particular a
-    # background refusal may itself suggest retrying in foreground.
-    info = {"requested": "background", "reported": "unknown", "effect": "unknown"}
-    steps = data.get("steps") if isinstance(data, dict) else None
-    if not isinstance(steps, list) or len(steps) != 1:
-        return info
-    step = steps[0]
-    if not isinstance(step, dict) or step.get("index") != 0 or step.get("tool") != tool:
-        return info
-    msg = step.get("message")
-    msg = msg.casefold().split("if it didn't land", 1)[0] if isinstance(msg, str) else ""
-    if "not verified" in msg or "unverified" in msg or step.get("verified") is False:
-        info["effect"] = "not-verified"
-    elif step.get("verified") is True:
-        info["effect"] = "verified"
-    if step.get("ok") is True:
-        matched = [value for phrase, value in (
-            ("via sendinput", "send-input"), ("via postmessage", "post-message"),
-            ("performed uia invoke", "uia-invoke")) if phrase in msg]
-        if len(matched) == 1:
-            info["reported"] = matched[0]
-    return info
+# Pure helpers. No OS input. The sealed controller embeds these functions.
+import re, math
+BEFORE = "b3e11832e4c5c6ea8e36788d2d51d56f50cb22680d54608a48110cd7c511b142"
+AFTER = "67436a2d08a990d38e9a492dc19a40120a0b6d95820d0cc031c0c49e206cb33a"
+BODY = b"# TEXZI-STARTUP-HEADING\n\nTEXZI-STARTUP-BODY\n"
+SCENES = ("cal226-wheel", "active226-wheel")
+PREFIX = ["wheel_case","change","change_large","bound"]
+NORMAL = ["body","change","change_source","change","change_large","bound"]
+KINDS = set(PREFIX + NORMAL + ["wheel","notch","motion","scroll","scroll_more","hold",
+                           "foreign","unmatched","interrupted","expired","invalid"])
+def checksum(raw):
+    h=2166136261
+    for v in raw:
+        h=(h^v)*16777619 & 0xffffffff
+    return h
 
+def records(data,cal,closed):
+    require(0<len(data)<=1100000 and data.endswith(b"\n") and b"\r" not in data,"trace-shape")
+    code="TEXZI_CAL1" if cal else "TEXZI_PERF2"
+    lines=data.decode("ascii").splitlines()
+    if closed:
+        footer=lines.pop()
+        require(footer==f"{code} end {len(lines)} {checksum(data[:-len(footer)-1])}","trace-tail")
+    require(0<len(lines)<=16384,"trace-count")
+    out=[]
+    for n,line in enumerate(lines,1):
+        m=re.fullmatch(rf"{code} {n} ([a-z_]+) ([0-9]{{1,19}}) ([0-9]{{1,19}})",line)
+        require(m and m[1] in KINDS,"trace-line")
+        out.append((m[1],int(m[2]),int(m[3])))
+    return out
 
+def safe_lines(data,cal):
+    code=b"TEXZI_CAL1" if cal else b"TEXZI_PERF2"
+    require(0<len(data)<=1100000 and data.endswith(b"\n") and b"\r" not in data,"trace-shape")
+    for line in data.splitlines():
+        m=re.fullmatch(code+rb" [1-9]\d{0,4} ([a-z_]+) \d{1,19} \d{1,19}",line)
+        require((m and m[1].decode() in KINDS) or
+                re.fullmatch(code+rb" (end|failed) \d{1,5} \d{1,10}",line),"trace-whitelist")
+    return data.decode("ascii")
 
-def call(name, shot=None, audit=None, **args):
-    require(name in ("get_guide","check_permissions","launch_app","list_windows","get_window_state",
-                     "run_steps","bring_to_front","end_session"),"unknown-tool")
-    if name=="bring_to_front":
-        require(not report["actions"] and report["stage"]=="main-focus-request" and
-                args==dict(pid=pid,window_id=main),"activation-blocked")
-    if name=="launch_app":
-        require(args==dict(path=str(GUI),additional_arguments=[],start_minimized=False) and not report["actions"])
-    if name=="run_steps":
-        step,=args["steps"]
-        action=step["args"]
-        require(args["foreground_fallback"] is False and step["tool"]==TOOLS[ORDER.index(audit)] and
-                all(k["pid"]==pid and k["window_id"]==main and
-                    k["delivery_mode"]==("background" if step["tool"]=="click" else "foreground")
-                    for k in (action,args)) and report["actions"][audit]=="pending")
-    if name=="get_window_state":
-        require(args["pid"]==pid and args["window_id"]==main and args["include_screenshot"] is True)
-    if name=="list_windows":require(args["pid"]==pid)
-    if "session" in schema[name]:
-        args["session"]="native-check"
-    answer=rpc("tools/call",dict(name=name,arguments=args))
-    if name=="run_steps":
-        data=answer.get("structuredContent")
-        report["step"]=step_receipt(data)
-        facts=delivery(data,step["tool"])
-        facts["requested"]=args["delivery_mode"]
-        report["delivery"][audit]=facts
-    require(not answer.get("isError"),"cua-rejected")
-    if shot is not None:
-        img,=[x for x in answer["content"] if x["type"]=="image"]
-        require(img["mimeType"]=="image/png" and len(img["data"])<=11000000)
-        shot.append(img["data"])
-    if name=="get_guide":return
-    if "structuredContent" in answer:return answer["structuredContent"]
-    return json.loads(answer["content"][0]["text"])
+def display(raw):
+    m=re.fullmatch(rb"TEXZI_DISPLAY1 stable ([0-9]+) ([0-9]+) ([0-9]+) ([0-9.]+) ([0-9]+)\n",raw)
+    require(m,"display-unstable")
+    w,h,dpi,hz=[int(m[k]) for k in (1,2,3,5)]
+    require(0<w<=65535 and 0<h<=65535 and 48<=dpi<=960 and
+            abs(float(m[4])-dpi/96)<1e-5 and 1<hz<10000,"display-mode")
+    return dict(native=[w,h],dpi=dpi,scale=float(m[4]),displayRefreshHz=hz)
+
+def preamble(ev,cal,hz,begin):
+    keys=PREFIX if cal else NORMAL
+    require([k for k,a,b in ev[:len(keys)]]==keys,"binding-order")
+    require(ev[0][1]==(hz if cal else 0) and 0<ev[0][2]<=ev[1][1],"binding-start")
+    for i in ([1] if cal else [1,3]):
+        require(ev[i-1][2]<=ev[i][1]==ev[i][2]==ev[i+1][1]<ev[i+1][2],"revision")
+    require(ev[len(keys)-1][1:]==(0,ev[len(keys)-2][2]) and ev[len(keys)-1][2]<begin,"binding-end")
+    return len(keys)
+
+def score(raw,cal,hz,begin,end,calls):
+    require(all(type(i) is int and i>0 for i in (hz,begin,end)) and end>begin,"clock")
+    events=records(raw,cal,True)
+    seq=events[preamble(events,cal,hz,begin):]
+    times=[b for k,a,b in seq if k in ("wheel","notch")]
+    require(1==len(calls) if cal else (2<=len(calls)<=32 and 10*hz<=end-begin<=13*hz),"call-count")
+    last=begin
+    for l,r in calls:
+        require(type(l) is int and type(r) is int and last<=l<r<end and l-begin<8*hz
+                and any(l<=u<=r for u in times),"call-no-receipt")
+        last=r+1
+    require(all(sum(l<=u<=r for l,r in calls)==1 for u in times),"outside-call")
+    hs=[j for j,(k,a,b) in enumerate(seq) if k=="hold"]
+    require(len(hs)==int(cal),"hold-count")
+    shown=[j for j,(k,a,b) in enumerate(seq) if k in ("scroll","scroll_more")]
+    hold=None
+    if cal:
+        i,=hs
+        _,a,b=seq[i]
+        require(len(shown)>=2 and shown[0]<i and shown[1]==i+1 and seq[i-1][2]<=a<b<=seq[i+1][2]
+                and (b-a)*1000>=60*hz and sum(k=="wheel" for k,a,b in seq)==1,"hold-order")
+        hold=(b-a)*1000/hz
+    gaps=scroll_intervals([r for r in seq if r[0]!="hold"],hz,begin,end)
+    require(gaps and (end-seq[-1][2])*4>=hz,"no-drain")
+    result=dict(bursts=sum(k=="wheel" for k,a,b in seq),inputs=len(times),present=len(shown),
+                intervals=len(gaps),durationMs=(end-begin)*1000/hz)
+    if cal:
+        result.update(heldMs=hold,secondGapMs=gaps[0])
+    else:
+        result.update(diagnosticP95Ms=sorted(gaps)[math.ceil(len(gaps)*.95)-1])
+    return result
+
+def tab(tree,large,cal):
+    name="large.txt" if large else "body.md"
+    require(tree["window_title"]==name+(" — texzi" if cal else " — fixtures — texzi"),"active-title")
+    es=tree["elements"]
+    require(sum(e.get("label")=="关闭此标签" for e in es)==(1 if cal or not large else 2),"tab-count")
+    require(sum(e.get("label")==name+"（已保存）" and e.get("enabled") and e.get("selected") is True
+                and e["role"]=="Button" for e in es)==1,"active-tab")
+
+def editor(t):
+    matches=[e for e in t["elements"] if e["role"]=="Edit" and e.get("enabled") and not e.get("offscreen")
+             and "set_value" in e.get("actions",[]) and not e.get("is_password")]
+    require(len(matches)==1,"edit-ambiguous")
+    return matches[0]
+
+def geometry(t,cal):
+    tab(t,True,cal)
+    require(t["coordinate_frame"]=="window" and t["elements_complete"] and t["truncated"] is False,"frame-state")
+    editor(t)
+    w,h=t["screenshot_width"],t["screenshot_height"]
+    es=t["elements"]
+    require(not any(e["role"]=="MenuItem" and e.get("label")!="系统" for e in es),"menu")
+    origins=[]
+    for e in es:
+        f,r=e.get("frame"),e.get("screenshot_frame")
+        if f and r and e.get("enabled") and not e.get("offscreen") and f["w"]==r["w"]>10 and f["h"]==r["h"]>10:
+            origins.append((f["x"]-r["x"],f["y"]-r["y"]))
+    require(len(origins)>=3 and len(set(origins))==1,"origin")
+    ox,oy=origins[0]
+    b=t["window_bounds"]
+    require(abs(2*(ox-b["x"])+w-b["width"])<=2 and abs(2*(oy-b["y"])+h-b["height"])<=2,"window-extent")
+    p,=[e["screenshot_frame"] for e in es if e["role"]=="Pane" and e.get("enabled") and not e.get("offscreen")
+        and "scroll" in e.get("actions",[]) and e.get("screenshot_frame",{}).get("w",0)>.45*w
+        and e["screenshot_frame"]["h"]>.5*h]
+    body,=[e["screenshot_frame"] for e in es if e["role"]=="Button" and e.get("enabled") and
+           "TEXZI-LARGE-BODY" in (e.get("label") or "") and e.get("screenshot_frame",{}).get("h",0)>h//2]
+    l,r=max(p["x"],body["x"])+45,min(p["x"]+p["w"],body["x"]+body["w"])-45
+    a,z=p["y"]+70,p["y"]+p["h"]-60
+    require(0<l<r<w and 0<a<z<h and body["y"]+70<=a<z<=body["y"]+body["h"]-60,"editor-bounds")
+    x,y=(l+r)//2,(a+z)//2
+    lines={}
+    for e in es:
+        f=e.get("screenshot_frame")
+        if e["role"]=="Text" and (e.get("label") or "").isdecimal() and f and p["x"]<=f["x"]<p["x"]+125:
+            n=int(e["label"])
+            require(n not in lines,"duplicate-line")
+            lines[n]=f["y"]
+    visible=sorted(n for n,j in lines.items() if p["y"]<=j<p["y"]+p["h"]-30)
+    require(len(visible)>=3,"line-witness")
+    return (b,p,(x,y),(x+ox,y+oy)),lines,visible[0]
+
+def shifted(a,b):
+    require(a[0]==b[0],"geometry-changed")
+    d=[a[1][k]-b[1][k] for k in a[1].keys()&b[1].keys()]
+    require(len(d)>=3 and min(d)>0 and max(d)-min(d)<=3 and b[2]>=a[2],"no-scroll")
+    return True
 
 
 def pid_of(hwnd, expected=None):
@@ -322,249 +427,11 @@ def wait_for(read, seconds=8):
     raise TimeoutError()
 
 
-def window(titles, owner=None, initial=()):
-    def select(rows):
-        found = []
-        for row in rows:
-            hwnd = int(row["window_id"])
-            title = row.get("title", row.get("window_title", ""))
-            if not (title in titles):
-                continue
-            require(pid_of(hwnd) == pid)
-            if owner:
-                require(user.GetWindow(c.c_void_p(hwnd), 4) == owner)
-            found.append(hwnd)
-        require(len(found) <= 1)
-        return found[0] if found else None
-    def find():
-        result = call("list_windows", pid=pid, on_screen_only=True)
-        return select(result if isinstance(result, list) else result["windows"])
-
-    return select(initial) or wait_for(find)
-
-
 def strings(tree):
     return {str(node.get(key) or "") for node in tree["elements"] + tree.get("observations", [])
             for key in ("label", "value")}
 
-def one(tree, roles, names=None):
-    matches = [x for x in tree["elements"] if x["role"] in roles and
-            (names is None or x.get("label") in names) and x.get("enabled", True)]
-    require(matches, "control-missing")
-    require(len(matches) == 1, "control-ambiguous")
-    row = matches[0]
-    require(not row.get("is_password"), "sensitive-control")
-    require(row["element_token"].startswith(tree["snapshot_id"] + ":"), "stale-token")
-    return row
-
-import base64
-import re
-import struct
-import zlib
 from ctypes import wintypes as wt
-
-P = c.c_void_p
-HINT = "滚轮缩放，拖动平移，双击适应窗口。"
-ASSET = "pin (A).png"
-ORDER = ("open", "wheel", "drag", "fit", "full", "escape")
-TOOLS = ("click", "scroll", "drag", "click", "click", "press_key")
-DX, DY = -54, -32
-prefs = ROOT / "LOCALAPPDATA/texzi/settings.json"
-guard = FIX / "route.md"
-seen = set()
-inputs = {'pin (A).png': ('6e6d01ce0c012029ebf3a83ca49e983304b90ac88142b4301c91254edef334f4', 'iVBORw0KGgoAAAANSUhEUgAAAoAAAAFACAYAAAAszc0KAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAVuSURBVHhe7dYxihxQDAXBOfrefBw4a/CPhCzjKuhMgcL3+Xx+vrcDAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAgGEdXNcCAGBYB9e1AAAY1sF1LQAAhnVwXQsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgf/D9fL5/o/4BAMCSDrOt+gcAAEs6zLbqHwAALOkw26p/AACwpMNsq/4BAMCSDrOt+gcAAEs6zLbqHwAALOkw26p/AACwpMNsq/4BAMCSDrOt+gcAAEs6zLbqHwAALOkwe/X7/M/1/lX/AABgSYfZqw6+1vtX/QMAgCUdZq86+FrvX/UPAACWdJi96uBrvX/VPwAAWNJh9qqDr/X+Vf8AAGBJh9mrDr7W+1f9AwCAJR1mrzr4Wu9f9Q8AAJZ0mL3q4Gu9f9U/AABY0mG2Vf8AAGBJh9lW/QMAgCUdZlv1DwAAlnSYbdU/AABY0mG2Vf8AAGBJh9lW/QMAgCUdZlv1DwAAlnSYbdU/AABY0mG2Vf8AAGBJh9lW/QMAgCUdZlv1DwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgn/Hz8z0dAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61oAAAzr4LoWAADDOriuBQDAsA6uawEAMKyD61i/ANqell1WzhyYAAAAAElFTkSuQmCC'), 'route.md': ('8a7e406ce47913763b4cba61478c99966f8157d40e439a343e5dc83fdee8d522', '5bem8J+nreWPs+S5mQ0KDQpfX0tlZXBfXyAmYW1wOw0KDQojIyBGIOa1geeoiyBGbG93DQoNCn5+fm1lcm1haWQNCmZsb3djaGFydCBMUg0KIEFb6LW354K5IFN0YXJ0XSAtLT4gQlvkuK3mlofplb/moIfnrb7nu4/ov4flsbHosLfliLDmtbfovrkgRmluaXNoXQ0Kfn5+DQoNCiMjIFMg5pe25bqPIFNlcXVlbmNlDQoNCn5+fm1lcm1haWQNCnNlcXVlbmNlRGlhZ3JhbQ0KIOeUqOaIty0+PuacjeWKoTog6K+35rGCIFF1ZXJ5DQog5pyN5YqhLS0+PueUqOaItzog5pS25YiwIFJlcGx5DQp+fn4NCg0KIyMgTSDlr7zlm74gTWluZCBtYXANCg0Kfn5+bWVybWFpZA0KbWluZG1hcA0KICDoiKrnur8gUm91dGUNCiAgICDljJcgTm9ydGgNCiAgICDljZcgU291dGgNCn5+fg0KDQojIyBVIOacquaUr+aMgSBVbnN1cHBvcnRlZA0KDQp+fn5tZXJtYWlkDQpwaWUNCiAgIkEiIDogMQ0Kfn5+DQoNCiMjIEUg56m65Zu+IEVtcHR5DQoNCn5+fm1lcm1haWQNCg0Kfn5+DQoNCiMjIEkg5pys5Zyw5Zu+IEltYWdlDQoNCiFb5a6a5L2NIFBpbl0ocGluJTIwJTI4QSUyOS5wbmcpDQoNCuacq+WwviBFbmQ='), 'site (B).svg': ('0b834f07d4e8f8479edf46a565fca6ac1fb952fe4f18450c80dccb70845ad0c0', 'PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NDAiIGhlaWdodD0iMzIwIiB2aWV3Qm94PSIwIDAgNjQwIDMyMCI+PHJlY3Qgd2lkdGg9IjY0MCIgaGVpZ2h0PSIzMjAiIGZpbGw9IiNmZmYiLz48dGV4dCB4PSIyNCIgeT0iNjAiIGZvbnQtc2l6ZT0iMjQiIGZpbGw9IiMxNDI2M2IiPuS4reaWh+WbvueUsiAxMjM8L3RleHQ+PHJlY3QgeD0iNDY1IiB5PSIyMjUiIHdpZHRoPSIzMCIgaGVpZ2h0PSIzMCIgZmlsbD0iI2YwNDQ0NCIvPjxjaXJjbGUgY3g9IjQ4MCIgY3k9IjI0MCIgcj0iNCIgZmlsbD0iIzExMSIvPjwvc3ZnPg==')}
-
-
-def fixture():
-    for name, (digest, encoded) in inputs.items():
-        data = base64.b64decode(encoded, validate=True)
-        require(sha(data) == digest and Path(name).name == name)
-        with (FIX / name).open("xb") as f:
-            f.write(data)
-    recovery = prefs.parent / "recovery"
-    recovery.mkdir(parents=True)
-    prefs.write_text(json.dumps(dict(version=1, folders={}, appShortcuts={}, user={
-        "updates.checkOnStartup": False, "blitz.globalShortcut": "",
-        "appearance.theme": "light", "appearance.uiLanguage": "zh-CN",
-        "files.autoSave": "off", "workbench.layout": "modern"})), encoding="ascii")
-    require(str(guard).isascii())
-    tab = dict(id=1, path=list(map(ord, str(guard))), draft=None, blank=None,
-               view=dict(rich=True, selection=[[[0, 0]], 0]))
-    data = dict(version=1, folder=list(map(ord, str(FIX))), active=1, tabs=[tab],
-                sidebar=True, sidebar_width=240, split=None)
-    (recovery / "900000001.json").write_text(json.dumps(data), encoding="ascii")
-    unchanged()
-
-
-def unchanged():
-    require(set(x.name for x in FIX.iterdir()) == set(inputs), "fixture-set")
-    for name, (expected, _) in inputs.items():
-        f = FIX / name
-        require(f.resolve(strict=True) == f and not f.lstat().st_file_attributes & 1024
-                and sha(f.read_bytes()) == expected, "fixture-changed")
-
-
-def geometry(tree, row):
-    box, screen = row["screenshot_frame"], row["frame"]
-    x, y, w, h = (box[k] for k in "xywh")
-    require(all(type(v) is int for v in (x,y,w,h)) and min(w,h)>0)
-    require(row["element_token"].startswith(tree["snapshot_id"]+":") and row.get("enabled")
-            and not row.get("offscreen") and not row.get("is_password") and "invoke" in row["actions"],
-            "not-actionable")
-    require((w,h)==(screen["w"],screen["h"]), "frame-size")
-    # Fullscreen canvas includes the 1 px native frame on each side. Use only
-    # the in-bounds intersection for optical checks. No pointer action in full.
-    sw,sh=tree["screenshot_width"],tree["screenshot_height"]
-    if row.get("label")==HINT and "退出全屏" in strings(tree):
-        require(-2<=x<=1 and -2<=y<=1 and sw-2<=x+w<=sw+2 and y+h<=sh, "overlay-bounds")
-        return (max(0,x),max(0,y),min(sw,x+w)-max(0,x),y+h-max(0,y))
-    require(0<=x<x+w<=sw and 0<=y<y+h<=sh, "clipped")
-    return (x,y,w,h)
-
-
-def origin(tree):
-    require(tree["window_title"] == "route.md — workspace — texzi", "not-route")
-    require(one(tree, {"Button"}, {"route.md（已保存）"}).get("selected") is True)
-    row = one(tree, {"Button"}, {ASSET})
-    require(row["actions"] == ["invoke"] and row.get("selected") is not True)
-    x,y,w,h=geometry(tree,row)
-    require(x+w <= tree["screenshot_width"]//2 and y>50, "not-sidebar")
-    return row
-
-
-def canvas(tree, full):
-    require(tree["window_title"] == "workspace — texzi", "not-preview")
-    # A full-screen overlay can keep the older underlying canvas in the UIA tree.
-    w,h = tree["screenshot_width"], tree["screenshot_height"]
-    rows = [r for r in tree["elements"] if r.get("label")==HINT and r["role"]=="Button"]
-    if full:
-        one(tree, {"Button"}, {"退出全屏"})
-        rows = [r for r in rows if r.get("screenshot_frame",{}).get("w",0) >= w-3
-                and r["screenshot_frame"]["h"] >= h-90]
-    else:
-        tabs=[r for r in tree["elements"] if r.get("label")==ASSET and r["role"]=="Button"
-              and r.get("selected") is True and "select" in r.get("actions",[])]
-        require(len(tabs)==1 and "退出全屏" not in strings(tree), "active-preview")
-        one(tree, {"Button"}, {"route.md（已保存）"})
-        one(tree, {"Button"}, {"适应窗口"})
-        one(tree, {"Button"}, {"全屏"})
-    require(len(rows)==1, "canvas-count")
-    x,y,cw,ch = geometry(tree,rows[0])
-    require(cw>=420 and ch>=230, "canvas-small")
-    return rows[0]
-
-
-def rgb_rows(data, width, height):
-    # Decode the private in-memory WGC PNG stream. No screen capture or saved pixels.
-    require(data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) <= 8000000)
-    require(0 < width <= 4096 and 0 < height <= 2304 and width*height <= 8400000)
-    pos = 8
-    compressed = bytearray()
-    channels = None
-    while pos < len(data):
-        n, kind = struct.unpack_from(">I4s",data,pos)
-        pos += 8
-        require(pos+n+4<=len(data) and zlib.crc32(data[pos-4:pos+n])==int.from_bytes(data[pos+n:pos+n+4],"big"))
-        chunk=data[pos:pos+n]
-        if kind == b"IHDR":
-            require(pos==16 and n==13)
-            w,h,depth,color,comp,filt,inter=struct.unpack(">IIBBBBB",chunk)
-            require((w,h)==(width,height) and (depth,comp,filt,inter)==(8,0,0,0) and color in (6,2))
-            channels=4 if color==6 else 3
-        if kind == b"IDAT":
-            compressed.extend(chunk)
-        pos+=n+4
-        if kind == b"IEND":break
-    require(pos==len(data) and kind==b"IEND" and channels)
-    stride=width*channels
-    limit=height*(stride+1)
-    z=zlib.decompressobj()
-    buf=z.decompress(compressed,limit+1)
-    require(len(buf)==limit and z.eof and not z.unused_data)
-    prior=bytes(stride)
-    for i in range(0,limit,stride+1):
-        mode=buf[i]
-        cur=bytearray(buf[i+1:i+stride+1])
-        if mode==2:
-            cur=bytearray((a+b)&255 for a,b in zip(cur,prior))
-        elif mode in (1,3,4):
-            for j,x in enumerate(cur):
-                left=cur[j-channels] if j>=channels else 0
-                if mode==1:
-                    predictor=left
-                elif mode==3:
-                    predictor=(left+prior[j])//2
-                else:
-                    up=prior[j]
-                    ul=prior[j-channels] if j>=channels else 0
-                    pa,pb,pc=abs(up-ul),abs(left-ul),abs(up+left-2*ul)
-                    predictor=left if pa<=pb and pa<=pc else (up if pb<=pc else ul)
-                cur[j]=(x+predictor)&255
-        else:
-            require(mode==0)
-        yield channels,cur
-        prior=cur
-
-
-def marker(image, w, h, box, corners=False):
-    x,y,cw,ch = box
-    reds=[]
-    rows=[]
-    for n,(b,row) in enumerate(rgb_rows(image,w,h)):
-        if n>=y+ch: break
-        if n<y:continue
-        row=row[x*b:(x+cw)*b]
-        rows.append(row)
-        for m in re.finditer(rb'[\xec-\xff][\x00-\x12][\x00-\x12]',row):
-            i=m.start()
-            if i%b==0 and (b==3 or row[i+3]>=245):
-                reds.append((i//b,n-y))
-        require(len(reds)<180000,"red-overflow")
-    require(len(reds)>120,"red-absent")
-    xs,ys=zip(*reds)
-    l,t,r,d=min(xs),min(ys),max(xs)+1,max(ys)+1
-    rw,rh=r-l,d-t
-    require(15<=rw<=350 and abs(rw-rh)<=2 and min(l,t,cw-r,ch-d)>=5 and
-            .78<=len(reds)/(rw*rh)<=.983,"red-shape")
-    dark=[(xx,yy) for yy in range(t,d) for xx in range(l,r)
-          if max(rows[yy][xx*b:xx*b+3])<24 and (b==3 or rows[yy][xx*b+3]>=245)]
-    require(.018<=len(dark)/(rw*rh)<=.122,"core-area")
-    xx,yy=zip(*dark)
-    require(abs(min(xx)+max(xx)+1-l-r)<=3 and abs(min(yy)+max(yy)+1-t-d)<=3
-            and max(xx)-min(xx)<rw*.4 and max(yy)-min(yy)<rh*.4, "off-center")
-    cx,cy=(l+r)//2,(t+d)//2
-    require(max(rows[cy][cx*b:cx*b+3])<24,"core")
-    if corners:
-        ratio=min(cw/640,ch/320)
-        for sign,rgb in ((-1,(0,0,128)),(1,(0,128,128))):
-            px,py=round(cw/2+sign*300*ratio),round(ch/2+sign*140*ratio)
-            require(all(abs(actual-expected)<=8 for actual,expected in zip(
-                    rows[py][px*b:px*b+3],rgb)), "corner")
-    return [cw,ch,cx,cy,rw,rh]
-
-
-def fitted(row):
-    cw,ch,x,y,w,h=row
-    scale=min(cw/640,ch/320)
-    return (abs(x-(cw/2+160*scale))<=2 and abs(y-(ch/2+80*scale))<=2
-            and max(abs(w-30*scale),abs(h-30*scale))<=2.5)
-
-
-def compare(tag, now, samples):
-    base=samples["open"]
-    if tag=="open":return fitted(now)
-    if tag=="full":return fitted(now) and now[0]>base[0]+100 and now[1]>base[1]+60
-    if now[:2]!=base[:2]:return False
-    if tag in ("fit","escape"):
-        return fitted(now) and max(abs(x-y) for x,y in zip(base,now))<=2
-    if tag=="wheel":
-        return (all(abs(now[i]-base[i])<=3 for i in (2,3))
-                and all(1.045*base[i]<=now[i]<=3*base[i] for i in (4,5)))
-    if tag=="drag":
-        before=samples["wheel"]
-        return (abs(now[2]-before[2]-DX)<=4 and abs(now[3]-before[3]-DY)<=4
-                and all(abs(now[i]-before[i])<=2 for i in (4,5)))
-    return False
 def stamp():
     v = c.c_ulonglong()
     kernel.GetSystemTimePreciseAsFileTime(c.byref(v))
@@ -680,6 +547,44 @@ def own_image(handle, expected):
     matched = Path(name.value).samefile(expected)
     require(matched, "wrong-image")
 
+def check_driver_process(proc, started, binary, level, ident):
+    # Inspect only the already pinned Popen process and one of its own
+    # threads. No system-wide process or thread enumeration. No input APIs.
+    require(proc.poll() is None)
+    h = P(int(proc._handle))
+    live(h.value, proc.pid)
+    own_image(h.value, binary)
+    require(identity(h.value) == (level, ident), "driver-level")
+    times = [c.c_ulonglong() for _ in range(4)]
+    require(kernel.GetProcessTimes(h, *(c.byref(t) for t in times)))
+    require(started <= times[0].value <= stamp(), "driver-generation")
+    return h
+
+
+def check_driver_scope(proc, started, binary, level, ident):
+    h = check_driver_process(proc, started, binary, level, ident)
+    thread = P()
+    getter = c.windll.ntdll.NtGetNextThread
+    getter.restype = c.c_long
+    require(getter(h, P(), wt.DWORD(0x800), wt.DWORD(0), wt.DWORD(0),
+                   c.byref(thread)) == 0 and thread.value, "driver-thread")
+    try:
+        tid = kernel.GetThreadId(thread)
+        require(tid and kernel.GetProcessIdOfThread(thread) == proc.pid and same_desktop(tid),
+                "driver-desktop")
+    finally:
+        kernel.CloseHandle(thread)
+    live(h.value, proc.pid)
+
+
+def gui_caps(caps, level):
+    return (caps.get("uia") and caps.get("post_message")
+            and level in (8192, 12288) and type(caps.get("integrity_level_rid")) is int
+            and caps.get("integrity_level_rid") == level
+            and caps.get("integrity_level") == {8192: "Medium", 12288: "High"}[level]
+            and caps.get("elevated") is (level == 12288))
+
+
 def actual_kernel():
     class Version(c.Structure):
         _fields_=[(k,wt.DWORD) for k in ("size","major","minor","build","platform")]+[
@@ -693,224 +598,432 @@ def actual_kernel():
     passed("server-26100")
 
 
-def active(hwnd, who, handle, focus):
-    info = eligible_window(hwnd, who, handle)
-    require(info.active == hwnd, "wrong-active-window")
-    require(info.focus == focus, "wrong-focus")
-    require(user.GetForegroundWindow() == hwnd, "not-foreground")
+# Hosted-only controller fragment. No receiver or host paths in the report.
+import base64, struct
+P=c.c_void_p
+from ctypes import wintypes as wt
 
+def regular(path):
+    require(path.is_file() and path.resolve(strict=True)==path and path.stat().st_nlink==1
+            and not path.lstat().st_file_attributes & 1024,"file-identity")
+    return path.read_bytes()
 
-def foreground(hwnd):
-    active(hwnd, pid, process, hwnd)
+def fixture(work,env):
+    global FIX,cal,trace,large,src,control,account,argv
+    cal=report["scene"]==SCENES[0]
+    trace=work/("texzi-startup-"+os.urandom(16).hex())
+    trace.mkdir()
+    FIX=trace/"fixtures"
+    FIX.mkdir()
+    local=trace/"local"
+    roaming=trace/"roaming"
+    roaming.mkdir()
+    folder=local/"texzi"
+    folder.mkdir(parents=True)
+    env.update(TEMP=str(work),TMP=str(work),LOCALAPPDATA=str(local),APPDATA=str(roaming),
+               TEXZI_SYNTHETIC_TRACE=str(trace),TEXZI_SYNTHETIC_TRACE_FILE="1",
+               TEXZI_SYNTHETIC_DISPLAY="1",TEXZI_SYNTHETIC_WHEEL="1")
+    if cal:
+        env["TEXZI_SYNTHETIC_CALIBRATION"]="wheel-v1"
+    settings={"updates.checkOnStartup":False,"blitz.globalShortcut":"","session.restoreOnStartup":not cal,
+              "files.autoSave":"afterDelay","appearance.uiLanguage":"zh-CN","workbench.layout":"modern"}
+    (folder/"settings.json").write_text(json.dumps(dict(version=1,user=settings,folders={})),encoding="ascii")
+    large,src,control=FIX/"large.txt",FIX/"body.md",FIX/"control.txt"
+    raw=bytearray((b"TEXZI-LARGE-BODY".ljust(127,b".")+b"\n")*163840)
+    raw[20]=10
+    large.write_bytes(raw)
+    require(sha(regular(large))==BEFORE and sha(b"~"+raw)==AFTER,"fixture-hash")
+    report["before"]=BEFORE
+    if not cal:
+        src.write_bytes(BODY)
+        control.write_bytes(b"CONTROL\n")
+        recovery=folder/"recovery"
+        recovery.mkdir()
+        tab=dict(id=1,path=list(map(ord,str(src))),draft=None,blank=None,view=dict(rich=True))
+        session_data=dict(version=1,folder=list(map(ord,str(FIX))),active=1,tabs=[tab],
+                          sidebar=True,sidebar_width=240,split=None)
+        (recovery/"900000001.json").write_text(json.dumps(session_data),encoding="ascii")
+    argv=["--texzi-new-window",str(large)] if cal else []
+    account=trace/("calibration.txt" if cal else "events.txt")
+    require(not account.exists() and not (trace/"display.txt").exists() and
+            FIX.resolve(strict=True)==FIX and trace.parent==work and
+            set(FIX.iterdir())==({large} if cal else {large,src,control}),"fixture-scope")
 
+def qpc(counter="QueryPerformanceCounter"):
+    t=c.c_longlong()
+    require(getattr(kernel,counter)(c.byref(t)) and t.value>0,"clock")
+    return t.value
 
-def check_activation(reply, hwnd, previous=None, *, field="activation_reply"):
-    # 0.73.7 reports hexadecimal handles. Only keep match booleans.
-    def matches(value, hwnd=hwnd):
-        if type(value) is int:
-            return value == hwnd
-        return (isinstance(value, str) and value.startswith("0x") and 3 <= len(value) <= 18
-                and all(c in "0123456789abcdefABCDEF" for c in value[2:]) and int(value, 16) == hwnd)
+def call(name,**args):
+    require(name in {"get_guide","check_permissions","launch_app","get_window_state",
+                     "list_windows","bring_to_front","end_session"},"tool")
+    if name=="launch_app":
+        require(args==dict(path=str(GUI),additional_arguments=argv,start_minimized=False)
+                and not report.get("launch"),"launch-scope")
+        report["launch"]=True
+    if name in ("list_windows","bring_to_front","get_window_state"):
+        require(args["pid"]==pid)
+        if name!="list_windows":
+            require(args["window_id"]==main)
+        if name=="bring_to_front":
+            require(not report.get("front_request"),"focus-once")
+            report["front_request"]=True
+    if "session" in schema[name]:
+        args["session"]="native-check"
+    z=rpc("tools/call",dict(name=name,arguments=args))
+    require(not z.get("isError"),"tool-failure")
+    if name in ("get_guide","end_session"):
+        return
+    if name=="get_window_state":
+        check_png(z,z["structuredContent"])
+    return z["structuredContent"] if "structuredContent" in z else json.loads(z["content"][0]["text"])
 
-    require(isinstance(reply, dict), "activation-response")
-    facts = report[field] = {
-        "landed": reply.get("landed_on_target") is True,
-        "current": matches(reply.get("now_fg_hwnd")),
-        "target": matches(reply.get("target_hwnd")),
-    }
-    if previous is not None:
-        facts["previous"] = matches(reply.get("previous_fg_hwnd"), previous)
-    require(all(facts.values()), "activation-unconfirmed")
+def check_png(z,t):
+    img,=[e for e in z["content"] if e.get("type")=="image"]
+    require(img["mimeType"]=="image/png","image-format")
+    blob=base64.b64decode(img["data"],validate=True)
+    require(blob.startswith(b"\x89PNG\r\n\x1a\n") and blob[12:16]==b"IHDR" and
+            struct.unpack(">II",blob[16:24])==(t["screenshot_width"],t["screenshot_height"]),"image-dimensions")
 
+def stable_native(focus=True):
+    w=P(main)
+    info=eligible_window(main,pid,process)
+    require(user.GetWindowThreadProcessId(w,None)==owner_tid and user.GetAncestor(w,2)==main
+            and not user.GetWindow(w,4) and not user.IsIconic(w) and not info.move,"root-window")
+    if focus:
+        require(user.GetForegroundWindow()==info.active==info.focus==main and
+                not any(user.GetAsyncKeyState(i)&0x8000 for i in (1,2,4,5,6,16,17,18,91,92)),
+                "foreground-changed")
+        require(user.GetForegroundWindow()==main,"focus-race")
 
+def cursor():
+    v=wt.POINT()
+    require(user.GetCursorPos(c.byref(v)),"pointer-read")
+    return (v.x,v.y)
 
-def client():
-    h=P(main)
-    r,pt=wt.RECT(),wt.POINT()
-    require(user.GetClientRect(h,c.byref(r)) and user.ClientToScreen(h,c.byref(pt)))
-    return (pt.x,pt.y,r.right,r.bottom)
+def own_point(point):
+    # Only compare the hit HWND with our already-owned surface. No foreign window lookup.
+    require(user.WindowFromPoint(wt.POINT(*point))==main,"occluded")
+    stable_native()
 
+def single():
+    live(process,pid)
+    return app_windows()=={main}
 
-def focus():
-    foreground(main)
-    h=P(main)
-    require(user.GetWindowThreadProcessId(h,None)==owner_thread and user.GetAncestor(h,2)==main
-            and not user.GetWindow(h,4) and not user.IsIconic(h),"surface-changed")
-    require(not any(user.GetAsyncKeyState(code)&0x8000 for code in (1,2,4,5,6,16,17,18,91,92)), "busy")
-    require(user.GetForegroundWindow()==main)
+def view():
+    stable_native()
+    require(single(),"other-window")
+    t=call("get_window_state",pid=pid,window_id=main,tree_format="elements",
+           max_elements=1500,include_screenshot=True,max_image_dimension=0,timeout_ms=4000)
+    require(t["pid"]==pid and int(t["window_id"])==main and t["coordinate_frame"]=="window"
+            and t["elements_complete"] is True and t["truncated"] is False and
+            not any(e["role"]=="MenuItem" and e.get("label")!="系统" for e in t["elements"]),"snapshot")
+    stable_native()
+    rect=wt.RECT()
+    require(user.GetWindowRect(P(main),c.byref(rect)),"window-bounds")
+    require(t["window_bounds"]==dict(x=rect.left,y=rect.top,width=rect.right-rect.left,
+                                    height=rect.bottom-rect.top),"bounds-changed")
+    return t
 
+def token(t,n,action):
+    f=n["screenshot_frame"]
+    require(n.get("enabled") is True and not n.get("offscreen") and not n.get("is_password")
+            and action in n["actions"] and f["w"]>0 and f["h"]>0
+            and (n.get("label")=="关闭" or (0<=f["x"]<f["x"]+f["w"]<=t["screenshot_width"]
+            and 0<=f["y"]<f["y"]+f["h"]<=t["screenshot_height"])),"control")
+    tag=n["element_token"]
+    require(tag==t["snapshot_id"]+":"+str(n["element_index"]) and
+            sum(e["element_token"]==tag for e in t["elements"])==1,"token")
+    return tag
 
-def hit(box,row,point):
-    ox,oy,w,h=box
-    x,y=point
-    sf,uf=row["screenshot_frame"],row["frame"]
-    require(abs(uf["x"]-sf["x"]-ox)<=1 and abs(uf["y"]-sf["y"]-oy)<=1,"origin-mismatch")
-    require(0<x<w and 0<y<h and sf["x"]+4<x<sf["x"]+sf["w"]-4 and sf["y"]+4<y<sf["y"]+sf["h"]-4,
-            "outside-surface")
-    point=wt.POINT(ox+x,oy+y)
-    found=user.WindowFromPoint(point)
-    require(found and user.GetAncestor(P(found),2)==main and pid_of(found)==pid,"occluded")
+def background(t,key):
+    operations={"source":("切换到纯文本","RadioButton","toggle"),
+                "rich":("切换到富文本","RadioButton","toggle"),
+                "large":("large.txt","Button","invoke"),"close":("关闭","Button","invoke")}
+    actions=report["actions"]
+    expected=(["plain"] if cal else ["source","edit","rich","large","plain"])+["close"]
+    require(list(actions)==expected[:len(actions)] and expected[len(actions)]==key,"operation")
+    args=dict(pid=pid,window_id=main,delivery_mode="background")
+    if key in ("edit","plain"):
+        ed=editor(t)
+        large_step=key=="plain"
+        tab(t,large_step,cal)
+        require(ed.get("label")==("TEXZI-LARGE-BODY...." if large_step else BODY.decode()) and
+                any("当前第 1 行第 1 列" in s for s in strings(t)),"anchor")
+        args.update(element_token=token(t,ed,"set_value"),value="~")
+        tool,needle="set_value","UIA ValuePattern"
+    else:
+        name,role,verb=operations[key]
+        n,=[e for e in t["elements"] if e.get("label")==name and e["role"]==role and e.get("enabled")]
+        if key=="close":
+            title,=[e for e in t["elements"] if e["role"]=="TitleBar"]
+            require(n["parent_index"]==title["element_index"] and n["actions"]==["invoke"],"close-control")
+        else:
+            tab(t,False,False)
+        args.update(element_token=token(t,n,verb))
+        tool,needle="click","Performed UIA "+verb.title()
+    actions[key]="pending"
+    stage(key)
+    stable_native()
+    answer=rpc("tools/call",dict(name="run_steps",arguments=dict(session="native-check",pid=pid,
+        window_id=main,delivery_mode="background",foreground_fallback=False,
+        steps=[dict(tool=tool,args=args)],observe={})))
+    ack(answer,tool,needle)
+    actions[key]="confirmed"
+    if key!="close":
+        stable_native()
+        time.sleep(.18)
 
+def ack(ans,tool,needle):
+    require(not ans.get("isError"),"driver-error")
+    r=ans["structuredContent"]
+    row,=r["steps"]
+    require(r.get("ok") is True and r["total"]==r["executed"]==1 and r.get("failed_step") is None
+            and row.get("index")==0 and row.get("ok") is True and row.get("tool")==tool
+            and needle in row.get("message",""),"no-ack")
+    return row["message"]
 
-def snap(armed):
-    if armed: focus()
-    require(app_windows()=={main}, "window-count")
-    frame=client()
-    images=[]
-    tree=call("get_window_state", shot=images, pid=pid, window_id=main, tree_format="elements",
-              include_screenshot=True, max_image_dimension=0, max_elements=1000, timeout_ms=5000)
-    if armed:focus()
-    require(tree["pid"]==pid and int(tree["window_id"])==main and not tree.get("truncated")
-            and tree.get("elements_complete") is True and tree["coordinate_frame"]=="window" and
-            type(tree["ui_tree_revision"]) is int and tree["snapshot_id"] not in seen,"snapshot")
-    seen.add(tree["snapshot_id"])
-    require(frame==client() and (tree["screenshot_width"],tree["screenshot_height"])==frame[2:],
-            "client-changed")
-    return tree,base64.b64decode(images[0],validate=True),frame
-
-
-def sample(tag):
-    # Read-only settling. No repeat dispatch even on failure or an unchanged frame.
-    deadline=time.monotonic()+16
-    previous=None
+def saved(path,amount):
+    deadline=time.monotonic()+15
     while time.monotonic()<deadline:
-        time.sleep(.16)
-        tree,data,frame=snap(True)
-        full=tag=="full"
-        if ("退出全屏" in strings(tree))!=full or not any(
-                x.get("label")==ASSET and x.get("selected") for x in tree["elements"]) and not full:
-            continue
-        row=canvas(tree,full)
-        box=geometry(tree,row)
-        if full:
-            screen=(0,0,user.GetSystemMetrics(0),user.GetSystemMetrics(1))
-            require(user.GetSystemMetrics(80)==1 and all(abs(i-j)<=2 for i,j in zip(frame,screen)), "not-full")
-        else:
-            require(frame==base_client, "not-original-size")
-        point=marker(data,*frame[2:],box,tag in ("open","fit","full","escape"))
-        report["samples"][tag]=point
-        stage(tag+"-read")
-        focus()
-        if compare(tag,point,report["samples"]) and previous==(frame,box,point):
-            passed(tag+"-verified")
-            return tree,frame
-        previous=(frame,box,point)
-    raise TimeoutError()
+        stable_native()
+        try:
+            if path.stat().st_size==amount:
+                return regular(path)
+        except PermissionError:
+            pass
+        time.sleep(.12)
+    raise Rejected("save-timeout")
+
+def intact():
+    require(sha(regular(large))==AFTER and (cal or (regular(src)==b"~"+BODY and
+            regular(control)==b"CONTROL\n")),"changed-fixture")
+    require(sha(regular(GUI))==report["candidate"]["gui"],"changed-gui")
+    require(not any((trace/name).exists() for name in
+            ("pointer.txt","diagnostics.txt","wheel-verdicts.txt","events.txt" if cal else "calibration.txt")),
+            "mixed-trace")
+
+def prepared():
+    if not cal:
+        stage("source-start")
+        t=view()
+        tab(t,False,False)
+        require("富文本模式" in strings(t) and any("TEXZI-STARTUP-BODY" in s for s in strings(t)),"source-rich")
+        background(t,"source")
+        t=view()
+        require("纯文本模式" in strings(t),"source-plain")
+        background(t,"edit")
+        require(saved(src,len(BODY)+1)==b"~"+BODY,"source-bytes")
+        report["source_verified"]=True
+        t=view()
+        background(t,"rich")
+        t=view()
+        require("富文本模式" in strings(t),"return-rich")
+        background(t,"large")
+    stage("import")
+    def full():
+        t=view()
+        txt=strings(t)
+        if "大文件加载完成 · 可编辑" in txt and not any("只读分页正文" in s for s in txt):
+            return t
+    t=wait_for(full,24)
+    require(sha(regular(large))==BEFORE,"large-before")
+    background(t,"plain")
+    data=saved(large,20971521)
+    require(data[:1]==b"~" and sha(data[1:])==BEFORE and sha(data)==AFTER,"large-bytes")
+    report["after"]=AFTER
+    intact()
+    stage("binding")
+    ev=records(regular(account),cal,False)
+    require(len(ev)==preamble(ev,cal,report["hz"],qpc()),"early-wheel")
+    passed("bound")
 
 
-def plan(tag,tree,frame):
-    if tag=="open":
-        row=origin(tree)
-    elif tag in ("fit","full"):
-        row=one(tree, {"Button"}, {"适应窗口" if tag=="fit" else "全屏"})
-    else:
-        row=canvas(tree, tag=="escape")
-    x,y,w,h=geometry(tree,row)
-    points=[(x+w//2,y+h//2)]
-    if tag in ("open","fit","full"):
-        args=dict(element_token=row["element_token"])
-    elif tag=="escape":
-        require("退出全屏" in strings(tree))
-        args=dict(key="escape")
-    else:
-        before=report["samples"]["open" if tag=="wheel" else "wheel"]
-        require(before[:2]==[w,h])
-        cx,cy=x+before[2],y+before[3]
-        if tag=="wheel":
-            points=[(cx,cy)]
-            args=dict(x=cx,y=cy,amount=2,direction="up",by="line")
-        else:
-            require(tag=="drag")
-            points=[(cx+round(DX*i/54),cy+round(DY*i/54)) for i in range(55)]
-            args=dict(from_x=cx,from_y=cy,to_x=cx+DX,to_y=cy+DY)
-    return row,points,args
+def pointer_returned(before,after):
+    require(before==after,"pointer-change")
+    return True
 
+def same_snapshot(t,p,h):
+    require(t["pid"]==p and t["window_id"]==h,"window-changed")
+    return True
 
-def step(tag,tree,frame):
-    n=len(report["actions"])
-    require(n<len(ORDER) and tag==ORDER[n] and list(report["actions"])==list(ORDER[:n]))
-    require(not n or report["checks"][-1]==ORDER[n-1]+"-verified")
-    row,points,args=plan(tag,tree,frame)
-    tool=TOOLS[n]
-    mode="background" if tool=="click" else "foreground"
-    require(set(args)<=schema[tool].keys() and mode in schema[tool]["delivery_mode"]["enum"])
-    if "ui_tree_revision" in schema[tool]:
-        args["ui_tree_revision"]=tree["ui_tree_revision"]
-    args.update(pid=pid,window_id=main,delivery_mode=mode)
-    unchanged()
-    focus()
-    require(client()==frame)
-    for point in points:hit(frame,row,point)
-    report["actions"][tag]="pending"
-    stage(tag+"-dispatch")
-    focus()
-    require(client()==frame)
-    result=call("run_steps",audit=tag,pid=pid,window_id=main,delivery_mode=mode,
-                foreground_fallback=False,steps=[dict(tool=tool,args=args)])
-    focus()
-    rec=report["step"]
-    require(rec["reply"]=="structured" and rec["executed"]==1 and rec["ok"] and rec["failed"]=="none")
-    action,=result["steps"]
-    require(action["ok"] is True and action["tool"]==tool and action["index"]==0 and result["total"]==1)
-    if tool=="click": require(report["delivery"][tag]["reported"]=="uia-invoke","not-invoke")
-    report["actions"][tag]="ack"
-    stage(tag+"-ack")
-    return sample(tag)
+def pair():
+    a=view()
+    time.sleep(.08)
+    b=view()
+    require(a["capture_id"]!=b["capture_id"] and a["snapshot_id"]!=b["snapshot_id"],"stale")
+    first=geometry(a,cal)
+    second=geometry(b,cal)
+    require(first==second,"unstable")
+    own_point(first[0][3])
+    return b,second
 
+def drive():
+    hz=report["hz"]
+    t,initial=pair()
+    require(initial[2]==1 and any("当前第 1 行第 2 列" in x for x in strings(t)),"first-line")
+    calls=report["calls"]=[]
+    report.update(before_line=1,paired=0,pointer_restored=True,delivered=0,displacements=0)
+    last=initial
+    prefix=regular(account)
+    start=report["begin"]=qpc()
+    for index in range(1 if cal else 32):
+        if index:
+            if qpc()-start>=7.35*hz:
+                break
+            t,current=pair()
+            require(current==last,"changed-prior")
+        # No cursor placement here. Cua owns the one scoped wheel and restore.
+        require(regular(account)==prefix,"unexpected-event")
+        args=dict(pid=pid,window_id=main,x=last[0][2][0],y=last[0][2][1],
+                  direction="down",amount=3,delivery_mode="foreground")
+        params=dict(name="run_steps",arguments=dict(session="native-check",pid=pid,window_id=main,
+            delivery_mode="foreground",foreground_fallback=False,steps=[dict(tool="scroll",args=args)],
+            observe=dict(tree_format="elements",max_elements=1500,include_screenshot=True,max_image_dimension=0)))
+        require(single(),"other-window")
+        own_point(last[0][3])
+        before=cursor()
+        if index and qpc()-start>=7.65*hz:
+            break
+        report.update(inflight=True,pointer_restored=None)
+        stage("scroll")
+        own_point(last[0][3])
+        require(before==cursor(),"pointer-change")
+        begin=qpc()
+        require(begin-start<7.85*hz,"late-send")
+        ans=rpc("tools/call",params)
+        finish=qpc()
+        report["pointer_restored"]=cursor()==before
+        calls.append([begin,finish])
+        pointer_returned(before,cursor())
+        require(report["pointer_restored"],"pointer-change")
+        own_point(last[0][3])
+        msg=ack(ans,"scroll","Scrolled down via SendInput wheel (3 tick(s))")
+        hit=re.search(r"at screen \((-?\d+),\s*(-?\d+)\)",msg)
+        require("(delivery_mode:foreground)" in msg and hit and tuple(map(int,hit.groups()))==last[0][3],
+                "wheel-method")
+        obs=ans["structuredContent"]["observation"]
+        now=obs["state"]
+        require(obs["ok"] is True and same_snapshot(now,pid,main)
+                and now["capture_id"]!=t["capture_id"] and now["snapshot_id"]!=t["snapshot_id"]
+                and geometry(now,cal)[0]==initial[0],"wheel-return")
+        check_png(ans,now)
+        report["inflight"]=False
+        report["delivered"]+=1
+        # No further action when the application has not acknowledged the call.
+        raw=regular(account)
+        require(raw.startswith(prefix),"trace-replaced")
+        rows=records(raw,cal,False)
+        new=rows[len(prefix.splitlines()):]
+        wheels=[b for k,a,b in new if k in ("wheel","notch")]
+        require(wheels and all(begin<=b<=finish for b in wheels),"no-receipt")
+        report["paired"]+=1
+        stage("drain")
+        while qpc()-finish < .34*hz:
+            stable_native()
+            time.sleep(.04)
+        t,following=pair()
+        shifted(last,following)
+        report["displacements"]+=1
+        prefix=regular(account)
+        require(prefix.startswith(raw),"trace-replaced")
+        # Reject any incomplete or invalid segment before another gesture.
+        partial=records(prefix,cal,False)
+        require(len([1 for k,a,b in partial if k in ("wheel","notch")])==
+                len([1 for k,a,b in rows if k in ("wheel","notch")]),"unsolicited")
+        stream=partial[preamble(partial,cal,hz,start):]
+        require(all(k in ("wheel","notch","motion","scroll","scroll_more") or
+                    (cal and k=="hold") for k,a,b in stream),"rejected-frame")
+        scroll_intervals([r for r in stream if r[0]!="hold"],hz,start,qpc())
+        require(cursor()==before,"pointer-change")
+        last=following
+    while qpc()-start < hz*(.55 if cal else 10):
+        stable_native()
+        time.sleep(.03)
+    report["end"]=qpc()
+    stage("post-wheel")
+    t,final=pair()
+    require(final==last and final[2]>initial[2] and regular(account)==prefix,"end-view")
+    report["after_line"]=final[2]
+    intact()
+    report["preclose_verified"]=True
+    background(t,"close")
+    require(kernel.WaitForSingleObject(P(process),12000)==0,"close-timeout")
+    code=wt.DWORD()
+    require(kernel.GetExitCodeProcess(P(process),c.byref(code)) and code.value==0,"nonzero")
+    report["natural_exit"]=True
+    intact()
+    report["postclose_verified"]=True
+    stage("tail")
+    raw=regular(account)
+    require(raw.startswith(prefix),"changed-tail")
+    report["protocol"]=safe_lines(raw,cal)
+    report["display"]=read_display()
+    report["display_mode"]=display(report["display"].encode("ascii"))
+    require(report["dpi"]==report["display_mode"]["dpi"],"dpi-mismatch")
+    report["metrics"]=score(raw,cal,hz,start,report["end"],calls)
+    passed("wheel-verified")
 
-def exercise(launch_returned):
-    global owner_thread,base_client
-    stage("restore")
-    owner_thread=user.GetWindowThreadProcessId(P(main),None)
-    require(owner_thread and pid_of(main)==pid)
-    user.WindowFromPoint.argtypes=[wt.POINT]
-    user.WindowFromPoint.restype=P
-    time.sleep(max(0,3.2-(time.monotonic()-launch_returned)))
-    previous=None
-    for i in range(18):
-        tree,_,frame=snap(False)
-        eligible_window(main,pid,process)
-        row=origin(tree)
-        current=(frame,geometry(tree,row))
-        if current==previous:break
-        previous=current
-        time.sleep(.2)
-    else:raise TimeoutError()
-    unchanged()
-    passed("restored")
-    stage("initial-foreground")
+def read_display():
+    raw=regular(trace/"display.txt")
+    require(re.fullmatch(rb"TEXZI_DISPLAY1 (stable|unknown|changed)( (unknown|[0-9.]{1,12})){5}\n",raw),
+            "display-shape")
+    return raw.decode("ascii")
+
+def partial_report():
+    # No actions on failure. Retain only protocol lines which are safe to archive.
+    try:
+        report["protocol"]=safe_lines(regular(account),cal)
+    except Exception:
+        report["protocol_missing"]=True
+    try:
+        report["display"]=read_display()
+    except Exception:
+        report["display_missing"]=True
+
+def exercise(returned):
+    global owner_tid
+    owner_tid=user.GetWindowThreadProcessId(P(main),None)
+    require(owner_tid)
+    report["dpi"]=user.GetDpiForWindow(P(main))
+    require(report["dpi"]>0,"window-dpi")
+    report["hz"]=qpc("QueryPerformanceFrequency")
+    stage("settle")
+    stable_native(False)
+    time.sleep(max(0,returned+3.5-time.monotonic()))
+    require(single(),"owner-count")
+    stable_native(False)
+    def same(value):
+        return value==main if type(value) is int else isinstance(value,str) and bool(
+            re.fullmatch("0x[0-9A-Fa-f]{1,16}",value)) and int(value,16)==main
     if user.GetForegroundWindow()!=main:
-        require({"pid","window_id"}<=schema["bring_to_front"].keys())
-        report["assisted"]=True
-        stage("main-focus-request")
-        check_activation(call("bring_to_front",pid=pid,window_id=main),main)
-    focus()
-    time.sleep(.24)
-    tree,_,base_client=snap(True)
-    require((base_client,geometry(tree,origin(tree)))==previous,"resized")
-    passed("owned-focus")
-    frame=base_client
-    report["samples"]={}
-    for tag in ORDER:
-        tree,frame=step(tag,tree,frame)
-    time.sleep(.25)
-    focus()
-    unchanged()
-    require(app_windows()=={main})
-    focus()
-    passed("unchanged")
+        stage("front-once")
+        result=call("bring_to_front",pid=pid,window_id=main)
+        require(result["landed_on_target"] is True and same(result["now_fg_hwnd"])
+                and ("target_hwnd" not in result or same(result["target_hwnd"])),"front")
+    for _ in range(3):
+        stable_native()
+        time.sleep(.085)
+    require(single(),"other-window")
+    report["foreground"]=True
+    prepared()
+    drive()
+
+
 def observe():
-    global driver, main, pid, report, schema, process, FIX, guard, prefs
+    global driver, main, pid, report, schema, process
     report = json.loads(REPORT.read_text(encoding="ascii"))
     require(report["stage"] == "driver-sealed")
+    require("GH_READ" not in os.environ,"credentials")
     scene = os.environ["SCENE"]
     require(scene == report["scene"])
     require(scene in SCENES and report["head"] == HEAD)
     report.update(assisted=False)
     report["observer"] = "warm-tree"
-    report["mode"] = "png-gesture"
+    report["mode"] = "synthetic-wheel-only"
     report["actions"] = {}
-    report["delivery"] = {}
+    report["host_run"]=os.environ["GITHUB_RUN_ID"]
+    report["host_sha"]=os.environ["GITHUB_SHA"]
     report["scene"] = scene
     stage("preflight")
     binary, = DRIVER.rglob("cua-driver.exe")
@@ -922,14 +1035,10 @@ def observe():
     stage("fresh-user-temp")
     parent = Path(os.environ["LOCALAPPDATA"]) / "Temp"
     require(parent.is_absolute() and parent.is_dir() and parent.resolve(strict=True) == parent)
-    work = parent / ("texzi-217-" + os.urandom(16).hex())
+    work = parent / ("texzi-189-" + os.urandom(16).hex())
     work.mkdir(exist_ok=False)
     require(work.resolve(strict=True) == work and not (work.lstat().st_file_attributes & 0x400))
-    FIX = work / "workspace"
-    guard = FIX / "route.md"
-    prefs = work / "LOCALAPPDATA/texzi/settings.json"
-    report["data_root"] = "fresh-user-temp"
-    FIX.mkdir()
+    report["data_root"]="fresh-user-temp"
     # Only the private fixture created below is used.
     env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "COMSPEC", "USERPROFILE",
                                        "ProgramFiles", "ProgramData", "TEMP", "TMP") if k in os.environ}
@@ -942,16 +1051,17 @@ def observe():
     helper = system / "WindowsPowerShell" / "v1.0"
     require((helper / "powershell.exe").is_file())
     env["PATH"] = os.pathsep.join((str(system), str(helper)))
-    for key in ("APPDATA", "LOCALAPPDATA"):
-        (work / key).mkdir()
-        env[key] = str(work / key)
-    fixture()
+    fixture(work,env)
+    require(os.environ.get("CI")=="true" and os.environ.get("GITHUB_ACTIONS")=="true","host")
+    env.update(CI=os.environ["CI"],GITHUB_ACTIONS=os.environ["GITHUB_ACTIONS"])
+    report["ci"]=True
     options = dict(cwd=FIX, env=env, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE)
     version = subprocess.run([binary, "--version"], **options, timeout=10, check=True)
     require(version.stdout.strip() == b"cua-driver 0.73.7")
     stage("doctor")
     subprocess.run([binary, "doctor"], **options, timeout=20, check=True)
     stage("stdio")
+    controller_start=stamp()
     driver = subprocess.Popen([binary, "mcp"], stdin=subprocess.PIPE, **options)
     try:
         require(session(driver.pid) == session(os.getpid()))
@@ -962,16 +1072,17 @@ def observe():
         schema = {tool["name"]: tool["inputSchema"].get("properties", {})
                   for tool in rpc("tools/list", {})["tools"]}
         stage("semantic-contract")
-        require({"check_permissions","launch_app","get_window_state","list_windows","bring_to_front",
-                 "run_steps","click","scroll","drag","press_key","end_session"}<=schema.keys())
-        batch=schema["run_steps"]
-        require({"pid","window_id","foreground_fallback","delivery_mode"}<=batch.keys())
-        require(set(TOOLS)<=set(batch["steps"]["items"]["properties"]["tool"]["enum"]))
-        for tool,fields in (("click",{"element_token"}),("scroll",{"x","y","direction","amount","by"}),
-                            ("drag",{"from_x","from_y","to_x","to_y"}),("press_key",{"key"})):
-            require(fields|{"pid","window_id","delivery_mode"}<=schema[tool].keys(),"unsupported-"+tool)
-            require(("background" if tool=="click" else "foreground") in schema[tool]["delivery_mode"]["enum"])
-        require("foreground" in batch["delivery_mode"]["enum"] and "background" in batch["delivery_mode"]["enum"])
+        require({"get_guide","check_permissions","launch_app","get_window_state","list_windows","run_steps",
+                 "bring_to_front","end_session","click","scroll","set_value"}<=schema.keys())
+        for n in ("run_steps","click","scroll","set_value","bring_to_front","get_window_state"):
+            require({"pid","window_id"}<=schema[n].keys(),"schema")
+        for n in ("run_steps","click","scroll","set_value"):
+            require(("foreground" if n=="scroll" else "background") in schema[n]["delivery_mode"]["enum"],"mode")
+        require("foreground" in schema["run_steps"]["delivery_mode"]["enum"] and
+                {"steps","observe","foreground_fallback","session"}<=schema["run_steps"].keys() and
+                {"direction","amount","x","y"}<=schema["scroll"].keys() and
+                all("element_token" in schema[n] for n in ("set_value","click")) and
+                {"path","additional_arguments","start_minimized"}<=schema["launch_app"].keys(),"schema")
         stage("driver-guide")
         call("get_guide", topic="overview")
         stage("permissions")
@@ -987,9 +1098,12 @@ def observe():
         own_image(controller, binary)
         driver_level, driver_user = identity(controller)
         require(driver_user == runner_user)
+        require(driver_level==runner_level and gui_caps(caps,driver_level),"caps")
+        check_driver_scope(driver,controller_start,binary,runner_level,runner_user)
+        report.update(driver_verified=True,driver_version="0.73.7",driver_sha=EXE)
         stage("launch")
         started = stamp()
-        launched = call("launch_app", path=str(GUI), additional_arguments=[], start_minimized=False)
+        launched = call("launch_app", path=str(GUI), additional_arguments=argv, start_minimized=False)
         launch_returned = time.monotonic()
         stage("launch-reply")
         pid = int(launched["pid"])
@@ -1008,18 +1122,33 @@ def observe():
             stage("launch-image")
             own_image(process, GUI)
             stage("launch-title")
-            main = window(("route.md — workspace — texzi",), initial=launched.get("windows") or ())
+            def select_window():
+                wins=app_windows()
+                require(len(wins)<=1,"ambiguous")
+                if wins:
+                    w,=wins
+                    return w
+            main = wait_for(select_window,18)
+            first=call("get_window_state",pid=pid,window_id=main,tree_format="elements",
+                       max_elements=1500,include_screenshot=True,max_image_dimension=0,timeout_ms=4000)
+            require(first["pid"]==pid and first["window_id"]==main and "texzi" in first["window_title"].lower()
+                    and ("large.txt" if cal else "body.md") in first["window_title"],"initial-title")
             stage("launch-first-state")
             require(child_level==8192,"medium")
             passed("own-window")
-            exercise(launch_returned)
+            try:
+                exercise(launch_returned)
+            except Exception:
+                partial_report()
+                raise
         finally:
             kernel.CloseHandle(c.c_void_p(process))
     finally:
         if driver.poll() is None and "end_session" in globals().get("schema", {}):
             call("end_session", session="native-check")
         driver.stdin.close()
-        driver.wait(timeout=8)
+        require(driver.wait(timeout=8)==0,"driver-exit")
+        report["session_closed"]=True
     report["passed"] = True
     stage("complete")
 
@@ -1034,9 +1163,10 @@ if __name__ == "__main__":
                 os.environ.get("RUNNER_ENVIRONMENT_CHECK") == "github-hosted" and
                 os.environ.get("RUNNER_ARCH") == "X64" and c.sizeof(c.c_void_p) == 8)
         user, kernel = c.windll.user32, c.windll.kernel32
-        for fn in (user.GetForegroundWindow, user.OpenInputDesktop, user.GetThreadDesktop, user.GetProcessWindowStation,
-                   user.GetAncestor, user.GetWindow, user.GetParent, user.GetDlgItem, kernel.OpenProcess):
+        for fn in (user.OpenInputDesktop, user.GetThreadDesktop, user.GetProcessWindowStation,
+                   user.GetAncestor, user.GetWindow, user.GetParent, user.GetForegroundWindow, user.WindowFromPoint, kernel.OpenProcess):
             fn.restype = c.c_void_p
+        user.WindowFromPoint.argtypes=[wt.POINT]
         {"prepare": prepare, "observe": observe}[sys.argv[1]]()
     except Exception as exc:
         if REPORT.exists():
