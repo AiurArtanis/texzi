@@ -362,8 +362,11 @@ impl Caret {
         pattern: &IUIAutomationTextPattern,
         tracking: Option<extent::Extent>,
         expected: &str,
+        mark: &impl Fn(u8),
     ) -> Option<(Self, IUIAutomationTextRange, Option<extent::Extent>)> {
+        mark(if tracking.is_some() { 95 } else { 94 });
         let after = Self::read(pattern)?;
+        mark(96);
         let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
         // SAFETY: bound a private clone by the original and returned caret.
         // Never select, move the actual caret or retrieve surrounding text.
@@ -374,12 +377,17 @@ impl Caret {
                 .ok()?
             {
                 0 => {
-                    let span = tracking?.span(self, &after, pattern, expected)?;
+                    mark(if tracking.is_some() { 99 } else { 98 });
+                    let span = tracking?.span(self, &after, pattern, expected, mark)?;
                     return Some((after, span, tracking));
                 }
-                n if n > 0 => return None,
+                n if n > 0 => {
+                    mark(97);
+                    return None;
+                }
                 _ => {}
             }
+            mark(109);
             let span = self.range.Clone().ok()?;
             span.MoveEndpointByRange(end, &after.range, start).ok()?;
             if span.CompareEndpoints(start, &self.range, start).ok()? != 0
@@ -510,6 +518,7 @@ impl Witness {
         client: &IUIAutomation,
         expected: &str,
         source: &ShortcutSource,
+        target: &Target,
         current: impl Fn() -> bool,
     ) -> Option<()> {
         if expected.is_empty() || expected.len() > super::windows::MAX_RECEIPT_BYTES || !current() {
@@ -527,8 +536,21 @@ impl Witness {
                         .is_ok_and(|v| v.as_bool())
                 }
         };
+        let high = std::cell::Cell::new(0u8);
+        let mark = |v: u8| {
+            if self.host.2.is_none()
+                && target.provider_source().is_some()
+                && target.receipt_stage.is_some()
+                && v > high.get()
+            {
+                high.set(v);
+                target.stage(v);
+            }
+        };
         while current() {
-            if let Some((after, span, tracked)) = caret.delta(pattern, self.extent, expected) {
+            if let Some((after, span, tracked)) = caret.delta(pattern, self.extent, expected, &mark)
+            {
+                mark(110);
                 if !current() {
                     return None;
                 }
@@ -552,16 +574,25 @@ impl Witness {
                     }
                 } else {
                     // SAFETY: search only the clone between the two actual carets.
+                    mark(111);
                     unsafe {
                         span.FindText(&windows::core::BSTR::from(expected), false, false)
                             .is_ok_and(|found| {
                                 [TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End]
                                     .into_iter()
-                                    .all(|side| found.CompareEndpoints(side, &span, side) == Ok(0))
+                                    .all(|side| {
+                                        mark(if side == TextPatternRangeEndpoint_Start {
+                                            112
+                                        } else {
+                                            113
+                                        });
+                                        found.CompareEndpoints(side, &span, side) == Ok(0)
+                                    })
                             })
                     }
                 };
                 if exact {
+                    mark(114);
                     if let Some(before) = self.host.2 {
                         let cell = console::visible(
                             source.original_window().0,
@@ -574,14 +605,18 @@ impl Witness {
                         }
                     }
                     if let Some(before) = tracked {
+                        mark(115);
                         let final_point = Caret::read(pattern)?;
+                        mark(116);
                         before
                             .advance(extent::Extent::measure(&final_point, pattern)?, expected)?;
+                        mark(117);
                         if !after.matches(pattern) {
                             return None;
                         }
                     }
-                    return (focused() && current()).then_some(());
+                    mark(118);
+                    return (focused() && current()).then(|| mark(119));
                 }
             }
             std::thread::sleep(Duration::from_millis(6));
@@ -777,9 +812,13 @@ fn start() -> Option<SyncSender<Request>> {
                                 } else {
                                     evidence = Evidence::NoReceipt;
                                 }
-                            } else if let Some(t) =
-                                Target::at_caret(&req.identity, host.2.is_some())
-                            {
+                            } else if let Some(t) = Target::at_caret(
+                                &req.identity,
+                                host.2.is_some(),
+                                evidence == Evidence::CaretEdit
+                                    && host.3 == UIA_EditControlTypeId
+                                    && host.0 == req.identity.original_window().0,
+                            ) {
                                 // SAFETY: same guarded focused leaf, metadata only.
                                 let pattern = unsafe {
                                     leaf.GetCurrentPatternAs::<IUIAutomationTextPattern>(
@@ -922,7 +961,7 @@ fn start() -> Option<SyncSender<Request>> {
                                 }
                                 if delta
                                     && original
-                                        .confirms(c, &expected, &req.identity, || {
+                                        .confirms(c, &expected, &req.identity, t, || {
                                             current() && t.has_focus()
                                         })
                                         .is_some()
@@ -1042,10 +1081,9 @@ pub(super) async fn submit(
     until: Instant,
 ) -> Result<(), super::windows::InsertError> {
     use super::windows::InsertError;
-    let source = target.provider_source().ok_or(InsertError::NotDelivered)?;
-    // Re-capture the current native caret metadata; the original opaque leaf,
-    // process and actual focus child are rechecked independently.
-    let fresh = source.returned().ok_or(InsertError::NotDelivered)?;
+    let fresh = target
+        .submission_source()
+        .ok_or(InsertError::NotDelivered)?;
     target.stage(1);
     let (result, _) = request(
         Check::Submit(target.clone(), origin, text.clone(), attempt.clone()),

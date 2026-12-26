@@ -54,6 +54,7 @@ impl Extent {
         after: &Caret,
         pattern: &IUIAutomationTextPattern,
         expected: &str,
+        mark: &impl Fn(u8),
     ) -> Option<IUIAutomationTextRange> {
         // SAFETY: both anchors are on this same bound provider. No Select.
         unsafe {
@@ -62,21 +63,31 @@ impl Extent {
                     return None;
                 }
             }
+            mark(100);
             let live = Self::measure(after, pattern)?;
+            mark(if self.right == live.right { 102 } else { 101 });
             let units = self.advance(live, expected)?;
+            mark(103);
             let span = after.range.Clone().ok()?;
+            mark(104);
             if span.MoveEndpointByUnit(START, TextUnit_Character, -units) != Ok(-units)
                 || span.CompareEndpoints(END, &after.range, END) != Ok(0)
             {
                 return None;
             }
+            mark(105);
             let left = span.Clone().ok()?;
+            mark(106);
             if left.MoveEndpointByUnit(START, TextUnit_Character, -LIMIT) != Ok(-self.left)
                 || left.CompareEndpoints(START, &pattern.DocumentRange().ok()?, START) != Ok(0)
-                || !after.matches(pattern)
             {
                 return None;
             }
+            mark(107);
+            if !after.matches(pattern) {
+                return None;
+            }
+            mark(108);
             Some(span)
         }
     }

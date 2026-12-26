@@ -74,6 +74,24 @@ struct FocusIdentity {
 }
 
 impl FocusIdentity {
+    fn receiver_state(&self, now: &Self, returning_caret: bool) -> TargetFocus {
+        if now.root != self.root || now.focus != self.focus || now.mapped != self.mapped {
+            return TargetFocus::Changed;
+        }
+        // A root-hosted edit can regain keyboard focus before Windows
+        // recreates the original caret. Never freeze that gap as the
+        // submission identity, or accept a different owner or position.
+        if returning_caret && self.caret.is_some() {
+            if now.caret.is_none() {
+                return TargetFocus::Waiting;
+            }
+            if now.caret != self.caret || now.caret_rect != self.caret_rect {
+                return TargetFocus::Changed;
+            }
+        }
+        TargetFocus::Ready
+    }
+
     fn read(window: HWND) -> Option<Self> {
         if foreground() != window {
             return None;
@@ -255,16 +273,19 @@ impl ShortcutSource {
     // Only the receipt may tolerate this; it still needs the same focused
     // child and the independently checked original UIA leaf and endpoints.
     pub(super) fn same_receiver(&self) -> bool {
-        console::bound(self)
-            && self.processes.iter().all(|p| process_alive(&p.handle))
-            && FocusIdentity::read(self.focus.root.hwnd as HWND).is_some_and(|f| {
-                f.root == self.focus.root
-                    && f.focus == self.focus.focus
-                    && f.mapped == self.focus.mapped
-            })
+        self.receiver_state(false) == TargetFocus::Ready
     }
 
-    pub(super) fn returned(&self) -> Option<Self> {
+    fn receiver_state(&self, returning_caret: bool) -> TargetFocus {
+        if !console::bound(self) || !self.processes.iter().all(|p| process_alive(&p.handle)) {
+            return TargetFocus::Changed;
+        }
+        FocusIdentity::read(self.focus.root.hwnd as HWND).map_or(TargetFocus::Changed, |now| {
+            self.focus.receiver_state(&now, returning_caret)
+        })
+    }
+
+    fn returned(&self) -> Option<Self> {
         let fresh = Self::capture(self.focus.root.hwnd)?;
         (console::bound(self)
             && self.console_pid == fresh.console_pid
@@ -588,6 +609,7 @@ pub(super) struct Target {
     process: Arc<OwnedHandle>,
     native: Option<(EditKind, InsertionPoint)>,
     provider: Option<ShortcutSource>,
+    restore_root_caret: bool,
     prompt: bool,
     integrity: u32,
     source_name: Option<Arc<str>>,
@@ -720,6 +742,7 @@ impl Target {
             process,
             native: Some((kind, anchor)),
             provider: None,
+            restore_root_caret: false,
             prompt: false,
             integrity,
             source_name: None,
@@ -727,7 +750,7 @@ impl Target {
         })
     }
 
-    pub(super) fn at_caret(source: &ShortcutSource, prompt: bool) -> Option<Self> {
+    pub(super) fn at_caret(source: &ShortcutSource, prompt: bool, root_edit: bool) -> Option<Self> {
         let root = source.focus.root;
         let edit = source.focus.focus?;
         let host = source.known_host();
@@ -749,6 +772,10 @@ impl Target {
                 .clone(),
             native: None,
             provider: Some(source.clone()),
+            restore_root_caret: root_edit
+                && !prompt
+                && edit == root
+                && source.focus.caret == Some(root),
             prompt,
             integrity: 0x2000,
             source_name: host.map(Into::into),
@@ -792,6 +819,16 @@ impl Target {
 
     pub(super) fn display(&self) -> Option<DisplayId> {
         self.display
+    }
+
+    pub(super) fn submission_source(&self) -> Option<ShortcutSource> {
+        let source = self.provider_source()?;
+        if self.restore_root_caret {
+            // Recheck the hotkey snapshot after the readiness poll. Keep
+            // its original process pins for every subsequent current().
+            return source.is_current().then(|| source.clone());
+        }
+        source.returned()
     }
 
     pub(super) fn provider_source(&self) -> Option<&ShortcutSource> {
@@ -1015,15 +1052,11 @@ impl Target {
         {
             return TargetFocus::Waiting;
         }
-        if self
-            .provider
+        self.provider
             .as_ref()
-            .is_some_and(ShortcutSource::same_receiver)
-        {
-            TargetFocus::Ready
-        } else {
-            TargetFocus::Changed
-        }
+            .map_or(TargetFocus::Changed, |source| {
+                source.receiver_state(origin.is_some() && self.restore_root_caret)
+            })
     }
 
     fn verify_identity(&self) -> bool {
@@ -2184,6 +2217,65 @@ mod tests {
             message_budget(deadline, deadline - Duration::from_micros(999)),
             None
         );
+    }
+
+    #[test]
+    fn provider_return_waits_only_for_the_original_native_caret() {
+        let root = WindowIdentity {
+            hwnd: 1,
+            thread: 7,
+            pid: 2,
+        };
+        let other = WindowIdentity { hwnd: 2, ..root };
+        let original = FocusIdentity {
+            mapped: false,
+            root,
+            focus: Some(root),
+            caret: Some(root),
+            caret_rect: Some([30, 1, 31, 20]),
+        };
+        let pending = FocusIdentity {
+            caret: None,
+            caret_rect: None,
+            ..original.clone()
+        };
+        let moved = FocusIdentity {
+            caret_rect: Some([40, 1, 41, 20]),
+            ..original.clone()
+        };
+        assert_eq!(
+            original.receiver_state(&pending, true),
+            TargetFocus::Waiting
+        );
+        assert_eq!(original.receiver_state(&original, true), TargetFocus::Ready);
+        for changed in [
+            moved.clone(),
+            FocusIdentity {
+                focus: Some(other),
+                ..pending.clone()
+            },
+            FocusIdentity {
+                root: other,
+                ..pending.clone()
+            },
+            FocusIdentity {
+                caret: Some(other),
+                ..original.clone()
+            },
+            FocusIdentity {
+                mapped: true,
+                ..pending.clone()
+            },
+        ] {
+            assert_eq!(
+                original.receiver_state(&changed, true),
+                TargetFocus::Changed
+            );
+        }
+        // A text-only provider has no native restoration obligation.
+        assert_eq!(pending.receiver_state(&pending, false), TargetFocus::Ready);
+        // The dispatch itself moves the caret. Receipt still verifies the delta.
+        assert_eq!(original.receiver_state(&moved, false), TargetFocus::Ready);
     }
 
     #[test]
