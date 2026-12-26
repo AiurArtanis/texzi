@@ -7247,6 +7247,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     });
     let panels = s.clone();
     let quick = s.clone();
+    // Remount only when the presentation changes. Reading the settings
+    // object here through compact_menu inside dynamic would discard the
+    // focused command input on every inline preference change.
+    let quick_layout = s.clone();
+    let compact_quick = computed(move || quick_layout.compact_menu());
     let status_shell = s.clone();
     let zen_footer = s.clone();
     let drop_shell = s.clone();
@@ -7625,7 +7630,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         }
                     })
                 })
-                .child(spotlight::quick_panel(quick.clone(), &mode));
+                .child(spotlight::quick_panel(
+                    quick.clone(),
+                    &mode,
+                    compact_quick.get(),
+                ));
             Some(if spotlight {
                 let enter = animated_value(if nsh_core::element::reduce_motion() {
                     1.0

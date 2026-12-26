@@ -232,14 +232,13 @@ fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
     base.child(text(label.to_owned()))
 }
 
-pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
+pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoElement + use<> {
     let query = s.palette_query;
     let scope = s.quick_scope;
     let all_miss = s.quick_all_miss;
     let panel = s.panel;
     let command = s.quick_command;
     let composing = s.quick_composing;
-    let compact = s.compact_menu();
     let row_root = s.root;
     let files = quick_lists_files(mode);
     let spotlight = mode == "spotlight";

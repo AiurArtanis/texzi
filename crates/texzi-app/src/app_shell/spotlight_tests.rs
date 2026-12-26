@@ -1293,6 +1293,7 @@ fn spotlight_horizontal_navigation_preserves_parent_and_primary_action() {
 fn spotlight_horizontal_setting_uses_numeric_option_and_boolean_without_retargeting_enter() {
     use crate::settings::{FONT_SIZE, LINE_NUMBERS, TAB_DISPLAY_WIDTH};
     let mut h = Harness::new();
+    let input = h.input.expect("mounted command field");
     h.query(FONT_SIZE);
     assert!(h.press("down").consumed());
     assert!(!h.press("right").consumed());
@@ -1301,11 +1302,13 @@ fn spotlight_horizontal_setting_uses_numeric_option_and_boolean_without_retarget
         assert!(s.settings.apply(LINE_NUMBERS, None, Some(false.into())));
         assert!(s.settings.apply(TAB_DISPLAY_WIDTH, None, Some(2.into())));
     });
+    assert_eq!(h.input, Some(input), "settings replaced the focused field");
     h.query(LINE_NUMBERS);
     assert!(h.press("down").consumed());
     for expected in [true, false] {
         assert!(h.press("right").consumed());
         h.with_shell(move |s| assert_eq!(s.settings.effective(LINE_NUMBERS, None).0, expected));
+        assert_eq!(h.input, Some(input), "inline toggle replaced the field");
         assert_eq!(h.state().query, LINE_NUMBERS);
         assert!(!h.frame_regions.contains_key("texzi.spotlight.branch"));
     }
