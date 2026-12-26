@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <commctrl.h>
 #include <stdint.h>
 #include <cwchar>
 #include <cstring>
@@ -11,8 +12,7 @@
 #include <string>
 
 namespace {
-constexpr int Key=721;
-constexpr UINT Mods=MOD_CONTROL|MOD_ALT;
+constexpr WPARAM Packed = VK_F9 | ((HOTKEYF_CONTROL | HOTKEYF_ALT) << 8);
 constexpr DWORD Rights=PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE;
 struct Pair { uint64_t receiver, selfTime, dst, source, sourceTime, src, edit, at; };
 static_assert(sizeof(Pair)==64 && sizeof(void*)==8, "x64 pair");
@@ -92,57 +92,116 @@ bool bind_pair(HANDLE file) {
     return valid();
 }
 
-void retire(){
-    if(armed){UnregisterHotKey(dst,Key);armed=false;}
+unsigned ordinal=0, sc=0, activation=0, focus=0;
+wchar_t kind=L'-', selfTarget=L'-', fromSource=L'-', inEdit=L'-', samePoint=L'-';
+RECT initial{};
+bool havePoint=false;
+
+BOOL CALLBACK ownVisible(HWND window,LPARAM) {
+    return window==dst || !IsWindowVisible(window);
+}
+
+bool solo() {
+    // This single-threaded fixture creates only one ordinary top-level window.
+    return IsWindowVisible(dst) && IsWindowEnabled(dst) && !IsIconic(dst) &&
+        !(GetWindowLongW(dst,GWL_STYLE)&WS_POPUP) &&
+        !(GetWindowLongW(dst,GWL_EXSTYLE)&WS_EX_TOPMOST) &&
+        !GetWindow(dst,GW_OWNER) && GetLastActivePopup(dst)==dst &&
+        EnumThreadWindows(GetCurrentThreadId(),ownVisible,0);
+}
+
+bool exact() {
+    return SendMessageW(dst,WM_GETHOTKEY,0,0)==static_cast<LRESULT>(Packed);
+}
+
+bool releaseKey() {
+    armed=false;
+    consumed=true;
+    SendMessageW(dst,WM_SETHOTKEY,0,0);
+    return SendMessageW(dst,WM_GETHOTKEY,0,0)==0;
+}
+
+void finish(const wchar_t* label) {
+    if(releaseKey())SetWindowTextW(dst,label);
+    else DestroyWindow(dst);
+}
+
+void associate() {
+    if(!solo() || !valid() || SendMessageW(dst,WM_GETHOTKEY,0,0)!=0){
+        finish(L"NF unbound");
+        return;
+    }
+    GUITHREADINFO g{sizeof g};
+    havePoint=GetGUIThreadInfo(tid,&g) && g.hwndFocus==edit && g.hwndCaret==edit &&
+              g.rcCaret.bottom>g.rcCaret.top;
+    if(havePoint)initial=g.rcCaret;
+    const LRESULT rc=SendMessageW(dst,WM_SETHOTKEY,Packed,0);
+    if(rc!=1){finish(rc==2?L"NF conflict":L"NF rejected");return;}
+    if(!exact() || !solo() || !valid()){finish(L"NF mismatch");return;}
+    armed=true;
+    SetWindowTextW(dst,L"NF ready");
+}
+
+// Only this receiver's own WndProc can contribute. Never inspect the
+// window from lParam. A missing command here says nothing about the source.
+void observe(UINT event,WPARAM key,LPARAM param) {
+    if(event==WM_SYSCOMMAND && (key&0xFFF0)==SC_HOTKEY && !sc){
+        sc=++ordinal;
+        selfTarget=reinterpret_cast<HWND>(param)==dst?L'1':L'0';
+        fromSource=GetForegroundWindow()==src?L'1':L'0';
+        GUITHREADINFO g{sizeof g};
+        DWORD owner=0;
+        if(WaitForSingleObject(peer,0)==WAIT_TIMEOUT &&
+           GetWindowThreadProcessId(edit,&owner)==tid && owner==pair.source &&
+           GetParent(edit)==src && GetGUIThreadInfo(tid,&g)){
+            inEdit=g.hwndFocus==edit?L'1':L'0';
+            if(havePoint && g.hwndCaret==edit && g.rcCaret.bottom>g.rcCaret.top)
+                samePoint=EqualRect(&initial,&g.rcCaret)?L'1':L'0';
+        }
+    }
+    if(event==WM_ACTIVATE && LOWORD(key)!=WA_INACTIVE && !activation){
+        activation=++ordinal;
+        kind=LOWORD(key)==WA_ACTIVE?L'1':(LOWORD(key)==WA_CLICKACTIVE?L'2':L'?');
+    }
+    if(event==WM_SETFOCUS && !focus)focus=++ordinal;
 }
 
 LRESULT CALLBACK route(HWND h,UINT event,WPARAM key,LPARAM chord) {
+    if(h==dst && armed)observe(event,key,chord);
     if(event==WM_TIMER && h==dst && key==1){
         if(consumed){KillTimer(h,1);return 0;}
         if(armed){
-            if(GetTickCount64()-pair.at>8000 || !valid()){
-                retire();consumed=true;SetWindowTextW(h,L"NF expired");
+            if(!exact() || !solo() || WaitForSingleObject(peer,0)!=WAIT_TIMEOUT){
+                finish(L"NF invalid");
+            }else if(GetTickCount64()-pair.at>=5500){
+                // Freeze receiver events before removing the association.
+                wchar_t marker[]=L"NF final 000-----";
+                marker[9]=wchar_t(L'0'+sc);
+                marker[10]=wchar_t(L'0'+activation);
+                marker[11]=wchar_t(L'0'+focus);
+                marker[12]=kind;
+                marker[13]=selfTarget;
+                marker[14]=fromSource;
+                marker[15]=inEdit;
+                marker[16]=samePoint;
+                finish(marker);
             }
             return 0;
         }
         HANDLE file=CreateFileW(side.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
-                                 FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+                                FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
         if(file==INVALID_HANDLE_VALUE)return 0;
-        bool ok=bind_pair(file);
+        const bool ok=bind_pair(file);
         CloseHandle(file);
-        armed=ok && RegisterHotKey(h,Key,Mods|MOD_NOREPEAT,VK_F9);
-        consumed=!armed;
-        SetWindowTextW(h,armed?L"NF ready":(ok?L"NF busy":L"NF unbound"));
+        if(ok)associate();
+        else {consumed=true;SetWindowTextW(h,L"NF unbound");}
         return 0;
     }
-    if(event==WM_HOTKEY && h==dst){
-        if(!armed || consumed)return 0;
-        consumed=true;
-        DWORD age=GetTickCount()-DWORD(GetMessageTime());
-        if(key!=Key || (LOWORD(chord)&~MOD_NOREPEAT)!=Mods || HIWORD(chord)!=VK_F9 ||
-           age>=120 || GetTickCount64()-pair.at>8000 || !valid()){
-            retire();SetWindowTextW(h,L"NF refused");return 0;
-        }
-        // One fixed sequence on the already visible, owned receiver. These
-        // return values have different meanings; none establishes focus.
-        const BOOL brought=BringWindowToTop(h);
-        const BOOL previouslyVisible=ShowWindow(h,SW_SHOW);
-        const bool previousActive=SetActiveWindow(h)!=nullptr;
-        const bool fg=GetForegroundWindow()==h;
-        const bool active=GetActiveWindow()==h;
-        const bool focus=GetFocus()==h;
-        retire();
-        wchar_t marker[]=L"NF result 000000";
-        marker[10]=brought?L'1':L'0';
-        marker[11]=previouslyVisible?L'1':L'0';
-        marker[12]=previousActive?L'1':L'0';
-        marker[13]=fg?L'1':L'0';
-        marker[14]=active?L'1':L'0';
-        marker[15]=focus?L'1':L'0';
-        SetWindowTextW(h,marker);
+    if(event==WM_DESTROY){
+        if(armed)releaseKey();
+        PostQuitMessage(0);
         return 0;
     }
-    if(event==WM_DESTROY){retire();PostQuitMessage(0);return 0;}
     return DefWindowProcW(h,event,key,chord);
 }
 }

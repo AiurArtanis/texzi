@@ -15,8 +15,8 @@ import zipfile
 import re,struct
 P=c.c_void_p
 HEAD=os.environ["GITHUB_SHA"]
-SCENES=("native-show",)
-CPP="f0693de2068e23204335e145249489027f4920c4f4023949352609651af53e0a"
+SCENES=("native-system",)
+CPP="c15f366d5e21187498aaf1f2ef961abc691d3e0325f30d5350d7382dbba67906"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -640,19 +640,21 @@ def verify_origin():
 def receiver_label():
     h,title=only_window(pid,process,main)
     require(class_name(h)=="TXHostedNativeBaseline")
-    require(re.fullmatch(r"NF (waiting|ready|busy|expired|refused|unbound|result [01]{6})",title),"unknown-state")
+    require(re.fullmatch(r"NF (waiting|ready|conflict|rejected|mismatch|invalid|unbound|final [0-3]{3}[12-][01-]{4})",title),"unknown-state")
     return title[3:]
 
 
 def armed():
     label=receiver_label()
     if label=="waiting":return False
-    report["registration"]=label if label in ("ready","busy","expired","unbound") else "unexpected"
+    report["registration"]=label if label in ("ready","conflict","rejected","mismatch","invalid","unbound") else "unexpected"
     require(label=="ready","registration-failed")
+    report["unique_association"]=True
+    report["association_readback"]=True
     return True
 
 
-def send_once():
+def send_once(pair_at):
     require(report["registration"]=="ready" and report["actions"]=={} and sensor is not None)
     require(armed())
     verify_origin()
@@ -662,7 +664,9 @@ def send_once():
     args=dict(pid=origin[0],window_id=src,delivery_mode="foreground")
     steps=[dict(tool="hotkey",args=dict(**args,keys=["ctrl","alt","f9"]))]
     eligible_window(main,pid,process)
+    require(armed())
     classic(origin,src,True)
+    require(0<=kernel.GetTickCount64()-pair_at<2000,"association-age")
     sensor.start=time.monotonic()
     sensor.phase="call"
     sensor.sample()
@@ -675,6 +679,35 @@ def send_once():
             report["delivery"]["invoke"]["reported"]=="send-input","unconfirmed")
     report["actions"]["invoke"]="ack"
     passed("single-hotkey")
+
+
+def decode(bits):
+    require(re.fullmatch(r"[0-3]{3}[12-][01-]{4}",bits),"marker-format")
+    ranks=[(int(v),event) for v,event in zip(bits,("SC_HOTKEY","WM_ACTIVATE","WM_SETFOCUS")) if v!="0"]
+    ranks.sort()
+    require([v for v,_ in ranks]==list(range(1,len(ranks)+1)),"marker-order")
+    require((bits[1]=="0")==(bits[3]=="-"),"marker-active")
+    out=dict(order=[name for _,name in ranks],activation={"1":"active","2":"click","-":"not-observed"}[bits[3]])
+    if bits[0]=="0":
+        require(bits[4:]=="----","marker-absent")
+        out["sc"]="not-observed"
+    else:
+        require("-" not in bits[4:6] and (bits[6]!="-" or bits[7]=="-"),"marker-present")
+        out.update(sc="observed",target_self=bits[4]=="1",source_front=bits[5]=="1",
+                   edit_focus={"-":"unknown","1":"same","0":"different"}[bits[6]],
+                   caret_geometry={"-":"unknown","1":"same","0":"different"}[bits[7]])
+    return out
+
+
+def final_marker():
+    live(origin[1],origin[0])
+    label=receiver_label()
+    sensor.sample()
+    direct_transition(sensor.log,main)
+    if label=="ready":return False
+    require(label.startswith("final "),"association-lost")
+    report["association_cleared"]=True
+    return decode(label[6:])
 
 
 def watch_result():
@@ -703,19 +736,15 @@ def watch_result():
             stats["source"]+=int(front==src)
         time.sleep(.06)
     if not report["natural_focus"]:sensor.mark("deadline")
-    label=receiver_label()
-    report["callback"]=label if not label.startswith("result ") else "result"
-    if report["callback"]=="result":
-        report["native"]=dict(bring_window_to_top_ok=label[-6]=="1",
-            show_previously_visible=label[-5]=="1",previous_active_present=label[-4]=="1",
-            foreground=label[-3]=="1",active=label[-2]=="1",focus=label[-1]=="1")
+    native=report["native"]=wait_for(final_marker,6)
     if not report["natural_focus"] and stats["samples"]==stats["source"] and all(v=="source" for _,v in sensor.log):
         verify_origin()
         require_only("source")
         report["unchanged_source"]=True
     stage("observation")
     require(report["natural_focus"],"no-receiver-focus")
-    require(report["callback"]=="result","no-callback-record")
+    require(native.get("target_self",True) and native["activation"]=="active"
+            and "WM_SETFOCUS" in native["order"],"receiver-events")
     active(main,pid,process,main)
     direct_transition(sensor.log,main,True)
 
@@ -761,7 +790,8 @@ def run_pair(work, system, account, runner, controller, caps):
             stage("register")
             # This private record exists only in the new VM fixture. It
             # contains no text, never leaves the VM and is never uploaded.
-            data=struct.pack("<8Q",pid,born(process),main,who,born(h),src,edit,kernel.GetTickCount64())
+            pair_at=kernel.GetTickCount64()
+            data=struct.pack("<8Q",pid,born(process),main,who,born(h),src,edit,pair_at)
             pair=receiver.with_suffix(".exe.pair")
             pending=receiver.with_suffix(".exe.pending")
             with pending.open("xb") as f:f.write(data)
@@ -769,10 +799,10 @@ def run_pair(work, system, account, runner, controller, caps):
             wait_for(armed,2.5)
             require_only("source")
             passed("registered")
-            send_once()
+            send_once(pair_at)
             watch_result()
         direct_transition(tap.log,main,True)
-        passed("native-show")
+        passed("native-system")
     finally:
         for handle in handles:kernel.CloseHandle(P(handle))
 
@@ -786,7 +816,7 @@ def observe():
     require(scene in SCENES and report["head"] == HEAD)
     report.update(assisted=False, natural_focus=False)
     report["observer"] = "warm-tree"
-    report["mode"] = "native-show"
+    report["mode"] = "native-system"
     report["actions"] = {}
     report["delivery"] = {}
     report["scene"] = scene
