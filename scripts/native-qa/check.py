@@ -117,11 +117,19 @@ def build_native():
     require(sha(src.read_bytes().replace(b"\r\n",b"\n")) == CPP)
     env = {k:os.environ[k] for k in ("SystemRoot","WINDIR","TEMP","TMP","ProgramFiles","ProgramFiles(x86)")}
     opt = dict(cwd=ROOT, env=env, stderr=subprocess.DEVNULL, timeout=60, check=True)
+    discovery = {**env, **{k:os.environ[k] for k in ("ProgramData","ALLUSERSPROFILE","SystemDrive","COMSPEC")}}
     out = subprocess.run([vswhere,"-latest","-products","*","-requires",
                           "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                          "-property","installationPath","-utf8"], stdout=subprocess.PIPE, **opt)
+                          "-property","installationPath","-utf8"], stdout=subprocess.PIPE, **{**opt, "env":discovery})
     vs = Path(out.stdout.decode("utf-8-sig").strip())
-    require(vs.is_absolute() and vs.is_dir())
+    roots = [Path(env[k])/"Microsoft Visual Studio" for k in ("ProgramFiles","ProgramFiles(x86)")]
+    if not out.stdout.decode("utf-8-sig").strip():
+        candidates = [v for base in roots for year in ("18","2022") for edition in
+                      ("Enterprise","Professional","Community","BuildTools")
+                      if ((v:=base/year/edition)/"VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt").is_file()]
+        require(len(candidates)==1, "installation-count")
+        vs,=candidates
+    require(vs.is_absolute() and vs.resolve(strict=True)==vs and vs.parent.parent in roots, "installation-root")
     ver = (vs/"VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt").read_text().strip()
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",ver))
     msvc = vs / "VC/Tools/MSVC" / ver
@@ -136,7 +144,12 @@ def build_native():
            *("/I"+str(d) for d in includes),src,"/Fe:receiver.exe",
            "/link","/SUBSYSTEM:WINDOWS","/MACHINE:X64",*("/LIBPATH:"+str(d) for d in libs),
            "user32.lib","advapi32.lib","kernel32.lib","gdi32.lib"]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, **opt)
+    require(all(f.is_dir() and f.resolve()==f for f in [tools,*includes,*libs]),"kit-layout")
+    require((tools/"cl.exe").is_file(),"compiler")
+    build=subprocess.run(cmd, stdout=subprocess.PIPE, **{**opt,"check":False,"stderr":subprocess.STDOUT})
+    if build.returncode:
+        code=re.search(rb"\b(?:LNK|C|D)[0-9]{4}\b",build.stdout)
+        raise Rejected(code[0].decode("ascii") if code else "build-rejected")
     report["fixture"]=dict(source=CPP,image=sha((ROOT/"receiver.exe").read_bytes()))
     passed("fixture-compiled")
 
