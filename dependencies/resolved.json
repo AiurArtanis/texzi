@@ -48,7 +48,7 @@
     "vendor/nsh-core/UPSTREAM-MANIFEST.json": "783e74a49f36caa3f495556f884f7ec19395c762b7919ecb61703ee9620605dc",
     "vendor/nsh-platform-windows/Cargo.toml": "cad854bd007aee60829fce1d104cd506a563fb696a3540c1ad73b32bfbb7d177",
     "vendor/nsh-platform-windows/LICENSE-APACHE": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
-    "vendor/nsh-platform-windows/TEXZI-PATCH.md": "25d7231081f5a2a9ac2c21f984b9afb13fe9f9f114141cd775fd70079f7cdf3c",
+    "vendor/nsh-platform-windows/TEXZI-PATCH.md": "4adbf08de12d8075b5aba1a43e8632d0c77950f8f5b6ad15111e802c4f4b6a29",
     "vendor/nsh-platform-windows/UPSTREAM-MANIFEST.json": "0d4bdecb7f4fdd54124e39c103bcf3bb0aa2318320ddab1374cbcfbbeef6514b",
     "vendor/quiet-core/Cargo.toml": "13c98f9495f1a93ab86dd6bb883fab8b2eea260ce296c1148a972d8b4b6edde3",
     "vendor/quiet-core/LICENSE": "b8f39925b1c36ca531c5e663aeb7ba427f94a526495785b4d1b2797fae8f2546",
