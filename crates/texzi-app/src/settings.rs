@@ -17,6 +17,7 @@ pub const ICON_EDITION: &str = "appearance.iconEdition";
 pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
 pub const PALETTE: &str = "appearance.palette";
+pub const UI_ZOOM: &str = "appearance.uiZoom";
 pub const UI_FONT: &str = "appearance.uiFont";
 pub const BODY_FONT: &str = "editor.proseFont";
 pub const FONT_FAMILY: &str = "editor.monoFont";
@@ -31,8 +32,12 @@ pub const WRAP_CODE: &str = "editor.wordWrap.code";
 pub const DEFAULT_ENCODING: &str = "files.defaultEncoding";
 pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const LIST_SPACING: &str = "markdown.richListSpacing";
+pub const OUTLINE_RANGE: &str = "markdown.outlineRange";
+pub const HEADING_NUMBERS: &str = "markdown.headingNumbers";
+pub const FIT_TABLES: &str = "markdown.fitTables";
 pub const ORDERED_STYLE: &str = "markdown.orderedListStyle";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
+pub const MERMAID_PREVIEW: &str = "markdown.mermaidPreview";
 pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
 pub const MARKDOWN_COMMAND_TRIGGER: &str = "markdown.commandTrigger";
 pub(crate) const DOT_OR_BACKTICK: &str = "dot-or-backtick";
@@ -43,6 +48,7 @@ pub const SPLIT_DIRECTION: &str = "workbench.splitDirection";
 pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
+pub const MINIMAP_STYLE: &str = "editor.minimapStyle";
 pub const RESTORE: &str = "session.restoreOnStartup";
 pub const DEFAULT_BLITZ_SHORTCUT: &str = "Ctrl+Win+B";
 pub const BLITZ_SHORTCUT: &str = "blitz.globalShortcut";
@@ -55,6 +61,7 @@ pub const ENABLED: &[&str] = &[
     THEME,
     PALETTE,
     ICON_EDITION,
+    UI_ZOOM,
     FONT_SIZE,
     UI_FONT,
     BODY_FONT,
@@ -68,8 +75,12 @@ pub const ENABLED: &[&str] = &[
     DEFAULT_EOL,
     MARKDOWN_VIEW,
     LIST_SPACING,
+    OUTLINE_RANGE,
+    HEADING_NUMBERS,
+    FIT_TABLES,
     ORDERED_STYLE,
     MARKDOWN_AUTO_CJK_SPACING,
+    MERMAID_PREVIEW,
     MARKDOWN_COMMAND_TRIGGER,
     MARKDOWN_CONTENT_WIDTH,
     WORKBENCH_LAYOUT,
@@ -77,6 +88,7 @@ pub const ENABLED: &[&str] = &[
     TAB_CLOSE,
     AUTO_SAVE,
     MINIMAP,
+    MINIMAP_STYLE,
     RESTORE,
     BLITZ_SHORTCUT,
     UPDATE_CHECK_ON_STARTUP,
@@ -89,6 +101,7 @@ pub fn definition(id: &str) -> &'static Value {
     if matches!(
         id,
         BLITZ_SHORTCUT
+            | MERMAID_PREVIEW
             | UPDATE_CHECK_ON_STARTUP
             | BOOKSHELF_DESK_SHARE
             | UI_FONT
@@ -131,6 +144,12 @@ pub fn definition(id: &str) -> &'static Value {
                     "apply": "立即生效",
                     "scope": ["user"]
                 },
+                MERMAID_PREVIEW: {
+                    "id": MERMAID_PREVIEW, "category": "Markdown", "name": "Mermaid 图表预览",
+                    "description": "在富文本的 Mermaid 代码块下离线显示图表。关闭后只显示源码。",
+                    "type": "boolean", "options": [{"label":"on","value":true},{"label":"off","value":false}],
+                    "default": true, "apply":"立即生效", "scope":["user"]
+                },
                 UPDATE_CHECK_ON_STARTUP: {
                     "id": UPDATE_CHECK_ON_STARTUP,
                     "category": "关于与更新",
@@ -149,12 +168,42 @@ pub fn definition(id: &str) -> &'static Value {
         });
         return &definitions[id];
     }
-    if matches!(id, LIST_SPACING | ORDERED_STYLE) {
+    if matches!(
+        id,
+        LIST_SPACING | ORDERED_STYLE | HEADING_NUMBERS | FIT_TABLES | OUTLINE_RANGE
+    ) {
         static LISTS: OnceLock<Value> = OnceLock::new();
         return &LISTS.get_or_init(||json!({
-            LIST_SPACING:{"id":LIST_SPACING,"category":"Markdown","type":"enum","name":"列表间距","description":"仅改变富文本列表的垂直间距，不增删 Markdown 原文空行，纯文本模式不受影响。","scope":["user"],"default":"compact","apply":"立即生效","options":[{"value":"compact","label":"紧凑（默认）"},{"value":"loose","label":"松散"}]},
+            OUTLINE_RANGE:{"id":OUTLINE_RANGE,"category":"Markdown","type":"range","name":"大纲层级","description":"限定大纲可显示的标题范围。H7 为扩展显示预留，Markdown 标题最高为 H6。","scope":["user"],"default":[1,5]},
+            HEADING_NUMBERS:{"id":HEADING_NUMBERS,"category":"Markdown","type":"boolean","name":"标题编号","description":"按标题树在富文本和大纲中显示编号，不写入原文。","scope":["user"],"default":false,"options":[{"value":false,"label":"off"},{"value":true,"label":"on"}]},
+            FIT_TABLES:{"id":FIT_TABLES,"category":"Markdown","type":"boolean","name":"宽表优先折行","description":"在正文宽度内分配列宽，放不下时仅表格可横滚。关闭后按内容分配列宽。","scope":["user"],"default":true,"options":[{"value":false,"label":"off"},{"value":true,"label":"on"}]},
+            LIST_SPACING:{"id":LIST_SPACING,"category":"Markdown","type":"enum","name":"富文本间距","description":"调整段落、列表项和列表续行间距，不增删原文空行。","scope":["user"],"default":"moderate","apply":"立即生效","options":[{"value":"moderate","label":"适中（默认）"},{"value":"compact","label":"紧凑"},{"value":"loose","label":"松散"}]},
             ORDERED_STYLE:{"id":ORDERED_STYLE,"category":"Markdown","type":"enum","name":"有序列表编号样式","description":"仅改变富文本显示，不改写 Markdown 源码（复制带 Markdown 标记、撤销与导出照常）。","scope":["user"],"default":"cycle","apply":"立即生效","options":[{"value":"cycle","label":"按深度轮换（默认）"},{"value":"path","label":"层级路径"},{"value":"numeric","label":"各级数字"}]}
         }))[id];
+    }
+    if id == MINIMAP_STYLE {
+        static STYLE: OnceLock<Value> = OnceLock::new();
+        return STYLE.get_or_init(|| json!({
+            "id": MINIMAP_STYLE, "category": "编辑器", "type": "enum",
+            "name": "代码缩略图", "description": "在代码文件中显示行轮廓或代码块。关闭后不占用空间，不影响 Markdown 大纲。",
+            "options": [
+                {"value":"off","label":"关闭"},
+                {"value":"lines","label":"线条"},
+                {"value":"blocks","label":"代码块"}
+            ], "default":"lines", "scope":["user","workspaceLocal"]
+        }));
+    }
+    if id == UI_ZOOM {
+        static LEVELS: OnceLock<Value> = OnceLock::new();
+        return LEVELS.get_or_init(|| {
+            let options = [100, 115, 130, 145, 160, 175, 190, 205]
+                .map(|n| json!({"value":n, "label":format!("{n}%")}));
+            json!({
+                "id": UI_ZOOM, "category": "编辑器", "name": "UI 缩放",
+                "description": "按当前屏幕的系统比例缩放工作台控件和文字，不调整正文或代码字号。",
+                "type":"enum", "options":options, "default":100, "scope":["user"]
+            })
+        });
     }
     if id == TAB_DISPLAY_WIDTH {
         static STOPS: OnceLock<Value> = OnceLock::new();
@@ -252,6 +301,14 @@ pub fn folder_supported(id: &str) -> bool {
         .is_some_and(|scopes| scopes.iter().any(|scope| scope == "workspaceLocal"))
 }
 
+pub(super) fn outline_range(value: &Value) -> Option<(u8, u8)> {
+    let [lo, hi] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let (lo, hi) = (lo.as_u64()?, hi.as_u64()?);
+    (1 <= lo && lo <= hi && hi <= 7).then_some((lo as u8, hi as u8))
+}
+
 fn validate(id: &str, value: &Value) -> bool {
     if id == BLITZ_SHORTCUT {
         return value.as_str().is_some_and(|shortcut| {
@@ -267,6 +324,7 @@ fn validate(id: &str, value: &Value) -> bool {
         Some("integer") => value.as_i64().is_some_and(|n| {
             n >= spec["min"].as_i64().unwrap() && n <= spec["max"].as_i64().unwrap()
         }),
+        Some("range") => id == OUTLINE_RANGE && outline_range(value).is_some(),
         Some("boolean") => value.is_boolean(),
         Some("string") => value.as_str().is_some_and(|value| {
             value
@@ -380,6 +438,14 @@ fn effective(data: &Value, id: &str, root: Option<&Path>) -> (Value, &'static st
     }
     if let Some(value) = scoped_value(&data["user"], id) {
         return (value, "用户");
+    }
+    // Preserve an explicit opt-out in pre-style preferences, but not the
+    // old default of hiding both accessories on a fresh installation.
+    if id == MINIMAP_STYLE {
+        let (side, origin) = effective(data, MINIMAP, root);
+        if side == "off" && origin != "默认" {
+            return (side, origin);
+        }
     }
     (definition(id)["default"].clone(), "默认")
 }
@@ -522,6 +588,33 @@ mod tests {
     }
 
     #[test]
+    fn ui_zoom_and_code_map_reopen_independently_of_font_and_outline() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let root = std::env::temp_dir().join(format!("texzi-ui-zoom-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let prefs = Settings::update_fixture(path.clone());
+        assert_eq!(prefs.effective(UI_ZOOM, None).0, 100);
+        assert!(!validate(UI_ZOOM, &json!(125)));
+        assert!(!folder_supported(UI_ZOOM));
+        for (key, value) in [
+            (FONT_SIZE, json!(17)),
+            (MINIMAP, json!("off")),
+            (UI_ZOOM, json!(205)),
+            (MINIMAP_STYLE, json!("blocks")),
+        ] {
+            assert!(prefs.apply(key, None, Some(value.clone())));
+        }
+        let opened = Settings::update_fixture(path.clone());
+        assert_eq!(opened.effective(UI_ZOOM, None).0, 205);
+        assert_eq!(opened.effective(FONT_SIZE, None).0, 17);
+        assert_eq!(opened.effective(MINIMAP_STYLE, None).0, "blocks");
+        assert_eq!(opened.effective(MINIMAP, None).0, "off");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_fonts_keep_scope_until_replaced_or_reset() {
         let root = Path::new("font-workspace");
         let mut data = json!({
@@ -588,6 +681,21 @@ mod tests {
                 (json!(mode), "用户")
             );
         }
+    }
+
+    #[test]
+    fn code_minimap_style_is_independent_of_the_markdown_outline() {
+        let mut data = empty();
+        assert_eq!(effective(&data, MINIMAP_STYLE, None).0, "lines");
+        change(&mut data, MINIMAP, None, Some(json!(false))).unwrap();
+        assert_eq!(effective(&data, MINIMAP_STYLE, None).0, "off");
+        change(&mut data, MINIMAP_STYLE, None, Some(json!("blocks"))).unwrap();
+        let path = Path::new(r"D:\notes");
+        change(&mut data, MINIMAP_STYLE, Some(path), Some(json!("lines"))).unwrap();
+        assert_eq!(effective(&data, MINIMAP_STYLE, Some(path)).0, "lines");
+        assert_eq!(effective(&data, MINIMAP_STYLE, None).0, "blocks");
+        assert_eq!(effective(&data, MINIMAP, None).0, "off");
+        assert!(!validate(MINIMAP_STYLE, &json!("right")));
     }
 
     #[test]
@@ -844,7 +952,35 @@ mod tests {
             Some(json!(DOT_OR_BACKTICK))
         ));
         for (id, default, changed) in [
-            (LIST_SPACING, "compact", "loose"),
+            (OUTLINE_RANGE, json!([1, 5]), json!([2, 4])),
+            (FIT_TABLES, json!(true), json!(false)),
+            (HEADING_NUMBERS, json!(false), json!(true)),
+        ] {
+            assert_eq!(prefs.effective(id, None).0, default);
+            assert!(prefs.apply(id, None, Some(changed.clone())));
+            assert_eq!(
+                Settings::with_path(Some(path.clone()))
+                    .effective(id, None)
+                    .0,
+                changed
+            );
+            assert!(!prefs.apply(id, Some(folder), Some(default)));
+        }
+        for bad in [
+            json!([0, 2]),
+            json!([2, 8]),
+            json!([4, 3]),
+            json!([1, 2, 3]),
+            json!(1),
+            json!(["1", 3]),
+        ] {
+            assert!(!prefs.apply(OUTLINE_RANGE, None, Some(bad)));
+        }
+        assert!(prefs.apply(OUTLINE_RANGE, None, Some(json!([7, 7]))));
+        assert!(prefs.apply(OUTLINE_RANGE, None, None));
+        assert_eq!(prefs.effective(OUTLINE_RANGE, None).0, json!([1, 5]));
+        for (id, default, changed) in [
+            (LIST_SPACING, "moderate", "loose"),
             (ORDERED_STYLE, "cycle", "path"),
         ] {
             assert_eq!(prefs.effective(id, None).0, json!(default));
@@ -1249,6 +1385,38 @@ impl Settings {
     pub(crate) fn ui_language(&self) -> crate::i18n::Language {
         self.data
             .with(|data| crate::i18n::Language::from_setting(data["user"][UI_LANGUAGE].as_str()))
+    }
+
+    pub(crate) fn has_reading_marks(&self) -> bool {
+        self.data.with_untracked(|data| {
+            data["readingBookmarks"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
+    }
+    pub(crate) fn reading_marks<T: serde::de::DeserializeOwned>(&self) -> Vec<T> {
+        self.data.with(|data| {
+            serde_json::from_value(data["readingBookmarks"].clone()).unwrap_or_default()
+        })
+    }
+    pub(crate) fn edit_reading_marks<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        edit: impl FnOnce(&mut Vec<T>) -> bool,
+    ) -> io::Result<bool> {
+        let mut changed = false;
+        let data = self.write_settings(|data| {
+            let mut rows = match data.get("readingBookmarks") {
+                None => Vec::new(),
+                Some(raw) => serde_json::from_value(raw.clone())?,
+            };
+            changed = edit(&mut rows);
+            if changed {
+                data["readingBookmarks"] = serde_json::to_value(rows)?;
+            }
+            Ok(())
+        })?;
+        self.data.set(data);
+        Ok(changed)
     }
 
     pub(crate) fn update_preferences(&self) -> UpdatePreferences {

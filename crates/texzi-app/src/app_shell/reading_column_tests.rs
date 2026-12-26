@@ -7,6 +7,7 @@ use nsh_core::{
 use std::{collections::HashMap, time::Instant};
 
 mod image_rhythm;
+mod source_scale;
 mod table_500;
 
 thread_local! {
@@ -28,6 +29,119 @@ fn ReadingColumnFixture() -> impl IntoElement {
     );
     MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
     render_shell(shell)
+}
+
+#[component]
+fn SqlItalicColumns() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture("--历史\nSELECT 1;\n-- 历史记录，中文斜体 ABC\n历史\n"),
+        Some("ink.sql".into()),
+        Some(false),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+#[test]
+fn sql_italic_rows_keep_both_han_clusters_and_the_adjacent_code_line() {
+    use nsh_core::TextEngine;
+    use nsh_platform_windows::DWriteTextEngine;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let window = Size::new(px(1200.0), px(720.0));
+    let engine = Rc::new(DWriteTextEngine::default());
+    let mut core = Core::new(engine.clone(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<SqlItalicColumns>(|| ()));
+    let mut rows = HashMap::new();
+    let mut state = None;
+    for size in [16, 20, 24] {
+        if let Some((ref shell, _)) = state {
+            let prefs = Rc::<Shell>::clone(shell).settings.clone();
+            inspect(&mut core, move || {
+                assert!(prefs.apply(settings::FONT_SIZE, None, Some(size.into())))
+            });
+        }
+        settle_layout(&mut core, |item| match item {
+            MountItem::Text {
+                id,
+                text,
+                layout,
+                content,
+            } if text.text.contains("历史") || text.text.contains("SELECT 1;") => {
+                rows.insert(id, (text, layout, content));
+            }
+            MountItem::Delete { id } => {
+                rows.remove(&id);
+            }
+            _ => {}
+        });
+        if state.is_none() {
+            state = MOUNTED.with(|m| m.take());
+        }
+        let mut previous_bottom = 0.;
+        for sample in ["--历史", "SELECT 1;", "-- 历史记录，中文斜体 ABC", "历史"] {
+            let (&id, (text, layout, content)) = rows
+                .iter()
+                .find(|(_, (text, _, _))| text.visible_text() == sample)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {sample}: {:?}",
+                        rows.values()
+                            .map(|(t, _, _)| t.visible_text())
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let frame = core.measure(id).unwrap();
+            let lines = engine.lines(layout);
+            assert_eq!(lines.len(), 1);
+            let line = &lines[0];
+            assert_eq!(line.end - line.start, sample.encode_utf16().count() as u32);
+            assert!(
+                frame.page.y.0 >= previous_bottom - 1.0,
+                "adjacent rows overlap at {size}: {sample}"
+            );
+            previous_bottom = frame.page.y.0 + frame.frame.size.height.0;
+            let start = sample.find("历史").unwrap_or_default() as u32;
+            let style = text.span_at(start).unwrap().style;
+            assert_eq!(style.italic, sample.starts_with("--"), "{sample}");
+            assert_eq!(style.font_size, px(size as f32));
+            for index in start..start + 2 {
+                let mut boxes = Vec::new();
+                engine.range_rects(layout, index..index + 1, &mut boxes);
+                assert_eq!(boxes.len(), 1);
+                let rect = boxes[0];
+                assert!(rect.size.width.0 > 0.0 && rect.size.height.0 > 0.0);
+                let center = rect.origin.y + rect.size.height * 0.5;
+                for (fraction, want) in [(0.2, index), (0.8, index + 1)] {
+                    assert_eq!(
+                        engine
+                            .hit_test(
+                                layout,
+                                Point::new(rect.origin.x + rect.size.width * fraction, center)
+                            )
+                            .offset,
+                        want
+                    );
+                }
+                // Typographic boxes only. The final ink can extend beyond
+                // these edges and requires a separate renderer/pixel check.
+                assert!(
+                    rect.origin.x.0 + rect.size.width.0 <= content.size.width.0 + 1.0,
+                    "{sample} at {size}: {rect:?} in {content:?}"
+                );
+            }
+        }
+    }
 }
 
 #[component]
@@ -60,7 +174,7 @@ fn VerticalRhythmFixture() -> impl IntoElement {
     render_shell(shell)
 }
 
-const LIST_RHYTHM_SOURCE: &str = "- QA114 tight first\n- QA114 tight second\n\n## Direct paragraphs\n\n- QA114 direct first\n\n  QA114 direct second\n\n## Mixed blocks\n\n- QA114 mixed first\n\n  - QA114 nested child\n\n  QA114 mixed second\n\n  QA114 mixed third\n";
+const LIST_RHYTHM_SOURCE: &str = "- QA114 tight first\n- QA114 tight second\n\n## Direct paragraphs\n\n- QA114 direct first\n\n  QA114 direct second\n\n## Mixed blocks\n\n- QA114 mixed first\n\n  - QA114 nested child\n\n  QA114 mixed second\n\n  QA114 mixed third\n\n1. QA114 wrap 长句沿岸走过堤防，远处传来轮船的汽笛声，准备沿着河堤再走过两个街区到达小小的花园和旧码头，回程再买一张明信片。\n2. QA114 end\n";
 
 #[component]
 fn ListRhythmFixture() -> impl IntoElement {
@@ -470,7 +584,7 @@ fn rich_vertical_rhythm_uses_the_first_and_adjacent_blocks_without_changing_sour
     assert!(heading_gaps[0] + 5.0 < heading_gaps[1], "{heading_gaps:?}");
     let item_gap = gap("Rhythm item one", "Rhythm item two");
     assert!(
-        (item_gap - 3.0).abs() <= 1.0,
+        (item_gap - 5.0).abs() <= 1.0,
         "list item separation {item_gap}"
     );
     let smaller = ["Rhythm three", "Rhythm four", "Rhythm five", "Rhythm six"]
@@ -479,8 +593,41 @@ fn rich_vertical_rhythm_uses_the_first_and_adjacent_blocks_without_changing_sour
         smaller.windows(2).all(|pair| pair[0] >= pair[1]),
         "{smaller:?}"
     );
-    let (_, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+    let (shell, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+    let initial_x = at("Rhythm first").page.x;
+    let prefs = shell.settings.clone();
+    let before = doc.clone();
+    let revision = inspect(&mut core, move || {
+        let initial = before.source.snapshot().unwrap().revision;
+        assert!(prefs.apply(settings::HEADING_NUMBERS, None, Some(true.into())));
+        initial
+    });
+    let mut labels = Vec::new();
+    settle_layout(&mut core, |item| {
+        if let MountItem::Text { id, text, .. } = item {
+            if text.text.starts_with("Rhythm ") {
+                markers.insert(text.text.to_string(), id);
+            }
+            if text.text == "1" || text.text == "1.1" || text.text == "1.2" {
+                labels.push(text.text.to_string());
+            }
+        }
+    });
+    for expected in ["1", "1.1", "1.2"] {
+        assert!(labels.iter().any(|label| label == expected), "{labels:?}");
+    }
+    assert!(core.measure(markers["Rhythm first"]).unwrap().page.x > initial_x);
+    let prefs = shell.settings.clone();
+    inspect(&mut core, move || {
+        assert!(prefs.apply(settings::HEADING_NUMBERS, None, Some(false.into())))
+    });
+    settle_layout(&mut core, |_| {});
+    assert_eq!(
+        core.measure(markers["Rhythm first"]).unwrap().page.x,
+        initial_x
+    );
     let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
+    assert_eq!(snapshot.revision, revision);
     assert_eq!(snapshot.rope.to_string(), RHYTHM_SOURCE);
 }
 
@@ -503,6 +650,7 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
     core.set_task_runtime(runtime.handle().clone());
     core.mount_root(&Root::new::<ListRhythmFixture>(|| ()));
     let mut markers = HashMap::new();
+    let mut wrapped = Vec::new();
     let mut measure_layout = |core: &mut Core<DWriteTextEngine>| {
         settle_layout(core, |item| match item {
             MountItem::Text { id, text, .. } if text.text.starts_with("QA114 ") => {
@@ -512,6 +660,18 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
             _ => {}
         });
         let at = |marker: &str| core.measure(markers[marker]).unwrap();
+        let wrap = markers
+            .keys()
+            .find(|s| s.starts_with("QA114 wrap"))
+            .unwrap();
+        let long = at(wrap);
+        let single = at("QA114 end");
+        assert!(long.frame.size.height > single.frame.size.height);
+        wrapped.push((
+            long.frame.size.height.0,
+            single.frame.size.height.0,
+            single.page.y.0 - long.page.y.0 - long.frame.size.height.0,
+        ));
         let vertical = |above: &str, below: &str| {
             let above = at(above);
             at(below).page.y.0 - (above.page.y.0 + above.frame.size.height.0)
@@ -527,7 +687,7 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
     };
 
     let normal = measure_layout(&mut core);
-    let (_, doc) = MOUNTED.with(|fixture| fixture.take().expect("mounted list workbench"));
+    let (shell, doc) = MOUNTED.with(|fixture| fixture.take().expect("mounted list workbench"));
     let initial_revision = inspect(&mut core, {
         let doc = doc.clone();
         move || doc.source.snapshot().unwrap().revision
@@ -541,6 +701,19 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
     });
     assert_eq!(percent, 150);
     let enlarged = measure_layout(&mut core);
+    let prefs = shell.settings.clone();
+    inspect(&mut core, move || {
+        assert!(prefs.apply(settings::LIST_SPACING, None, Some("compact".into())))
+    });
+    let compact = measure_layout(&mut core);
+    assert!(compact[0] < enlarged[0] && compact[1] < enlarged[1] && compact[2] < enlarged[2]);
+    assert_eq!(compact[5], enlarged[5]);
+    assert!(
+        wrapped[2].0 < wrapped[1].0 && wrapped[2].1 < wrapped[1].1,
+        "{wrapped:?}"
+    );
+    assert!((wrapped[2].2 - compact[0]).abs() <= 1., "{wrapped:?}");
+    assert!((wrapped[1].2 - enlarged[0]).abs() <= 1., "{wrapped:?}");
     let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
     assert_eq!(snapshot.revision, initial_revision);
     assert_eq!(snapshot.rope.to_string(), LIST_RHYTHM_SOURCE);
@@ -561,7 +734,7 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
             "nested list left indent",
         ]
         .into_iter()
-        .zip(actual.into_iter().zip([3.0, 10.0, 3.0, 0.0, 10.0, 20.0]))
+        .zip(actual.into_iter().zip([5.0, 11.0, 6.0, 0.0, 11.0, 20.0]))
         {
             assert!(
                 (actual - expected * scale).abs() <= 0.5,
@@ -588,6 +761,95 @@ fn rich_column_honors_the_persisted_width_and_source_remains_full_width() {
     assert!(
         (narrow - narrow_after).abs() < 1.0,
         "{narrow} → {narrow_after}"
+    );
+}
+
+const WRAP_TABLE: &str = "# Table options\n\n| name | link | note | tail |\n| --- | --- | --- | --- |\n| 甲 | https://example.invalid/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | é 甲乙丙丁戊己庚辛壬癸 | right |\n";
+
+#[component]
+fn TableOptionsFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture(WRAP_TABLE),
+        Some("table-options.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+#[test]
+fn table_width_and_heading_numbers_reflow_independently_in_one_workbench() {
+    let window = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<TableOptionsFixture>(|| ()));
+    let mut table = None;
+    let mut heading = None;
+    let mut name = None;
+    let mut sizes = HashMap::new();
+    let mut sample = |core: &mut Core<ApproxTextEngine>| {
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("rich-editor-table-scroll") =>
+            {
+                table = Some(id)
+            }
+            MountItem::Text { id, text, .. } if text.text == "Table options" => heading = Some(id),
+            MountItem::Text { id, text, .. } if text.text == "name" => name = Some(id),
+            MountItem::ScrollContent { id, size } => {
+                sizes.insert(id, size);
+            }
+            _ => {}
+        });
+        let table = table.unwrap();
+        (
+            core.measure(table).unwrap().frame.size.width.0,
+            sizes[&table].width.0,
+            core.measure(heading.unwrap()).unwrap().page.x,
+            core.measure(name.unwrap()).unwrap().frame.size.width,
+        )
+    };
+    let original = sample(&mut core);
+    let (shell, doc) = MOUNTED.take().unwrap();
+    let change = |core: &mut Core<ApproxTextEngine>, id: &'static str, on: bool| {
+        let settings = shell.settings.clone();
+        assert!(inspect(core, move || settings.apply(
+            id,
+            None,
+            Some(on.into())
+        )));
+    };
+    change(&mut core, settings::FIT_TABLES, false);
+    let natural = sample(&mut core);
+    assert_eq!(original.0, natural.0);
+    assert_ne!(original.3, natural.3, "{original:?} {natural:?}");
+    change(&mut core, settings::HEADING_NUMBERS, true);
+    let numbered = sample(&mut core);
+    assert!(numbered.2 > natural.2);
+    assert_eq!(numbered.3, natural.3);
+    change(&mut core, settings::FIT_TABLES, true);
+    core.set_viewport(Size::new(px(335.), px(640.)));
+    let narrow = sample(&mut core);
+    assert!(narrow.1 > narrow.0 && narrow.0 <= 335., "{narrow:?}");
+    assert_eq!(
+        inspect(&mut core, move || doc
+            .source
+            .snapshot()
+            .unwrap()
+            .rope
+            .to_string()),
+        WRAP_TABLE
     );
 }
 

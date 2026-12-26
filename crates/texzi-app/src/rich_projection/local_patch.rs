@@ -200,20 +200,24 @@ pub(super) fn text_step(
     }
     let starts = candidates(p, step.from);
     let ends = candidates(p, step.to);
-    let needs_heading_spelling = !text.is_empty()
+    // A final space may need a temporary entity until the next key makes
+    // it internal. Only the accepted spelling creates a witness.
+    let needs_edge_spelling = !text.is_empty()
         && (text.contains([' ', '\t']) || !p.generated_spaces.is_empty())
         && (0..step.slice.content.child_count())
             .all(|i| step.slice.content.child(i).marks().is_empty());
-    let heading = needs_heading_spelling
+    let edges = needs_edge_spelling
         .then(|| {
             let a = p.doc.resolve(step.from).ok()?;
             let z = p.doc.resolve(step.to).ok()?;
-            (a.parent().ty().name() == "heading" && a.same_parent(&z)).then(|| {
-                (
-                    a.parent_offset == 0,
-                    z.parent_offset == z.parent().content().size(),
-                )
-            })
+            (matches!(a.parent().ty().name(), "heading" | "paragraph") && a.same_parent(&z)).then(
+                || {
+                    (
+                        a.parent_offset == 0,
+                        z.parent_offset == z.parent().content().size(),
+                    )
+                },
+            )
         })
         .flatten();
     // A later keystroke cannot safely go back and escape an opener that
@@ -269,7 +273,12 @@ pub(super) fn text_step(
             .is_ok_and(|at| at.depth == 1 && at.parent().ty().name() == "paragraph")
         && p.source_position(step.from).is_some_and(|byte| {
             let prior = &p.source[..byte];
-            prior.ends_with("&#32;") || prior.ends_with("&#96;")
+            prior.ends_with("&#32;")
+                || prior.ends_with("&#96;")
+                || prior
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| line.contains("``"))
         }))
     .then(|| Spelling {
         text: "&#96;".into(),
@@ -277,7 +286,7 @@ pub(super) fn text_step(
     });
     for spelling in protected
         .into_iter()
-        .chain(text_spellings(&text, heading).filter(|s| !protect || s.text == text))
+        .chain(text_spellings(&text, edges).filter(|s| !protect || s.text == text))
         .chain(literal_tick)
     {
         let inserted = spelling.text;
@@ -287,7 +296,7 @@ pub(super) fn text_step(
                 if a > z || (step.from == step.to && a != z) {
                     continue;
                 }
-                let (left, right) = heading
+                let (left, right) = edges
                     .map(|_| p.generated_spaces.adjacent(a..z))
                     .unwrap_or_default();
                 // Try literalizing both witnessed edges first. An edge that
@@ -322,19 +331,20 @@ pub(super) fn text_step(
             }
         }
     }
-    // A preceding literal backslash can absorb the new star's escape.
-    // Complete that pair and protect the star without replacing old bytes.
-    if text == "*"
+    // A preceding literal backslash can absorb the new escape. A code
+    // closer needs an entity because a backslash cannot stop a code span.
+    if matches!(text.as_str(), "*" | "`")
         && step.from == step.to
         && let Some(at) = p.source_position(step.from)
         && p.source[..at].ends_with('\\')
     {
         let mut raw = p.source.clone();
-        raw.insert_str(at, r"\\*");
+        let protected = if text == "*" { r"\\*" } else { r"\&#96;" };
+        raw.insert_str(at, protected);
         if let Ok(projected) = Projection::parse_live(next, raw)
             && &projected.doc == next
         {
-            return Some(((at..at, r"\\*".into()), projected));
+            return Some(((at..at, protected.into()), projected));
         }
     }
     if text.is_empty()

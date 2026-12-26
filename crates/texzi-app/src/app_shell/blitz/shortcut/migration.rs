@@ -1,4 +1,4 @@
-//! A known portable process is only evidence to wait, never a hotkey owner
+//! A same-path instance or a known portable process is only evidence to wait, never a hotkey owner
 //! to evict. Windows alone decides whether the subsequent registration works.
 use crate::app_shell::update_native;
 use ::windows::Win32::{
@@ -103,7 +103,22 @@ fn portable(path: &Path) -> bool {
         && format!("{:x}", hasher.finalize()) == IMAGE
 }
 
-fn candidate(pid: u32) -> Option<OwnedHandle> {
+fn image_path(process: HANDLE) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 32768];
+    let mut n = buf.len() as u32;
+    // SAFETY: the caller holds the process handle and owns the buffer.
+    if unsafe { QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut n) } == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..n as usize])))
+}
+
+// Waiting never grants ownership: only a new RegisterHotKey can do so.
+fn may_wait(path: &Path, current: &Path, installed: bool) -> bool {
+    path == current || (installed && portable(path))
+}
+
+fn candidate(pid: u32, current: &Path, installed: bool) -> Option<OwnedHandle> {
     // SAFETY: no termination, VM or write rights. The handle pins the
     // exact process while we check its logon and executable and await exit.
     unsafe {
@@ -119,18 +134,14 @@ fn candidate(pid: u32) -> Option<OwnedHandle> {
         if login(raw)? != login(GetCurrentProcess())? {
             return None;
         }
-        let mut buf = vec![0u16; 32768];
-        let mut n = buf.len() as u32;
-        if QueryFullProcessImageNameW(raw, 0, buf.as_mut_ptr(), &mut n) == 0 {
-            return None;
-        }
-        let path = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
-        portable(&path).then_some(process)
+        may_wait(&image_path(raw)?, current, installed).then_some(process)
     }
 }
 
-fn discover() -> Option<Vec<OwnedHandle>> {
-    update_native::installation()?;
+fn discover() -> Option<(Vec<OwnedHandle>, bool)> {
+    let installed = update_native::installation().is_some();
+    // SAFETY: pseudo-handle for our own process.
+    let current = image_path(unsafe { GetCurrentProcess() })?;
     // SAFETY: read-only process enumeration; close the snapshot on every
     // normal or error result before doing any file I/O.
     let ids = unsafe {
@@ -161,7 +172,11 @@ fn discover() -> Option<Vec<OwnedHandle>> {
         }
         ids
     };
-    ids.into_iter().map(candidate).collect()
+    let processes = ids
+        .into_iter()
+        .map(|pid| candidate(pid, &current, installed))
+        .collect::<Option<Vec<_>>>()?;
+    Some((processes, installed))
 }
 
 pub(super) async fn after_exit(active: impl Fn() -> bool) -> bool {
@@ -176,12 +191,28 @@ pub(super) async fn after_exit(active: impl Fn() -> bool) -> bool {
     {
         return false;
     }
-    let Ok(Some(processes)) = rx.await else {
+    let Ok(snapshot) = rx.await else { return false };
+    wait_snapshot(
+        snapshot,
+        active,
+        || update_native::installation().is_some(),
+        started,
+    )
+    .await
+}
+
+pub(super) async fn wait_snapshot(
+    snapshot: Option<(Vec<OwnedHandle>, bool)>,
+    active: impl Fn() -> bool,
+    installed_now: impl Fn() -> bool,
+    started: Instant,
+) -> bool {
+    let Some((processes, installed)) = snapshot else {
         return false;
     };
-    if processes.is_empty() {
-        return false;
-    }
+    // A normal empty snapshot can mean the old owner exited between
+    // ERROR_HOTKEY_ALREADY_REGISTERED and enumeration. Give it the same
+    // one-shot grace as a clean exit. An unreadable candidate returned None.
     while active() && started.elapsed() < Duration::from_secs(120) {
         let mut all_done = true;
         for process in &processes {
@@ -203,9 +234,18 @@ pub(super) async fn after_exit(active: impl Fn() -> bool) -> bool {
         if all_done {
             // Let the shared preferences watcher observe a concurrent Clear.
             timer(super::RETRY_SHORTCUT_INTERVAL).await;
-            return active() && update_native::installation().is_some();
+            return active() && installed_now() == installed;
         }
         timer(Duration::from_secs(1)).await;
     }
     false
+}
+
+#[test]
+fn same_install_or_portable_path_can_wait_but_a_namesake_cannot() {
+    let own = Path::new(r"D:\Texzi\texzi-app.exe");
+    for installed in [false, true] {
+        assert!(may_wait(own, own, installed));
+        assert!(!may_wait(Path::new("other/texzi-app.exe"), own, installed));
+    }
 }

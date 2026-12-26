@@ -1,6 +1,10 @@
 //! Window-owned update requests. Cancelled and superseded replies cannot
 //! reopen an earlier offer.
 
+mod background;
+mod indicator;
+pub(super) use indicator::badge;
+
 use super::{
     Shell,
     notifications::{self, Severity, log::Event},
@@ -34,10 +38,34 @@ const INSTALL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(3600);
 const CHECKSUM_NOTICE_KEY: &str = "updates.checksum-failed";
 const READY_NOTICE_KEY: &str = "updates.ready";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Phase {
+    Verify,
+    Unpack,
+    Stage,
+    Protect,
+    Seal,
+    Restart,
+}
+impl Phase {
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Verify => "updates.verifyingFiles",
+            Self::Unpack => "updates.unpacking",
+            Self::Stage => "updates.staging",
+            Self::Protect => "updates.protecting",
+            Self::Seal => "updates.sealing",
+            Self::Restart => "updates.restarting",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
     Idle,
     Checking,
+    Peer(&'static str),
+    Preparing(Phase),
     Current,
     Available(Offer),
     Downloading {
@@ -68,6 +96,7 @@ impl PartialEq for Progress {
 impl Eq for Progress {}
 
 pub(super) struct Controller {
+    background: background::Background,
     distribution: Distribution,
     state: Signal<State>,
     request: Cell<u64>,
@@ -103,6 +132,7 @@ impl Controller {
         #[cfg(not(test))]
         let distribution = Distribution::running();
         Rc::new(Self {
+            background: background::Background::default(),
             distribution,
             state: signal(State::Idle),
             request: Cell::new(0),
@@ -114,18 +144,32 @@ impl Controller {
         })
     }
 
+    fn can_check_native(&self) -> bool {
+        #[cfg(test)]
+        if !self.replies.borrow().is_empty() {
+            return true;
+        }
+        update_native::public_key().is_some()
+    }
+
     pub(super) fn check(self: &Rc<Self>, shell: &Rc<Shell>, automatic: bool) {
         if matches!(
             self.state.get_untracked(),
-            State::Checking | State::Downloading { .. } | State::Ready(_) | State::Applying
+            State::Checking
+                | State::Downloading { .. }
+                | State::Ready(_)
+                | State::Applying
+                | State::Preparing(_)
         ) {
             return;
         }
         if automatic
             && (!auto_enabled(shell)
-                || (self.distribution == Distribution::Native
-                    && update_native::public_key().is_none()))
+                || (self.distribution == Distribution::Native && !self.can_check_native()))
         {
+            return;
+        }
+        if !self.acquire() {
             return;
         }
         self.automatic.set(automatic);
@@ -262,6 +306,8 @@ impl Controller {
                 State::CheckFailed(error)
             }
         };
+        self.background
+            .release(matches!(next, State::CheckFailed(_)));
         self.state.set(next);
     }
 
@@ -293,6 +339,7 @@ impl Controller {
         if let Some(cancel) = self.cancel_download.borrow_mut().take() {
             cancel.store(true, Ordering::Release);
         }
+        self.background.release(false);
         self.state.set(next);
     }
 
@@ -312,6 +359,32 @@ impl Controller {
             shell
                 .notice
                 .set(crate::i18n::format("updates.choiceFailed", &[("error", &error)]).into());
+            return;
+        }
+        // The signed, verified package belongs to this running session. Later
+        // suppresses the notification, never drops the user's ready package.
+        if !skip
+            && self.distribution == Distribution::Native
+            && matches!(self.state.get_untracked(), State::Ready(_))
+        {
+            shell
+                .notice
+                .set(crate::i18n::text("updates.keptReady").into());
+            let weak = Rc::downgrade(shell);
+            let ticket = self.request.get();
+            shell.owner.run(|| {
+                set_timeout(REMIND_AFTER, move || {
+                    if let Some(shell) = weak.upgrade()
+                        && auto_enabled(&shell)
+                        && shell.updates.request.get() == ticket
+                        && let State::Ready(ready) = shell.updates.state.get_untracked()
+                        && ready.offer.version.to_string() == key
+                        && !quietly_deferred(&shell, &ready.offer.version)
+                    {
+                        shell.updates.notify_ready(&shell);
+                    }
+                });
+            });
             return;
         }
         self.state.set(State::Idle);
@@ -524,6 +597,10 @@ impl Controller {
 
     fn start_download(self: &Rc<Self>, shell: &Rc<Shell>, offer: Offer) {
         let id = self.begin_request(shell);
+        if !self.acquire() {
+            return;
+        }
+        self.background.phase("updates.fetching");
         let received = Arc::<Progress>::default();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_download.replace(Some(cancel.clone()));
@@ -547,6 +624,29 @@ impl Controller {
         });
     }
 
+    fn notify_ready(&self, shell: &Rc<Shell>) {
+        let open = Rc::downgrade(shell);
+        shell.notifications.post(
+            READY_NOTICE_KEY,
+            notifications::Severity::Success,
+            crate::i18n::Message::Resource("updates.updateReady"),
+            crate::i18n::Message::Resource(if self.distribution == Distribution::Native {
+                "updates.nativeVerified"
+            } else {
+                "updates.packageVerifiedKeepDraftsBeforeRestarting"
+            }),
+            Some(notifications::Action::new(
+                crate::i18n::Message::Resource("updates.viewUpdate"),
+                move || {
+                    if let Some(shell) = open.upgrade() {
+                        shell.settings_view.open_updates();
+                        shell.open_settings(true);
+                    }
+                },
+            )),
+        );
+    }
+
     fn finish_download(
         self: &Rc<Self>,
         shell: Option<&Rc<Shell>>,
@@ -564,28 +664,7 @@ impl Controller {
         let next = match result {
             Ok(update) => {
                 if let Some(shell) = shell {
-                    let open = Rc::downgrade(shell);
-                    shell.notifications.post(
-                        READY_NOTICE_KEY,
-                        notifications::Severity::Success,
-                        crate::i18n::Message::Resource("updates.updateReady"),
-                        crate::i18n::Message::Resource(
-                            if self.distribution == Distribution::Native {
-                                "updates.nativeVerified"
-                            } else {
-                                "updates.packageVerifiedKeepDraftsBeforeRestarting"
-                            },
-                        ),
-                        Some(notifications::Action::new(
-                            crate::i18n::Message::Resource("updates.viewUpdate"),
-                            move || {
-                                if let Some(shell) = open.upgrade() {
-                                    shell.settings_view.open_updates();
-                                    shell.open_settings(true);
-                                }
-                            },
-                        )),
-                    );
+                    self.notify_ready(shell);
                 }
                 State::Ready(Arc::new(update))
             }
@@ -623,6 +702,11 @@ impl Controller {
             }
             Err(error) => State::Failed(error.message()),
         };
+        if matches!(next, State::Ready(_)) {
+            self.background.phase("updates.updateReady");
+        } else {
+            self.background.release(true);
+        }
         let _ = self.state.try_set(next);
     }
 
@@ -813,20 +897,63 @@ impl Controller {
         let owner = shell.clone();
         let controller = self.clone();
         shell.modal.set(true);
-        self.state.set(State::Applying);
+        controller.background.phase("updates.preparing");
+        self.state.set(State::Preparing(Phase::Verify));
+        let started = std::time::Instant::now();
+        owner.notifications.log_preparation(Phase::Verify, 0);
         shell.owner.run(move || {
             spawn(async move {
+                // A second window can be closed without discarding or reopening
+                // the verified package. The final installation check still runs.
+                if !matches!(blocking(update_native::alone).await, Ok(true)) {
+                    log::info!(
+                        "update preflight blocked elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                    controller.background.phase("updates.updateReady");
+                    controller.state.set(State::Ready(update));
+                    owner.modal.set(false);
+                    owner
+                        .notice
+                        .set(crate::i18n::text("updates.nativeBlocked").into());
+                    return;
+                }
                 let result = async {
-                    let staged =
-                        blocking(move || update_native::prepare(&update.path(), &update.offer))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .ok_or("updates.nativeBlocked")?;
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Phase, u64)>();
+                    let stage = controller.state;
+                    let history = owner.notifications.clone();
+                    let monitor = owner.owner.run(|| {
+                        spawn(async move {
+                            while let Some((phase, elapsed)) = rx.recv().await {
+                                history.log_preparation(phase, elapsed);
+                                stage.set(State::Preparing(phase));
+                            }
+                        })
+                    });
+                    let prepared = blocking(move || {
+                        update_native::prepare(&update.path(), &update.offer, |phase| {
+                            let _ = tx.send((phase, started.elapsed().as_millis() as u64));
+                        })
+                    })
+                    .await;
+                    // Drain the two finite worker milestones before any later phase.
+                    let _ = monitor.await;
+                    let staged = prepared
+                        .ok()
+                        .and_then(Result::ok)
+                        .ok_or("updates.nativeBlocked")?;
+                    let advance = |phase| {
+                        controller.state.set(State::Preparing(phase));
+                        owner
+                            .notifications
+                            .log_preparation(phase, started.elapsed().as_millis() as u64);
+                    };
+                    advance(Phase::Protect);
                     native_guard(&owner)?;
                     super::session_recovery::finish_for_update(&owner)
                         .await
                         .map_err(|_| "updates.nativeSave")?;
+                    advance(Phase::Seal);
                     let staged = blocking(move || staged.seal())
                         .await
                         .ok()
@@ -838,13 +965,23 @@ impl Controller {
                     if !update_native::alone() || update_native::installation().is_none() {
                         return Err("updates.nativeBlocked");
                     }
+                    advance(Phase::Restart);
                     nsh_core::restart::remember_program();
                     staged.finish().map_err(|_| "updates.nativeBlocked")?;
                     Ok(())
                 }
                 .await;
                 owner.notifications.dismiss_source(READY_NOTICE_KEY);
+                log::info!(
+                    "update finish elapsed_ms={} result={:?}",
+                    started.elapsed().as_millis(),
+                    result
+                );
                 if let Err(key) = result {
+                    owner
+                        .notifications
+                        .log_update(Severity::Error, Event::UpdateFailed);
+                    controller.background.release(true);
                     owner.modal.set(false);
                     controller
                         .state
@@ -1203,6 +1340,8 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
         .child(
             (distribution==Distribution::Native).then(||text(crate::i18n::text(if update_native::public_key().is_some(){"updates.nativePolicy"}else{"updates.nativeManual"})).text_size(px(12.5)).line_height(px(19.0)).text_color(||color("ink-2"))),
         )
+        .child(text(crate::i18n::text("updates.stableOnly")).text_size(px(12.5)).text_color(||color("ink-2")))
+        .child(action(crate::i18n::text("updates.previewNotes"),None,||open_release("https://github.com/AiurArtanis/texzi/releases".into())))
         .child(
             text(move || last_checked(&checked))
                 .text_size(px(12.5))
@@ -1220,6 +1359,8 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
             match controller.state.get() {
                 State::Idle if distribution==Distribution::Native && update_native::public_key().is_none()=>action(crate::i18n::text("updates.manualDownload"),Some("update-download"),|| open_release(RELEASE_PAGE.into())).into_element(),
                 State::Idle => check.into_element(),
+                State::Preparing(stage) => indicator::preparation(stage.key()).into_element(),
+                State::Peer(stage) => text(crate::i18n::format("updates.otherWindow",&[("state",&crate::i18n::text(stage))])).into_element(),
                 State::Checking => {
                     let cancel = controller.clone();
                     view()
@@ -1974,6 +2115,99 @@ mod download_notice_tests {
     }
 
     #[test]
+    fn mounted_native_rechecks_without_opening_settings_and_backs_off_after_timeout() {
+        use nsh_core::time::{Clock, now};
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _scope = clock.enter();
+        with_distribution(Distribution::Native, |core, shell, controller| {
+            let (_first, rx1) = tokio::sync::oneshot::channel();
+            let (second, rx2) = tokio::sync::oneshot::channel();
+            controller.replies.borrow_mut().extend([rx1, rx2]);
+            inspect(core, move || shell.updates.watch_native(&shell));
+            settle_layout(core, |_| {});
+            let state = controller.state;
+            let mut advance = |seconds| {
+                clock.advance_to(now() + Duration::from_secs(seconds));
+                settle_layout(core, |_| {});
+                inspect(core, move || state.get_untracked())
+            };
+            assert_eq!(advance(14390), State::Idle);
+            assert_eq!(advance(10), State::Checking);
+            assert_eq!(controller.replies.borrow().len(), 1);
+            assert_eq!(advance(25), State::CheckFailed(CheckError::Timeout));
+            assert_eq!(advance(290), State::CheckFailed(CheckError::Timeout));
+            assert_eq!(advance(10), State::Checking);
+            assert!(controller.replies.borrow().is_empty());
+            second.send(Ok(None)).unwrap();
+            assert_eq!(advance(1), State::Current);
+        });
+    }
+
+    #[test]
+    fn mounted_native_status_opens_the_same_page_and_removes_actions_during_preparation() {
+        with_distribution(Distribution::Native, |core, shell, controller| {
+            let mut controls = SettingsControls::default();
+            let state = controller.state;
+            inspect(core, move || {
+                state.set(State::Downloading {
+                    offer: settings_offer(),
+                    received: Arc::new(Progress {
+                        bytes: AtomicU64::new(1_572_864),
+                    }),
+                })
+            });
+            controls.read(core);
+            let label = format!(
+                "{} · {}",
+                crate::i18n::text("updates.aboutUpdates"),
+                crate::i18n::text("updates.fetching")
+            );
+            let status = controls
+                .button(&label)
+                .expect("visible download without settings");
+            assert!(core.component_event(status, EventKind::Press, &EventPayload::None));
+            controls.read(core);
+            assert!(controls.has_text(crate::i18n::text("updates.stableOnly")));
+            assert!(
+                controls
+                    .button(crate::i18n::text("updates.previewNotes"))
+                    .is_some()
+            );
+            for phase in [
+                Phase::Verify,
+                Phase::Unpack,
+                Phase::Stage,
+                Phase::Protect,
+                Phase::Seal,
+                Phase::Restart,
+            ] {
+                inspect(core, move || state.set(State::Preparing(phase)));
+                controls.read(core);
+                let key = phase.key();
+                assert!(controls.has_text(crate::i18n::text(key)));
+                assert!(
+                    controls
+                        .button(crate::i18n::text("updates.nativeNow"))
+                        .is_none()
+                );
+                assert!(
+                    controls
+                        .button(crate::i18n::text("updates.checkForUpdates"))
+                        .is_none()
+                );
+            }
+            inspect(core, move || {
+                controller.check(&shell, false);
+                assert_eq!(state.get_untracked(), State::Preparing(Phase::Restart));
+                state.set(State::Current);
+            });
+            controls.read(core);
+            assert!(controls.button(&label).is_none());
+            assert!(controls.has_text(crate::i18n::text("updates.upToDate")));
+        });
+    }
+
+    #[test]
     fn mounted_native_later_never_schedules_install_on_exit() {
         with_distribution(Distribution::Native, |core, shell, controller| {
             let mut controls = SettingsControls::default();
@@ -2010,11 +2244,11 @@ mod download_notice_tests {
                 .unwrap();
             assert!(core.component_event(later, EventKind::Press, &EventPayload::None));
             inspect(core, move || {
-                assert_eq!(controller.state.get_untracked(), State::Idle);
+                assert!(matches!(controller.state.get_untracked(), State::Ready(_)));
                 assert!(quietly_deferred(&shell, &semver::Version::new(0, 6, 1)));
                 assert!(controller.on_exit.get_untracked().is_none());
                 assert!(!controller.handle_close(&shell));
-                assert_eq!(controller.state.get_untracked(), State::Idle);
+                assert!(matches!(controller.state.get_untracked(), State::Ready(_)));
             });
         });
     }

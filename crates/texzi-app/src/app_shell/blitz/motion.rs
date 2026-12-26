@@ -85,6 +85,8 @@ impl Blitz {
                         let current = blitz.source.snapshot().ok().map(|s| s.revision);
                         let sent = blitz.motion.closing_revision.get();
                         if !blitz.gate.busy() && current == Some(sent) {
+                            #[cfg(windows)]
+                            blitz.completed.set(Some((sent, false)));
                             blitz.close_draft();
                         } else {
                             p.set(1.);

@@ -8,7 +8,6 @@ pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("arrow-up", include_str!("outline/arrow-up.svg"), include_str!("duotone/arrow-up.svg")),
     ("bell-notice", include_str!("outline/bell-notice.svg"), include_str!("duotone/bell-notice.svg")),
     ("blitz-bolt", include_str!("outline/blitz-bolt.svg"), include_str!("duotone/blitz-bolt.svg")),
-    ("blitz-collect", include_str!("outline/blitz-collect.svg"), include_str!("duotone/blitz-collect.svg")),
     ("bold", include_str!("outline/bold.svg"), include_str!("duotone/bold.svg")),
     ("book-guide", include_str!("outline/book-guide.svg"), include_str!("duotone/book-guide.svg")),
     ("breadcrumb-path", include_str!("outline/breadcrumb-path.svg"), include_str!("duotone/breadcrumb-path.svg")),

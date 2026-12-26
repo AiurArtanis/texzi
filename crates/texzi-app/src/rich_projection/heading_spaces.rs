@@ -15,6 +15,36 @@ impl GeneratedSpaces {
         self.0.adjacent(edit)
     }
 
+    /// A plain text edit can reclaim temporary spaces just outside its
+    /// mapped range, but only as the exact same number of literal spaces.
+    /// Neither an authored entity nor any other spelling grants that right.
+    pub(crate) fn allow_literal_spaces(&self, scope: &mut [Range<usize>], edits: &[SourceEdit]) {
+        let ([intent], [(range, text)]) = (scope, edits) else {
+            return;
+        };
+        if self.is_empty()
+            || range == intent
+            || range.start > intent.start
+            || range.end < intent.end
+        {
+            return;
+        }
+        let (left, right) = self.adjacent(intent.clone());
+        let before = intent.start - range.start;
+        let after = range.end - intent.end;
+        let width = SPACE_ENTITY.len();
+        if (before == 0 || before == left * width)
+            && (after == 0 || after == right * width)
+            && text.len() >= (before + after) / width
+            && text.as_bytes()[..before / width].iter().all(|&b| b == b' ')
+            && text.as_bytes()[text.len() - after / width..]
+                .iter()
+                .all(|&b| b == b' ')
+        {
+            *intent = range.clone();
+        }
+    }
+
     pub(super) fn record_inserted(&mut self, at: usize, offsets: &[usize]) {
         self.0 = Witnesses::inserted(at, offsets);
     }

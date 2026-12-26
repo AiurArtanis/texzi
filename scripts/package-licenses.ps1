@@ -33,6 +33,24 @@ function Copy-DependencyLicenses {
             Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $folder
             Copy-Item -LiteralPath $ProjectLicense -Destination (Join-Path $folder 'Apache-2.0.txt')
         }
+        # Both limu crates inherit one MIT text from their workspace. A
+        # revision or layout change requires an explicit license review.
+        if ($package.name -cin @('limu', 'limu-scene')) {
+            $revision = '62dec0109df66aa43c5c6ff23c31d83bb3fa8166'
+            $source = "git+https://github.com/firede/limu-rs?rev=$revision#$revision"
+            $crates = Split-Path $root -Parent
+            if ($package.source -cne $source -or $package.version -cne '0.2.2' -or
+                $package.license -cne 'MIT' -or (Split-Path $root -Leaf) -cne $package.name -or
+                (Split-Path $crates -Leaf) -cne 'crates') {
+                throw "Unexpected limu-rs package or layout for $($package.name)"
+            }
+            $license = Join-Path (Split-Path $crates -Parent) 'LICENSE'
+            $digest = '7572262E3B0C86238D2FB96E78A8913D4F0931290D26C0AFAABDC4F2B3314CF1'
+            if ((Get-FileHash -LiteralPath $license -Algorithm SHA256 -ErrorAction Stop).Hash -ne $digest) {
+                throw "Unexpected limu-rs LICENSE for $($package.name)"
+            }
+            Copy-Item -LiteralPath $license -Destination $folder -Force -ErrorAction Stop
+        }
         # The Git dependencies from NSH inherit the checkout's root license.
         if ($package.source -like 'git+https://github.com/longbridge/nsh*') {
             $repoRoot = Split-Path (Split-Path $root -Parent) -Parent

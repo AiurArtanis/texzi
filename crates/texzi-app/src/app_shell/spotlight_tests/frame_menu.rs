@@ -294,6 +294,9 @@ fn frame_menu_blitz_without_a_saved_receiver_is_copy_only() {
     ));
     h.settle();
     assert!(h.frame_regions.contains_key("blitz-window"));
+    // #285: the frame can survive a caught panic in the draft's first render.
+    #[cfg(windows)]
+    assert!(h.frame_regions.contains_key("texzi.blitz.keyboard-input"));
     assert!(!h.control_labels.values().any(|s| s == "回填"));
 }
 #[test]

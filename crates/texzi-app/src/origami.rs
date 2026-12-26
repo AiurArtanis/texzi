@@ -823,6 +823,7 @@ impl SystemVisuals {
                         "syn-h4",
                         "syn-h5",
                         "syn-h6",
+                        "syn-h7",
                         "syn-type",
                         "syn-del",
                         "seam",
@@ -1095,6 +1096,32 @@ mod tests {
             );
             assert_eq!(tint.stops.len(), 3);
             assert!(tint.stops.iter().all(|stop| stop.color.0 & 0xff < 0xff));
+        }
+    }
+
+    #[test]
+    fn heading_ramps_approach_body_ink_on_every_paper() {
+        for id in PaletteId::ALL {
+            let paper = palette_sample(id, "paper");
+            let ink = palette_sample(id, "ink-1");
+            let mut prior = [f32::MAX; 2];
+            for level in 1..=7 {
+                let step = palette_sample(id, &format!("syn-h{level}"));
+                for (i, (color, paper, ink)) in [
+                    (step.light, paper.light, ink.light),
+                    (step.dark, paper.dark, ink.dark),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let distance = color.contrast_ratio(ink) as f32;
+                    assert!(
+                        color.contrast_ratio(paper) >= 4.5 && distance < prior[i],
+                        "{id:?} H{level} side={i}"
+                    );
+                    prior[i] = distance;
+                }
+            }
         }
     }
 

@@ -8,7 +8,6 @@ pub(super) static MOTION: &[(&str, &str, &str)] = &[
     ("arrow-up", include_str!("arrow-up-outline.frames"), include_str!("arrow-up-duotone.frames")),
     ("bell-notice", include_str!("bell-notice-outline.frames"), include_str!("bell-notice-duotone.frames")),
     ("blitz-bolt", include_str!("blitz-bolt-outline.frames"), include_str!("blitz-bolt-duotone.frames")),
-    ("blitz-collect", include_str!("blitz-collect-outline.frames"), include_str!("blitz-collect-duotone.frames")),
     ("bold", include_str!("bold-outline.frames"), include_str!("bold-duotone.frames")),
     ("book-guide", include_str!("book-guide-outline.frames"), include_str!("book-guide-duotone.frames")),
     ("breadcrumb-path", include_str!("breadcrumb-path-outline.frames"), include_str!("breadcrumb-path-duotone.frames")),

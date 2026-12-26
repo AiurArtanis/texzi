@@ -449,7 +449,10 @@ impl Ed {
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
             if st.font != font {
-                let offset = ed.reflow_position(&mut st, true, |st| {
+                // While settings owns focus, a visible caret in the inactive
+                // editor must not displace the first row the user was reading.
+                let editing = ed.focused.get_untracked();
+                let offset = ed.reflow_position(&mut st, editing, |st| {
                     st.display.set_measure(measurer(&font));
                     st.font = font;
                     st.relayout();
@@ -459,13 +462,19 @@ impl Ed {
             }
         });
         let ed = self.clone();
+        // The first effect installs the external snapshot, even if it is
+        // unwrapped and the viewport has not reported its width yet.
+        let was_unwrapped = Cell::new(false);
         effect(move || {
             let wrap = ed.props.soft_wrap.get();
             let width = ed.text_width.get();
+            let feedback = was_unwrapped.replace(!wrap) && !wrap;
             let offset = ed.reflow_position(&mut ed.st.borrow_mut(), false, |st| {
                 let wrap_width = (wrap && width.0 > 0.0).then_some(width);
                 st.display.set_wrap_width(wrap_width);
-                st.display.rebuild(&st.buffer);
+                if !feedback || !st.display.has_fixed_rows_for(&st.buffer) {
+                    st.display.rebuild(&st.buffer);
+                }
             });
             ed.finish_reflow(offset);
         });
@@ -1932,7 +1941,25 @@ impl Ed {
             let row =
                 (((y - top).0 / line_height).floor() as usize).min(state.display.row_count() - 1);
             let delta = ((y - top).0 - row as f32 * line_height).clamp(0.0, line_height);
-            Some((state.display.row(row).range.start, px(delta)))
+            let first = state.display.row(row);
+            // A clipped final continuation ends at a stable source line break.
+            // Its soft start can move into an earlier wrap on every reflow.
+            // Keep the next line at the same viewport y instead of rounding
+            // back to another wrap start when the old size is restored.
+            let remaining = px(line_height - delta);
+            let mut position = (first.range.start, px(delta));
+            if !keep_visible_caret
+                && !first.first
+                && delta > 0.0
+                && remaining < self.viewport.get_untracked().height
+                && row + 1 < state.display.row_count()
+            {
+                let next = state.display.row(row + 1);
+                if next.first && next.line == first.line + 1 {
+                    position = (next.range.start, px(0.0) - remaining);
+                }
+            }
+            Some(position)
         } else {
             None
         };

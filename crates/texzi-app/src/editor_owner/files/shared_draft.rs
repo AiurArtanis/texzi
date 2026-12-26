@@ -69,7 +69,7 @@ fn used_target() -> io::Error {
     )
 }
 
-fn pin_directory(path: &Path) -> io::Result<File> {
+pub(super) fn pin_directory(path: &Path) -> io::Result<File> {
     let file = File::options()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)

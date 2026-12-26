@@ -9,26 +9,113 @@ pub(super) fn classes(shell: &Shell, doc: &Document, size: f32, zen: bool) -> Ri
     classes.ordered_list_style = mode
         .as_str()
         .map(|value| SharedString::from(value.to_owned()));
-    if shell.preference(settings::LIST_SPACING) == "loose" {
-        let scale = size / crate::origami::font_size("richBody");
-        if let Some(nodes) = &mut classes.nodes {
-            for key in ["listItem", "taskItem"] {
-                nodes.insert(key.into(), format!("mb-[{:.2}px]", 10. * scale));
+    let spacing = shell.preference(settings::LIST_SPACING);
+    let numbered = shell.preference(settings::HEADING_NUMBERS) == true;
+    apply_rhythm(&mut classes, size, spacing.as_str().unwrap_or("moderate"));
+    if (numbered || spacing != "loose")
+        && let Some(snapshot) = doc.source.body_snapshot()
+    {
+        doc.gate.with_visible_projection(snapshot.revision.0, |p| {
+            if spacing != "loose" {
+                let items = blank_items(p);
+                classes.loose_list_items = (!items.is_empty()).then_some(items);
             }
-        }
-        if let Some(contexts) = &mut classes.block_contexts {
-            contexts.insert(
-                "nestedList".into(),
-                format!("pl-[{:.2}px] mt-[{:.2}px] mb-0", 20. * scale, 10. * scale),
-            );
-        }
-    } else if let Some(snapshot) = doc.source.body_snapshot() {
-        classes.loose_list_items = doc
-            .gate
-            .with_visible_projection(snapshot.revision.0, blank_items)
-            .filter(|items| !items.is_empty());
+            if numbered {
+                classes.heading_numbers = Some(heading_numbers(p));
+            }
+        });
     }
     classes
+}
+
+fn apply_rhythm(classes: &mut RichEditorClasses, size: f32, spacing: &str) {
+    let (leading, item, nested, paragraph) = match spacing {
+        "compact" => (1.38, 3., 4., 8.),
+        "loose" => (1.65, 10., 10., 12.),
+        _ => (1.48, 5., 6., 11.),
+    };
+    let scale = size / crate::origami::font_size("richBody");
+    let gap = |axis: &str, n: f32| format!("{axis}-[{:.2}px]", n * scale);
+    if let Some(nodes) = &mut classes.nodes {
+        for key in ["listItem", "taskItem"] {
+            nodes.insert(
+                key.into(),
+                format!("{} leading-[{:.2}px]", gap("mb", item), leading * size),
+            );
+        }
+        for key in ["bulletList", "orderedList", "taskList"] {
+            nodes.insert(
+                key.into(),
+                format!("{} mt-0 {}", gap("pl", 22.), gap("mb", paragraph)),
+            );
+        }
+    }
+    if let Some(contexts) = &mut classes.block_contexts {
+        contexts.insert("documentParagraph".into(), gap("mb", paragraph));
+        contexts.insert(
+            "nestedList".into(),
+            format!("{} {} mb-0", gap("pl", 20.), gap("mt", nested)),
+        );
+        contexts.insert("subsequentListParagraph".into(), gap("mt", paragraph));
+    }
+}
+
+/// Count siblings of the actual parent. Skipped levels never synthesize ancestors.
+#[derive(Default)]
+pub(super) struct HeadingPath {
+    path: Vec<(u8, usize)>,
+    next_root: usize,
+}
+
+impl HeadingPath {
+    pub(super) fn push(&mut self, level: u8) -> String {
+        while self.path.last().is_some_and(|&(depth, _)| depth >= level) {
+            self.path.pop();
+        }
+        let counter = self
+            .path
+            .last_mut()
+            .map_or(&mut self.next_root, |(_, count)| count);
+        *counter += 1;
+        let mut number = self.next_root.to_string();
+        for (_, count) in &self.path {
+            number.push('.');
+            number.push_str(&count.to_string());
+        }
+        self.path.push((level, 0));
+        number
+    }
+}
+
+fn heading_numbers(p: &Projection) -> std::collections::BTreeMap<String, String> {
+    let mut path = HeadingPath::default();
+    let mut numbers = std::collections::BTreeMap::new();
+    p.doc.descendants(&mut |node, pos, _, _| {
+        if node.ty().name() == "heading"
+            && let Some(level) = node.attrs().get("level").and_then(|v| v.as_u64())
+        {
+            numbers.insert(pos.to_string(), path.push(level as u8));
+        }
+        !node.is_textblock() && node.ty().name() != "table"
+    });
+    numbers
+}
+
+#[test]
+fn numbering_counts_real_siblings_even_when_levels_skip_or_repeat() {
+    let mut path = HeadingPath::default();
+    assert_eq!(
+        [2, 4, 6, 3, 2, 1, 4].map(|level| path.push(level)),
+        ["1", "1.1", "1.1.1", "1.2", "2", "3", "3.1"]
+    );
+    let manager = crate::rich_projection::manager();
+    let source = "# Intro\n\n### Repeat\n\n### Repeat\n\n####### Text\n";
+    let p = Projection::parse(manager.schema(), source.to_owned()).unwrap();
+    let numbers = heading_numbers(&p);
+    assert_eq!(numbers.len(), 3);
+    assert_eq!(numbers["0"], "1");
+    assert!(numbers.values().any(|s| s == "1.2"));
+    assert_eq!(p.source, source);
 }
 
 fn blank_items(p: &Projection) -> Vec<u32> {

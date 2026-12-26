@@ -56,7 +56,7 @@ fn directory(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn identity(file: &File) -> Result<FILE_ID_INFO> {
+pub(super) fn identity(file: &File) -> Result<FILE_ID_INFO> {
     let mut id = FILE_ID_INFO::default();
     // SAFETY: file owns the handle and the output matches FileIdInfo.
     unsafe {

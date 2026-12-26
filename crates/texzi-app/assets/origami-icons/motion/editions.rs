@@ -8,7 +8,6 @@ pub(super) static EDITIONS: &[(&str, Option<Fluid>)] = &[
     ("arrow-up", None),
     ("bell-notice", Some(Fluid { slot: 18, enter: 410, exit: 140, toggle: false, kind: Kind::Bell, frames: include_str!("bell-notice-fluid.frames") })),
     ("blitz-bolt", Some(Fluid { slot: 11, enter: 250, exit: 178, toggle: false, kind: Kind::Hold, frames: include_str!("blitz-bolt-fluid.frames") })),
-    ("blitz-collect", None),
     ("bold", None),
     ("book-guide", None),
     ("breadcrumb-path", None),

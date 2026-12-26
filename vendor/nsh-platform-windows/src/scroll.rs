@@ -106,7 +106,12 @@ impl ScrollHost for Host<'_> {
 
     fn moved(&self, offset: Point<Points>) {
         if let Some(trace) = &self.surface.performance {
-            trace.moved(self.view, offset.y.0, self.wheel_or_frame);
+            trace.moved(
+                self.view,
+                offset.y.0,
+                self.wheel_or_frame,
+                self.surface.scale(),
+            );
         }
         outline::clamp_moving(self.view);
         overlay::activity(self.surface, self.view);

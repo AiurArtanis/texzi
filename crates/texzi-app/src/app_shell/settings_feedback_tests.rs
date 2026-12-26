@@ -1018,11 +1018,17 @@ fn switching_out_keeps_the_settings_scroller_until_the_tab_is_closed() {
     let mut mounted = Mounted::new(840.0, 1.5);
     mounted.press("设置");
     let original = mounted.settings_scroll.unwrap();
+    // UI zoom now occupies the previous font row. Bring font size into
+    // the mounted band before measuring the original 110 DIP scroll.
+    mounted
+        .core
+        .set_scroll_offset(original, point(px(0.), px(110.)), 0);
+    mounted.pump();
     let font = mounted.labeled("编辑器字号");
     let initial_y = mounted.core.measure(font).unwrap().page.y.0;
     mounted
         .core
-        .set_scroll_offset(original, point(px(0.0), px(110.0)), 0);
+        .set_scroll_offset(original, point(px(0.0), px(220.0)), 0);
     mounted.pump();
     let scrolled_y = mounted.core.measure(font).unwrap().page.y.0;
     assert!((initial_y - scrolled_y - 110.0).abs() < 0.01);

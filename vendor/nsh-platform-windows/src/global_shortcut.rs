@@ -62,9 +62,25 @@ enum Delivery {
 
 /// The lifetime of one native shortcut owner, visible on both UI and engine threads.
 #[derive(Default)]
-pub struct NativeShortcutOwner(AtomicBool);
+pub struct NativeShortcutOwner(
+    AtomicBool,
+    std::sync::Mutex<Option<std::sync::Weak<dyn Fn() -> bool + Send + Sync>>>,
+);
 
 impl NativeShortcutOwner {
+    /// Arm only the next first presentation. The engine retains the guard
+    /// for one bound opening and drops it on close or revocation.
+    pub fn arm_first_draft(&self, guard: &Arc<dyn Fn() -> bool + Send + Sync>) {
+        if let Ok(mut slot) = self.1.lock() {
+            *slot = Some(Arc::downgrade(guard));
+        }
+    }
+
+    fn take_first(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let guard = self.1.lock().ok()?.take()?.upgrade()?;
+        self.is_active().then_some(guard)
+    }
+
     pub fn is_active(&self) -> bool {
         !self.0.load(Ordering::Acquire)
     }
@@ -83,7 +99,36 @@ pub struct NativeShortcutRegistration {
     modifiers: u16,
 }
 
+pub(crate) fn first_draft_guard(
+    surface: &Rc<Surface>,
+) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+    HOT_KEYS.with(|h| {
+        let keys = h.try_borrow().ok()?;
+        let mut candidates = keys.iter().filter_map(|key| {
+            let Delivery::Native(delivery) = &key.delivery else {
+                return None;
+            };
+            Rc::ptr_eq(&key.surface.upgrade()?, surface).then_some(())?;
+            delivery.owner.take_first()
+        });
+        let guard = candidates.next()?;
+        candidates.next().is_none().then_some(guard)
+    })
+}
+
 impl NativeShortcutRegistration {
+    /// The exact Win32 key and modifier mask that passed WM_HOTKEY validation.
+    pub fn registered_chord(self) -> (u16, u16) {
+        (self.vk, self.modifiers)
+    }
+
+    /// Synchronous focus for an existing internal draft only. A dispatched
+    /// request consumes the hotkey irrespective of the OS return value.
+    pub fn recall_visible_draft(self, current: impl Fn() -> bool) -> bool {
+        self.draft_surface()
+            .is_some_and(|surface| crate::app_window::recall_draft(&surface, current))
+    }
+
     fn draft_surface(self) -> Option<Rc<Surface>> {
         HOT_KEYS.with(|h| {
             h.try_borrow()
@@ -111,6 +156,11 @@ impl NativeShortcutRegistration {
         let surface = self.draft_surface()?;
         crate::app_window::draft_entry::arm(&surface, previous, until, Box::new(original), trace)
     }
+    /// UI thread only. Metadata for the existing opt-in draft diagnostics.
+    pub fn draft_show_stage(self) -> Option<u8> {
+        crate::app_window::draft_show_stage(self.draft_surface()?.as_ref())
+    }
+
     /// UI thread only. Returns (explicit focus reached platform, foreground,
     /// draft input active, OS activation result) for the sole visible draft.
     pub fn draft_focus_snapshot(
@@ -547,5 +597,25 @@ mod tests {
             [ordinary, unrelated, successor]
         );
         assert!(matches!(&remaining[0].delivery, Delivery::Menu(7)));
+    }
+}
+
+#[cfg(test)]
+mod first_focus_tests {
+    use super::*;
+    #[test]
+    fn one_opening_cannot_survive_its_guard_or_registration() {
+        let owner = NativeShortcutOwner::default();
+        let check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        owner.arm_first_draft(&check);
+        assert!(owner.take_first().unwrap()());
+        assert!(owner.take_first().is_none());
+        owner.arm_first_draft(&check);
+        drop(check);
+        assert!(owner.take_first().is_none());
+        let next: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
+        owner.arm_first_draft(&next);
+        owner.revoke();
+        assert!(owner.take_first().is_none());
     }
 }

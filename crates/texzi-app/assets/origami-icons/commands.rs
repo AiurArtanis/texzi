@@ -3,7 +3,6 @@
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("texzi.appearance.dark", "moon-dark"),
     ("texzi.appearance.light", "sun-light"),
-    ("texzi.blitz.collect", "blitz-collect"),
     ("texzi.compare.open", "compare-docs"),
     ("texzi.edit.copy", "copy"),
     ("texzi.edit.copyLineDown", "duplicate-line-down"),
@@ -85,6 +84,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("texzi.tab.reopenClosed", "tab-reopen"),
     ("texzi.text.transform", "text-transform"),
     ("texzi.tools.formatDocument", "file-code"),
+    ("texzi.updates.open", "update-download"),
     ("texzi.view.exitZen", "zen-exit"),
     ("texzi.view.openPagedPreview", "paged-preview"),
     ("texzi.view.pageZoomIn", "zoom-in"),

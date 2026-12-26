@@ -472,6 +472,7 @@ pub(crate) struct Rv {
     /// What that drag shows: a column's or row's new size, a drop line.
     pub(crate) table_preview: Signal<Option<TablePreview>>,
     pub(crate) hovered_table_cell: Signal<Option<u64>>,
+    pub(super) hovered_table_row: super::table::HoveredRow,
     /// The selection a touch made, its handles and edit menu.
     pub(crate) touch: super::touch::Touch,
     /// Per-block `(selected, focused)` state, notified only for changed blocks.
@@ -565,6 +566,7 @@ impl Rv {
             table_gesture: Rc::default(),
             table_preview: signal(None),
             hovered_table_cell: signal(None),
+            hovered_table_row: Default::default(),
             touch: super::touch::Touch::new(),
             active_blocks: Rc::default(),
             sel_rects: Rc::default(),
@@ -721,16 +723,32 @@ impl Rv {
             }
         });
         self.watch_outline();
-        // Scrolls the selection into view once its place is known.
+        // A restored selection predates this view's scroll requests. Only its
+        // table needs horizontal reveal; preserve the document reading anchor.
+        let initial_cell = Cell::new({
+            let state = self.st.borrow();
+            let sel = state.selection();
+            self.props.markdown_table_layout.get_untracked()
+                && sel.empty()
+                && sel.as_text().is_some()
+                && cell_around(sel.resolved_head()).is_some()
+        });
         let rv = self.clone();
         effect(move || {
             rv.layout_rev.get();
-            rv.sel_rev.get();
+            let selection_changed = rv.sel_rev.get() != 0;
             rv.viewport.get();
             if rv.scroll_pending.get() {
+                initial_cell.set(false);
                 rv.content_height.get();
                 rv.block_heights_rev.get();
                 untracked(|| rv.scroll_into_view());
+            } else if initial_cell.get() {
+                if selection_changed || rv.composition.get().is_some() {
+                    initial_cell.set(false);
+                } else if rv.initial_y.get().offset().is_none() {
+                    initial_cell.set(untracked(|| rv.initial_cell_needs_layout()));
+                }
             }
         });
         let rv = self.clone();
@@ -3558,6 +3576,71 @@ impl Rv {
             sel.from()
         };
         self.node_box(pos)
+    }
+
+    // Return true only while waiting for real frames and line geometry.
+    // Never materialize an offscreen block or retry after user scrolling.
+    fn initial_cell_needs_layout(&self) -> bool {
+        let state = self.st.borrow();
+        let sel = state.selection();
+        let current = self.session.state();
+        if !current.doc().ptr_eq(state.doc()) || current.selection() != sel {
+            return false;
+        }
+        let Some(cell) = cell_around(sel.resolved_head()) else {
+            return false;
+        };
+        let Some(table) = self.tree.borrow().id_at(cell.before(cell.depth - 1)) else {
+            return false;
+        };
+        let geo = self.geo.borrow();
+        let Some((offset, width)) = geo.table_scroll.get(&table) else {
+            return true;
+        };
+        if *offset != px(0.) {
+            return false;
+        }
+        if *width <= px(0.)
+            || self.viewport.get_untracked().height <= px(0.)
+            || geo
+                .table_scroll_handles
+                .get(&table)
+                .and_then(|h| h.node())
+                .is_none()
+        {
+            return true;
+        }
+        let Some(bounds) = node_box(&self.tree.borrow(), &geo, &state, cell.pos) else {
+            return true;
+        };
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return true;
+        }
+        // Offscreen columns can have real cell frames but no shaped lines
+        // until they enter the horizontal viewport. Reveal the whole cell
+        // when it fits; reserve exact caret geometry for oversized cells.
+        let target = if bounds.size.width <= *width {
+            bounds
+        } else {
+            if !geo
+                .text_at(sel.head())
+                .and_then(|id| geo.text_box(id))
+                .is_some_and(|(_, t)| t.owner.is_some() && t.geometry.is_some())
+            {
+                return true;
+            }
+            let Some(caret) = geo.caret_rect(sel.head(), sel.affinity()) else {
+                return true;
+            };
+            caret
+        };
+        drop(geo);
+        let (inset, size) = self.visible_viewport();
+        let top = self.scroll_y.get_untracked() + inset;
+        if target.origin.y < top + size.height && target.bottom() > top {
+            self.scroll_selected_cell(&state, target);
+        }
+        false
     }
 
     fn scroll_selected_cell(&self, state: &EditorState, caret: Bounds<Points>) {

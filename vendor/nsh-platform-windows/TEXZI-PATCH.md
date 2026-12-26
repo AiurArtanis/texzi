@@ -315,6 +315,12 @@ workbench's `disabled_image_is_pickable_but_not_a_keyboard_stop`.
 
 The opt-in manual probe carries the editor paint offset on the matching engine batch. Only the bound scroll and a frame for its own paint layer can attest which queued request supplied a rounded pixel. Present, activity, direction and final queue checks stay in force. Test rounded_neighbours and only_the_bound_scroll.
 
+For #297 a successful forward Present matching that batch can also settle
+one remaining request exactly equal to the rounded-up painted endpoint.
+It counts one movement frame regardless of whether the final tick arrived
+before or after Present. Repaints, stale submissions, ambiguous offsets
+and longer tails do not qualify. See exact_wheel_endpoint tests.
+
 ## Synthetic rich edit phase boundaries (#129, #226)
 
 On the existing ten-edit rich COST1 gate only, carry an in-process batch stamp
@@ -328,14 +334,22 @@ including stale packets, missing markers, overlap and ordinary-stream rejection.
 
 ## Explorer selection (#252)
 
-The STA reveal request parses the checked DOS/UNC path once. It removes
-the last ID from an ILClone and passes the parent plus exactly one child
-borrowed from the original to SHOpenFolderAndSelectItems. Both allocations
-use CoTaskMemFree. Parser and dispatch failures propagate without retry.
-See explorer_selection_uses_the_inactive_tab_identity and
-reveal_passes_one_relative_child_and_propagates_shell_failure. The latter
-recombines the actual Shell lists without opening Explorer. Only an
-independent Explorer observation can verify visible selection.
+The STA reveal request parses the checked DOS/UNC path once with
+SHParseDisplayName and passes its absolute PIDL to SHOpenFolderAndSelectItems
+with cidl=0, no children and no flags. The parent/child form opened the
+right directory without selecting an item on Server 2025. The absolute
+form also left both rows unselected. On the same STA, after an accepted
+request from the foreground workbench, observe the resulting foreground
+Shell view for up to 1.5 seconds between COM calls. Only a unique visible
+active view of the exact immediate parent with an empty selection and the
+same child present twice may receive one IShellView::SelectItem. Keep
+both file and parent pinned and recheck their IDs, foreground and input
+tick. No window activation, synthetic input, deselection or second attempt.
+COM calls themselves can outlast the observation budget. Unavailable
+observation preserves the original dispatch result. Neither API return
+proves actual highlighting; verify in Explorer. Test coverage includes
+reveal_passes_absolute_item_and_propagates_shell_failure and
+replacement_at_the_same_name_or_in_a_replaced_folder_cancels_selection.
 
 ## Italic text leaf overhang (#271)
 
@@ -397,3 +411,79 @@ draft. A positive popup result still vetoes a lift. For the existing
 opt-in Blitz diagnostics only, report the first level
 request outcome and first withdrawal reason as bounded categories. No
 window identifiers, popup details, coordinates or text are recorded.
+
+## Texzi v0.7.3 - Blitz first focus (#164)
+
+The native registration retains a weak, single-use guard for the bound
+draft. After first paint and nonactivating show, check the attached input
+and original foreground before one ordinary focus request. An already
+visible empty internal draft can consume the hotkey on the native stack.
+Neither route grants writeback, retries activation or changes other windows.
+Only the existing opt-in diagnostic reads the draft first-show stage.
+It distinguishes a missing guard, input readiness, a declined guard and
+the OS request without reading text or returning window identities.
+For a guarded first show, defer reentrant state reports until the
+original foreground check decides the sole request. Keep only a weak
+reference during ShowWindow so cancellation cannot resurrect a guard.
+
+### Long mixed-script DirectWrite cost (#129, #279)
+
+Keep DirectWrite for all glyphs, wrapping and metrics. A long, single-style,
+leading LTR leaf with a small independent-scalar alphabet may use bounded
+native layouts from 768 Ki UTF-16 units. Include ASCII punctuation and a
+bounded set of Chinese punctuation. Require at least 32 Ki units in each
+accepted fragment, including the last. Short tails can resolve fallback
+runs differently. Wrapped joins require a measured space break and matching
+overlap. Skip impossible tails when there cannot be two lexical breaks
+for the last probe. Keep recording the complete accepted fragments, but
+limit temporary overlap recordings to those three lines, preserving the
+running text offset even for discarded glyph runs.
+
+Within a single call at a fixed width, only if the entire next non-final
+probe (including overlap) equals the current probe in UTF-16, carry its
+two DirectWrite layouts forward for that iteration. This uses the same
+single span and native format. Recheck both joins, run positions and
+widths as usual. The two temporary layouts do not escape this call.
+Leave unwrapped text on its existing path, including long single
+lines. Fall back to the whole layout for custom spacing, complex context,
+clipping, uncertain joins and native call failures. Storage is confined to one prepared text. Never retain an
+unrelated document, a previous revision or a previous soft-wrap width.
+
+Check text::long_ltr against the native whole layout before changing these
+limits. Compare the mounted single_markdown_paragraph_edit_and_undo and
+single_line_source_scale opt-in fixtures under the same profile.
+
+### Unbroken source paint windows (#282)
+
+The editor can ask DWriteTextEngine::source_window to verify a plain
+unwrapped row. Compare every scalar's native font face, size, cluster
+index, glyph, advance and offsets against the complete native row.
+Retain at most 256 distinct scalar shapes. Do not cache the text or its
+full layout. Unknowns, substitutions, repeated clusters and direction
+changes refuse the window. Keep the normal path for other editors.
+
+Check native_source_end_hit_on_long_rows with the real canvas provider,
+including End, insertion and deletion, middle hit, Home and first deletion.
+
+## Registered chord for first draft presentation (#164)
+
+Expose the registered virtual key and modifier mask from the existing native
+registration. This keeps the application from remapping a key under a changed
+keyboard layout. No change to registration, delivery, or window activation.
+
+For #252 the request STA checks readiness for at most 1.5 seconds after Shell acceptance, capped at four seconds from capture, retaining the original input tick throughout.
+
+For #297 the synthetic wheel recorder retains an advancing Present across
+one fractional remainder only until the next observation. An immediate
+exact endpoint on the same bound layer can finish that frame at its
+original timestamp. No repaint, timeout or extra frame counts as motion.
+
+For #252 verify membership using the active view's enumerated child PIDLs.
+Details layouts need not expose coordinates. Require a unique matching
+absolute PIDL in both snapshots, retain the original file and folder pins,
+and select the fresh child once under the existing foreground/input guards.
+
+For #252 recheck the first matching browser's active view immediately,
+without sleeping or searching the global ShellWindows collection again.
+Both listings, the view HWND, original file and folder, empty selection,
+input, foreground and both existing deadlines remain mandatory.

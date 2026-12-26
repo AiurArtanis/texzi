@@ -4,11 +4,11 @@ mod activity_geometry_tests;
 mod blitz;
 #[cfg(windows)]
 pub(crate) use blitz::{BLITZ_KEYBOARD_INPUT_ID, WORK_AREA_WINDOW};
+mod bookmarks;
 mod bookshelf;
 mod bookshelf_new_file;
 mod breadcrumbs;
 mod caption_art;
-mod collect;
 mod compare_docs;
 mod directory_watch;
 mod draft_close;
@@ -21,6 +21,7 @@ mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+mod reading;
 use sidebar_search::results;
 mod hints;
 #[cfg(all(test, windows))]
@@ -28,6 +29,7 @@ mod icon_slot_tests;
 mod language_picker;
 mod large_file;
 mod line_endings;
+mod link_completion;
 mod list_display;
 mod mode_switch;
 pub(crate) mod notifications;
@@ -68,6 +70,7 @@ mod update_msix;
 mod update_native;
 mod update_release;
 mod updates;
+pub(crate) mod viewer;
 mod wiki_navigation;
 pub(crate) mod window_metrics;
 mod workbench_chrome;
@@ -359,6 +362,7 @@ struct Document {
     import_complete: Cell<bool>,
     body: ElementRef,
     page_zoom: workspace_motion::PageZoom,
+    reading: reading::State,
     auxiliary: outline_panel::PaneState,
 }
 // Use the tested, opaque contrast pair only on syntax-highlighted source.
@@ -736,14 +740,15 @@ struct Shell {
     line_endings_cancel: ElementRef,
     goto_line: goto_line::State,
     compare: Rc<compare_docs::State>,
-    collect: Rc<collect::State>,
     results: results::State,
+    viewer: viewer::State,
     language_picker: language_picker::State,
     text_transform: text_transform_panel::State,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
     quick_all_miss: Signal<bool>,
     quick_generation: Cell<u64>,
+    link_index_epoch: Cell<u64>,
     quick_focus_origin: RefCell<Option<QuickFocusOrigin>>,
     quick_command: ComponentRef<nsh_base::Command>,
     quick_composing: Signal<bool>,
@@ -761,6 +766,7 @@ struct Shell {
     draft_close_focus_epoch: Cell<u64>,
     auto_saving: Signal<Option<u64>>,
     saving_explicitly: Signal<bool>,
+    save_clock: Signal<Option<Rc<save_status::SaveClock>>>,
     last_save_receipt: Signal<Option<save_status::SaveReceipt>>,
     split: Signal<Option<Rc<Document>>>,
     shelf_pair: Signal<Option<split_tabs::ShelfPair>>,
@@ -863,7 +869,11 @@ impl Shell {
             .with(|ds| ds.iter().find(|d| d.id == self.active.get()).cloned())
     }
     fn current(&self) -> Option<Rc<Document>> {
-        if self.settings_active() || self.results.active.get().is_some() {
+        if self.settings_active()
+            || self.viewer.active.get()
+            || self.viewer.expanded()
+            || self.results.active.get().is_some()
+        {
             return None;
         }
         self.selected_document()
@@ -913,6 +923,7 @@ impl Shell {
         }
         self.leave_editor_document(None);
         self.goto_line.advance_focus();
+        self.viewer.deactivate(self);
         self.results.active.set(None);
         self.settings_tab.set(SettingsTab::Active);
         if reveal_target {
@@ -955,6 +966,7 @@ impl Shell {
     }
 
     fn show_documents(&self) {
+        self.viewer.deactivate(self);
         self.results.active.set(None);
         if self.settings_active() {
             // Changing tabs can leave the numeric input without delivering Blur.
@@ -970,10 +982,10 @@ impl Shell {
         }
         // Re-selecting the visible tab leaves its editor mounted, so no mount
         // callback will take focus back from the tab button.
-        let from_settings = self.settings_active();
+        let remount = self.settings_active() || self.viewer.active.get();
         let reselect = self.active.get() == id && !self.second_active.get();
         self.activate_primary(id);
-        if from_settings {
+        if remount {
             self.restore_editor_focus();
         } else if reselect && !self.modal.get() && !self.panel.with(|mode| is_quick_panel(mode)) {
             self.focus_active_page();
@@ -1192,17 +1204,19 @@ impl Shell {
 
     fn source_font_size(&self) -> f32 {
         self.preference(settings::FONT_SIZE).as_u64().unwrap() as f32
+            / window_metrics::ui_scale(&self.settings)
     }
 
     fn rich_body_font_size(&self) -> f32 {
         let (size, scope) = self
             .settings
             .effective(settings::FONT_SIZE, self.root.get().as_deref());
-        if scope == "默认" {
+        let points = if scope == "默认" {
             font_size("richBody")
         } else {
             size.as_u64().unwrap() as f32
-        }
+        };
+        points / window_metrics::ui_scale(&self.settings)
     }
 
     fn source_font_family(&self, doc: &Document) -> String {
@@ -1290,14 +1304,15 @@ impl Shell {
             line_endings_cancel: element_ref(),
             goto_line: goto_line::State::new(),
             compare: Rc::new(compare_docs::State::new()),
-            collect: Rc::new(collect::State::new()),
             results: results::State::new(),
+            viewer: viewer::State::new(),
             language_picker: language_picker::State::new(),
             text_transform: text_transform_panel::State::new(),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
             quick_all_miss: signal(false),
             quick_generation: Cell::new(0),
+            link_index_epoch: Cell::new(0),
             quick_focus_origin: RefCell::new(None),
             quick_command: component_ref(),
             quick_composing: signal(false),
@@ -1315,6 +1330,7 @@ impl Shell {
             draft_close_focus_epoch: Cell::new(0),
             auto_saving: signal(None),
             saving_explicitly: signal(false),
+            save_clock: signal(None),
             last_save_receipt: signal(None),
             split: signal(None),
             shelf_pair: signal(None),
@@ -1560,7 +1576,8 @@ impl Shell {
         let source_escape = {
             let escape = s.clone();
             computed(move || {
-                escape.zen_source_escape()
+                escape.viewer.expanded()
+                    || escape.zen_source_escape()
                     || (((escape.navigation_drawer_open() && !escape.settings_active())
                         || escape
                             .current()
@@ -1606,7 +1623,7 @@ impl Shell {
             self.window
                 .state()
                 .map_or(880.0, |state| state.content_bounds.size.width.0)
-        })
+        }) / window_metrics::ui_scale(&self.settings)
     }
 
     fn content_height(&self) -> f32 {
@@ -1614,11 +1631,12 @@ impl Shell {
             self.window
                 .state()
                 .map_or(600.0, |state| state.content_bounds.size.height.0)
-        })
+        }) / window_metrics::ui_scale(&self.settings)
     }
 
     fn title_room(&self) -> f32 {
-        self.content_width() - self.window.title_bar().right.0
+        self.content_width()
+            - self.window.title_bar().right.0 / window_metrics::ui_scale(&self.settings)
     }
 
     fn quick_panel_width(&self) -> Points {
@@ -1914,6 +1932,7 @@ impl Shell {
             import_complete: Cell::new(false),
             body: self.owner.run(element_ref),
             page_zoom: self.owner.run(workspace_motion::PageZoom::new),
+            reading: Default::default(),
             auxiliary: self.owner.run(outline_panel::PaneState::new),
         })
     }
@@ -2050,6 +2069,7 @@ impl Shell {
                                 pinned: pin,
                             },
                         );
+                        bookmarks::moved(&shell, &old, &new);
                         shell.bind_saved_path(&doc, &new);
                         changed = true;
                     }
@@ -2087,7 +2107,9 @@ impl Shell {
         if id == "texzi.view.toggleFullScreen" && self.zen.get() {
             return Some(crate::i18n::text("shell.exitZenModeFirst").into());
         }
-        if self.settings_blocks_command(id) {
+        if ((self.viewer.active.get() || self.viewer.expanded()) && document_action(id))
+            || self.settings_blocks_command(id)
+        {
             return Some(crate::i18n::text("shell.switchBackToADocumentFirst").into());
         }
         if self.current().is_some_and(|doc| !doc.editable_body_ready())
@@ -2345,6 +2367,10 @@ impl Shell {
     }
 
     fn open_canonical_file(self: &Rc<Self>, path: PathBuf) -> Result<(), String> {
+        if viewer::supports(&path) {
+            viewer::open(self, path);
+            return Ok(());
+        }
         self.open_canonical_with_view(path, None).map(|_| ())
     }
 
@@ -2978,7 +3004,9 @@ impl Shell {
         });
     }
     fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
+        bookmarks::saved(self, doc, path);
         self.pin_file_location(doc.id, path);
+        save_status::show_clock(self, doc.id);
         self.last_save_receipt.set(Some(save_status::SaveReceipt {
             doc_id: doc.id,
             saved_path: path.to_owned(),
@@ -3555,6 +3583,7 @@ impl Shell {
         }
         if target == Target::Settings && self.settings_tab.get() != SettingsTab::Closed {
             self.settings_pane.set(Some(edge));
+            self.viewer.deactivate(self);
             self.results.active.set(None);
             self.settings_tab.set(SettingsTab::Active);
             self.restore_editor_focus();
@@ -3645,6 +3674,7 @@ impl Shell {
         let controls = RichControlSet::new(&gate, &source);
         let wrap = signal(doc.wrap.get());
         Ok(Rc::new(Document {
+            reading: Default::default(),
             id: doc.id,
             untitled_number: Cell::new(doc.untitled_number.get()),
             path: doc.path,
@@ -3708,7 +3738,9 @@ impl Shell {
         }
     }
     fn focus_active_page(&self) {
-        if self.results.active.get().is_some() {
+        if self.viewer.active.get() {
+            self.viewer.focus.focus();
+        } else if self.results.active.get().is_some() {
             self.results.focus();
         } else if self.settings_active() {
             self.settings_view.focus();
@@ -3787,6 +3819,10 @@ impl Shell {
     }
 
     fn handle_escape(self: &Rc<Self>) {
+        if self.viewer.expanded() {
+            viewer::exit_full(self);
+            return;
+        }
         if self.settings_view.cancel_recording() {
             return;
         }
@@ -3803,8 +3839,6 @@ impl Shell {
         let panel = self.panel.get();
         if panel == "folder" && self.search_help.get_untracked() {
             self.search_help.set(false);
-        } else if panel == collect::PANEL {
-            collect::cancel(self);
         } else if panel == goto_line::PANEL {
             goto_line::escape(self);
         } else if panel == language_picker::PANEL {
@@ -3820,6 +3854,8 @@ impl Shell {
         } else if self.navigation_drawer_open() {
             self.close_navigation_drawer();
             self.restore_editor_focus();
+        } else if self.viewer.active.get() {
+            viewer::close(self);
         } else if self.zen.get() {
             self.set_zen(false);
         }
@@ -3836,7 +3872,6 @@ impl Shell {
             || matches!(
                 panel.as_str(),
                 compare_docs::PANEL
-                    | collect::PANEL
                     | goto_line::PANEL
                     | text_transform_panel::PANEL
                     | language_picker::PANEL
@@ -3867,7 +3902,6 @@ impl Shell {
                         && (!matches!(
                             panel.as_str(),
                             compare_docs::PANEL
-                                | collect::PANEL
                                 | goto_line::PANEL
                                 | text_transform_panel::PANEL
                                 | language_picker::PANEL
@@ -4004,7 +4038,9 @@ impl Shell {
             }
             return;
         }
-        if self.settings_blocks_command(id) {
+        if ((self.viewer.active.get() || self.viewer.expanded()) && document_action(id))
+            || self.settings_blocks_command(id)
+        {
             return;
         }
         if self.current().is_some_and(|d| d.gate.busy()) {
@@ -4106,6 +4142,11 @@ impl Shell {
         }
     }
     fn run_ready(self: &Rc<Self>, id: &str) {
+        if self.viewer.expanded() && matches!(id, "texzi.view.toggleFullScreen" | "texzi.tab.close")
+        {
+            viewer::exit_full(self);
+            return;
+        }
         if let Some(option) = find_panel::Toggle::command(id) {
             find_panel::change(self, option);
             return;
@@ -4133,6 +4174,10 @@ impl Shell {
             "texzi.folder.close" => self.close_workspace(),
             "texzi.window.close" => self.close_window(),
             "texzi.tab.close" => {
+                if self.viewer.active.get() {
+                    viewer::close(self);
+                    return;
+                }
                 if let Some(id) = self.results.active.get() {
                     results::close(self, id);
                     return;
@@ -4221,6 +4266,10 @@ impl Shell {
             "texzi.commandPalette.open" => self.open_spotlight(QuickScope::Commands),
             "texzi.navigation.spotlight" => self.open_spotlight(QuickScope::All),
             "texzi.navigation.quickOpen" => self.open_spotlight(QuickScope::Files),
+            "texzi.updates.open" => {
+                self.settings_view.open_updates();
+                self.open_settings(true);
+            }
             "texzi.settings.open" => {
                 self.settings_view.open_appearance();
                 self.open_settings(true);
@@ -4228,7 +4277,6 @@ impl Shell {
             "texzi.view.openPagedPreview" => large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
             "texzi.compare.open" => compare_docs::open(self),
-            "texzi.blitz.collect" => collect::open(self),
             "texzi.find.openResultsAsDocument" => results::open(self),
 
             text_transform_panel::FORMAT => text_transform_panel::open_format(self),
@@ -4345,6 +4393,9 @@ impl Shell {
                         (retiring_rich && doc.displayed_rich() && doc.gate.session().is_focused())
                             .then(|| shell.goto_line.focus_epoch());
                     let viewport_top = doc.viewport_caret_top();
+                    let reading = (!restore_position && viewport_top.is_none())
+                        .then(|| reading::capture_mode(&doc))
+                        .flatten();
                     let trace = std::env::var_os("TEXZI_TRACE_IME").as_deref()
                         == Some(std::ffi::OsStr::new("1"));
                     if trace {
@@ -4381,7 +4432,7 @@ impl Shell {
                             && (!retiring_rich || retiring_focus == Some(focus_epoch));
                         if target_rich {
                             if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
-                                if !restore_position {
+                                if !restore_position && !reading::restore_mode(&doc, reading) {
                                     api.reveal_primary_caret(viewport_top);
                                 }
                                 if active {
@@ -4389,7 +4440,9 @@ impl Shell {
                                 }
                             }
                         } else if let Some(api) = doc.reference.api::<EditorApi>() {
-                            api.reveal_primary_caret(viewport_top);
+                            if !reading::restore_mode(&doc, reading) {
+                                api.reveal_primary_caret(viewport_top);
+                            }
                             if active {
                                 api.focus();
                             }
@@ -4611,7 +4664,7 @@ pub(crate) fn supported(id: &str) -> bool {
         || source_command(id).is_some()
         || matches!(
             id,
-            "texzi.compare.open" | "texzi.blitz.collect" | "texzi.find.openResultsAsDocument"
+            "texzi.compare.open" | "texzi.find.openResultsAsDocument"
         )
         || matches!(
             id,
@@ -4644,6 +4697,7 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.navigation.spotlight"
                 | "texzi.navigation.quickOpen"
                 | "texzi.settings.open"
+                | "texzi.updates.open"
                 | "texzi.view.openPagedPreview"
                 | "texzi.navigation.gotoLine"
                 | text_transform_panel::FORMAT
@@ -4809,6 +4863,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             && shell.current().is_some_and(|d| Rc::ptr_eq(&d, &pane))
     });
     provide_context(doc.source.buffer());
+    reading::bind(&s, &doc);
     let document = doc.id;
     let reference = doc.reference;
     let rich_reference = doc.rich_reference;
@@ -4936,6 +4991,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             return None;
         }
         window_metrics::responsive_client_width().and_then(|client| {
+            let client = client / window_metrics::ui_scale(&s.settings);
             let side = window_metrics::sidebar_width(client, s.sidebar_preference(), false);
             // Both group margins, the paper border and a rounding allowance.
             let width = client - metric("rail") - side - 2.0 * (4.0 + shell_border().0);
@@ -4996,7 +5052,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     // A zero-width layout is a real report. Only before the first report can
     // a normal, inline sidebar seed the table tracks from the paper cap.
     let provisional = signal(initial_table);
+    let table_preferences = s.clone();
     let table_display_width = computed(move || {
+        if table_preferences.preference(settings::FIT_TABLES) == false {
+            return None;
+        }
         let paper = match provisional.get() {
             Some(limit) => reading_width.get().map_or(limit, |w| w.0.min(limit)),
             None => paper_size.get().width.0,
@@ -5144,6 +5204,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     escape.zen,
                     Rc::new(move || material.mode_glass_allowed()),
                 );
+                viewer::provide(&escape, &focus_doc, second);
                 crate::raw_block_controls::provide(rich.clone(), controls_owner, focus.clone());
                 let table = table_hud::TableHud::new(escape.clone(), focus_doc.clone(), second);
                 let slash = rich_slash::SlashPicker::new(escape.clone(), focus_doc.clone(), second);
@@ -5328,7 +5389,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.line_number = Some("text-(--muted-readable)".into());
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
                 classes.active_line = Some("bg-(--paper-active-line)".into());
+                let links = link_completion::Provider::new(&source_focus_shell, &source_focus_doc);
                 let editor = nsh_base::editor::editor()
+                    .completion(move || markdown.get())
+                    .completion_trigger_characters(vec!["](".into(), "#".into(), "/".into(), ".".into(), " ".into(), "\\".into()])
+                    .on_completion_request(move |request: &nsh_base::editor::EditorCompletionRequest| links.request(request))
                     .styles(move || source_selection_style(syntax.get()))
                     .application_shortcuts(move || shortcut_table.with(shortcut_routes::retired_editor_keys))
                     .initial_scroll_offset(initial_scroll)
@@ -5760,6 +5825,9 @@ fn document_paper(
 }
 
 fn groups(s: Rc<Shell>) -> AnyElement {
+    if s.viewer.active.get() {
+        return viewer::body(s).into_element();
+    }
     if let Some(id) = s.results.active.get() {
         return results::body(s, id).into_element();
     }
@@ -5877,6 +5945,7 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
             if normal_start {
                 shell.updates.watch_install_result(&shell);
             }
+            shell.updates.watch_native(&shell);
             if shell
                 .preference(settings::UPDATE_CHECK_ON_STARTUP)
                 .as_bool()
@@ -5899,6 +5968,7 @@ fn title_bar(
 ) -> impl IntoElement {
     let focus_scope = shell.goto_line.chrome_focus();
     let window = shell.window.clone();
+    let caption_scale = shell.settings.clone();
     let workspace = shell.clone();
     let search = shell.clone();
     let sidebar = shell.clone();
@@ -5924,7 +5994,7 @@ fn title_bar(
             .items_center()
             .h(px(metric("title")))
             .flex_shrink_0()
-            .pr(move || window.title_bar().right)
+            .pr(move || px(window.title_bar().right.0 / window_metrics::ui_scale(&caption_scale)))
             .border_b(shell_border)
             .border_color(shell_divider)
             .test_id("texzi.frame.caption")
@@ -6117,6 +6187,16 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
                     .into_element(),
                 );
             }
+            let saved = shell.clone();
+            entries.push(
+                breadcrumbs::file_row("history", bookmarks::title().into(), false)
+                    .accessibility_label(bookmarks::title())
+                    .on_select(move |_: &()| {
+                        saved.open_spotlight(QuickScope::All);
+                        saved.palette_query.set(bookmarks::title().into());
+                    })
+                    .into_element(),
+            );
             scroll().max_h(px(142.0)).child(
                 view()
                     .w_full()
@@ -6773,6 +6853,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
     let tab_name_shell = s.clone();
     let active = s.active;
     let result_active = s.results.active;
+    let viewing = s.viewer.active;
     let settings_tab = s.settings_tab;
     let tab = s.clone();
     let close = s.clone();
@@ -6792,6 +6873,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         .border_color(move || {
             if active.get() == id
                 && settings_tab.get() != SettingsTab::Active
+                && !viewing.get()
                 && result_active.get().is_none()
             {
                 shell_divider()
@@ -6807,6 +6889,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         .bg(move || {
             if active.get() == id
                 && settings_tab.get() != SettingsTab::Active
+                && !viewing.get()
                 && result_active.get().is_none()
             {
                 current_color("tab-active-bg")
@@ -6830,6 +6913,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                     color(
                         if active.get() == id
                             && settings_tab.get() != SettingsTab::Active
+                            && !viewing.get()
                             && result_active.get().is_none()
                         {
                             "selected-text"
@@ -6847,6 +6931,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 .selected(move || {
                     active.get() == id
                         && settings_tab.get() != SettingsTab::Active
+                        && !viewing.get()
                         && result_active.get().is_none()
                 })
                 .child(dynamic(move || {
@@ -6889,6 +6974,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                     move || {
                         active.get() == id
                             && settings_tab.get() != SettingsTab::Active
+                            && !viewing.get()
                             && result_active.get().is_none()
                     },
                     move || tab_actions::request_close(&close, target),
@@ -6898,6 +6984,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         .child(tab_ribbon(move || {
             active.get() == id
                 && settings_tab.get() != SettingsTab::Active
+                && !viewing.get()
                 && result_active.get().is_none()
         }))
 }
@@ -6917,7 +7004,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let inset = s.clone();
     let compact = s.clone();
     let left = s.clone();
-    let right = s.window.clone();
+    let right = s.clone();
     view()
         .element_ref(&s.goto_line.chrome_focus())
         .accessibility_elements_hidden(spotlight_covers_controls(s.panel))
@@ -6937,7 +7024,11 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .pointer_events(PointerEvents::BoxNone)
                     .top_0()
                     .left(move || px(TITLE_ICON_WIDTH + left.title_workspace_slot()))
-                    .right(move || px(right.title_bar().right.0 + TITLE_DRAG_MIN))
+                    .right(move || {
+                        px(right.window.title_bar().right.0
+                            / window_metrics::ui_scale(&right.settings)
+                            + TITLE_DRAG_MIN)
+                    })
                     .h(px(metric("title")))
             },
         )
@@ -7190,6 +7281,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     });
     let panels = s.clone();
     let quick = s.clone();
+    // Remount only when the presentation changes. Reading the settings
+    // object here through compact_menu inside dynamic would discard the
+    // focused command input on every inline preference change.
+    let quick_layout = s.clone();
+    let compact_quick = computed(move || quick_layout.compact_menu());
     let status_shell = s.clone();
     let zen_footer = s.clone();
     let drop_shell = s.clone();
@@ -7394,10 +7490,21 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         .flatten()
                 })),
         );
+    let preferences = s.settings.clone();
+    let ui = computed(move || window_metrics::ui_scale(&preferences));
     crate::origami::mica_shell(view())
         .element_ref(&s.draft_dialog_host)
         .relative()
-        .size_full()
+        .flex_shrink_0()
+        .w(move || relative(1.0 / ui.get()))
+        .h(move || relative(1.0 / ui.get()))
+        .transform_origin(nsh_core::TransformOrigin {
+            x: relative(0.),
+            y: relative(0.),
+            z: px(0.),
+        })
+        .scale_x(move || ui.get())
+        .scale_y(move || ui.get())
         .text_color(|| color("ink-1"))
         .text_size(px(font_size("bodyUI")))
         .style_when(move || zen.get(), |style| style.bg(|| color("paper")))
@@ -7472,12 +7579,12 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             let shell = s.clone();
             move || fullscreen_zen::exit_pill(shell.clone())
         }))
+        .child(viewer::overlay(s.clone()))
         .child(notifications::layer(s.clone()))
         .child(tab_drag::preview(s.clone()))
         .child(workspace_motion::drop_feedback(s.clone()))
         .child(goto_line::overlay(s.clone()))
         .child(compare_docs::view(s.clone()))
-        .child(collect::view(s.clone()))
         .child(file_actions::rename_overlay(s.clone()))
         .child(when(
             move || zen.get(),
@@ -7557,7 +7664,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         }
                     })
                 })
-                .child(spotlight::quick_panel(quick.clone(), &mode));
+                .child(spotlight::quick_panel(
+                    quick.clone(),
+                    &mode,
+                    compact_quick.get(),
+                ));
             Some(if spotlight {
                 let enter = animated_value(if nsh_core::element::reduce_motion() {
                     1.0
@@ -7773,7 +7884,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 })
             })
             .child(save_status::primary(shell.clone()))
-            .child(save_status::secondary(shell.clone()))
+            .child(updates::badge(shell.clone()))
             .child(notifications::status_badge(shell.notifications.clone()))
             .child(dynamic(move || {
                 let (message, tone) = status.get();
@@ -7867,7 +7978,11 @@ struct FileKind {
 }
 
 fn file_kind(path: &Path) -> Option<FileKind> {
-    if let Some(kind) = source_highlight::identify(path) {
+    // SVG is an image in file lists even though its source uses XML highlighting.
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    if !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        && let Some(kind) = source_highlight::identify(path)
+    {
         let (foreground, surface, tree_icon) = if kind.badge == "MD" {
             ("selected-text", "selected-bg", "markdown-doc")
         } else {
@@ -7880,10 +7995,10 @@ fn file_kind(path: &Path) -> Option<FileKind> {
             tree_icon: Some(tree_icon),
         });
     }
-    let extension = path.extension()?.to_str()?;
-    let (label, foreground, surface) = match extension.to_ascii_lowercase().as_str() {
+    let (label, foreground, surface) = match extension?.to_ascii_lowercase().as_str() {
         "txt" => ("TXT", "ink-2", "paper-subtle"),
         "png" => ("PNG", "success-fg", "paper-subtle"),
+        "svg" => ("SVG", "success-fg", "paper-subtle"),
         "jpg" | "jpeg" => ("JPG", "success-fg", "paper-subtle"),
         _ => return None,
     };
@@ -8178,7 +8293,6 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         .child(
             view()
                 .child(file_actions::root_row(s.clone(), root.clone()))
-                .child(collect::tree::tools(s.clone(), root.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
                 .children(folder_motion::rows(&s, &rows, &|row| {
                     let TreeEntry {
@@ -8217,11 +8331,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                     let drop_shell = s.clone();
                     let drop_path = path.clone();
                     let row_path = path.clone();
-                    let select_root = root.clone();
                     let selected = computed(move || {
-                        if let Some(marked) = collect::tree::marked(&highlighted, &row_path) {
-                            return marked;
-                        }
                         highlighted.current().is_some_and(|d| {
                             d.path.with(|p| {
                                 p.as_ref().is_some_and(|current| {
@@ -8322,9 +8432,6 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                             },
                         ))
                         .on_press(move |_: &()| {
-                            if collect::tree::toggle(&s, &select_root, &path) {
-                                return;
-                            }
                             if directory {
                                 folder_motion::toggle(&s, &path);
                             } else {
@@ -8350,8 +8457,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                         )
                         .into_element()
                     } else {
-                        collect::tree::file(drop_shell, root.clone(), drop_path, button)
-                            .into_element()
+                        button.into_element()
                     }
                 })),
         )
@@ -8629,7 +8735,6 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
         mode.as_str(),
         "" | "folder"
             | compare_docs::PANEL
-            | collect::PANEL
             | goto_line::PANEL
             | text_transform_panel::PANEL
             | language_picker::PANEL

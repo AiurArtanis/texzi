@@ -140,6 +140,10 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 每条为 `TEXZI_WHEEL1 原序号 原事件 原因`，按序号关联 `events.txt`。
 `wheel/notch` 表示接收，`motion` 打开待核队列，`scroll/scroll_more`
 区分 `exact` 精确请求与 `pixel` 唯一像素匹配。重绘不增记帧。
+若本批原始偏移已证实向前呈交，且仅剩一个处于该偏移与已显示像素之间的
+同像素请求，暂存本次判定。下一次观察若恰为同层、同倍率、同手势内的
+精确末点请求，仍按原呈交时间记一次 `scroll/pixel`。若先出现其他动作、
+新图层提交、重绘或结束，保留 `scroll_more` 和未结请求。
 `unmatched` 的 `scale/binding/frame/request` 分别表示比例变化、绑定失效、
 绘制位置变化、帧内请求变化；`expired/invalid/reverse/no_candidate/ambiguous`
 分别表示超过手势区间、非有限值、逆向、无候选、多个候选。

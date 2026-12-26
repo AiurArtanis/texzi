@@ -15,6 +15,7 @@ mod paragraph_drop;
 mod parallel;
 #[cfg(windows)]
 mod pasted_images;
+pub(crate) use pasted_images::relative_href;
 mod prepared;
 mod quiet_clipboard;
 mod quiet_edit;
@@ -28,6 +29,7 @@ mod reading_marks;
 mod selection_history;
 mod slash;
 mod source_handoff;
+mod tags;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
     markdown_adapter::InputBasis,
@@ -72,6 +74,10 @@ pub struct RichOwner {
     equation: Signal<Option<equations::Form>>,
     equation_serial: Cell<u64>,
     pending_equation: Cell<Option<(u64, usize)>>,
+    // Revision, typed tick end and current caret. Never infer an active
+    // double delimiter from an authored single tick or an entity on disk.
+    pending_code_tick: Cell<Option<(u64, usize, usize)>>,
+    pending_tag: Cell<Option<(u64, usize)>>,
     equation_prefix: Cell<Option<(u64, usize)>>,
     auto_cjk_spacing: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
@@ -221,6 +227,7 @@ impl RichOwner {
         plugins.insert(0, parallel::plugin(id));
         plugins.push(footnotes::plugin(id));
         plugins.push(wiki::plugin(id));
+        plugins.push(tags::plugin(id));
         plugins.push(quiet_edit::plugin(id));
         plugins.push(quiet_clipboard::plugin(id));
         plugins.extend(m.plugins_for_external_history());
@@ -241,6 +248,8 @@ impl RichOwner {
             equation: signal(None),
             equation_serial: Cell::new(0),
             pending_equation: Cell::new(None),
+            pending_code_tick: Cell::new(None),
+            pending_tag: Cell::new(None),
             equation_prefix: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
             slash_trigger: Cell::new(SlashTrigger::default()),
@@ -436,6 +445,14 @@ impl RichOwner {
         let previous = self.status.get_untracked();
         let url = match self.link_address(target)? {
             rich_links::LinkAddress::Web(url) => url,
+            rich_links::LinkAddress::Markdown(href) => {
+                return self
+                    .request_markdown(href.to_owned())
+                    .then_some(())
+                    .ok_or_else(|| {
+                        crate::i18n::text("wiki.theDestinationTextIsNotAvailableYet").to_owned()
+                    });
+            }
             rich_links::LinkAddress::Pdf(name) => {
                 let snapshot = self.native.snapshot()?;
                 if snapshot.revision != self.revision.get_untracked()
@@ -564,8 +581,10 @@ impl RichOwner {
             .get_meta(equations::typed::PREFIX)
             .and_then(|v| usize::try_from(v.as_u64()?).ok());
         let finish = tr.get_meta(equations::typed::FINISH).is_some();
+        quiet_edit::inherit_selected_code(&old, &mut tr)?;
         self.projection.borrow().inherit_replacement_link(&mut tr)?;
         let rule_input = tr.get_meta("inputRule$").cloned();
+        let code_tick = tr.get_meta("texziCodeTick").is_some();
         let empty_exit = tr
             .get_meta("texziQuietEmptyExit")
             .and_then(|v| usize::try_from(v.as_u64()?).ok());
@@ -602,6 +621,14 @@ impl RichOwner {
             } else if let Some((range, verified)) = erased_rule {
                 multi_scope = Some(vec![range.clone()]);
                 (vec![(range, String::new())], Some(verified))
+            } else if self.pending_tag.get() == Some((current.revision, old.selection().head()))
+                && old.selection().empty()
+                && rule_input.is_none()
+                && let Some((edit, verified)) =
+                    p.finish_tag_start(old.selection().head(), next.doc(), &applied)
+            {
+                multi_scope = Some(vec![edit.0.clone()]);
+                (vec![edit], Some(verified))
             } else if rule_input.is_none()
                 && let Some((aligned, normalization)) = p.ordered_remainder(&old, &next, &applied)
             {
@@ -745,7 +772,6 @@ impl RichOwner {
                 if typed_state.doc() != next.doc() {
                     let (input_edits, mut typed_projection) = if text == "`"
                         && from == to
-                        && self.slash_trigger.get() != SlashTrigger::DotOrBacktick
                         && let Some(literal) = p.literal_code_close(typed_state.doc(), &meta, from)
                     {
                         literal
@@ -886,6 +912,10 @@ impl RichOwner {
                 && !session.composing()
                 && !self.native.is_composing();
             let before = typed_fallback.as_ref().map_or(&*p, |(_, _, typed)| typed);
+            let new_tag = kind == texzi_document::InputKind::Typing
+                && matches!(edits.as_slice(), [(range, text)] if range.is_empty() && text == "\\#")
+                && old.selection().empty()
+                && old.selection().resolved_head().parent().content().size() == 0;
             let update_result = self.commit_projected(
                 binding,
                 &current,
@@ -939,6 +969,39 @@ impl RichOwner {
             }
             self.native
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
+            self.pending_tag
+                .set(new_tag.then(|| (update.snapshot.revision, next.selection().head())));
+            let head = next.selection().head();
+            let tick = if code_tick {
+                Some(head)
+            } else {
+                self.pending_code_tick
+                    .get()
+                    .and_then(|(revision, tick, cursor)| {
+                        use nsh_base::rich_editor::transform::ReplaceStep;
+                        let [tr] = applied.as_slice() else {
+                            return None;
+                        };
+                        let [step] = tr.steps.as_slice() else {
+                            return None;
+                        };
+                        let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+                        (ordinary
+                            && revision == current.revision
+                            && old.selection().empty()
+                            && old.selection().head() == cursor
+                            && next.selection().empty()
+                            && head > cursor
+                            && step.from == cursor
+                            && step.to == cursor
+                            && !step.structure
+                            && step.slice.content.child_count() == 1
+                            && step.slice.content.child(0).is_text())
+                        .then_some(tick)
+                    })
+            };
+            self.pending_code_tick
+                .set(tick.map(|tick| (update.snapshot.revision, tick, head)));
             let insert = if ordinary {
                 committed_word_insert(&current, &update, &old, &applied)
             } else {
@@ -1428,6 +1491,9 @@ pub(crate) struct FocusSelection {
 }
 
 pub struct ModeGate {
+    // A command may outlive the menu or button that initiated it. The
+    // projected editor's signals and Store subscription belong to this gate.
+    reactive_owner: Owner,
     wiki_images: RefCell<Arc<crate::rich_projection::wiki_images::Scope>>,
     auto_cjk_spacing: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
@@ -1494,6 +1560,7 @@ impl ModeGate {
     }
     pub fn new(source: Rc<NativeView>, rich: Rc<NativeView>) -> Rc<Self> {
         Rc::new(Self {
+            reactive_owner: Owner::current(),
             wiki_images: RefCell::default(),
             pdf_document_path: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
@@ -1860,6 +1927,32 @@ impl ModeGate {
         }
     }
     pub fn edit_raw_block(&self, action: &RawBlockAction) -> Result<(), String> {
+        self.edit_source_range(action.revision, action.source.clone(), |b| {
+            b.has_source_action()
+        })
+    }
+    pub(crate) fn edit_mermaid_block(
+        &self,
+        revision: u64,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        self.edit_source_range(revision, range, |b| {
+            !b.opaque
+                && b.node.ty().name() == "codeBlock"
+                && b.node
+                    .attrs()
+                    .get("language")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| s.split_ascii_whitespace().next())
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+        })
+    }
+    fn edit_source_range(
+        &self,
+        revision: u64,
+        range: std::ops::Range<usize>,
+        permitted: impl Fn(&crate::rich_projection::Block) -> bool,
+    ) -> Result<(), String> {
         if self.busy() {
             return Err("请先完成或取消中文组合，再编辑此块源码".into());
         }
@@ -1870,15 +1963,15 @@ impl ModeGate {
         let owner = active.as_ref().ok_or("正文视图尚未准备完成")?;
         let rich = self.rich.snapshot()?;
         let source = self.source.snapshot()?;
-        if action.revision != owner.revision.get_untracked()
-            || action.revision != rich.revision
-            || action.revision != source.revision
+        if revision != owner.revision.get_untracked()
+            || revision != rich.revision
+            || revision != source.revision
             || !owner
                 .projection
                 .borrow()
                 .blocks
                 .iter()
-                .any(|block| block.has_source_action() && block.source == action.source)
+                .any(|block| block.source == range && permitted(block))
         {
             return Err("该原样块入口已过期，请使用更新后的“编辑源码”".into());
         }
@@ -1888,7 +1981,7 @@ impl ModeGate {
             source.view_epoch,
             ExternalSelections {
                 primary: 0,
-                ranges: vec![(action.source.start, action.source.end)],
+                ranges: vec![(range.start, range.end)],
             },
         )?;
         self.source.fence();
@@ -1909,7 +2002,7 @@ impl ModeGate {
         if self.rich_mode.get() {
             return Ok(());
         }
-        let next = prepare()?;
+        let next = self.reactive_owner.run(prepare)?;
         next.pdf_document_path.set(self.pdf_document_path.get());
         next.auto_cjk_spacing.set(self.auto_cjk_spacing.get());
         next.slash_trigger.set(self.slash_trigger.get());
@@ -2217,6 +2310,7 @@ mod tests {
     use super::*;
     use nsh_base::editor::ExternalEditKind;
     use nsh_base::rich_editor::state::TextSelection;
+    mod tag_lifetime;
     mod terminal_break;
     fn run(f: impl FnOnce()) {
         let runtime = nsh_core::element::Runtime::default();
@@ -2242,6 +2336,35 @@ mod tests {
     }
     fn bytes(n: &NativeView) -> Vec<u8> {
         n.inspect(|s, id| s.snapshot(s.view(id).unwrap().doc).unwrap().body.to_utf8())
+    }
+    #[test]
+    fn tags_are_source_bound_across_modes_and_do_not_dispatch() {
+        run(|| {
+            let raw = "# 标题\r\n\r\n😀 #项目、#项目/子项 #𠀀\r\n\r\n\\#项目 &#35;项目 `#项目` [#项目](#here)\n\n~~~\n#代码\n~~~\n";
+            let source = NativeView::fixture(raw);
+            let before = exact_body(&source);
+            let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+            for _ in 0..2 {
+                gate.to_rich();
+                assert!(gate.rich_mode.get(), "{}", gate.status.get());
+                let state = gate.session().state();
+                let plugin = state
+                    .plugins()
+                    .iter()
+                    .find(|p| p.key().name() == "texzi.tags")
+                    .unwrap();
+                let set = plugin.decorations(&state).unwrap();
+                let visible: Vec<_> = set
+                    .find(None, None)
+                    .iter()
+                    .map(|d| state.doc().text_between(d.from, d.to, None, None))
+                    .collect();
+                assert_eq!(visible, ["#项目", "#项目/子项", "#𠀀"]);
+                gate.to_source();
+                assert!(!gate.rich_mode.get());
+                assert_eq!(before, exact_body(&source));
+            }
+        });
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct ExactBodyState {

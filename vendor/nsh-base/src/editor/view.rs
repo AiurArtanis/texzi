@@ -1313,9 +1313,127 @@ fn row_view(
             st.row_content_for_palette(row, selected_keyword_ink)
         })
     };
+    // The buffer, selection, line number, input sink and accessible name
+    // still refer to the entire line. Only its paint leaf is windowed.
+    // Rebuild the stops on content/font changes, never on horizontal scroll.
+    #[derive(Clone)]
+    struct RowStops(
+        super::display::HorizontalStops,
+        Option<super::EditorWindowCheck>,
+    );
+    impl PartialEq for RowStops {
+        fn eq(&self, other: &Self) -> bool {
+            self.1.is_none() && other.1.is_none() && self.0 == other.0
+                || matches!((&self.1,&other.1),(Some(a),Some(b)) if std::rc::Rc::ptr_eq(a,b) && self.0==other.0)
+        }
+    }
+    let native = use_context::<super::EditorTextWindow>();
+    // A viewport setup can notify text_rev several times without changing
+    // this row. Check the actual source generation and geometry first. The
+    // content dependency below also checks syntax and decoration changes.
+    let row_key = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            let st = ed.st.borrow();
+            let index = row();
+            if index >= st.display.row_count() {
+                return None;
+            }
+            let info = st.display.row(index);
+            if !info.first || info.indent.0 != 0. || info.range.len() < 65536 {
+                return None;
+            }
+            Some((
+                st.buffer.version(),
+                st.font.clone(),
+                info.range,
+                pixel_ratio(),
+            ))
+        })
+    };
+    let stops = {
+        let ed = ed.clone();
+        computed(move || {
+            if !props.preserve_small_han_strokes.get() || props.soft_wrap.get() {
+                return None;
+            }
+            content.with(|value| {
+                let [span] = value.spans.as_slice() else {
+                    return None;
+                };
+                if value.folded
+                    || span.spacer.is_some()
+                    || span.text.len() < 65536
+                    || span.token.is_some()
+                    || !span.decorations.is_empty()
+                    || !span.tags.is_empty()
+                {
+                    return None;
+                }
+                let (_, font, range, _) = row_key.get()?;
+                let st = ed.st.borrow();
+                if range.len() != span.text.len()
+                    || st
+                        .buffer
+                        .rope()
+                        .byte_slice(range)
+                        .chunks()
+                        .any(|s| s.contains('\t'))
+                {
+                    return None;
+                }
+                if let Some(words) = st.display.horizontal_stops(&span.text) {
+                    return Some(RowStops(words, None));
+                }
+                let check = native?.0;
+                // A continuous Han row already has accurate whole-row advances.
+                if span
+                    .text
+                    .bytes()
+                    .filter(u8::is_ascii_alphanumeric)
+                    .nth(127)
+                    .is_none()
+                {
+                    return None;
+                }
+                let stops = st.display.checked_stops(&span.text)?;
+                let font = nsh_core::canvas::CanvasFont::parse(&font.css())?;
+                Some(RowStops(stops, Some(check(&font, &span.text)?)))
+            })
+        })
+    };
+    let window = {
+        let ed = ed.clone();
+        computed(move || {
+            stops.with(|stops| {
+                let stops = stops.as_ref()?;
+                ed.sel_rev.get();
+                if ed.st.borrow().composition.is_some() {
+                    return None;
+                }
+                let paint = stops.0.visible(ed.scroll_x.get(), ed.text_width.get());
+                if let Some(check) = &stops.1 {
+                    let valid = content.with(|row| {
+                        row.spans
+                            .first()
+                            .and_then(|s| s.text.get(paint.bytes.clone()))
+                            .is_some_and(|slice| check(slice))
+                    });
+                    if !valid {
+                        return None;
+                    }
+                }
+                Some(paint)
+            })
+        })
+    };
     let indent = {
         let ed = ed.clone();
         move || {
+            if let Some(range) = window.get() {
+                return range.origin;
+            }
             ed.text_rev.get();
             let row = row();
             let st = ed.st.borrow();
@@ -1377,8 +1495,9 @@ fn row_view(
             // Padding attachments are silent. Keep the original expanded row
             // name, including the fold placeholder, only where one is used.
             .optional_label(move || {
+                let full = stops.with(Option::is_some);
                 content.with(|row| {
-                    if !row.spans.iter().any(|s| s.spacer.is_some()) {
+                    if !full && !row.spans.iter().any(|s| s.spacer.is_some()) {
                         return None;
                     }
                     let mut name: String = row.spans.iter().map(|s| s.text.as_str()).collect();
@@ -1416,7 +1535,22 @@ fn row_view(
                     PointerEvents::None
                 }
             })
-            .child(dynamic(move || spans(span_ed.clone(), slot, content.get()))),
+            .child(dynamic(move || {
+                if let Some(range) = window.get() {
+                    // A single plain span, without syntax or decorations.
+                    // Tracked stops and content change as one computation.
+                    let slice = content.with(|row| {
+                        row.spans
+                            .first()
+                            .and_then(|s| s.text.get(range.bytes))
+                            .map(str::to_owned)
+                    });
+                    if let Some(slice) = slice {
+                        return vec![text(slice).into_element()];
+                    }
+                }
+                spans(span_ed.clone(), slot, content.get())
+            })),
     )
     .child(dynamic(move || {
         content.with(|row| {

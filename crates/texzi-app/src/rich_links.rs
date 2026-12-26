@@ -31,6 +31,7 @@ pub(crate) struct LinkTarget {
 
 pub(crate) enum LinkAddress<'a> {
     Web(&'a str),
+    Markdown(&'a str),
     Pdf(Cow<'a, str>),
 }
 
@@ -42,6 +43,19 @@ impl LinkTarget {
             && let Some(path) = crate::rich_projection::markdown_wiki::markdown_pdf_path(&self.href)
         {
             return Ok(LinkAddress::Pdf(path));
+        }
+        if self.label.is_some()
+            && !self.missing_protocol
+            && (self.href.starts_with('#')
+                || !self.href.contains([':', '#', '?', '\\'])
+                    && !self.href.starts_with('/')
+                    && std::path::Path::new(&self.href)
+                        .extension()
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                        }))
+        {
+            return Ok(LinkAddress::Markdown(&self.href));
         }
         self.validated_url().map(LinkAddress::Web)
     }

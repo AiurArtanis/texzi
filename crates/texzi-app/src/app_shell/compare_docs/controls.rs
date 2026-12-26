@@ -165,16 +165,15 @@ fn choose(s: Rc<Shell>) -> View {
             }
             let label = tab_actions::file_list_title(&s, &doc);
             let owner = s.clone();
-            let peer = Rc::downgrade(&doc);
-            let active = state.result.get().is_some_and(
-                |r| matches!(&r.request, Request::Peer(current) if current.ptr_eq(&peer)),
-            );
+            let peer = doc.id;
+            let active = state
+                .result
+                .get()
+                .is_some_and(|r| matches!(&r.request, Request::Peer(current) if *current == peer));
             choices = choices.child(
-                button(label, active, move || {
-                    start(&owner, Request::Peer(peer.clone()))
-                })
-                .items_start()
-                .min_w(px(0.)),
+                button(label, active, move || start(&owner, Request::Peer(peer)))
+                    .items_start()
+                    .min_w(px(0.)),
             );
             count += 1;
         }

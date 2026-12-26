@@ -37,6 +37,7 @@ struct Mounted {
     input: Option<NodeId>,
     keys: Option<Arc<Keymap>>,
     scroll_to: Option<f32>,
+    scroll_commands: Vec<(NodeId, f32, f32)>,
     receiver: Option<NodeId>,
     gap_probe: Option<NodeId>,
     scroll: Option<NodeId>,
@@ -68,8 +69,13 @@ impl Mounted {
                         } => self.input = Some(id),
                         MountItem::Command {
                             id,
-                            command: Command::ScrollTo { y, .. },
-                        } if Some(id) == self.scroll => self.scroll_to = Some(y.0),
+                            command: Command::ScrollTo { x, y, .. },
+                        } => {
+                            self.scroll_commands.push((id, x.0, y.0));
+                            if Some(id) == self.scroll {
+                                self.scroll_to = Some(y.0);
+                            }
+                        }
                         MountItem::Create {
                             id,
                             kind: ViewKind::Scroll,
@@ -411,6 +417,7 @@ fn feedback_table_remounts_and_reveals_the_selected_cell_at_299_and_301_blocks()
 
 #[derive(Clone, PartialEq, Props)]
 struct TableWidthProps {
+    restored: Option<usize>,
     columns: u32,
     width: Points,
 }
@@ -427,14 +434,39 @@ fn TableWidthFixture(props: TableWidthProps) -> impl IntoElement {
             .map(|&label| label.to_owned())
             .collect()
     };
+    let row = if props.restored.is_some() {
+        (0..props.columns)
+            .map(|column| match column {
+                1 => "汉字e\u{301}".to_owned(),
+                3 => "https://example.invalid/abcdef0123456789abcdef".to_owned(),
+                _ => format!("Q{column:02}"),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![String::from("data"); columns.len()]
+    };
     let text = format!(
         "| {} |\n| {} |\n| {} |\n\nUnchanged following paragraph.\n",
         columns.join(" | "),
         vec!["---"; columns.len()].join(" | "),
-        vec!["data"; columns.len()].join(" | "),
+        row.join(" | "),
     );
     let source = NativeView::fixture(&text);
     let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    if let Some(index) = props.restored {
+        let byte = text.find(&format!("Q{index:02}")).unwrap() + 1;
+        let snapshot = source.snapshot().unwrap();
+        source
+            .select(
+                snapshot.revision,
+                snapshot.view_epoch,
+                nsh_base::editor::ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(byte, byte)],
+                },
+            )
+            .unwrap();
+    }
     gate.to_rich();
     assert!(gate.rich_mode.get(), "{}", gate.status.get());
     nsh_base::rich_editor::view::rich_editor()
@@ -451,6 +483,71 @@ fn TableWidthFixture(props: TableWidthProps) -> impl IntoElement {
 }
 
 #[test]
+fn restored_table_caret_reveals_only_its_column_once_before_input() {
+    for column in [0, 9] {
+        let window = Size::new(px(462.), px(400.));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<TableWidthFixture>(move || TableWidthProps {
+            columns: 11,
+            width: window.width,
+            restored: Some(column),
+        }));
+        let mut mounted = Mounted::default();
+        mounted.flush(&mut core);
+        let [table] = mounted.table_nodes.iter().copied().collect::<Vec<_>>()[..] else {
+            panic!("expected one horizontal table viewport");
+        };
+        let viewport = mounted.frames[&table].size.width.0;
+        assert!(mounted.content[&table].width.0 > viewport * 2.);
+        if column == 0 {
+            assert!(
+                mounted.scroll_commands.is_empty(),
+                "{:?}",
+                mounted.scroll_commands
+            );
+            continue;
+        }
+        let &[(target, x, y)] = mounted.scroll_commands.as_slice() else {
+            panic!(
+                "expected one reveal before typing, got {:?}",
+                mounted.scroll_commands
+            );
+        };
+        assert_eq!((target, y), (table, 0.));
+        // Offscreen column text may mount only on native scroll feedback.
+        core.set_scroll_offset(table, Point::new(px(x), px(0.)), 0);
+        mounted.flush(&mut core);
+        let header = mounted.table_headers[&10];
+        let mut left = 0.;
+        let mut node = header;
+        while node != table {
+            left += mounted.frames.get(&node).map_or(0., |f| f.origin.x.0);
+            node = mounted.parents[&node];
+        }
+        let width = mounted.frames[&header].size.width.0;
+        assert!(
+            left > viewport && x > 0. && left >= x - 1. && left + width <= x + viewport + 1.,
+            "column {left}..{}, requested {x} for {viewport}",
+            left + width
+        );
+        core.set_scroll_offset(table, Point::new(px(0.), px(0.)), 0);
+        mounted.flush(&mut core);
+        core.set_viewport(Size::new(px(460.), window.height));
+        mounted.flush(&mut core);
+        assert_eq!(
+            mounted.scroll_commands.len(),
+            1,
+            "do not chase a manual horizontal scroll"
+        );
+    }
+}
+
+#[test]
 fn wide_markdown_table_scrolls_without_squeezing_the_first_column() {
     for (columns, width) in [(2, 213.0), (3, 300.0), (11, 376.0)] {
         let width = px(width);
@@ -461,6 +558,7 @@ fn wide_markdown_table_scrolls_without_squeezing_the_first_column() {
         environment.window = size;
         core.set_environment(environment);
         core.mount_root(&Root::new::<TableWidthFixture>(move || TableWidthProps {
+            restored: None,
             columns,
             width,
         }));

@@ -514,11 +514,21 @@ pub(crate) mod tests {
             let case = json!({
                 "id":format!("late-note-{id}"), "source":format!("{start}|{suffix}"),
                 "steps":steps, "requiresEdit":true, "pendingNotes":pending, "bom":!start.is_empty(),
-                "final":format!("{start}{typed}\n\n\n\n{token}:&#32;CD{suffix}"),
+                "final":format!("{start}{typed}\n\n\n\n{token}: CD{suffix}"),
             });
             run_case(&case, "\r\n");
             if !start.is_empty() {
                 run_case(&case, "\n");
+            }
+            let existing = json!({
+                "id":format!("authored-note-{id}"),"source":format!("{start}{typed}\n\n\n\n{token}:&#32;C|{suffix}"),
+                "bom":true, "requiresEdit":true,
+                "steps":[{"text":"D","save":true,"ownUndo":true},
+                    {"footnote":id,"selection":[target,target],"offset":0,"unpublished":true}],
+                "final":format!("{start}{typed}\n\n\n\n{token}:&#32;CD{suffix}"),
+            });
+            for eol in ["\n", "\r\n"] {
+                run_case(&existing, eol);
             }
         }
     }

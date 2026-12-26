@@ -76,9 +76,9 @@ pub fn defaults() -> &'static Map {
             native_menu::WRITING_SPOTLIGHT_COMMAND,
             "texzi.text.transform",
             "texzi.compare.open",
-            "texzi.blitz.collect",
             "texzi.find.openResultsAsDocument",
             "texzi.tools.formatDocument",
+            "texzi.updates.open",
             "texzi.help.guide",
             "texzi.help.about",
             "texzi.appearance.light",
@@ -287,6 +287,18 @@ mod tests {
     }
     #[test]
     fn custom_shortcuts_reject_invalid_duplicates_and_ignore_removed_commands() {
+        let upgraded = Shortcuts::read(&serde_json::json!({"appShortcuts": {
+            "texzi.blitz.collect": ["ctrl+s"],
+            "texzi.compare.open": ["ctrl+alt+f8"]
+        }}));
+        assert!(!upgraded.0.contains_key("texzi.blitz.collect"));
+        assert_eq!(upgraded.0["texzi.compare.open"], ["ctrl+alt+f8"]);
+        assert!(
+            upgraded
+                .commands()
+                .iter()
+                .all(|c| c.id != "texzi.blitz.collect")
+        );
         use serde_json::json;
         for key in [
             "q",

@@ -12,21 +12,23 @@ use std::{ops::Range, rc::Rc, sync::Arc};
 mod tests;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WikiActivation {
+pub(crate) struct WikiActivation<T = WikiLink> {
     owner: u64,
     revision: u64,
     view_epoch: u64,
-    pub link: WikiLink,
+    pub link: T,
 }
 
 pub(super) struct WikiState {
     pending: Signal<Option<WikiActivation>>,
+    markdown: Signal<Option<WikiActivation<String>>>,
 }
 
 impl WikiState {
     pub(super) fn new() -> Self {
         Self {
             pending: signal(None),
+            markdown: signal(None),
         }
     }
 }
@@ -56,7 +58,17 @@ impl ModeGate {
         self.accepts_wiki_activation(&request).then_some(request)
     }
 
-    pub(crate) fn accepts_wiki_activation(&self, request: &WikiActivation) -> bool {
+    pub(crate) fn take_markdown_activation(&self) -> Option<WikiActivation<String>> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        let owner = self.active.borrow().as_ref()?.clone();
+        let request = owner.wiki.markdown.get()?;
+        owner.wiki.markdown.set(None);
+        self.accepts_wiki_activation(&request).then_some(request)
+    }
+
+    pub(crate) fn accepts_wiki_activation<T>(&self, request: &WikiActivation<T>) -> bool {
         self.rich_mode.get_untracked()
             && self.active.borrow().as_ref().is_some_and(|o| {
                 o.id == request.owner
@@ -76,6 +88,18 @@ impl RichOwner {
     }
 
     pub(super) fn request_wiki(&self, link: WikiLink) -> bool {
+        self.request_navigation(link, self.wiki.pending)
+    }
+
+    pub(super) fn request_markdown(&self, href: String) -> bool {
+        self.request_navigation(href, self.wiki.markdown)
+    }
+
+    fn request_navigation<T: Clone + 'static>(
+        &self,
+        link: T,
+        pending: Signal<Option<WikiActivation<T>>>,
+    ) -> bool {
         if self.native.is_composing() || self.session.composing() {
             return false;
         }
@@ -86,7 +110,7 @@ impl RichOwner {
         if snapshot.revision != revision {
             return false;
         }
-        self.wiki.pending.set(Some(WikiActivation {
+        pending.set(Some(WikiActivation {
             owner: self.id,
             revision,
             view_epoch: snapshot.view_epoch,

@@ -79,7 +79,30 @@ fn modern_plus_cancels_then_creates_only_inside_the_hit_nested_folder() {
         }
     });
     let plus = plus.expect("nested create affordance");
-    for submit in [false, true] {
+    // The async save can deliver its completion and open an alert in the
+    // same UI turn. Simulate this ordering without relying on worker timing.
+    let disabled = Cell::new(false);
+    let record = |item| {
+        if let MountItem::ViewProps { id, props } = item
+            && id == plus
+        {
+            disabled.set(props.accessibility.state.disabled);
+        }
+    };
+    for (busy, modal) in [(true, false), (false, true), (false, false)] {
+        let state = shell.clone();
+        inspect(&mut core, move || {
+            state.modal.set(modal);
+            state.saving_explicitly.set(busy);
+        });
+        settle_layout(&mut core, record);
+        if !modal {
+            assert_eq!(disabled.get(), busy, "mounted + after saving and alert");
+        }
+    }
+    let existing = nested.join("同名.md");
+    fs::write(&existing, b"keep me").unwrap();
+    for (submit, conflict) in [(false, false), (true, true), (true, false)] {
         assert!(core.component_event(plus, EventKind::Press, &EventPayload::None));
         let mut field = None;
         settle_layout(&mut core, |item| {
@@ -106,10 +129,54 @@ fn modern_plus_cancels_then_creates_only_inside_the_hit_nested_folder() {
             input,
             EventKind::SubmitEditing,
             &EventPayload::Text {
-                text: "draft.txt".into(),
+                text: if conflict { "同名.md" } else { "draft.txt" }.into(),
                 count: 1
             }
         ));
+        if conflict {
+            use nsh_core::{Command, PayloadValue, ROOT_ID};
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut answer = None;
+            let mut disabled = false;
+            let mut record = |item| {
+                if let MountItem::ViewProps { id, ref props } = item
+                    && id == plus
+                {
+                    disabled = props.accessibility.state.disabled;
+                }
+            };
+            let id = loop {
+                settle_layout(&mut core, |item| {
+                    if let MountItem::Command {
+                        command: Command::Dialog(ref d),
+                        ..
+                    } = item
+                    {
+                        answer = Some(d.id);
+                    }
+                    record(item);
+                });
+                if let Some(id) = answer {
+                    break id;
+                }
+                assert!(Instant::now() < deadline, "expected a conflict alert");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(core.component_event(
+                ROOT_ID,
+                EventKind::Dialog,
+                &EventPayload::Map(vec![
+                    ("id", PayloadValue::Number(id as f64)),
+                    ("index", PayloadValue::Number(0.0)),
+                ])
+            ));
+            settle_layout(&mut core, record);
+            assert!(
+                !disabled,
+                "same mounted + must be usable without collapsing the tree"
+            );
+            assert_eq!(fs::read(&existing).unwrap(), b"keep me");
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -133,6 +200,7 @@ fn modern_plus_cancels_then_creates_only_inside_the_hit_nested_folder() {
     });
     drop(core);
     fs::remove_file(name).unwrap();
+    fs::remove_file(existing).unwrap();
     fs::remove_file(root.join("draft.txt")).unwrap();
     fs::remove_dir(nested).unwrap();
     fs::remove_dir(parent).unwrap();
@@ -320,7 +388,7 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         shell.activate_primary(other.id);
         let hit = Hit::tab(&shell, Target::Document(original.id));
         let entry = hit.capture().unwrap();
-        let shell_path = explorer_path(&entry).unwrap();
+        let shell_path = explorer_path(&shell, &hit, &entry).unwrap();
         assert_eq!(shell_path.file_name(), path.file_name());
         assert_eq!(shell_path.canonicalize().unwrap(), path);
         assert!(!shell_path.to_string_lossy().starts_with(r"\\?\"));
@@ -330,8 +398,30 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
                 .capture()
                 .is_err()
         );
+        let moved = path.with_file_name("已移走.txt");
+        fs::rename(&path, &moved).unwrap();
+        assert!(explorer_path(&shell, &hit, &entry).is_err());
+        fs::write(&path, b"replacement").unwrap();
+        // Capture happens on menu activation, after another file can take the
+        // same name. Its current disk identity alone cannot prove tab ownership.
+        let replacement = hit.capture().unwrap();
+        let stale = explorer_path(&shell, &hit, &replacement);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(fs::read(&moved).unwrap(), b"original");
         fs::remove_file(&path).unwrap();
-        assert!(explorer_path(&entry).is_err());
+        shell.pin_file_location(original.id, &moved);
+        original.path.set(Some(moved.clone()));
+        let refreshed = Hit::tab(&shell, Target::Document(original.id));
+        let updated = refreshed.capture().unwrap();
+        assert_eq!(
+            explorer_path(&shell, &refreshed, &updated)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            moved
+        );
+        fs::remove_file(&moved).unwrap();
+        assert_eq!(stale, Err(changed()), "must not select a path replacement");
         assert_eq!(shell.primary().unwrap().id, other.id);
     });
     drop(core);

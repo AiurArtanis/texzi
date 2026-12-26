@@ -420,7 +420,8 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .pb(px(BOTTOM_ROOM))
                         .gap(px(4.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
-                        .child(workbench_tabs(shell, true)),
+                        .child(workbench_tabs(shell.clone(), true))
+                        .child(viewer::tab(shell, true)),
                 ),
         )
         .child(

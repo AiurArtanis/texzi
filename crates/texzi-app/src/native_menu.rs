@@ -113,7 +113,6 @@ impl MenuGroup {
                 "texzi.tab.close",
                 "",
                 "texzi.compare.open",
-                "texzi.blitz.collect",
                 "texzi.find.openResultsAsDocument",
             ],
             Self::Appearance => &[
@@ -213,17 +212,17 @@ fn bundled_commands() -> Vec<Command> {
             keys: vec![],
         },
         Command {
-            id: "texzi.blitz.collect".into(),
-            name: "整理到闪写".into(),
-            group: "文本处理".into(),
-            keywords: vec!["Collect in Blitz".into()],
-            keys: vec![],
-        },
-        Command {
             id: "texzi.find.openResultsAsDocument".into(),
             name: "将搜索结果打开为文档".into(),
             group: "文本处理".into(),
             keywords: vec!["Open search results as a document".into()],
+            keys: vec![],
+        },
+        Command {
+            id: "texzi.updates.open".into(),
+            name: "关于与更新".into(),
+            group: "帮助与外观".into(),
+            keywords: vec!["Check for updates".into(), "检查更新".into()],
             keys: vec![],
         },
         Command {
@@ -251,7 +250,14 @@ fn bundled_commands() -> Vec<Command> {
     commands
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMMAND_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn commands() -> Vec<Command> {
+    #[cfg(test)]
+    COMMAND_TABLES.set(COMMAND_TABLES.get() + 1);
     // Only the bundled templates are process-wide. Localize each request
     // before its caller applies the current window's shortcut overrides.
     static TEMPLATES: std::sync::OnceLock<Vec<Command>> = std::sync::OnceLock::new();
@@ -383,12 +389,14 @@ pub(super) fn groups(
     blocked: &impl Fn(&str) -> Option<String>,
     checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
+    // Keep one localized snapshot for this installation, never across windows.
+    let commands = bindings.commands();
     MenuGroup::ALL
         .into_iter()
         .map(|group| {
             MenuItem::submenu(
                 group.label(),
-                entries(bindings, group, run, blocked, checks),
+                group_entries(&commands, group, run, blocked, checks),
             )
         })
         .collect()
@@ -401,7 +409,16 @@ pub(super) fn entries(
     blocked: &impl Fn(&str) -> Option<String>,
     checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
-    let commands = bindings.commands();
+    group_entries(&bindings.commands(), group, run, blocked, checks)
+}
+
+fn group_entries(
+    commands: &[Command],
+    group: MenuGroup,
+    run: &Rc<dyn Fn(&str)>,
+    blocked: &impl Fn(&str) -> Option<String>,
+    checks: &[(&str, bool)],
+) -> Vec<MenuItem> {
     let mut entries = Vec::new();
     let mut separator = false;
     for &id in group.commands() {
@@ -445,6 +462,20 @@ pub(super) fn entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_application_menu_builds_one_local_command_table() {
+        let run: Rc<dyn Fn(&str)> = Rc::new(|_| {});
+        let bindings = crate::shortcuts::Shortcuts::default();
+        let mut rebound = bindings.clone();
+        rebound.0.insert("texzi.file.save", vec!["ctrl+q".into()]);
+        for window in [&bindings, &rebound, &bindings] {
+            let before = COMMAND_TABLES.get();
+            let menu = groups(window, &run, &|_| None, &[]);
+            assert_eq!(menu.len(), MenuGroup::ALL.len());
+            assert_eq!(COMMAND_TABLES.get() - before, 1);
+        }
+    }
 
     #[test]
     fn menu_rebuilds_parse_once_without_sharing_shortcut_overrides() {
@@ -562,7 +593,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([9, 5, 3]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([8, 5, 3]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {

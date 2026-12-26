@@ -209,6 +209,50 @@ impl Motion {
         (self.pending.len() == 1).then_some(("motion", "pending"))
     }
 
+    // Called immediately before decide. Only a successful advancing
+    // scroll_more for this raw witness can leave one unpaintable fraction.
+    pub(crate) fn straddles_endpoint(&self, painted: f32) -> bool {
+        let Some((raw, frame)) = self.committed else {
+            return false;
+        };
+        let Some(&tail) = self.pending.back() else {
+            return false;
+        };
+        frame == painted
+            && raw < tail
+            && tail < painted
+            && self.matches_pixel(tail, painted)
+            && self.pending.len() >= 2
+            && self.pending[self.pending.len() - 2] == raw
+    }
+
+    pub(crate) fn close_endpoint(
+        &mut self,
+        presented: i64,
+        tick: i64,
+        frequency: i64,
+        y: f32,
+        position: Option<f32>,
+        scale: f32,
+    ) -> bool {
+        if tick <= presented
+            || !self.active(tick, frequency)
+            || !self.same_scale(scale)
+            || self.committed.is_some()
+            || self.pending.len() != 1
+            || self.pending.front() != Some(&self.requested)
+            || y != self.shown
+            || position != Some(y)
+            || self.requested >= y
+            || !self.matches_pixel(self.requested, y)
+        {
+            return false;
+        }
+        self.pending.pop_front();
+        self.requested = y;
+        true
+    }
+
     pub(crate) fn submit(
         &mut self,
         painted: f32,
@@ -245,7 +289,19 @@ impl Motion {
             let Some(i) = self.pending.iter().position(|&v| v == raw) else {
                 return Some(("unmatched", "no_candidate"));
             };
-            (i, if raw == painted { "exact" } else { "pixel" })
+            // The last animation tick can arrive before Present confirms a
+            // rounded-up frame. Treat its exact endpoint as already shown,
+            // just as request() does when that tick arrives after Present.
+            // Require this batch's raw witness and exactly one such tail.
+            let through = if raw < painted
+                && i + 2 == self.pending.len()
+                && self.pending.back() == Some(&painted)
+            {
+                i + 1
+            } else {
+                i
+            };
+            (through, if raw == painted { "exact" } else { "pixel" })
         } else if let Some(i) = self.pending.iter().position(|&v| v == painted) {
             (i, "exact")
         } else {
@@ -479,6 +535,60 @@ mod tests {
         assert_eq!(m.submit(5., 604, 1000), Some("unmatched"));
         assert_eq!(m.notch(605, 1000), "interrupted");
         assert_eq!(m.submit(5., 850, 1000), Some("unmatched"));
+    }
+
+    #[test]
+    fn exact_wheel_endpoint_can_arrive_before_its_rounded_present() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for before in [false, true] {
+                let mut m = Motion::default();
+                assert!(m.bind_scale(scale));
+                assert_eq!(m.notch(0, 1000), "wheel");
+                assert_eq!(m.moved(47.8, 140, 1000), Some("motion"));
+                m.commit(Some(47.8), 48.);
+                if before {
+                    assert_eq!(m.moved(48., 150, 1000), None);
+                }
+                assert_eq!(
+                    m.decide(48., 173, 1000),
+                    Some(("scroll", "pixel")),
+                    "scale={scale}, endpoint before Present={before}"
+                );
+                if !before {
+                    assert_eq!(m.moved(48., 174, 1000), None);
+                }
+                assert!(m.settled());
+                assert_eq!(m.requested(), 48.);
+                assert_eq!(m.submit(48., 190, 1000), None);
+                assert_eq!(m.notch(200, 1000), "notch");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_wheel_endpoint_must_be_the_only_remaining_request() {
+        let mut m = Motion::default();
+        assert!(m.bind_scale(1.25));
+        m.notch(0, 1000);
+        m.moved(47.8, 140, 1000);
+        m.commit(Some(47.8), 48.);
+        for tail in [&[47.9][..], &[48.1], &[47.9, 48.], &[48., 48.1]] {
+            let mut queued = m.clone();
+            for &y in tail {
+                assert_eq!(queued.moved(y, 150, 1000), None);
+            }
+            assert_eq!(queued.submit(48., 173, 1000), Some("scroll_more"));
+            assert_eq!(queued.submit(48., 190, 1000), None);
+            assert!(!queued.settled());
+        }
+        m.moved(48., 150, 1000);
+        let mut expired = m.clone();
+        assert_eq!(expired.submit(48., 250, 1000), Some("unmatched"));
+        assert!(!expired.settled());
+        // A witness for another frame must not be replaced by the tail.
+        m.commit(Some(47.8), 47.2);
+        assert_eq!(m.submit(48., 173, 1000), Some("unmatched"));
+        assert!(!m.settled());
     }
 
     #[test]

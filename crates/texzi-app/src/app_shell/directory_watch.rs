@@ -369,6 +369,8 @@ impl Shell {
         if retry.is_empty() && changes.names.is_empty() && changes.rebuild.is_none() {
             return;
         }
+        self.link_index_epoch
+            .set(self.link_index_epoch.get().wrapping_add(1));
         // A partial index cannot safely fill a hole or identify the next
         // sorted member. Invalidate it, then rebuild on file scope demand.
         let mut reason = changes.rebuild;

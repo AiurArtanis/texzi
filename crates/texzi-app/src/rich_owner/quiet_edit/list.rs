@@ -3,9 +3,42 @@
 //! supplies a structural step for the matching item in the source projection.
 use nsh_base::rich_editor::{
     commands::{BoxCommand, Dispatch, lift_list_item, sink_list_item, split_list_item},
+    extensions::input_rules::undo_input_rule,
     model::{Node, NodeType, ResolvedPos},
     state::{EditorState, KeyEvent, Transaction},
+    transform::lift_target,
 };
+
+/// Backspace removes the bullet, not a level of indentation. Lift only
+/// the paragraph into its parent item, splitting the nested list around
+/// it. Explicit Shift+Tab still lifts the item with the following siblings.
+pub(super) fn nested_backspace(state: &EditorState) -> Option<Transaction> {
+    let sel = state.selection();
+    let at = sel.resolved_head();
+    if at.depth != 5
+        || at.parent_offset != 0
+        || at.parent().ty().name() != "paragraph"
+        || at.parent().content().size() == 0
+        || at.node(1).ty().name() != "bulletList"
+        || at.node(3).ty().name() != "bulletList"
+        || at.index(3) == 0
+        || at.index(3) + 1 >= at.node(3).child_count()
+        || at.node(4).child_count() != 1
+        || sel.as_text().is_none()
+        || undo_input_rule(state, None)
+    {
+        return None;
+    }
+    let range = at.block_range(at, None)?;
+    if lift_target(&range) != Some(2) {
+        return None;
+    }
+    let mut tr = state.tr();
+    tr.lift(&range, 2).ok()?;
+    tr.set_meta("texziNestedContinuation", true.into());
+    tr.scroll_into_view();
+    Some(tr)
+}
 
 /// When a text selection covers entire sibling items, deleting just the
 /// inline slice would join two empty paragraphs and leave a phantom marker.
@@ -40,16 +73,32 @@ pub(super) fn delete_items(state: &EditorState) -> Option<Transaction> {
     } else {
         return None;
     };
-    if first >= last
-        || end >= list.child_count()
-        || (first..end).any(|i| {
-            list.child(i).child_count() != 1 || list.child(i).child(0).ty().name() != "paragraph"
-        })
-        || list.child(end).child(0).ty().name() != "paragraph"
-    {
+    let simple = |i| {
+        let item = list.child(i);
+        item.child_count() == 1 && item.child(0).ty().name() == "paragraph"
+    };
+    if first >= last || !(first..end).all(simple) {
         return None;
     }
     let from = a.start(2) - 1;
+    let caret = if end == list.child_count() {
+        // No next sibling. Only remove complete, nonempty items with a
+        // surviving paragraph immediately before them. A single selected
+        // body still clears in place, as does an author-created empty item.
+        if first == 0
+            || !simple(first - 1)
+            || !matches!(list.ty().name(), "orderedList" | "bulletList")
+            || (first..end).any(|i| list.child(i).child(0).content().size() == 0)
+        {
+            return None;
+        }
+        from.checked_sub(2)?
+    } else {
+        if list.child(end).child(0).ty().name() != "paragraph" {
+            return None;
+        }
+        from + 2
+    };
     let to = b.start(2) - 1
         + if end == last {
             0
@@ -58,7 +107,7 @@ pub(super) fn delete_items(state: &EditorState) -> Option<Transaction> {
         };
     let mut tr = state.tr();
     tr.delete(from, to).ok()?;
-    tr.set_selection(TextSelection::create(tr.doc(), from + 2, None));
+    tr.set_selection(TextSelection::create(tr.doc(), caret, None));
     tr.set_meta("texziDeleteWholeItems", true.into());
     tr.scroll_into_view();
     Some(tr)

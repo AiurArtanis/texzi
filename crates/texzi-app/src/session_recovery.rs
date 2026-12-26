@@ -58,6 +58,8 @@ pub(super) struct EditorView {
     zoom_percent: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reading_anchor: Option<super::workspace_motion::PortableReadingAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reading_place: Option<super::reading::Saved>,
 }
 
 impl EditorView {
@@ -65,15 +67,19 @@ impl EditorView {
         let displayed = doc.displayed_rich();
         let rich = doc.pending_mode.get().unwrap_or(displayed)
             && doc.source.disk_len() <= super::large_file::SOURCE_ONLY_BYTES;
+        let reading_anchor = (!doc.restoring_rich.get() || displayed == rich)
+            .then(|| super::workspace_motion::PortableReadingAnchor::capture_for_recovery(doc))
+            .flatten();
         Self {
             rich,
             wrap: doc.wrap.get(),
             tabs: doc.tab_size.get(),
             selection: doc.gate.recovery_selection().map(|s| (s.ranges, s.primary)),
             zoom_percent: (doc.page_zoom.percent() != 100).then(|| doc.page_zoom.percent()),
-            reading_anchor: (!doc.restoring_rich.get() || displayed == rich)
-                .then(|| super::workspace_motion::PortableReadingAnchor::capture_for_recovery(doc))
-                .flatten(),
+            reading_place: reading_anchor
+                .as_ref()
+                .and_then(|a| super::reading::Saved::capture(doc, a)),
+            reading_anchor,
             scroll: (displayed == rich)
                 .then(|| recovery_scroll_position(doc))
                 .flatten()
@@ -94,11 +100,13 @@ impl EditorView {
             scroll: None,
             zoom_percent: None,
             reading_anchor: None,
+            reading_place: None,
         });
         if view.rich != rich {
             view.rich = rich;
             view.scroll = None;
             view.reading_anchor = None;
+            view.reading_place = None;
         }
         view
     }
@@ -130,6 +138,11 @@ impl EditorView {
     pub(super) fn restore_in_mode(&self, doc: &Document, rich: bool) {
         doc.page_zoom
             .restore_percent(self.zoom_percent.unwrap_or(100));
+        if rich == self.rich
+            && let Some(anchor) = self.reading_anchor.clone()
+        {
+            doc.reading.queue(anchor, self.reading_place.clone());
+        }
         doc.wrap.set(self.wrap);
         doc.tab_size
             .set(self.tabs.filter(|width| (1..=8).contains(width)));
@@ -2147,6 +2160,7 @@ mod tests {
                 scroll: Some((0.0, 20.0)),
                 zoom_percent: None,
                 reading_anchor: None,
+                reading_place: None,
             },
             draft: Some(Draft {
                 text: "private draft\r\nsecond\n".into(),

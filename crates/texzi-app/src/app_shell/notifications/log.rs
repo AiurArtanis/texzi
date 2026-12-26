@@ -109,6 +109,8 @@ struct Entry {
     update: bool,
     level: Severity,
     event: Event,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation: Option<(super::super::updates::Phase, u64)>,
 }
 
 impl Entry {
@@ -128,6 +130,7 @@ impl Entry {
             update,
             level,
             event,
+            preparation: None,
         }
     }
 
@@ -143,7 +146,11 @@ impl Entry {
         } else {
             "log.notice"
         });
-        format!("{timestamp} · {kind} · {}", self.level.label())
+        let mut title = format!("{timestamp} · {kind} · {}", self.level.label());
+        if let Some((_, ms)) = self.preparation {
+            title.push_str(&format!(" · +{ms} ms"));
+        }
+        title
     }
 }
 
@@ -377,6 +384,16 @@ impl History {
 }
 
 impl Center {
+    pub(in crate::app_shell) fn log_preparation(
+        &self,
+        phase: super::super::updates::Phase,
+        elapsed_ms: u64,
+    ) {
+        let mut entry = Entry::new(true, Severity::Info, Event::Checking);
+        entry.preparation = Some((phase, elapsed_ms));
+        self.history.record(entry);
+    }
+
     pub(in crate::app_shell) fn log_update(&self, level: Severity, event: Event) {
         self.history.record(Entry::new(true, level, event));
     }
@@ -757,7 +774,10 @@ pub(in crate::app_shell) fn panel(center: Rc<Center>) -> impl IntoElement {
                                                 .line_height(px(19.0))
                                                 .text_color(move || color(entry.level.tone())),
                                         )
-                                        .child(text(i18n::text(entry.event.key()))),
+                                        .child(text(i18n::text(entry.preparation.map_or_else(
+                                            || entry.event.key(),
+                                            |(phase, _)| phase.key(),
+                                        )))),
                                 );
                             }
                             rows

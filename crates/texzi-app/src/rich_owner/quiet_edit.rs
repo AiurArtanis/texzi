@@ -23,6 +23,7 @@ mod table_align;
 mod tests;
 pub(super) mod todo;
 mod typed_spacing;
+pub(super) use inline::inherit_selected_code;
 #[cfg(all(test, windows))]
 mod visual_navigation_tests;
 
@@ -148,7 +149,7 @@ impl PluginSpec for QuietInput {
         let block = (text == " ")
             .then(|| block_shortcut(state, from, false))
             .flatten();
-        if let Some(tr) = block.or_else(|| inline::shortcut(state, from, text)) {
+        if let Some(tr) = block.or_else(|| inline::shortcut(self.0, state, from, text)) {
             let mut tr = tr;
             if text == " "
                 && let Some(owner) = super::owner(self.0)
@@ -266,6 +267,10 @@ impl PluginSpec for QuietInput {
         }
         if event.key != "Backspace" {
             return false;
+        }
+        if let Some(tr) = list::nested_backspace(state) {
+            dispatch(tr);
+            return true;
         }
         if at.parent_offset != 0 || at.parent().content().size() != 0 {
             return false;

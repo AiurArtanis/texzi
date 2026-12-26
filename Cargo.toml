@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/texzi-app", "crates/texzi-document", "crates/texzi-markdown", "crates/texzi-search", "crates/texzi-word"]
-exclude = ["vendor/quiet-core", "vendor/markdown", "vendor/nsh-base", "vendor/nsh-platform-windows"]
+exclude = ["vendor/nsh-core", "vendor/quiet-core", "vendor/markdown", "vendor/nsh-base", "vendor/nsh-platform-windows"]
 resolver = "3"
 
 [workspace.package]
@@ -16,6 +16,7 @@ nsh-platform-windows = { git = "https://github.com/longbridge/nsh", rev = "f78ea
 log = "=0.4.29"
 
 [patch."https://github.com/longbridge/nsh"]
+nsh-core = { path = "vendor/nsh-core" }
 nsh-base = { path = "vendor/nsh-base" }
 nsh-platform-windows = { path = "vendor/nsh-platform-windows" }
 

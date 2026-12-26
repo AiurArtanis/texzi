@@ -1,7 +1,7 @@
-use super::{Document, Shell, display_path, secondary_foreground};
+use super::{Document, Shell, display_path};
 use crate::origami::color;
 use nsh_base::editor::ExternalDocument;
-use nsh_core::{AccessibilityRole, EllipsizeMode, prelude::*};
+use nsh_core::{AccessibilityRole, prelude::*};
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
@@ -201,6 +201,41 @@ pub(super) fn window_title(shell: &Shell) -> String {
     parts.join(" — ")
 }
 
+pub(super) struct SaveClock {
+    doc: u64,
+    local: String,
+}
+
+impl PartialEq for SaveClock {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+pub(super) fn show_clock(shell: &Shell, doc: u64) {
+    use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+    let mut time = SYSTEMTIME::default();
+    // SAFETY: the API fills a live SYSTEMTIME.
+    unsafe { GetLocalTime(&mut time) };
+    let current = Rc::new(SaveClock {
+        doc,
+        local: format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond),
+    });
+    let clock = shell.save_clock;
+    // Separate even two saves in the same second.
+    clock.set(Some(current.clone()));
+    shell.owner.run(|| {
+        set_timeout(std::time::Duration::from_secs(10), move || {
+            if clock
+                .get_untracked()
+                .is_some_and(|latest| Rc::ptr_eq(&latest, &current))
+            {
+                clock.set(None);
+            }
+        });
+    });
+}
+
 pub(super) fn primary(shell: Rc<Shell>) -> impl IntoElement {
     dynamic(move || {
         let doc = shell.current()?;
@@ -215,21 +250,20 @@ pub(super) fn primary(shell: Rc<Shell>) -> impl IntoElement {
             ""
         };
         let full = format!("{group}{} · {state}", full_document_label(&doc));
-        let caption = format!("{group}{}", document_label(&shell, &doc));
-        let caption_width = if shell.compact_menu() && shell.last_save_receipt.with(Option::is_some)
-        {
-            158.0
-        } else {
-            300.0
+        let clock = shell
+            .save_clock
+            .get()
+            .filter(|c| c.doc == doc.id && !is_dirty(&doc));
+        let full = match &clock {
+            Some(c) => format!("{full} · {}", c.local),
+            None => full,
         };
         Some(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .min_w(px(57.0))
-                .max_w(px(caption_width))
-                .flex_shrink(1.0)
+                .flex_shrink_0()
                 .role(AccessibilityRole::Group)
                 .accessible(true)
                 .label(full)
@@ -240,51 +274,11 @@ pub(super) fn primary(shell: Rc<Shell>) -> impl IntoElement {
                         .rounded_full()
                         .bg(move || color(tone)),
                 )
-                .child(
-                    text(caption)
-                        .min_w(px(0.0))
-                        .flex_shrink(1.0)
+                .child(clock.map(|c| {
+                    text(c.local.clone())
                         .number_of_lines(1)
-                        .text_overflow(EllipsizeMode::Middle),
-                )
-                .child(
-                    text(state)
-                        .flex_shrink_0()
-                        .number_of_lines(1)
-                        .text_color(move || color(tone)),
-                ),
-        )
-    })
-}
-
-fn receipt_text(name: &str, receipt: &SaveReceipt) -> String {
-    let newer = if receipt.newer_edits_at_completion {
-        crate::i18n::text("savestatus.newerChangesNotSaved")
-    } else {
-        ""
-    };
-    crate::i18n::format("document.saved", &[("name", &name), ("newer", &newer)])
-}
-
-pub(super) fn secondary(shell: Rc<Shell>) -> impl IntoElement {
-    dynamic(move || {
-        let receipt = shell.last_save_receipt.get()?;
-        let full = receipt_text(&display_path(&receipt.saved_path), &receipt);
-        let short = receipt_text(
-            &disambiguated_label(&shell, receipt.doc_id, &receipt.saved_path),
-            &receipt,
-        );
-        Some(
-            text(short)
-                .role(AccessibilityRole::Text)
-                .accessible(true)
-                .label(full.clone())
-                .flex_1()
-                .min_w(px(0.0))
-                .number_of_lines(1)
-                .text_color(secondary_foreground)
-                .text_overflow(EllipsizeMode::Tail)
-                .tooltip(nsh_base::tooltip().child(text(full).max_w(px(340.0)))),
+                        .text_color(move || color(tone))
+                })),
         )
     })
 }
@@ -400,11 +394,8 @@ mod tests {
         assert!(Rc::ptr_eq(&opened_document(&shell, &a_path).unwrap(), &a));
 
         assert_eq!(
-            receipt_text(
-                &disambiguated_label(&shell, a.id, &receipt.saved_path),
-                &receipt
-            ),
-            "最近已保存：east/notes.txt · 仍有较新的未保存修改"
+            disambiguated_label(&shell, a.id, &receipt.saved_path),
+            "east/notes.txt"
         );
         shell.activate_primary(a.id);
         assert_eq!(window_title(&shell), "● east/notes.txt — workspace — texzi");
@@ -421,11 +412,7 @@ mod tests {
         );
         assert_eq!(shell.last_save_receipt.get(), Some(receipt));
 
-        view()
-            .size_full()
-            .flex_row()
-            .child(primary(shell.clone()))
-            .child(secondary(shell))
+        view().size_full().flex_row().child(primary(shell.clone()))
     }
 
     #[test]
@@ -444,6 +431,101 @@ mod tests {
         core.mount_root(&Root::new::<SaveStatusFixture>(|| ()));
         core.run_component_tasks();
         let _ = core.commit();
+    }
+
+    #[test]
+    fn successful_save_clock_refreshes_for_ten_seconds_and_tracks_the_active_document() {
+        use super::super::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::time::{Clock, now};
+        use std::{
+            cell::RefCell,
+            time::{Duration, SystemTime},
+        };
+        thread_local! {
+            static MOUNT: RefCell<Option<(Rc<Shell>,u64,u64)>> = const { RefCell::new(None) };
+        }
+        #[component]
+        fn SaveClockFixture() -> impl IntoElement {
+            let shell = Shell::new();
+            let a = shell.add_with_mode(NativeView::fixture("a"), Some("a.md".into()), Some(false));
+            let b = shell.add_with_mode(NativeView::fixture("b"), Some("b.md".into()), Some(false));
+            shell.activate_primary(a.id);
+            MOUNT.with(|slot| slot.replace(Some((shell.clone(), a.id, b.id))));
+            primary(shell)
+        }
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(335.), px(40.)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<SaveClockFixture>(|| ()));
+        let mut labels = std::collections::HashMap::new();
+        let mut visible = |core: &mut Core<ApproxTextEngine>| {
+            settle_layout(core, |item| match item {
+                nsh_core::MountItem::Text { id, text, .. } => {
+                    labels.insert(id, text.visible_text().into_owned());
+                }
+                nsh_core::MountItem::Delete { id } => {
+                    labels.remove(&id);
+                }
+                _ => {}
+            });
+            labels.iter().any(|(id, s)| {
+                s.len() == 8
+                    && s.split(':').count() == 3
+                    && core
+                        .measure(*id)
+                        .is_some_and(|m| m.frame.size.width.0 > 0.0)
+            })
+        };
+        assert!(!visible(&mut core));
+        let (shell, a, b) = MOUNT.with(|slot| slot.take().unwrap());
+        assert_ne!(a, b);
+        let save = || {
+            let shell = shell.clone();
+            move || {
+                let doc = shell.current().unwrap();
+                shell.record_save(&doc, &doc.path.get().unwrap(), Some(0), false);
+            }
+        };
+        inspect(&mut core, save());
+        assert!(visible(&mut core));
+        clock.advance_to(now() + Duration::from_secs(6));
+        inspect(&mut core, save());
+        assert!(visible(&mut core));
+        clock.advance_to(now() + Duration::from_secs(5));
+        assert!(visible(&mut core));
+        let select = |id| {
+            let shell = shell.clone();
+            move || {
+                assert_eq!(shell.save_clock.get().unwrap().doc, a);
+                shell.activate_primary(id);
+                assert_eq!(shell.current().unwrap().id, id);
+            }
+        };
+        inspect(&mut core, select(b));
+        assert!(!visible(&mut core));
+        inspect(&mut core, select(a));
+        assert!(visible(&mut core));
+        let split = |right| {
+            let shell = shell.clone();
+            move || {
+                shell.split.set(Some(
+                    shell.docs.get().into_iter().find(|d| d.id == b).unwrap(),
+                ));
+                shell.second_active.set(right);
+                assert_eq!(shell.current().unwrap().id, if right { b } else { a });
+            }
+        };
+        inspect(&mut core, split(true));
+        assert!(!visible(&mut core));
+        inspect(&mut core, split(false));
+        assert!(visible(&mut core));
+        clock.advance_to(now() + Duration::from_secs(5));
+        assert!(!visible(&mut core));
     }
 
     const LONG_NAME: &str = "这是一份用于验证窄窗状态栏仍能保留写盘操作与状态字样的长文件名.txt";
@@ -499,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_slots_keep_the_state_word_and_actions_inside_335_dip() {
+    fn narrow_slots_keep_the_status_dot_and_actions_inside_335_dip() {
         for multi_selection in [false, true] {
             check_status_slots(335.0, multi_selection, true, false);
             check_status_slots(335.0, multi_selection, true, true);
@@ -571,7 +653,8 @@ mod tests {
             "转到行与列，当前第 1 行第 1 列，快捷键 Ctrl+G"
         };
         let language = "选择语言模式（当前：纯文本）";
-        for label in ["未保存", cursor, "转换换行符（当前：CRLF）", language] {
+        assert!(!names.contains_key("未保存"));
+        for label in [&primary[..], cursor, "转换换行符（当前：CRLF）", language] {
             let node = names
                 .get(label)
                 .unwrap_or_else(|| panic!("{label} must be mounted"));
@@ -585,20 +668,7 @@ mod tests {
         let language = core.measure(names[language]).unwrap();
         let right = language.page.x.0 + language.frame.size.width.0;
         assert!((right - (width - 12.0)).abs() < 0.1, "{language:?}");
-        if receipt {
-            let receipt = core.measure(names[full_receipt]).unwrap();
-            // The longer multi-selection caption has priority over the tail of a receipt.
-            let receipt_min = if notice {
-                1.0
-            } else if multi_selection {
-                24.0
-            } else {
-                32.0
-            };
-            assert!(receipt.frame.size.width.0 >= receipt_min, "{receipt:?}");
-            let cursor = core.measure(names[cursor]).unwrap();
-            assert!(receipt.page.x.0 + receipt.frame.size.width.0 <= cursor.page.x.0);
-        }
+        assert!(!names.contains_key(full_receipt));
         if notice {
             let notice = core.measure(names[NOTICE]).unwrap();
             let cursor = core.measure(names[cursor]).unwrap();

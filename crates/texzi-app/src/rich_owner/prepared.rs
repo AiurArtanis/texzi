@@ -39,12 +39,14 @@ impl RichOwner {
         after: ExternalSelections,
         kind: InputKind,
     ) -> Result<ExternalUpdate, Failure> {
-        let Some(scope) = scope else {
+        let Some(mut scope) = scope else {
             return self
                 .native
                 .edit_scoped(base.revision, base.view_epoch, edits, after, kind)
                 .map_err(Failure::Rejected);
         };
+        old.generated_spaces
+            .allow_literal_spaces(&mut scope, &edits);
         let prepared = PreparedChange::prepare(binding, &old.source, &new.source, &scope, edits)
             .map_err(|e| Failure::Rejected(format!("无法验证本次 Markdown 编辑范围：{e:?}")))?;
         let (edits, expected) = self

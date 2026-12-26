@@ -60,7 +60,11 @@ impl Cells {
                     .insert(id, (style.background_color, style.borders));
             }
             MountItem::Text { id, text, .. }
-                if COLUMN.contains(&text.text.as_str()) || text.text == FIRST_BODY_LEFT =>
+                if COLUMN.contains(&text.text.as_str())
+                    || matches!(
+                        text.text.as_str(),
+                        FIRST_BODY_LEFT | "Extra B" | "NextA" | "NextB"
+                    ) =>
             {
                 self.text.insert(id, text.text.clone());
             }
@@ -310,4 +314,114 @@ fn rich_markdown_table_hover_replaces_the_stripe_in_either_body_row() {
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[component]
+fn TwoTableHoverWorkbench() -> impl IntoElement {
+    let hit_root = element_ref();
+    TABLE_HIT_ROOT.set(Some(hit_root));
+    let shell = Shell::new();
+    let document = shell.add_with_mode(
+        NativeView::fixture(&format!(
+            "{SOURCE}\nBetween\n\n| Extra A | Extra B |\n| --- | --- |\n| NextA | NextB |\n"
+        )),
+        Some("two-tables.md".into()),
+        Some(true),
+    );
+    TABLE_WORKBENCH.with(|slot| slot.replace(Some((shell.clone(), document))));
+    view()
+        .element_ref(&hit_root)
+        .size_full()
+        .child(render_shell(shell))
+}
+
+#[test]
+fn table_hover_and_both_grips_follow_the_cell_between_tables() {
+    use nsh_core::element::Environment;
+    let window = size(px(1120.), px(760.));
+    let mut core = Core::new(ApproxTextEngine, window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window,
+        ..Default::default()
+    });
+    core.set_input_modality(InputModality::Pointer);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::of::<TwoTableHoverWorkbench>());
+    let mut cells = Cells::default();
+    cells.settle_hover(&mut core);
+    let (_shell, _) = TABLE_WORKBENCH.with(|slot| slot.take().unwrap());
+    let root = TABLE_HIT_ROOT.take().unwrap();
+    let targets = ["RowOneA", "RowOneB", "NextA", "NextB"];
+    let colors =
+        |core: &Core<ApproxTextEngine>, cells: &Cells| targets.map(|name| cells.cell(core, name).1);
+    let rest = colors(&core, &cells);
+    for at in [Some(0usize), Some(1), Some(3), Some(2), Some(1), None] {
+        let center = |label| {
+            let frame = core.measure(cells.cell(&core, label).0).unwrap();
+            frame.page + Point::new(frame.frame.size.width / 2., frame.frame.size.height / 2.)
+        };
+        let point = at.map(|i| center(targets[i]));
+        let event = point.map(|pt| {
+            let mut event = MouseEvent::default();
+            event.page_position = pt;
+            event
+        });
+        inspect(&mut core, move || root.hover_at(event));
+        cells.settle_hover(&mut core);
+        let current = colors(&core, &cells);
+        let Some(i) = at else {
+            assert_eq!(current, rest);
+            break;
+        };
+        for j in 0..4 {
+            assert_eq!(
+                current[j] != rest[j],
+                j / 2 == i / 2,
+                "target {i}, cell {j}"
+            );
+        }
+        let cell = point.unwrap();
+        let left = core
+            .measure(cells.cell(&core, targets[i / 2 * 2]).0)
+            .unwrap()
+            .page
+            .x
+            .0;
+        let top = core
+            .measure(cells.cell(&core, if i < 2 { "HdrB" } else { "Extra B" }).0)
+            .unwrap()
+            .page
+            .y
+            .0;
+        // Actual painted 16×4 and 4×16 DIP grip children, not the hit bands.
+        let bars = cells
+            .styles
+            .keys()
+            .filter_map(|id| core.measure(*id))
+            .filter_map(|b| {
+                let (w, h) = (b.frame.size.width.0, b.frame.size.height.0);
+                ((w == 16. && h == 4.) || (w == 4. && h == 16.)).then_some((
+                    w,
+                    b.page.x.0 + w / 2.,
+                    b.page.y.0 + h / 2.,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let near = |a: f32, b: f32| (a - b).abs() <= 2.;
+        eprintln!("GRIPS i={i} cell={cell:?} left={left} top={top} bars={bars:?}");
+        assert!(
+            bars.iter()
+                .any(|&(w, x, y)| w == 16. && near(x, cell.x.0) && near(y, top))
+        );
+        assert!(
+            bars.iter()
+                .any(|&(w, x, y)| w == 4. && near(x, left) && near(y, cell.y.0))
+        );
+    }
 }

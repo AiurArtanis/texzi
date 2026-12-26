@@ -389,6 +389,26 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .border_color(move || theme().border)
 }
 
+/// All cell backgrounds in one editor share the hovered row. Resolving
+/// the same cell from each background scans the table once per cell.
+pub(super) type HoveredRow = std::rc::Rc<std::cell::OnceCell<Memo<Option<(u64, usize)>>>>;
+
+fn hovered_row(rv: &Rv) -> Memo<Option<(u64, usize)>> {
+    *rv.hovered_table_row.get_or_init(|| {
+        // Belongs to the editor, not the first cell (which can be deleted).
+        let owner = rv.owner;
+        let rv = rv.clone();
+        owner.run(|| {
+            computed(move || {
+                rv.hovered_table_cell.get()?;
+                rv.doc_rev.get();
+                rv.sel_rev.get();
+                rv.active_grips().map(|grip| (grip.table, grip.row))
+            })
+        })
+    })
+}
+
 fn markdown_body_stripe(grid_row: i16, has_header: bool) -> bool {
     let first_body = 1 + i16::from(has_header);
     grid_row > first_body && (grid_row - first_body) % 2 == 1
@@ -455,7 +475,7 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
             .is_some_and(|pos| cells.contains_cell(pos))
     };
     let overlay_rv = rv.clone();
-    let hover_rv = rv.clone();
+    let hovered_row = hovered_row(rv);
     let table_id = first.parent;
     let cell_id = item.get_untracked().id;
     let hover = rv.hovered_table_cell;
@@ -506,11 +526,9 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
                         return recessed;
                     }
                     let row = at.get().2;
-                    if hover.get().is_some()
-                        && hover_rv.active_grips().is_some_and(|grip| {
-                            grip.table == table_id && i16::try_from(grip.row + 1).ok() == Some(row)
-                        })
-                        && let Some(fill) = tokens().color("pill-hover")
+                    if hovered_row.get().is_some_and(|(table, active_row)| {
+                        table == table_id && i16::try_from(active_row + 1).ok() == Some(row)
+                    }) && let Some(fill) = tokens().color("pill-hover")
                     {
                         return AdaptiveColor::new(
                             paper.light.blend(fill.light),
