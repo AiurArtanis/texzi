@@ -111,3 +111,89 @@ fn large_source_mount_resize_and_edit() {
         }
     }
 }
+
+// scripts/windows_performance_fixtures.py: single.md
+fn single_paragraph() -> String {
+    format!("中文 English 😀 | 0123456789 {}  ", "x".repeat(24)).repeat(20_000)
+}
+
+#[component]
+fn LongParagraphFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture(&single_paragraph()),
+        Some("single.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|f| f.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+#[test]
+#[ignore = "opt-in DirectWrite single-paragraph timing"]
+fn single_markdown_paragraph_edit_and_undo() {
+    let mut raw = single_paragraph();
+    assert_eq!(raw.len(), 1_180_000);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let window = Size::new(px(960.), px(720.));
+    let mut core = Core::new(DWriteTextEngine::default(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    core.set_task_runtime(rt.handle().clone());
+    let start = Instant::now();
+    core.mount_root(&Root::of::<LongParagraphFixture>());
+    settle_layout(&mut core, |_| {});
+    eprintln!("SINGLE mount_us={}", start.elapsed().as_micros());
+    let (shell, doc) = MOUNTED.with(|f| f.take().unwrap());
+    let file = doc.clone();
+    inspect(&mut core, move || {
+        let rev = file.source.snapshot().unwrap().revision;
+        let pos = file
+            .gate
+            .with_visible_projection(rev, |p| p.rich_position(34))
+            .flatten()
+            .unwrap() as u32;
+        let api = file.rich_reference.api::<RichEditorApi>().unwrap();
+        api.set_selection(pos, pos);
+    });
+    settle_layout(&mut core, |_| {});
+    for insert in [true, false] {
+        let file = doc.clone();
+        let editor = shell.clone();
+        let start = Instant::now();
+        inspect(&mut core, move || {
+            if insert {
+                file.rich_reference
+                    .api::<RichEditorApi>()
+                    .unwrap()
+                    .insert_text("X".into());
+            } else {
+                editor.run("texzi.edit.undo");
+            }
+        });
+        let dispatch = start.elapsed();
+        settle_layout(&mut core, |_| {});
+        eprintln!(
+            "SINGLE insert={insert} dispatch_us={} settled_us={}",
+            dispatch.as_micros(),
+            start.elapsed().as_micros()
+        );
+        if insert {
+            raw.insert(34, 'X')
+        } else {
+            assert_eq!(raw.remove(34), 'X')
+        }
+        let file = doc.clone();
+        let snapshot = inspect(&mut core, move || file.source.snapshot().unwrap());
+        assert_eq!(snapshot.rope, raw.as_str());
+        let pos = 34 + usize::from(insert);
+        assert_eq!(snapshot.selections.ranges, [(pos, pos)]);
+    }
+}
