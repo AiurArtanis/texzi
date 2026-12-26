@@ -393,9 +393,9 @@ mod tests {
         t.wheel(&other, true);
         assert!(!d.handled.get());
         t.wheel(&scroll, true);
-        t.moved(&other, 1., true);
+        t.moved(&other, 1., true, 1.);
         assert!(d.handled.get() && !d.moved.get());
-        t.moved(&scroll, 1., true);
+        t.moved(&scroll, 1., true, 1.);
         drop(t);
         let out = root.join("diagnostics.txt");
         assert_eq!(

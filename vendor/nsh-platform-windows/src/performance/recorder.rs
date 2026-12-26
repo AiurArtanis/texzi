@@ -209,6 +209,50 @@ impl Motion {
         (self.pending.len() == 1).then_some(("motion", "pending"))
     }
 
+    // Called immediately before decide. Only a successful advancing
+    // scroll_more for this raw witness can leave one unpaintable fraction.
+    pub(super) fn straddles_endpoint(&self, painted: f32) -> bool {
+        let Some((raw, frame)) = self.committed else {
+            return false;
+        };
+        let Some(&tail) = self.pending.back() else {
+            return false;
+        };
+        frame == painted
+            && raw < tail
+            && tail < painted
+            && self.matches_pixel(tail, painted)
+            && self.pending.len() >= 2
+            && self.pending[self.pending.len() - 2] == raw
+    }
+
+    pub(super) fn close_endpoint(
+        &mut self,
+        presented: i64,
+        tick: i64,
+        frequency: i64,
+        y: f32,
+        position: Option<f32>,
+        scale: f32,
+    ) -> bool {
+        if tick <= presented
+            || !self.active(tick, frequency)
+            || !self.same_scale(scale)
+            || self.committed.is_some()
+            || self.pending.len() != 1
+            || self.pending.front() != Some(&self.requested)
+            || y != self.shown
+            || position != Some(y)
+            || self.requested >= y
+            || !self.matches_pixel(self.requested, y)
+        {
+            return false;
+        }
+        self.pending.pop_front();
+        self.requested = y;
+        true
+    }
+
     pub(crate) fn submit(
         &mut self,
         painted: f32,

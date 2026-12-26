@@ -472,3 +472,8 @@ registration. This keeps the application from remapping a key under a changed
 keyboard layout. No change to registration, delivery, or window activation.
 
 For #252 the request STA checks readiness for at most 1.5 seconds after Shell acceptance, capped at four seconds from capture, retaining the original input tick throughout.
+
+For #297 the synthetic wheel recorder retains an advancing Present across
+one fractional remainder only until the next observation. An immediate
+exact endpoint on the same bound layer can finish that frame at its
+original timestamp. No repaint, timeout or extra frame counts as motion.

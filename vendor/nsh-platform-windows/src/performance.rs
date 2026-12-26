@@ -259,6 +259,8 @@ pub(crate) struct Trace {
     binding: RefCell<Option<Binding>>,
     wheel_node: std::cell::OnceCell<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     motion: RefCell<Motion>,
+    // Keep the original Present tick, never synthesize a second frame.
+    rounded_tail: Cell<Option<i64>>,
     frequency: i64,
     forwarding: Cell<Option<(f32, f32)>>,
 }
@@ -407,7 +409,14 @@ impl Trace {
         }
     }
 
+    fn flush_tail(&self) {
+        if let Some(end) = self.rounded_tail.take() {
+            self.decision("scroll_more", "pixel", end);
+        }
+    }
+
     fn event(&self, kind: &str, start: i64, end: i64) {
+        self.flush_tail();
         if let Some(trial) = &self.calibration {
             trial.record(self, kind, start, end);
             return;
@@ -543,7 +552,19 @@ impl Trace {
         }
     }
 
-    pub(crate) fn moved(&self, view: &NshView, y: f32, wheel_or_frame: bool) {
+    fn resolve_tail(&self, now: i64, y: f32, position: Option<f32>, scale: f32) -> bool {
+        let Some(end) = self.rounded_tail.take() else {
+            return false;
+        };
+        let closed =
+            self.motion
+                .borrow_mut()
+                .close_endpoint(end, now, self.frequency, y, position, scale);
+        self.decision(if closed { "scroll" } else { "scroll_more" }, "pixel", end);
+        closed
+    }
+
+    pub(crate) fn moved(&self, view: &NshView, y: f32, wheel_or_frame: bool, scale: f32) {
         if self.manual && self.bound(view) {
             let now = tick();
             if let Some(d) = &self.diagnostics
@@ -554,6 +575,12 @@ impl Trace {
             {
                 d.moved.set(true);
             }
+            if wheel_or_frame && self.rounded_tail.get().is_some() {
+                let position = self.binding.borrow().as_ref().and_then(Binding::position);
+                if self.resolve_tail(now, y, position, scale) {
+                    return;
+                }
+            }
             let event = if wheel_or_frame {
                 self.motion.borrow_mut().request(y, now, self.frequency)
             } else {
@@ -562,6 +589,8 @@ impl Trace {
             if let Some((kind, reason)) = event {
                 self.decision(kind, reason, now);
             }
+        } else if self.manual {
+            self.flush_tail();
         }
     }
 
@@ -593,6 +622,7 @@ impl Trace {
                 && *id == layer.id()
             {
                 let y = -frame.origin.y.0;
+                self.flush_tail();
                 self.motion.borrow_mut().commit(
                     offset
                         .filter(|(id, _)| *id == scroll.id())
@@ -626,6 +656,7 @@ impl Trace {
 
     pub(crate) fn presented(&self, frame: Frame) {
         let end = tick();
+        self.flush_tail();
         if self.edits.is_some() {
             self.finish_edit(frame.edit, end);
             return;
@@ -676,9 +707,23 @@ impl Trace {
                 self.decision("unmatched", "frame", end);
             } else if frame.requested != self.motion.borrow().requested() {
                 self.decision("unmatched", "request", end);
-            } else if let Some((kind, reason)) =
-                self.motion.borrow_mut().decide(y, end, self.frequency)
-            {
+            } else {
+                self.record_scroll(y, end);
+            }
+        }
+    }
+
+    fn record_scroll(&self, y: f32, end: i64) {
+        let mut motion = self.motion.borrow_mut();
+        let straddles = motion.straddles_endpoint(y);
+        let result = motion.decide(y, end, self.frequency);
+        drop(motion);
+        if let Some((kind, reason)) = result {
+            if straddles && (kind, reason) == ("scroll_more", "pixel") {
+                // Only the immediately following endpoint can confirm that
+                // this fractional request was already covered by the frame.
+                self.rounded_tail.set(Some(end));
+            } else {
                 self.decision(kind, reason, end);
             }
         }
@@ -689,6 +734,7 @@ impl Trace {
 // failed write, or a second emitting surface invalidates the whole run.
 impl Drop for Trace {
     fn drop(&mut self) {
+        self.flush_tail();
         if self.emitted.get() == 0 || (!self.manual && self.file.get().is_none()) {
             return;
         }
