@@ -16,7 +16,7 @@ import re,struct
 P=c.c_void_p
 HEAD=os.environ["GITHUB_SHA"]
 SCENES=("native-both",)
-CPP="d0a1a9121bebe0d90e6bffed0d9dcb0ed02522ebd841fc5119c1f921a37ac2e1"
+CPP="124f05ecab1cdbde936c05c72c591646011688140a49dbf4e6592918485116ea"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -838,6 +838,15 @@ def run_pair(work, system, account, runner, controller, caps):
             classic(origin,src,False)
             check_activation(call("bring_to_front",pid=who,window_id=src),src,field="initial_source")
             report["source_setup"]="requested"
+        stage("source-initial")
+        begin=time.monotonic()
+        while True:
+            classic(origin,src,False)
+            info=eligible_window(src,who,h)
+            require(info.active==src and user.GetForegroundWindow()==src,"source-changed")
+            if info.focus==edit:break
+            require(info.focus in (None,src) and time.monotonic()-begin<1.25,"source-focus")
+            time.sleep(.045)
         verify_origin()
         passed("source-empty")
         with Switch(src,"invoke") as tap:

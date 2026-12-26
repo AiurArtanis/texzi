@@ -214,6 +214,16 @@ void stop(HWND h,const wchar_t* label,bool record=false) {
 
 void tick(HWND h) {
     if(consumed){KillTimer(h,1);return;}
+    // The blank source's only input receives its initial focus after the
+    // launcher has settled, before the peer exists. Never refocus it.
+    static const ULONGLONG firstTick=GetTickCount64();
+    if(isSource && !routed && !pair.at && !armed && !peer && h==src && edit &&
+       GetTickCount64()-firstTick>=3400 && GetForegroundWindow()==src && GetActiveWindow()==src &&
+       (GetFocus()==src || !GetFocus() || GetFocus()==edit) && !GetCapture() &&
+       IsWindowVisible(edit) && IsWindowEnabled(edit) && GetDlgItem(src,15)==edit){
+        routed=true;
+        if(GetFocus()!=edit)SetFocus(edit);
+    }
     if(armed){
         if(!samePair() || !EnumThreadWindows(GetCurrentThreadId(),onlyOwnVisible,0) ||
            (!isSource && !exact())){stop(h,L"NF invalid");return;}
@@ -246,15 +256,7 @@ LRESULT CALLBACK route(HWND h,UINT msg,WPARAM key,LPARAM info) {
         PostQuitMessage(0);
         return 0;
     }
-    const LRESULT result=DefWindowProcW(h,msg,key,info);
-    // Initial keyboard routing only, after the OS has activated this source.
-    // Never request foreground, restore focus, or route after binding.
-    if(msg==WM_SETFOCUS && isSource && h==src && edit && !routed && !pair.at &&
-       GetForegroundWindow()==src && GetActiveWindow()==src && GetFocus()==src){
-        routed=true;
-        SetFocus(edit);
-    }
-    return result;
+    return DefWindowProcW(h,msg,key,info);
 }
 }
 
