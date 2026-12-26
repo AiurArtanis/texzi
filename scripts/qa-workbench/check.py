@@ -14,7 +14,7 @@ import zipfile
 
 HEAD = "c3417302a2cc786e96ef8edaa5020d0b19fd53bc"
 TREE = "ad580569feed3b46ba1c14f92116a85d21ca613a"
-SCENES = ("conflict", "compare", "receipt")
+SCENES = ("conflict", "compare", "receipt", "locate")
 api = "https://api.github.com/repos/AiurArtanis/texzi"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
