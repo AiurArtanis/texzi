@@ -1,4 +1,4 @@
-name: Isolated first focus observation
+name: Isolated R10 warm recall focus read
 on:
   workflow_dispatch:
     inputs:
@@ -6,8 +6,8 @@ on:
         description: One isolated check for Blitz and one synthetic input
         required: true
         type: choice
-        options: [wt-echo]
-        default: wt-echo
+        options: [recall]
+        default: recall
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && (inputs.scene == 'wt-echo') && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'recall' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
@@ -31,13 +31,13 @@ jobs:
           RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
           GH_READ: ${{ github.token }}
           SCENE: ${{ inputs.scene }}
-        run: python -I -B scripts/native-qa/check.py prepare
+        run: python -I -B scripts/native-qa/recall.py prepare
       - name: Observe one synthetic scene via Cua stdio
         shell: pwsh
         env:
           RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
           SCENE: ${{ inputs.scene }}
-        run: python -I -B scripts/native-qa/check.py observe
+        run: python -I -B scripts/native-qa/recall.py observe
       - name: Keep only the allowlisted receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

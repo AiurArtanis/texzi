@@ -800,17 +800,32 @@ def same_pair(draft):
 
 
 def parse_recall(tree):
-    # UIA Text accessible label, blitz.rs:2261. Do not record raw names.
+    # UIA Text accessible label, blitz.rs:2273. Do not record raw names.
     base = "独立草稿，可手动复制"
-    rows = [r for r in tree["elements"] + tree.get("observations", [])
-            if r["role"] == "Text" and not r.get("offscreen")]
-    lines = {r.get("label") for r in rows if str(r.get("label") or "").startswith(base)}
-    require(len(lines) == 1, "status-count")
-    label, = lines
+    # The driver stores static Text in observations or elements. Admit
+    # one visible status per channel and reject conflicts across channels.
+    def candidates(rows):
+        return [r["label"] for r in rows if r.get("role") == "Text" and not r.get("offscreen")
+                and not r.get("is_password") and str(r.get("label") or "").startswith(base)]
+    a, b = candidates(tree["elements"]), candidates(tree.get("observations", []))
+    require(max(len(a), len(b)) == 1 and len(set(a + b)) == 1, "status-count")
+    label = (a + b)[0]
+    require(label != base, "status-uninstrumented")
     prefix = base + " · internal"
+    # blitz.rs:2002-12 appends one /f on the first focus, including
+    # Internal. shortcut.rs:190,203 retains it when replacing /hot.
+    match = re.fullmatch(re.escape(prefix) +
+        r"(/f(?:0|[1-9][0-9]{0,3}))?(/hot[0-9a-z/-]+?)?(/f(?:0|[1-9][0-9]{0,3}))?", label)
+    require(match and not (match[1] and match[3]), "status-envelope")
+    focus = match[1] or match[3]
+    if focus:
+        require(report.setdefault("first_focus_ms", int(focus[2:])) == int(focus[2:]), "focus-conflict")
+    else:
+        require("first_focus_ms" not in report, "focus-lost")
+    label = prefix + (match[2] or "")
     if label == prefix:
         return {"kind": "internal"}
-    # shortcut.rs:290-355. No Native BOOL at all on /k-.
+    # shortcut.rs:79-103,190-204. No Native BOOL at all on /k-.
     m = re.fullmatch(re.escape(prefix) +
         r"/hot([012])/a(0|[1-9][0-9]{0,2})/t(0|[1-9][0-9]{0,3})(?:/k(-|[01]{3}/s[01-]))?(?:/p([012345789]))?", label)
     require(m and int(m[2]) < 120 and ((m[1] == "2") == (m[4] is not None)), "status-shape")
