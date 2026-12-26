@@ -58,8 +58,13 @@ def sha(data):
 
 def guard(env, checkout):
     require(env.get("GITHUB_ACTIONS") == "true" and env["QA_ENVIRONMENT"] == "github-hosted")
-    require(env["RUNNER_OS"] == "Windows" and env["RUNNER_ARCH"] == "X64"
-            and env["ImageOS"] == "win25" and env["GITHUB_RUN_ATTEMPT"] == "1")
+    require(env.get("RUNNER_OS") == "Windows", "runner-os")
+    require(env.get("RUNNER_ARCH") == "X64", "runner-arch")
+    require(env.get("ImageOS") in ("win25", "win25-vs2026"), "runner-image")
+    require(env.get("GITHUB_RUN_ATTEMPT") == "1", "runner-attempt")
+    version = sys.getwindowsversion()
+    require((version.major, version.minor, version.build) == (10, 0, 26100), "runner-build")
+    require(version.product_type == 3, "runner-server")
     require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_REPOSITORY"] == REPO)
     require(env["GITHUB_REF"] == REF and env["GITHUB_WORKFLOW_REF"] == REPO + "/.github/workflows/tx00.yml@" + REF)
     require(re.fullmatch("[0-9a-f]{40}", checkout) and re.fullmatch("[0-9]+", env["GITHUB_RUN_ID"]))
