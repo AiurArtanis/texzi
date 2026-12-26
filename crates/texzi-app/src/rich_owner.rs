@@ -74,8 +74,9 @@ pub struct RichOwner {
     equation: Signal<Option<equations::Form>>,
     equation_serial: Cell<u64>,
     pending_equation: Cell<Option<(u64, usize)>>,
-    // Only this editor's just-typed first closer may be an encoded tick.
-    pending_code_tick: Cell<Option<(u64, usize)>>,
+    // Revision, typed tick end and current caret. Never infer an active
+    // double delimiter from an authored single tick or an entity on disk.
+    pending_code_tick: Cell<Option<(u64, usize, usize)>>,
     pending_tag: Cell<Option<(u64, usize)>>,
     equation_prefix: Cell<Option<(u64, usize)>>,
     auto_cjk_spacing: Cell<bool>,
@@ -969,8 +970,37 @@ impl RichOwner {
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
             self.pending_tag
                 .set(new_tag.then(|| (update.snapshot.revision, next.selection().head())));
+            let head = next.selection().head();
+            let tick = if code_tick {
+                Some(head)
+            } else {
+                self.pending_code_tick
+                    .get()
+                    .and_then(|(revision, tick, cursor)| {
+                        use nsh_base::rich_editor::transform::ReplaceStep;
+                        let [tr] = applied.as_slice() else {
+                            return None;
+                        };
+                        let [step] = tr.steps.as_slice() else {
+                            return None;
+                        };
+                        let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+                        (ordinary
+                            && revision == current.revision
+                            && old.selection().empty()
+                            && old.selection().head() == cursor
+                            && next.selection().empty()
+                            && head > cursor
+                            && step.from == cursor
+                            && step.to == cursor
+                            && !step.structure
+                            && step.slice.content.child_count() == 1
+                            && step.slice.content.child(0).is_text())
+                        .then_some(tick)
+                    })
+            };
             self.pending_code_tick
-                .set(code_tick.then(|| (update.snapshot.revision, next.selection().head())));
+                .set(tick.map(|tick| (update.snapshot.revision, tick, head)));
             let insert = if ordinary {
                 committed_word_insert(&current, &update, &old, &applied)
             } else {

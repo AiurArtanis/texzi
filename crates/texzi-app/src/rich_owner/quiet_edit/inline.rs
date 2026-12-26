@@ -112,8 +112,14 @@ fn double_tick(
         if code.is_empty() || code.starts_with('`') || code.ends_with('`') {
             return None;
         }
+        // GFM strips one space from each edge of a non-blank span.
+        // Never accept that as the result of a literal typing sequence.
+        if code.starts_with(' ') && code.ends_with(' ') && !code.trim_matches(' ').is_empty() {
+            return Some(literal());
+        }
         let close = projection.source_position(from)?;
-        let encoded = owner.pending_code_tick.get() == Some((owner.revision.get_untracked(), from));
+        let encoded =
+            owner.pending_code_tick.get() == Some((owner.revision.get_untracked(), from, from));
         let raw = projection.source.get(opener..close)?;
         if !(raw.strip_suffix('`') == Some(code)
             || encoded && raw.strip_suffix("&#96;") == Some(code))
@@ -135,6 +141,17 @@ fn double_tick(
             }),
         );
     } else {
+        // In an existing unmatched prefix the inner single delimiter can
+        // still close normally. Reserve it for a double span only if we
+        // witnessed that inner delimiter in this uninterrupted input run.
+        if let Some((_, tail)) = body.rsplit_once('`') {
+            let inner_end = from.checked_sub(tail.encode_utf16().count())?;
+            if owner.pending_code_tick.get()
+                != Some((owner.revision.get_untracked(), inner_end, from))
+            {
+                return None;
+            }
+        }
         return Some(literal());
     }
     tr.set_origin(TransactionOrigin::Input);
