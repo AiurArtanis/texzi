@@ -320,6 +320,15 @@ fn reading_bookmarks_persist_notes_without_body_and_do_not_follow_a_replacement_
 
 #[test]
 fn reading_split_settings_keeps_the_first_source_row_instead_of_the_blurred_caret() {
+    split_settings_round_trip(false);
+}
+
+#[test]
+fn reading_split_settings_returns_to_the_same_wrapped_tail_and_pixel() {
+    split_settings_round_trip(true);
+}
+
+fn split_settings_round_trip(clipped_tail: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -414,7 +423,42 @@ fn reading_split_settings_keeps_the_first_source_row_instead_of_the_blurred_care
             (at, api.viewport_caret_top(), api.selections())
         })
     };
+    let right_offset = |m: &mut Mounted| {
+        let d = right.clone();
+        observe(m, move || {
+            d.reference.api::<EditorApi>().unwrap().scroll_offset().y
+        })
+    };
+    if clipped_tail {
+        // This text engine wraps the repeated paragraph into two rows at 16.
+        // Move one visual row after paging to put the end of the paragraph
+        // just above the blank line, as on the native split viewport.
+        let y = right_offset(&mut m) + px(24.);
+        let d = right.clone();
+        observe(&mut m, move || {
+            d.reference
+                .api::<EditorApi>()
+                .unwrap()
+                .set_scroll_offset(point(px(0.), y));
+        });
+    }
     let (first, caret, selection) = sample(&mut m);
+    let baseline = right_offset(&mut m);
+    let break_y = |m: &mut Mounted| {
+        let d = right.clone();
+        observe(m, move || {
+            let api = d.reference.api::<EditorApi>().unwrap();
+            let pos = EditorPosition::new(first.line + 1, 0);
+            api.range_bounds(nsh_base::editor::EditorRange::new(pos, pos))[0]
+                .bounds
+                .origin
+                .y
+        })
+    };
+    let mut positions = vec![break_y(&mut m)];
+    if clipped_tail {
+        assert!(first.column > 0 && first.line % 2 == 0, "{first:?}");
+    }
     assert!(first.line > 0 && caret.is_some());
     for size in [20, 16] {
         let s = shell.clone();
@@ -436,6 +480,15 @@ fn reading_split_settings_keeps_the_first_source_row_instead_of_the_blurred_care
         let (at, _, after) = sample(&mut m);
         assert_eq!(after, selection);
         assert_eq!(at.line, first.line, "settings {size}px");
+        positions.push(break_y(&mut m));
+        eprintln!("next source line y at 16, 20, 16 DIP: {positions:?}");
+        if size == 16 {
+            assert_eq!(at, first, "same source line but a different wrap");
+            assert_eq!(right_offset(&mut m), baseline, "reading position drift");
+        }
+    }
+    if clipped_tail {
+        assert_eq!(positions, vec![positions[0]; 3], "visible line break moved");
     }
     // A live editor that still owns keyboard focus must continue following its caret.
     m.key_in("pagedown", true);
