@@ -761,6 +761,7 @@ struct Shell {
     draft_close_focus_epoch: Cell<u64>,
     auto_saving: Signal<Option<u64>>,
     saving_explicitly: Signal<bool>,
+    save_clock: Signal<Option<Rc<save_status::SaveClock>>>,
     last_save_receipt: Signal<Option<save_status::SaveReceipt>>,
     split: Signal<Option<Rc<Document>>>,
     shelf_pair: Signal<Option<split_tabs::ShelfPair>>,
@@ -1323,6 +1324,7 @@ impl Shell {
             draft_close_focus_epoch: Cell::new(0),
             auto_saving: signal(None),
             saving_explicitly: signal(false),
+            save_clock: signal(None),
             last_save_receipt: signal(None),
             split: signal(None),
             shelf_pair: signal(None),
@@ -2995,6 +2997,7 @@ impl Shell {
     }
     fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
         self.pin_file_location(doc.id, path);
+        save_status::show_clock(self, doc.id);
         self.last_save_receipt.set(Some(save_status::SaveReceipt {
             doc_id: doc.id,
             saved_path: path.to_owned(),
@@ -7832,7 +7835,6 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 })
             })
             .child(save_status::primary(shell.clone()))
-            .child(save_status::secondary(shell.clone()))
             .child(notifications::status_badge(shell.notifications.clone()))
             .child(dynamic(move || {
                 let (message, tone) = status.get();
