@@ -7978,7 +7978,11 @@ struct FileKind {
 }
 
 fn file_kind(path: &Path) -> Option<FileKind> {
-    if let Some(kind) = source_highlight::identify(path) {
+    // SVG is an image in file lists even though its source uses XML highlighting.
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    if !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        && let Some(kind) = source_highlight::identify(path)
+    {
         let (foreground, surface, tree_icon) = if kind.badge == "MD" {
             ("selected-text", "selected-bg", "markdown-doc")
         } else {
@@ -7991,8 +7995,7 @@ fn file_kind(path: &Path) -> Option<FileKind> {
             tree_icon: Some(tree_icon),
         });
     }
-    let extension = path.extension()?.to_str()?;
-    let (label, foreground, surface) = match extension.to_ascii_lowercase().as_str() {
+    let (label, foreground, surface) = match extension?.to_ascii_lowercase().as_str() {
         "txt" => ("TXT", "ink-2", "paper-subtle"),
         "png" => ("PNG", "success-fg", "paper-subtle"),
         "svg" => ("SVG", "success-fg", "paper-subtle"),

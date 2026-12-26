@@ -818,6 +818,38 @@ fn mounted_bookshelf_settings_use_left_accent_and_group_names_without_headings()
 }
 
 #[test]
+fn svg_file_badges_use_image_styling_without_changing_source_language() {
+    let png = file_kind(Path::new("image.png")).unwrap();
+    for name in ["site (B).svg", "图.SvG", "drawing.SVG"] {
+        let path = Path::new(name);
+        let svg = file_kind(path).unwrap();
+        assert_eq!(svg.label, "SVG");
+        assert_eq!(
+            (svg.foreground, svg.surface, svg.tree_icon),
+            (png.foreground, png.surface, png.tree_icon)
+        );
+        let source = source_highlight::identify(path).unwrap();
+        assert_eq!(
+            (source.label, source.badge, source.highlight_language),
+            ("HTML", "HTML", "xml")
+        );
+    }
+    for (name, syntax) in [
+        ("index.html", "html"),
+        ("site.svg.HTM", "html"),
+        ("data.xml", "xml"),
+    ] {
+        let path = Path::new(name);
+        let kind = file_kind(path).unwrap();
+        assert_eq!((kind.label, kind.tree_icon), ("HTML", Some("file-code")));
+        assert_eq!(
+            source_highlight::identify(path).unwrap().highlight_language,
+            syntax
+        );
+    }
+}
+
+#[test]
 fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
     let mut issues = Vec::new();
     let mut app = Workbench::new(960.0);
