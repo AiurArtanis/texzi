@@ -1,4 +1,4 @@
-name: Isolated plain mode admission
+name: Isolated plain multiline native Edit
 on:
   workflow_dispatch:
     inputs:
