@@ -408,3 +408,6 @@ Neither route grants writeback, retries activation or changes other windows.
 Only the existing opt-in diagnostic reads the draft first-show stage.
 It distinguishes a missing guard, input readiness, a declined guard and
 the OS request without reading text or returning window identities.
+For a guarded first show, defer reentrant state reports until the
+original foreground check decides the sole request. Keep only a weak
+reference during ShowWindow so cancellation cannot resurrect a guard.
