@@ -109,6 +109,16 @@ impl Opening {
         }
     }
 
+    // Tighten the next comparison after each observed chord release. A
+    // pressed-again key must not match the earlier, less restrictive stamp.
+    pub(super) fn observe_releases(&mut self) -> bool {
+        let Some(prior) = self.initial else {
+            return false;
+        };
+        self.initial = Stamp::read(self.chord).filter(|s| s.follows(prior, false));
+        self.initial.is_some()
+    }
+
     // Called only for a newly admitted external target. Do not recapture
     // the user's input stamp or carry the UIA deadline into first paint.
     pub(super) fn for_first_show(self, admitted: Instant) -> Option<Self> {

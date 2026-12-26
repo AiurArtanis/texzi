@@ -46,10 +46,32 @@ impl RecallEpoch {
 }
 
 struct QueuedRecall {
+    received: Instant,
     epoch: u64,
     opening: presentation::Opening,
     source: windows::ShortcutSource,
     timing: Option<(Instant, u32)>,
+}
+
+// A visible draft has no first paint to separate WM_HOTKEY from activation.
+// Sample through two short focus-settling turns, measured from receipt (not
+// dequeue). No activation is attempted until both checks pass. A slow queue
+// cannot extend the original shortcut deadline or cause a second attempt.
+async fn settle_recall(received: Instant, until: Instant, mut valid: impl FnMut() -> bool) -> bool {
+    use nsh_core::{element::timer_until, time::now};
+    for turn in [1, 2] {
+        let at = received + super::FOCUS_SETTLE_INTERVAL * turn;
+        if at >= until || now() >= until {
+            return false;
+        }
+        if now() < at {
+            timer_until(at).await;
+        }
+        if now() >= until || !valid() {
+            return false;
+        }
+    }
+    now() < until
 }
 
 impl QueuedRecall {
@@ -167,13 +189,25 @@ pub(super) fn install(
             if !active() {
                 return;
             }
-            if let Capture::Queued(recall) = notice.source {
+            if let Capture::Queued(mut recall) = notice.source {
                 let epoch = recall.epoch;
                 if notice.registration != registration
                     || !Arc::ptr_eq(&owner, &notice.owner)
                     || blitz.window.borrow().is_none()
                     || blitz.recall_ready.current() != Some(epoch)
                     || !untracked(|| blitz.empty_internal_draft())
+                {
+                    continue;
+                }
+                if !settle_recall(recall.received, recall.opening.until, || {
+                    active()
+                        && blitz.window.borrow().is_some()
+                        && blitz.recall_ready.current() == Some(epoch)
+                        && untracked(|| blitz.empty_internal_draft())
+                        && recall.source.is_current()
+                        && recall.opening.observe_releases()
+                })
+                .await
                 {
                     continue;
                 }
@@ -432,6 +466,7 @@ async fn register(
                             owner: owner.clone(),
                             registration,
                             source: Capture::Queued(Box::new(QueuedRecall {
+                                received,
                                 epoch,
                                 opening,
                                 source,
@@ -785,6 +820,62 @@ mod tests {
         caret: 2,
         caret_rect: [8, 10, 9, 29],
     };
+
+    thread_local! {
+        static RECALL_CHECKS: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[component]
+    fn RecallTurns() -> impl IntoElement {
+        let received = now();
+        for (index, budget, invalidate) in [
+            (0, 120, 0),
+            (1, 120, 1),
+            (2, 120, 2),
+            (3, 48, 0),
+            (4, 50, 0),
+        ] {
+            spawn(async move {
+                let mut checks = 0;
+                let ready =
+                    settle_recall(received, received + Duration::from_millis(budget), || {
+                        checks += 1;
+                        checks != invalidate
+                    })
+                    .await;
+                RECALL_CHECKS.with_borrow_mut(|log| log.push((index, ready)));
+            });
+        }
+        view()
+    }
+
+    #[test]
+    fn warm_recall_waits_for_both_checks_without_renewing_the_chord() {
+        RECALL_CHECKS.with_borrow_mut(Vec::clear);
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(800.), px(600.)));
+        let start = now();
+        core.mount_root(&Root::of::<RecallTurns>());
+        let mut at = |ms| {
+            clock.advance_to(start + Duration::from_millis(ms));
+            for _ in 0..8 {
+                core.run_component_tasks();
+                core.run_frame(now());
+                core.commit();
+            }
+            let mut log = RECALL_CHECKS.with_borrow(Clone::clone);
+            log.sort_unstable();
+            log
+        };
+        assert!(at(5).is_empty());
+        assert_eq!(at(24), [(1, false), (3, false)]);
+        assert_eq!(at(47), [(1, false), (3, false)]);
+        // A busy engine misses the 50 ms deadline despite passing the first check.
+        let expected = [(0, true), (1, false), (2, false), (3, false), (4, false)];
+        assert_eq!(at(51), expected);
+        assert_eq!(at(200), expected);
+    }
 
     #[test]
     fn expired_local_notice_does_not_acquire_a_later_editor() {
