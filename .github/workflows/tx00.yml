@@ -6,7 +6,7 @@ on:
         description: Fixture cohort
         required: true
         type: choice
-        options: [first, conflict, compare, receipt, locate, reading, moderate, compact, marks, links, groups, more, reflow, settings, outline]
+        options: [first, conflict, compare, receipt, locate, reading, moderate, compact, marks, links, groups, more, reflow, settings, outline, range, follow]
         default: first
 
 permissions:
@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        scene: ${{ fromJSON(inputs.suite == 'first' && '["conflict","compare","receipt"]' || inputs.suite == 'conflict' && '["conflict"]' || inputs.suite == 'compare' && '["compare"]' || inputs.suite == 'receipt' && '["receipt"]' || inputs.suite == 'locate' && '["locate"]' || inputs.suite == 'reading' && '["moderate","compact","marks","links","groups"]' || inputs.suite == 'moderate' && '["moderate"]' || inputs.suite == 'compact' && '["compact"]' || inputs.suite == 'marks' && '["marks"]' || inputs.suite == 'links' && '["links"]' || inputs.suite == 'groups' && '["groups"]' || inputs.suite == 'more' && '["compact","outline","groups","reflow","settings"]' || inputs.suite == 'reflow' && '["reflow"]' || inputs.suite == 'settings' && '["settings"]' || inputs.suite == 'outline' && '["outline"]' || '[]') }}
+        scene: ${{ fromJSON(inputs.suite == 'first' && '["conflict","compare","receipt"]' || inputs.suite == 'conflict' && '["conflict"]' || inputs.suite == 'compare' && '["compare"]' || inputs.suite == 'receipt' && '["receipt"]' || inputs.suite == 'locate' && '["locate"]' || inputs.suite == 'reading' && '["moderate","compact","marks","links","groups"]' || inputs.suite == 'moderate' && '["moderate"]' || inputs.suite == 'compact' && '["compact"]' || inputs.suite == 'marks' && '["marks"]' || inputs.suite == 'links' && '["links"]' || inputs.suite == 'groups' && '["groups"]' || inputs.suite == 'more' && '["compact","outline","groups","reflow","settings"]' || inputs.suite == 'reflow' && '["reflow"]' || inputs.suite == 'settings' && '["settings"]' || inputs.suite == 'outline' && '["outline"]' || inputs.suite == 'range' && '["range"]' || inputs.suite == 'follow' && '["locate","range","groups"]' || '[]') }}
     env:
       SCENE: ${{ matrix.scene }}
     steps:

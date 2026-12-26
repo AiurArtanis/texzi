@@ -267,7 +267,7 @@ def fixture():
     suffix = os.urandom(4).hex()
     east = FIX / "东 甲" / "同名.md"
     west = FIX / ("西 乙" + suffix) / east.name
-    neighbor = west.with_name("邻稿 " + suffix + ".md")
+    neighbor = west.with_name("00 邻稿 " + suffix + ".md")
     east.parent.mkdir()
     west.parent.mkdir()
     known = {}
@@ -679,7 +679,8 @@ def control(observed, owner, hwnd, handle):
     initial=pair("original")
     prior=report['samples'][-1]
     observed_rows={}
-    for key in ('home','end'):
+    require(not result["target_first"],"unexpected-order")
+    for key in ('end','home'):
         _,current=observed()
         if prior!=current or not active():
             result['state']='not-active-or-stable'
@@ -771,17 +772,18 @@ def exercise():
         # substitutes for explicit provider selection on the two rows.
         require(set(west.parent.iterdir()) == {west, neighbor}, "fixture-change")
         report["samples"] = []
-        for delay in (1.5, .75):
+        for delay in (4.5, 1.5):
             time.sleep(delay)
             tree, sample = observed()
             report["samples"].append(sample)
             stage("address-list-selection")
         report["product_selected"] = selected_pair(report["samples"])
+        report["delays"]=[4.5,1.5]
         stage("product-readback")
         if report["product_selected"]:
             passed("selected-twice")
-        else:
-            control(observed, owner, hwnd, handle)
+        # Freeze and report the product result before the control.
+        control(observed, owner, hwnd, handle)
     finally:
         kernel.CloseHandle(c.c_void_p(handle))
     unchanged()

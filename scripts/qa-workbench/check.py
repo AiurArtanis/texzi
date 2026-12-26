@@ -14,7 +14,7 @@ import zipfile
 
 HEAD = "c3417302a2cc786e96ef8edaa5020d0b19fd53bc"
 TREE = "ad580569feed3b46ba1c14f92116a85d21ca613a"
-SCENES = ("conflict", "compare", "receipt", "locate", "moderate", "compact", "marks", "links", "groups", "settings", "outline", "reflow")
+SCENES = ("conflict", "compare", "receipt", "locate", "moderate", "compact", "marks", "links", "groups", "settings", "outline", "reflow", "range")
 api = "https://api.github.com/repos/AiurArtanis/texzi"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
@@ -617,6 +617,8 @@ def fixture():
         peer="".join("章节%02d "%i+"春夏秋冬，四季有序。" * 6+"\n\n" for i in range(1,36))
     if scene=="settings":
         options.update({"editor.tabDisplayWidth":2,"editor.lineNumbers":False})
+    if scene=="range":
+        options.update({"markdown.outlineRange":[2,4],"editor.minimap":"right"})
     if scene=="links":
         original="# 中文标题\n\n[链接]()\n"
         caret=len(original.split(")")[0].encode())
@@ -673,7 +675,7 @@ def crop(tag, rows, xy):
                     "gone","dirty","stale1","stale2","refresh1","refresh2","reselect",
                     "two","one","zero","first","other","repeat","draft","retried","returned","suggest0","suggest1",
                     "after0","after1","groups","active","peer","read","expanded","code","list","base","pg1",
-                    "pg2","wide","narrow","linequery","lines-on","lines-off"))
+                    "pg2","wide","narrow","linequery","lines-on","lines-off","range","range-set"))
     x,y,u,v = xy
     require(0<=x<u<=len(rows[0])//3 and 0<=y<v<=len(rows))
     payload = b"".join(b"\0"+row[x*3:u*3] for row in rows[y:v])
@@ -751,7 +753,7 @@ def send(tag,t,method,**args):
     if method=="type_text":
         require(args["text"] in ("L","R","X","Y","#"))
     if method=="set_value":
-        require(args["value"] in ("同名.md","draft.md","主动比较文稿","书签 +校订","书签","editor.lineNumbers"))
+        require(args["value"] in ("同名.md","draft.md","主动比较文稿","书签 +校订","书签","editor.lineNumbers","大纲层级"))
     require(set(args)<=schema[method].keys())
     if "ui_tree_revision" in schema[method]:
         args["ui_tree_revision"]=t["ui_tree_revision"]
@@ -778,18 +780,12 @@ def click(tag,t,label):
         (label!="beta.md" or x["screenshot_frame"]["w"]>450)]
     if label=="beta.md（未保存）":
         report["dirty-tabs"]=len(rr)
-        if len(rr)==2:
-            rr=sorted(rr,key=lambda x:x["screenshot_frame"]["x"])
-            a,b=(r["screenshot_frame"] for r in rr)
-            require(a["x"]+a["w"]<=b["x"] and a["y"]==b["y"])
-            rr=[rr[0]]
-        if not rr:
-            # Exact already-open workspace file in the synthetic root.
-            require((FIX/"beta.md").read_bytes()==peer.encode() and inventory())
-            rr=[x for x in t["elements"] if x.get("label")=="beta.md" and x.get("enabled")
-                and "invoke" in x.get("actions",[]) and not x.get("offscreen")
-                and x["screenshot_frame"]["x"]<260]
-            report["dirty-sidebar"]=len(rr)
+        # Both the tree and the tab can expose the dirty suffix. Bind the
+        # actual visible tab in the top strip; never fall back to a row.
+        rr=[r for r in rr if "select" in r.get("actions",[]) and
+            0<=r["screenshot_frame"]["y"]<32 and r["screenshot_frame"]["x"]>=160
+            and not r.get("selected")]
+        report["dirty-strip"]=len(rr)
     require(len(rr)==1,"invoke-target")
     return send(tag,t,"click",element_token=rr[0]["element_token"])
 
@@ -1166,6 +1162,23 @@ def check_reflow(t):
     passed("changed-width-observations")
 
 
+def check_range(t):
+    t=click("range-settings",t,"设置")
+    require(has(t,"搜索设置"),"not-settings")
+    t=edit("range-query",t,"搜索设置","大纲层级")
+    for tag in ("range","range-set"):
+        time.sleep(.6)
+        t,pic=state(True)
+        require(one(t,("Edit",),("搜索设置",)).get("value")=="大纲层级")
+        w,h=len(pic[0])//3,len(pic)
+        nodes=[n for n in t["elements"] if n.get("label") in ("大纲起始层级","大纲末尾层级","展开至层级")]
+        report[tag]=[dict(name=n.get("label"),rect=n.get("screenshot_frame"),enabled=n.get("enabled"),
+                       role=n.get("role") if n.get("role") in ("Slider","Button","Group") else "other") for n in nodes]
+        crop(tag,pic,(325,82,w-5,min(495,h-30)))
+        require(inventory())
+    passed("range-observed")
+
+
 def check_settings(t):
     key="editor.lineNumbers"
     def value():
@@ -1221,7 +1234,7 @@ def exercise(launch_returned):
     passed("owned-focus")
     {"conflict":check_conflict, "compare":check_compare, "receipt":check_receipt,
      "moderate":check_views,"compact":check_views,"marks":check_marks,
-     "settings":check_settings,"reflow":check_reflow,"outline":check_views,
+     "range":check_range,"settings":check_settings,"reflow":check_reflow,"outline":check_views,
      "links":check_links,"groups":check_groups}[report["scene"]](t)
     require(inventory())
     focus()
