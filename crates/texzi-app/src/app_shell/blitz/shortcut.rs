@@ -26,6 +26,83 @@ use tokio::sync::mpsc;
 
 use super::{Blitz, Feedback, Invocation, RETRY_SHORTCUT_INTERVAL, ShortcutRegistration, windows};
 
+// Every eligibility transition invalidates queued recalls, including an
+// edit followed by clear, or close and reopen of another empty draft.
+#[derive(Default)]
+pub(super) struct RecallEpoch(std::sync::atomic::AtomicU64);
+
+impl RecallEpoch {
+    pub(super) fn set(&self, ready: bool) {
+        // Single writer on the engine thread. Odd epochs are eligible.
+        if self.current().is_some() != ready {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn current(&self) -> Option<u64> {
+        let epoch = self.0.load(Ordering::Acquire);
+        (epoch & 1 != 0).then_some(epoch)
+    }
+}
+
+struct QueuedRecall {
+    epoch: u64,
+    opening: presentation::Opening,
+    source: windows::ShortcutSource,
+    timing: Option<(Instant, u32)>,
+}
+
+impl QueuedRecall {
+    // Called only via the platform task queue, after the engine commit.
+    // No UIA preflight, Invocation or writeback ticket is created here.
+    fn present(
+        self,
+        owner: Arc<NativeShortcutOwner>,
+        registration: NativeShortcutRegistration,
+        ready: Arc<RecallEpoch>,
+    ) -> Option<String> {
+        let current =
+            || owner.is_active() && ready.current() == Some(self.epoch) && self.source.is_current();
+        let claim = FirstClaim::default();
+        let requested = current()
+            && registration.recall_visible_draft(|| {
+                claim.prepare(self.opening, &self.source, Arc::downgrade(&owner), current)
+            });
+        self.timing.map(|(start, age)| {
+            let elapsed = start.elapsed().as_millis().min(9999);
+            let outcome = if requested {
+                focus_sample(registration)
+            } else {
+                String::new()
+            };
+            format!(
+                "/hot{}/a{age}/t{elapsed}{outcome}/p{}",
+                if requested { 2 } else { 1 },
+                claim.stage()
+            )
+        })
+    }
+}
+
+fn focus_sample(registration: NativeShortcutRegistration) -> String {
+    registration
+        .draft_focus_snapshot()
+        .map(|(requested, fg, input, result, _)| {
+            format!(
+                "/k{}{}{}/s{}",
+                u8::from(requested),
+                u8::from(fg),
+                u8::from(input),
+                match result {
+                    Some(true) => "1",
+                    Some(false) => "0",
+                    None => "-",
+                }
+            )
+        })
+        .unwrap_or_else(|| "/k-".into())
+}
+
 pub(super) fn install(
     blitz: Rc<Blitz>,
     keystroke: &str,
@@ -89,6 +166,32 @@ pub(super) fn install(
         while let Some(mut notice) = queued.recv().await {
             if !active() {
                 return;
+            }
+            if let Capture::Queued(recall) = notice.source {
+                let epoch = recall.epoch;
+                if notice.registration != registration
+                    || !Arc::ptr_eq(&owner, &notice.owner)
+                    || blitz.window.borrow().is_none()
+                    || blitz.recall_ready.current() != Some(epoch)
+                    || !untracked(|| blitz.empty_internal_draft())
+                {
+                    continue;
+                }
+                let held = owner.clone();
+                let gate = blitz.recall_ready.clone();
+                let sample =
+                    run_on_main_thread(move || recall.present(held, registration, gate)).await;
+                if active()
+                    && blitz.recall_ready.current() == Some(epoch)
+                    && let Ok(Some(sample)) = sample
+                    && let Some(line) = blitz.active_report.get()
+                    && let Some(old) = untracked(|| line.try_get())
+                {
+                    let base = old.split("/hot").next().unwrap_or_default();
+                    let _ = line.try_set(format!("{base}{sample}"));
+                }
+                // A refusal, disappearance or queue error consumes this chord.
+                continue;
             }
             if let Capture::Recall { direct, ref sample } = notice.source {
                 if notice.registration == registration
@@ -280,7 +383,7 @@ where
 async fn register(
     owner: Arc<NativeShortcutOwner>,
     open: Arc<AtomicBool>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<RecallEpoch>,
     serial: Arc<std::sync::atomic::AtomicU64>,
     shortcut: Shortcut,
 ) -> Result<
@@ -305,36 +408,50 @@ async fn register(
                 trace("hotkey", "expired");
                 return;
             }
-            let started = observe.then(Instant::now);
+            let received = Instant::now();
+            let started = observe.then_some(received);
             let mut eligible = false;
-            if open.load(Ordering::Acquire) && ready.load(Ordering::Acquire) {
+            if open.load(Ordering::Acquire)
+                && let Some(epoch) = ready.current()
+            {
                 eligible = true;
                 let Ok(slot) = transmit.try_reserve() else {
                     return;
                 };
+                if registration.foreground_input().is_none() {
+                    let until = received + (probe::BUDGET - Duration::from_millis(age.into()));
+                    let Some(window) = windows::foreground_window() else {
+                        return;
+                    };
+                    let opening = presentation::Opening::capture(registration, until);
+                    let Some(source) = windows::ShortcutSource::capture(window) else {
+                        return;
+                    };
+                    if source.is_current()
+                        && ready.current() == Some(epoch)
+                        && Instant::now() < until
+                    {
+                        slot.send(Notice {
+                            owner: owner.clone(),
+                            registration,
+                            source: Capture::Queued(Box::new(QueuedRecall {
+                                epoch,
+                                opening,
+                                source,
+                                timing: started.map(|time| (time, age)),
+                            })),
+                        });
+                    }
+                    return;
+                }
                 if registration.recall_visible_draft(|| {
                     owner.is_active()
                         && open.load(Ordering::Acquire)
-                        && ready.load(Ordering::Acquire)
+                        && ready.current() == Some(epoch)
                 }) {
                     if let Some(start) = started {
                         let elapsed = start.elapsed().as_millis().min(9999);
-                        let outcome = registration
-                            .draft_focus_snapshot()
-                            .map(|(requested, fg, input, result, _)| {
-                                format!(
-                                    "/k{}{}{}/s{}",
-                                    u8::from(requested),
-                                    u8::from(fg),
-                                    u8::from(input),
-                                    match result {
-                                        Some(true) => "1",
-                                        Some(false) => "0",
-                                        None => "-",
-                                    }
-                                )
-                            })
-                            .unwrap_or_else(|| "/k-".into());
+                        let outcome = focus_sample(registration);
                         slot.send(Notice {
                             owner: owner.clone(),
                             registration,
@@ -511,6 +628,7 @@ impl Source {
 }
 
 enum Capture<S> {
+    Queued(Box<QueuedRecall>),
     Recall {
         direct: bool,
         sample: String,
@@ -576,7 +694,10 @@ impl<I: Eq, S> Notice<I, S> {
         {
             return None;
         }
-        if matches!(self.source, Capture::Recall { direct: true, .. }) {
+        if matches!(
+            self.source,
+            Capture::Queued(_) | Capture::Recall { direct: true, .. }
+        ) {
             return None;
         }
         if draft_open {
@@ -595,7 +716,7 @@ impl<I: Eq, S> Notice<I, S> {
                 }
                 Invocation::Unavailable(display)
             }
-            Capture::Changed | Capture::Recall { .. } => return None,
+            Capture::Changed | Capture::Queued(_) | Capture::Recall { .. } => return None,
         };
         owner.is_active().then_some(Action::Open(invocation))
     }

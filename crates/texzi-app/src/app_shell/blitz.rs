@@ -322,7 +322,7 @@ pub(super) struct Blitz {
     #[cfg(windows)]
     draft_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(windows)]
-    recall_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    recall_ready: std::sync::Arc<shortcut::RecallEpoch>,
     #[cfg(windows)]
     first_focus: RefCell<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
     #[cfg(windows)]
@@ -593,6 +593,24 @@ impl Blitz {
         self.open(Invocation::Internal);
     }
 
+    #[cfg(windows)]
+    fn empty_internal_draft(&self) -> bool {
+        self.source.track();
+        matches!(self.invocation.get(), Some(Invocation::Internal))
+            && !self.sending.get()
+            && !self.motion.folding()
+            && !self.show_safety.get()
+            && !self.switch_pending.get()
+            && !self.auto_pending.get()
+            && !self.blocked_draft.get()
+            && !self.gate.busy()
+            && self.ticket.borrow().is_none()
+            && self
+                .source
+                .snapshot()
+                .is_ok_and(|s| s.rope.len_bytes() == 0)
+    }
+
     fn focus_window(&self) {
         if self.motion.folding.get_untracked() {
             return;
@@ -851,8 +869,7 @@ impl Blitz {
     fn closed(&self) {
         #[cfg(windows)]
         {
-            self.recall_ready
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.recall_ready.set(false);
             self.opening_source.take();
             self.draft_open
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1547,18 +1564,9 @@ impl Blitz {
             let b = self.clone();
             let generation = b.generation.get();
             effect(move || {
-                let ready = matches!(b.invocation.get(), Some(Invocation::Internal))
-                    && !b.sending.get()
-                    && !b.motion.folding()
-                    && !b.show_safety.get()
-                    && !b.switch_pending.get()
-                    && !b.auto_pending.get()
-                    && !b.has_draft()
-                    && !b.gate.busy()
-                    && b.ticket.borrow().is_none();
+                let ready = b.empty_internal_draft();
                 if b.generation.get() == generation {
-                    b.recall_ready
-                        .store(ready, std::sync::atomic::Ordering::Release);
+                    b.recall_ready.set(ready);
                 }
             });
         }
@@ -4207,6 +4215,38 @@ mod tests {
                     .any(|item| matches!(item, MountItem::Text { id: node, text, .. }
                 if *node == id && text.visible_text() == "Internal draft"))
             );
+        }
+
+        #[test]
+        fn visible_empty_recall_expires_on_edit_and_close_and_never_binds() {
+            let mut mounted = MountedWriteback::new(None);
+            let gate = mounted.blitz.recall_ready.clone();
+            assert_eq!(gate.current(), None, "existing draft is not empty");
+            mounted.press("纯文本");
+            mounted.press("清空");
+            let original = gate.current().expect("cleared internal draft");
+            let window = mounted.window.unwrap();
+            assert!(!mounted.ctrl_enter(window));
+            assert!(mounted.blitz.ticket.borrow().is_none());
+            assert_eq!(gate.current(), Some(original));
+
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                blitz.gate.shell_history(true).unwrap();
+            });
+            mounted.pump();
+            assert_eq!(gate.current(), None);
+            assert_eq!(mounted.draft_and_warning().0, DRAFT);
+            mounted.press("清空");
+            let cleared = gate.current().unwrap();
+            assert_ne!(cleared, original, "old queued press must stay stale");
+            mounted.press("关闭闪写");
+            assert_eq!(gate.current(), None);
+            let reopened = mounted.open(None);
+            assert_ne!(gate.current().unwrap(), cleared);
+            assert!(!mounted.ctrl_enter(reopened));
+            assert_eq!(mounted.draft_and_warning().0, "");
+            assert!(!mounted.controls.contains_key("回填"));
         }
 
         #[test]
