@@ -16,7 +16,7 @@ import re,struct
 P=c.c_void_p
 HEAD=os.environ["GITHUB_SHA"]
 SCENES=("native-focus",)
-CPP="a809d09a8d18c902faef3325b18fb2e7094842806a0bcf5e28e0efe42ef8c49d"
+CPP="aec5558446d04f2f503bbda2706039f08a62ab06d8dfbe690b82831f00248a7f"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -640,7 +640,7 @@ def verify_origin():
 def receiver_label():
     h,title=only_window(pid,process,main)
     require(class_name(h)=="TXHostedNativeBaseline")
-    require(re.fullmatch(r"NF (waiting|ready|busy|expired|refused|unbound|precheck|unavailable|timeout|recheck|unaccepted|changed|result [01]{4})",title),"unknown-state")
+    require(re.fullmatch(r"NF (waiting|ready|busy|expired|refused|unbound|precheck|unavailable|timeout|recheck|unaccepted|changed|interval|result [01]{5} [0-9]{4})",title),"unknown-state")
     return title[3:]
 
 
@@ -703,6 +703,9 @@ def record_label(label):
     if report["callback"]=="result":
         report["native"]=dict(s=label[7]=="1",foreground=label[8]=="1",focus=label[9]=="1")
         report["last_input_changed"]=label[10]=="1"
+        report["entry_input_changed"]=label[11]=="1"
+        report["before_trial_100us"]=int(label[13:])
+        require(510<=report["before_trial_100us"]<1200)
 
 
 def watch_result():

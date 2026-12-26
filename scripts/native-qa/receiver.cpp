@@ -138,6 +138,20 @@ DWORD WINAPI panel(void*) {
     return SendInput(1,&event,sizeof event)==1?1:0;
 }
 
+
+HANDLE renderDue=nullptr;
+bool pending=false, painted=false;
+LARGE_INTEGER received{};
+LASTINPUTINFO entryInput{sizeof entryInput};
+int elapsedTenths() {
+    LARGE_INTEGER q{};
+    if(!QueryPerformanceCounter(&q)||q.QuadPart<received.QuadPart || freq.QuadPart<=0)return -1;
+    return int((q.QuadPart-received.QuadPart)*10000/freq.QuadPart);
+}
+bool continuing() {
+    return GetTickCount()-posted<120 && GetTickCount64()-pair.at<=8000 &&
+        exact(tid,false) && released() && emptyPoint() && exact(tid,false);
+}
 void retire(){
     if(armed){UnregisterHotKey(dst,Key);armed=false;}
 }
@@ -171,11 +185,38 @@ LRESULT CALLBACK route(HWND h,UINT event,WPARAM key,LPARAM chord) {
         }
         posted=DWORD(GetMessageTime());
         retire();
+        // Leave this message stack. Only one timer, no synthetic activation messages.
+        if(!QueryPerformanceFrequency(&freq)||freq.QuadPart<=0 || !QueryPerformanceCounter(&received) ||
+           !GetLastInputInfo(&entryInput) || !continuing()){
+            SetWindowTextW(h,L"NF precheck");return 0;
+        }
+        const int elapsed=elapsedTenths();
+        LARGE_INTEGER delay{};
+        delay.QuadPart=-1000LL*(520-elapsed);
+        if(elapsed<0||elapsed>=510 || !SetWaitableTimer(renderDue,&delay,0,nullptr,nullptr,FALSE) ||
+           !InvalidateRect(h,nullptr,TRUE)){
+            SetWindowTextW(h,L"NF unavailable");return 0;
+        }
+        pending=true;
+        return 0;
+    }
+    if(event==WM_PAINT && h==dst && pending){
+        auto result=DefWindowProcW(h,event,key,chord);
+        painted=true;
+        return result;
+    }
+    if(event==WM_DESTROY){retire();PostQuitMessage(0);return 0;}
+    return DefWindowProcW(h,event,key,chord);
+}
+
+LRESULT afterPaint(HWND h) {
         auto stop=[&](const wchar_t* state)->LRESULT{SetWindowTextW(h,state);return 0;};
         LASTINPUTINFO before{sizeof before}, after{sizeof after};
         if(!exact(tid,false)||!released()||!emptyPoint()||!GetLastInputInfo(&before)||
            GetTickCount()-posted>=120 || !QueryPerformanceFrequency(&freq) || freq.QuadPart<=0 ||
            !QueryPerformanceCounter(&started))return stop(L"NF precheck");
+        const int elapsed=elapsedTenths();
+        if(!painted||elapsed<510||elapsed>=1200)return stop(L"NF interval");
         HANDLE worker=CreateThread(nullptr,0,panel,nullptr,0,nullptr);
         if(!worker)return stop(L"NF unavailable");
         DWORD rc=9;
@@ -191,15 +232,15 @@ LRESULT CALLBACK route(HWND h,UINT event,WPARAM key,LPARAM chord) {
         bool fg=GetForegroundWindow()==h;
         bool focus=fg && GetFocus()==h && GetActiveWindow()==h;
         retire();
-        wchar_t marker[]=L"NF result 0000";
+        wchar_t marker[40]{};
+        swprintf_s(marker,40,L"NF result 00000 %04d",elapsed);
+        marker[14]=(entryInput.dwTime!=before.dwTime)?L'1':L'0';
         marker[13]=updated?L'1':L'0';
         marker[10]=result?L'1':L'0';marker[11]=fg?L'1':L'0';marker[12]=focus?L'1':L'0';
         SetWindowTextW(h,marker);
         return 0;
-    }
-    if(event==WM_DESTROY){retire();PostQuitMessage(0);return 0;}
-    return DefWindowProcW(h,event,key,chord);
 }
+
 }
 
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
@@ -220,8 +261,37 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int) {
     if(!dst || !SetTimer(dst,1,50,nullptr))return 4;
     ShowWindow(dst,SW_SHOWNOACTIVATE);
     UpdateWindow(dst);
+    // Window-local paint + single deadline. This is not a DWM presentation timestamp.
+    renderDue=CreateWaitableTimerExW(nullptr,nullptr,0x00000002,TIMER_MODIFY_STATE|SYNCHRONIZE);
+    if(!renderDue)return 5;
     MSG msg{};
-    while(GetMessageW(&msg,nullptr,0,0)>0)DispatchMessageW(&msg);
+    for(;;) {
+        if(!pending){
+            if(GetMessageW(&msg,nullptr,0,0)<=0)break;
+            DispatchMessageW(&msg);
+            continue;
+        }
+        if(!continuing()){
+            pending=false;
+            SetWindowTextW(dst,L"NF changed");
+            continue;
+        }
+        const DWORD result=MsgWaitForMultipleObjectsEx(1,&renderDue,2,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(result==WAIT_OBJECT_0) {
+            pending=false;
+            if(!painted||!continuing())SetWindowTextW(dst,L"NF changed");
+            else afterPaint(dst);
+        } else if(result==WAIT_OBJECT_0+1) {
+            if(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
+                if(msg.message==WM_QUIT)break;
+                DispatchMessageW(&msg);
+            }
+        } else if(result!=WAIT_TIMEOUT){
+            pending=false;
+            SetWindowTextW(dst,L"NF unavailable");
+        }
+    }
+    CloseHandle(renderDue);
     // Process teardown also closes the lifetime-pinned peer.
     return 0;
 }
