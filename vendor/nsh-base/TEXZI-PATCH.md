@@ -306,3 +306,13 @@ top. RichEditorApi::observe_reading_top watches startup and scroll without
 looking up visible geometry at the top. Neither operation changes a
 selection or content.
 The app follows edits with the Store's receipt mapping.
+
+## Width feedback on ordinary source documents (#279)
+
+An initial layout is mandatory. When the viewport feedback effect runs
+again, preserve an existing explicit line table only if both states are
+unwrapped, the current rope is the identical snapshot, no setting has
+dirtied the layout, there are no folds and the row count agrees. Preserve
+the reflow anchor and existing notifications. The direct index used above
+20,000 lines keeps its original update path. Exercise both sides with
+source_width_feedback_around_eager_threshold and the offscreen tail test.

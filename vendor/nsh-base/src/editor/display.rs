@@ -163,6 +163,18 @@ impl DisplayMap {
             && buffer.line_count() == buffer.rope().len_lines()
     }
 
+    /// Only repeated unwrapped viewport feedback can use this shortcut.
+    /// A new buffer may have the same number of lines. The rope must
+    /// still be the exact snapshot used to derive every byte range.
+    pub(super) fn has_fixed_rows_for(&self, buffer: &Buffer) -> bool {
+        !self.dirty
+            && self.wrap_width.is_none()
+            && self.folds.is_empty()
+            && self.direct_widths.is_none()
+            && self.rows.len() == buffer.line_count()
+            && self.rope.is_instance(buffer.rope())
+    }
+
     /// Lays the whole text out again (a new text, font, tab size, width or
     /// folds).
     pub(crate) fn rebuild(&mut self, buffer: &Buffer) {
@@ -1919,6 +1931,43 @@ mod tests {
         }
         map.set_wrap_width(Some(px(640.)));
         assert!(map.horizontal_stops(&text).is_none());
+    }
+
+    #[test]
+    fn fixed_viewport_rows_belong_to_one_snapshot_and_one_set_of_metrics() {
+        let mut b = Buffer::new("one\n二\tend\n");
+        let mut m = map(&b, None, vec![]);
+        assert!(m.has_fixed_rows_for(&b));
+        let other = Buffer::new("two\n二\tend\n");
+        assert!(!m.has_fixed_rows_for(&other));
+        assert!(!m.has_fixed_rows_for(&Buffer::new("one\n二\tend\n")));
+        assert_eq!(m.widest_row(), px(70.));
+        edit(&mut b, &mut m, 0..3, "x");
+        assert!(m.has_fixed_rows_for(&b));
+        assert_same_as_rebuilt(&m, &b);
+        m.set_tab_size(8);
+        assert!(!m.has_fixed_rows_for(&b));
+        m.rebuild(&b);
+        assert_eq!(m.widest_row(), px(110.));
+        assert!(m.has_fixed_rows_for(&b));
+        m.set_measure(Rc::new(|_| px(6.)));
+        assert!(!m.has_fixed_rows_for(&b));
+        m.rebuild(&b);
+        assert_eq!(m.widest_row(), px(66.));
+        m.set_folds(vec![FoldRange { start: 0, end: 1 }]);
+        m.rebuild(&b);
+        assert!(!m.has_fixed_rows_for(&b));
+        m.set_folds(vec![]);
+        m.set_wrap_width(Some(px(700.)));
+        m.rebuild(&b);
+        assert!(!m.has_fixed_rows_for(&b));
+        m.set_wrap_width(None);
+        assert!(!m.has_fixed_rows_for(&b));
+        m.rebuild(&b);
+        assert!(m.has_fixed_rows_for(&b));
+        let b = Buffer::new(&"z\n".repeat(EAGER_ROWS));
+        m.rebuild(&b);
+        assert!(!m.has_fixed_rows_for(&b));
     }
 
     #[test]
