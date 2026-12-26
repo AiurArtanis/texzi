@@ -120,7 +120,11 @@ pub(super) fn overlay(s: Rc<Shell>) -> impl IntoElement {
                 .element_ref(&s.viewer.full_focus)
                 .focusable(true)
                 .bg(|| color("paper"))
-                .child(canvas(f.picture.clone(), move || exit_full(&close), true)),
+                .child(canvas(
+                    f.picture.clone(),
+                    move || exit_full(&close),
+                    surface::Canvas::Fullscreen,
+                )),
         )
     })
 }
@@ -295,7 +299,7 @@ pub(super) fn body(s: Rc<Shell>) -> View {
                     move || {
                         expand(&fullscreen, enlarged.clone());
                     },
-                    false,
+                    surface::Canvas::Preview,
                 ))
                 .child(
                     view()

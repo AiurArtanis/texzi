@@ -18,7 +18,15 @@ pub(super) fn button(label: &'static str, action: impl Fn() + 'static) -> impl I
         .on_press(move |_: &()| action())
 }
 
-pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, full: bool) -> View {
+pub(super) enum Canvas {
+    Preview,
+    Embedded,
+    Fullscreen,
+}
+
+pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, mode: Canvas) -> View {
+    let full = matches!(mode, Canvas::Fullscreen);
+    let embedded = matches!(mode, Canvas::Embedded) && nsh_core::element::is_desktop();
     let failed = signal(false);
     let camera = signal(Camera::new(picture.natural));
     let initial = stored(camera.get_untracked());
@@ -28,8 +36,13 @@ pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, full: bo
     let retire = live.clone();
     cleanup(move || retire.set(false));
     let update = move |event: &ResponderEvent| {
+        // Keep normal click jitter out of the camera even when we own the press.
+        let delta = event.gesture.delta;
+        if embedded && delta.x.0.hypot(delta.y.0) <= 3. && camera.get_untracked() == initial.get() {
+            return;
+        }
         let mut next = initial.get();
-        next.pan([event.gesture.delta.x.0, event.gesture.delta.y.0]);
+        next.pan([delta.x.0, delta.y.0]);
         camera.set(next);
     };
     let stage = view()
@@ -77,6 +90,13 @@ pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, full: bo
                 camera.update(Camera::fit)
             }
         })
+        // The enclosing desktop editor keeps a drag it claims at Start.
+        // Only presses on the embedded stage must win before it does.
+        .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
+            if embedded {
+                request.claim();
+            }
+        }))
         .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
             let d = request.event.gesture.delta;
             if d.x.0.hypot(d.y.0) > 3. {

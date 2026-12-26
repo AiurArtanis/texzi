@@ -279,7 +279,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                                         id.set(Some(expand(&s, snap.clone())));
                                     }
                                 },
-                                false,
+                                super::surface::Canvas::Embedded,
                             ))
                         }
                         Some(Err("viewer.busy")) => view()
