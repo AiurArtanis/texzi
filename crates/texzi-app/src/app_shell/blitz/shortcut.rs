@@ -88,6 +88,22 @@ pub(super) fn install(
             if !active() {
                 return;
             }
+            if let Capture::Recall { direct, ref sample } = notice.source {
+                if notice.registration == registration
+                    && Arc::ptr_eq(&owner, &notice.owner)
+                    && blitz.window.borrow().is_some()
+                    && let Some(line) = blitz.active_report.get()
+                    && let Some(old) = untracked(|| line.try_get())
+                {
+                    let base = old.split("/hot").next().unwrap_or_default();
+                    let _ = line.try_set(format!("{base}{sample}"));
+                }
+                // A diagnostic message from a completed direct call must
+                // never fall through to the engine's ordinary focus request.
+                if direct {
+                    continue;
+                }
+            }
             let mut report = None;
             if blitz.window.borrow().is_none()
                 && let Capture::Bound(source) = &mut notice.source
@@ -267,6 +283,8 @@ async fn register(
     NativeShortcutError,
 > {
     let (transmit, queued) = mpsc::channel(1);
+    let observe =
+        std::env::var_os("TEXZI_TRACE_BLITZ").as_deref() == Some(std::ffi::OsStr::new("1"));
     let result = run_on_main_thread(move || {
         register_native_shortcut(owner.clone(), &shortcut, move |registration| {
             // SAFETY: only the current WM_HOTKEY message timestamp is queried.
@@ -279,7 +297,10 @@ async fn register(
                 trace("hotkey", "expired");
                 return;
             }
+            let started = observe.then(Instant::now);
+            let mut eligible = false;
             if open.load(Ordering::Acquire) && ready.load(Ordering::Acquire) {
+                eligible = true;
                 let Ok(slot) = transmit.try_reserve() else {
                     return;
                 };
@@ -288,12 +309,49 @@ async fn register(
                         && open.load(Ordering::Acquire)
                         && ready.load(Ordering::Acquire)
                 }) {
+                    if let Some(start) = started {
+                        let elapsed = start.elapsed().as_millis().min(9999);
+                        let outcome = registration
+                            .draft_focus_snapshot()
+                            .map(|(requested, fg, input, result, _)| {
+                                format!(
+                                    "/k{}{}{}/s{}",
+                                    u8::from(requested),
+                                    u8::from(fg),
+                                    u8::from(input),
+                                    match result {
+                                        Some(true) => "1",
+                                        Some(false) => "0",
+                                        None => "-",
+                                    }
+                                )
+                            })
+                            .unwrap_or_else(|| "/k-".into());
+                        slot.send(Notice {
+                            owner: owner.clone(),
+                            registration,
+                            source: Capture::Recall {
+                                direct: true,
+                                sample: format!("/hot2/a{age}/t{elapsed}{outcome}"),
+                            },
+                        });
+                    }
                     return;
                 }
                 drop(slot);
             }
             Notice::enqueue(&transmit, &owner, registration, || {
                 if open.load(Ordering::Acquire) {
+                    if let Some(start) = started {
+                        return Capture::Recall {
+                            direct: false,
+                            sample: format!(
+                                "/hot{}/a{age}/t{}",
+                                u8::from(eligible),
+                                start.elapsed().as_millis().min(9999)
+                            ),
+                        };
+                    }
                     // Consume as FocusDraft only. If closed in the meantime, discard it.
                     Capture::Changed
                 } else {
@@ -439,6 +497,10 @@ impl Source {
 }
 
 enum Capture<S> {
+    Recall {
+        direct: bool,
+        sample: String,
+    },
     Local(u64, Option<nsh_core::NodeId>, Instant),
     Bound(S),
     CopyOnly {
@@ -500,6 +562,9 @@ impl<I: Eq, S> Notice<I, S> {
         {
             return None;
         }
+        if matches!(self.source, Capture::Recall { direct: true, .. }) {
+            return None;
+        }
         if draft_open {
             return Some(Action::FocusDraft);
         }
@@ -516,7 +581,7 @@ impl<I: Eq, S> Notice<I, S> {
                 }
                 Invocation::Unavailable(display)
             }
-            Capture::Changed => return None,
+            Capture::Changed | Capture::Recall { .. } => return None,
         };
         owner.is_active().then_some(Action::Open(invocation))
     }
@@ -679,6 +744,20 @@ mod tests {
                 .is_none()
         );
 
+        for direct in [false, true] {
+            Notice::enqueue(&send, &owner, CHORD, || Capture::Recall {
+                direct,
+                sample: String::new(),
+            });
+            let action = receive.try_recv().unwrap().consume(
+                &owner,
+                CHORD,
+                true,
+                |_| unreachable!(),
+                |_| unreachable!(),
+            );
+            assert_eq!(matches!(action, Some(Action::FocusDraft)), !direct);
+        }
         Notice::enqueue(&send, &owner, CHORD, || Capture::Changed);
         assert!(
             receive

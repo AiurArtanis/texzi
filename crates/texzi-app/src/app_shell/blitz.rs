@@ -1528,7 +1528,16 @@ impl Blitz {
             });
         }
         let window = current_window();
-        let report = self.opening_report.take().map(signal);
+        let report = self
+            .opening_report
+            .take()
+            .or_else(|| {
+                (std::env::var_os("TEXZI_TRACE_BLITZ").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                    && matches!(self.invocation.get_untracked(), Some(Invocation::Internal)))
+                .then(|| "internal".to_owned())
+            })
+            .map(signal);
         #[cfg(windows)]
         self.active_report.set(report);
         #[cfg(windows)]
