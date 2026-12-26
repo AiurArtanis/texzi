@@ -248,7 +248,16 @@ pub(super) fn shortcut(
             % 2
             == 1
     };
-    if typed == "*" && (escaped(open) || escaped(close)) {
+    let authored_escape = typed == "`"
+        && super::super::owner(id).is_some_and(|owner| {
+            let projection = owner.projection.borrow();
+            let right = start + before_text[..open + width].encode_utf16().count();
+            projection.source_position(right).is_some_and(|end| {
+                let raw = &projection.source[..end];
+                raw.ends_with("\\`") || raw.ends_with("&#96;")
+            })
+        });
+    if authored_escape || matches!(typed, "*" | "`") && (escaped(open) || escaped(close)) {
         let mut literal = state.tr();
         literal.insert_text(typed, Some(from), Some(from));
         literal.set_origin(TransactionOrigin::Input);

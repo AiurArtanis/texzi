@@ -73,9 +73,38 @@ fn code_delimiters_and_command_trigger_keep_separate_ownership() {
             ("new", "前文|", " `code` 后文", "前文 `code` 后文"),
             ("two", "QA|", " ``a`b``后文", "QA ``a`b``后文"),
             ("mid", "前|余", "`code`乙", "前`code`乙余"),
+            ("series", "前|", "`a`乙`b`后", "前`a`乙`b`后"),
+            ("escaped-ticks", "前|", r"\`a\`", r"前\\`a\\&#96;"),
+            ("author-escape", r"前\`a|", "`", r"前\`a`"),
         ] {
             check(id, start, keys(input), expected, command);
         }
+        check(
+            "ime-after-code",
+            "前`code`|余",
+            vec![
+                json!({"composing":true,"value":"yi","unpublished":true}),
+                json!({"sink":"yi","unpublished":true}),
+                json!({"sink":"乙","unpublished":true}),
+                json!({"composing":false,"value":""}),
+            ],
+            "前`code`乙余",
+            command,
+        );
+        check(
+            "paste-after-code",
+            "前`code`|余",
+            vec![json!({"matrixPaste":{"text":"后文"}})],
+            "前`code`后文余",
+            command,
+        );
+        check(
+            "replace-selection",
+            "前‹原文›后",
+            vec![json!({"text":"`"})],
+            "前`后",
+            command,
+        );
     }
     let mut steps = keys(" `");
     steps.extend([json!({"slash":{"opened":true}}), json!({"key":"escape"})]);
