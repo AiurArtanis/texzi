@@ -148,7 +148,7 @@ impl PluginSpec for QuietInput {
         let block = (text == " ")
             .then(|| block_shortcut(state, from, false))
             .flatten();
-        if let Some(tr) = block.or_else(|| inline::shortcut(state, from, text)) {
+        if let Some(tr) = block.or_else(|| inline::shortcut(self.0, state, from, text)) {
             let mut tr = tr;
             if text == " "
                 && let Some(owner) = super::owner(self.0)

@@ -75,9 +75,16 @@ pub use resources::{ResourceKind, ResourceTarget, ResourceValues};
 pub fn manager() -> ExtensionManager {
     ExtensionManager::with_core(vec![
         kit::starter_kit().configure(
-            json!({"history":false,"trailingNode":false,"typography":false,
+            json!({"history":false,"trailingNode":false,"typography":false,"code":false,
                 "codeBlock":{"enableTabIndentation":true,"tabSize":4,"exitOnTripleEnter":false}}),
         ),
+        // Keep the kit's commands and rules. A caret freshly resolved at
+        // the closing delimiter continues in prose, just as after typing it.
+        kit::code().with_mark_spec(|_| {
+            let mut spec = nsh_base::rich_editor::extensions::starter::marks::code().1;
+            spec.inclusive = false;
+            spec
+        }),
         kit::table_kit().configure(json!({"table": {"allowTableNodeSelection": true}})),
         frontmatter::extension(),
         table_inline::extension(),

@@ -63,3 +63,22 @@ fn only_new_spaces_can_become_literal_after_more_input() {
         false,
     );
 }
+
+#[test]
+fn code_delimiters_and_command_trigger_keep_separate_ownership() {
+    for command in [false, true] {
+        for (id, start, input, expected) in [
+            ("old", "前`code`|余", "k", "前`code`k余"),
+            ("inner", "前`co|de`余", "甲", "前`co甲de`余"),
+            ("new", "前文|", " `code` 后文", "前文 `code` 后文"),
+            ("two", "QA|", " ``a`b``后文", "QA ``a`b``后文"),
+            ("mid", "前|余", "`code`乙", "前`code`乙余"),
+        ] {
+            check(id, start, keys(input), expected, command);
+        }
+    }
+    let mut steps = keys(" `");
+    steps.extend([json!({"slash":{"opened":true}}), json!({"key":"escape"})]);
+    steps.extend(keys("code` 后文"));
+    check("dismiss", "前文|", steps, "前文 `code` 后文", true);
+}

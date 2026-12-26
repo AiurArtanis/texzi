@@ -273,7 +273,12 @@ pub(super) fn text_step(
             .is_ok_and(|at| at.depth == 1 && at.parent().ty().name() == "paragraph")
         && p.source_position(step.from).is_some_and(|byte| {
             let prior = &p.source[..byte];
-            prior.ends_with("&#32;") || prior.ends_with("&#96;")
+            prior.ends_with("&#32;")
+                || prior.ends_with("&#96;")
+                || prior
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| line.contains("``"))
         }))
     .then(|| Spelling {
         text: "&#96;".into(),

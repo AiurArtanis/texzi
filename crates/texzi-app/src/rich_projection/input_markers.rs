@@ -105,16 +105,15 @@ impl Projection {
         meta: &serde_json::Value,
         caret: usize,
     ) -> Option<(Vec<SourceEdit>, Self)> {
-        let ([_, close], "`") = self.delimiter_edges(meta.get("quietDelimiter")?, caret)? else {
-            return None;
-        };
-        if !close.is_empty() {
+        let ([_, close], marker) = self.delimiter_edges(meta.get("quietDelimiter")?, caret)?;
+        if !matches!(marker, "`" | "``") {
             return None;
         }
+        let insert = close.end..close.end;
         let mut raw = self.source.clone();
-        raw.insert_str(close.start, "&#96;");
+        raw.insert_str(insert.start, "&#96;");
         let verified = Self::parse_live(typed, raw).ok()?;
-        (&verified.doc == typed).then(|| (vec![(close, "&#96;".into())], verified))
+        (&verified.doc == typed).then(|| (vec![(insert, "&#96;".into())], verified))
     }
 
     // The rule for three dashes inserts the atom before the now-empty
@@ -200,8 +199,20 @@ impl Projection {
             marker.get(..marker.len().checked_sub(1)?)?
         };
         let right_raw = self.source.get(right.clone())?;
+        let typed_code = match marker {
+            "`" => inserted && right_raw == "&#96;",
+            "``" => {
+                let first = if inserted {
+                    right_raw.strip_suffix("&#96;")?
+                } else {
+                    right_raw
+                };
+                first == "`" || (meta["encodedFirstTick"] == true && first == "&#96;")
+            }
+            _ => false,
+        };
         if !exact(self.source.get(left.clone())?, marker)
-            || !(exact(right_raw, before) || (inserted && marker == "`" && right_raw == "&#96;"))
+            || !(exact(right_raw, before) || typed_code)
         {
             return None;
         }

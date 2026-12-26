@@ -73,6 +73,8 @@ pub struct RichOwner {
     equation: Signal<Option<equations::Form>>,
     equation_serial: Cell<u64>,
     pending_equation: Cell<Option<(u64, usize)>>,
+    // Only this editor's just-typed first closer may be an encoded tick.
+    pending_code_tick: Cell<Option<(u64, usize)>>,
     equation_prefix: Cell<Option<(u64, usize)>>,
     auto_cjk_spacing: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
@@ -242,6 +244,7 @@ impl RichOwner {
             equation: signal(None),
             equation_serial: Cell::new(0),
             pending_equation: Cell::new(None),
+            pending_code_tick: Cell::new(None),
             equation_prefix: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
             slash_trigger: Cell::new(SlashTrigger::default()),
@@ -567,6 +570,7 @@ impl RichOwner {
         let finish = tr.get_meta(equations::typed::FINISH).is_some();
         self.projection.borrow().inherit_replacement_link(&mut tr)?;
         let rule_input = tr.get_meta("inputRule$").cloned();
+        let code_tick = tr.get_meta("texziCodeTick").is_some();
         let empty_exit = tr
             .get_meta("texziQuietEmptyExit")
             .and_then(|v| usize::try_from(v.as_u64()?).ok());
@@ -746,7 +750,6 @@ impl RichOwner {
                 if typed_state.doc() != next.doc() {
                     let (input_edits, mut typed_projection) = if text == "`"
                         && from == to
-                        && self.slash_trigger.get() != SlashTrigger::DotOrBacktick
                         && let Some(literal) = p.literal_code_close(typed_state.doc(), &meta, from)
                     {
                         literal
@@ -940,6 +943,8 @@ impl RichOwner {
             }
             self.native
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
+            self.pending_code_tick
+                .set(code_tick.then(|| (update.snapshot.revision, next.selection().head())));
             let insert = if ordinary {
                 committed_word_insert(&current, &update, &old, &applied)
             } else {

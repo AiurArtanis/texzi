@@ -73,7 +73,80 @@ pub(super) fn byte_offset(text: &str, units: usize) -> Option<usize> {
     (left == 0).then_some(text.len())
 }
 
-pub(super) fn shortcut(state: &EditorState, from: usize, typed: &str) -> Option<Transaction> {
+/// Quiet's single-delimiter shortcut would consume a literal backtick in
+/// the middle of a double-delimited span. Only consider a single unmarked
+/// text run. A triple prefix remains available to the fence input rule.
+fn double_tick(
+    owner: &super::super::RichOwner,
+    state: &EditorState,
+    from: usize,
+) -> Option<Transaction> {
+    let at = state.doc().resolve(from).ok()?;
+    let node = at.node_before()?;
+    if !node.marks().is_empty() || state.stored_marks().is_some_and(|m| !m.is_empty()) {
+        return None;
+    }
+    let text = node.text()?;
+    let (prefix, body) = text.rsplit_once("``")?;
+    if prefix.ends_with(['`', '\\']) || body.is_empty() || body.contains('\n') {
+        return None;
+    }
+    let projection = owner.projection.borrow();
+    let start = from.checked_sub(body.encode_utf16().count() + 2)?;
+    let opener = projection.source_position(start + 2)?;
+    let literal = || {
+        let mut input = state.tr();
+        input.insert_text("`", Some(from), Some(from));
+        input.set_meta("texziCodeTick", true.into());
+        input.set_origin(TransactionOrigin::Input);
+        input
+    };
+    // Never reinterpret an author's escaped delimiter or a raw character
+    // reference as syntax. Require the actual opening run in the source.
+    if !projection.source[..opener].ends_with("``") || projection.source[..opener].ends_with("\\``")
+    {
+        return Some(literal());
+    }
+    let mut tr = state.tr();
+    if let Some(code) = body.strip_suffix('`') {
+        if code.is_empty() || code.starts_with('`') || code.ends_with('`') {
+            return None;
+        }
+        let close = projection.source_position(from)?;
+        let encoded = owner.pending_code_tick.get() == Some((owner.revision.get_untracked(), from));
+        let raw = projection.source.get(opener..close)?;
+        if !(raw.strip_suffix('`') == Some(code)
+            || encoded && raw.strip_suffix("&#96;") == Some(code))
+        {
+            return Some(literal());
+        }
+        let content = state
+            .schema()
+            .text(code, vec![state.schema().mark("code", None).ok()?]);
+        tr.replace_with(start, from, Fragment::from(vec![content]))
+            .ok()?;
+        tr.set_selection(TextSelection::create(tr.doc(), from - 3, None));
+        tr.set_stored_marks(Some(vec![]));
+        tr.set_meta(
+            "inputRule$",
+            serde_json::json!({
+                "key":"inputRules","from":from,"to":from,"text":"`","alreadyInserted":false,
+                "encodedFirstTick":encoded, "quietDelimiter":[start, start+2, from-1, "``"]
+            }),
+        );
+    } else {
+        return Some(literal());
+    }
+    tr.set_origin(TransactionOrigin::Input);
+    Some(tr)
+}
+
+pub(super) fn shortcut(
+    id: u64,
+    state: &EditorState,
+    from: usize,
+    typed: &str,
+) -> Option<Transaction> {
     // Bare web addresses already have a validated link target on the host
     // without changing their Markdown spelling. A following Space stays text.
     if !matches!(typed, "*" | "_" | "~" | "`") {
@@ -85,6 +158,12 @@ pub(super) fn shortcut(state: &EditorState, from: usize, typed: &str) -> Option<
         return None;
     }
     let before = parent.content().cut(0, at.parent_offset);
+    if typed == "`"
+        && let Some(owner) = super::super::owner(id)
+        && let Some(tr) = double_tick(&owner, state, from)
+    {
+        return Some(tr);
+    }
     let mut text = rich(&before, state.schema())?;
     let byte = text.len();
     if !text.text.contains(typed) {
