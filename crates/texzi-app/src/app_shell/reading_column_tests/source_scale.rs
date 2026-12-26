@@ -749,6 +749,8 @@ fn native_source_end_hit_on_long_rows() {
         }
         if name == "latin" && std::env::var_os("TEXZI_TEST_NATIVE_FULL").is_none() {
             for (ratio, scale) in [(1.25, 1.), (1.25, 1.25), (1., 1.)] {
+                // Match nsh-engine: propagate the same scale to text layout and the UI.
+                core.set_font_scale(scale);
                 core.set_environment(Environment {
                     os: Os::Windows,
                     window,
