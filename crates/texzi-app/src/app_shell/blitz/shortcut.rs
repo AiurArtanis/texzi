@@ -259,10 +259,7 @@ pub(super) fn install(
                 Capture::Bound(source) if !draft_open => Some(source.identity.clone()),
                 _ => None,
             };
-            let presentation = match &notice.source {
-                Capture::Bound(source) => Some(source.presentation),
-                _ => None,
-            };
+            let mut presentation = None;
             let started = match &notice.source {
                 Capture::Bound(source) if report.is_some() => Some(source.started),
                 _ => None,
@@ -272,7 +269,7 @@ pub(super) fn install(
                 registration,
                 draft_open,
                 windows::foreground_is,
-                Source::confirm,
+                |source| source.confirm(&mut presentation),
             );
             if !active() {
                 return;
@@ -304,7 +301,7 @@ pub(super) fn install(
                         && !draft_open
                     {
                         let target = target.clone();
-                        let expires = Instant::now() + super::FIRST_PRESENT_LIMIT;
+                        let expires = presentation.until;
                         let claimed = Arc::new(FirstClaim::default());
                         let used = claimed.clone();
                         let active = Arc::downgrade(&owner);
@@ -608,12 +605,17 @@ impl Source {
         }
     }
 
-    fn confirm(self) -> Option<Invocation> {
+    fn confirm(self, first: &mut Option<presentation::Opening>) -> Option<Invocation> {
         if !self.identity.is_current() {
             return None;
         }
         let invocation = match self.target {
-            Some(target) if Instant::now() < self.until && target.has_focus() => {
+            Some(target)
+                if Instant::now() < self.until
+                    && target.has_focus()
+                    && let Some(admitted) = self.presentation.for_first_show(Instant::now()) =>
+            {
+                *first = Some(admitted);
                 Invocation::External(target)
             }
             rejected => declined(

@@ -96,7 +96,7 @@ impl Stamp {
 pub(super) struct Opening {
     chord: (u16, u16),
     initial: Option<Stamp>,
-    until: Instant,
+    pub(super) until: Instant,
 }
 
 impl Opening {
@@ -107,6 +107,19 @@ impl Opening {
             initial: Stamp::read(chord),
             until,
         }
+    }
+
+    // Called only for a newly admitted external target. Do not recapture
+    // the user's input stamp or carry the UIA deadline into first paint.
+    pub(super) fn for_first_show(self, admitted: Instant) -> Option<Self> {
+        (admitted < self.until).then_some(Self {
+            until: admitted + super::super::FIRST_PRESENT_LIMIT,
+            ..self
+        })
+    }
+
+    fn worker_deadline(self, now: Instant) -> Instant {
+        self.until.min(now + LIMIT)
     }
 }
 
@@ -147,7 +160,7 @@ impl FirstClaim {
         }
         let result = match opening.initial {
             Some(initial) if current() && source.ordinary_peer() => {
-                let deadline = opening.until.min(Instant::now() + LIMIT);
+                let deadline = opening.worker_deadline(Instant::now());
                 let pinned = source.clone();
                 let code = bounded(&BUSY, deadline, move || {
                     if !owner.upgrade().is_some_and(|r| r.is_active()) || !pinned.is_current() {
@@ -282,6 +295,27 @@ mod tests {
             }
             .follows(up, true)
         );
+    }
+
+    #[test]
+    fn only_a_timely_cold_admission_can_outlive_the_probe_deadline() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let opening = Opening {
+            chord: (0, 0),
+            initial: Some(HELD),
+            until: at(120),
+        };
+        assert!(opening.for_first_show(at(120)).is_none());
+        assert!(opening.for_first_show(at(160)).is_none());
+        let cold = opening.for_first_show(at(20)).unwrap();
+        assert_eq!(cold.initial, Some(HELD));
+        for visible in [120, 160] {
+            assert!(opening.worker_deadline(at(visible)) <= at(visible));
+            assert_eq!(cold.worker_deadline(at(visible)), at(visible + 20));
+        }
+        assert_eq!(cold.worker_deadline(at(1519)), at(1520));
+        assert_eq!(cold.worker_deadline(at(1520)), at(1520));
     }
 
     #[test]
