@@ -30,6 +30,21 @@ fn large_source_mount_resize_and_edit() {
     for i in 0..LINES {
         writeln!(raw, "{i:06} 中文\tvalue 😀 {}", i % 17).unwrap();
     }
+    measure_source(raw, &[0, LINES / 2, LINES - 1], 7);
+}
+
+#[test]
+#[ignore = "opt-in single-line source workbench timings"]
+fn single_line_source_scale() {
+    let raw = (1..=20_000)
+        .map(|j| format!("B{j:05} EDITOR279   0123456789 abcdefghijklmnopqrstuvwxyz   测试 end"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(raw.len(), 1_399_999);
+    measure_source(raw, &[0], 0);
+}
+
+fn measure_source(mut raw: String, lines: &[u32], column: u32) {
     SAMPLE.with(|s| s.replace(raw.clone()));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -64,8 +79,8 @@ fn large_source_mount_resize_and_edit() {
             start.elapsed().as_micros()
         );
     }
-    for line in [0, LINES / 2, LINES - 1] {
-        let caret = EditorPosition::new(line, 7);
+    for &line in lines {
+        let caret = EditorPosition::new(line, column);
         let file = doc.clone();
         let start = Instant::now();
         inspect(&mut core, move || {
@@ -80,7 +95,7 @@ fn large_source_mount_resize_and_edit() {
             .take(line as usize)
             .map(str::len)
             .sum::<usize>()
-            + 7;
+            + column as usize;
         for insert in [true, false] {
             let file = doc.clone();
             let start = Instant::now();
@@ -105,7 +120,7 @@ fn large_source_mount_resize_and_edit() {
             }
             let file = doc.clone();
             let snapshot = inspect(&mut core, move || file.source.snapshot().unwrap());
-            assert_eq!(snapshot.rope, raw.as_str());
+            assert!(snapshot.rope == raw.as_str());
             let pos = at + usize::from(insert);
             assert_eq!(snapshot.selections.ranges, [(pos, pos)]);
         }
@@ -192,7 +207,7 @@ fn single_markdown_paragraph_edit_and_undo() {
         }
         let file = doc.clone();
         let snapshot = inspect(&mut core, move || file.source.snapshot().unwrap());
-        assert_eq!(snapshot.rope, raw.as_str());
+        assert!(snapshot.rope == raw.as_str());
         let pos = 34 + usize::from(insert);
         assert_eq!(snapshot.selections.ranges, [(pos, pos)]);
     }
