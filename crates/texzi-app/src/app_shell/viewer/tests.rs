@@ -288,6 +288,110 @@ fn saved_as_note_links_its_sibling_image_without_exposing_directory_aliases() {
 }
 
 #[test]
+fn embedded_diagram_drag_moves_the_zoomed_image_without_selecting_prose() {
+    use nsh_core::{PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint};
+
+    let root = sample_dir();
+    let path = root.join("drag.md");
+    let source =
+        "前面的正文\n\n~~~mermaid\nflowchart LR\n A[开始] --> B[完成]\n~~~\n\n后面的正文\n";
+    fs::write(&path, source).unwrap();
+    mounted(path.clone(), true, false, |core, s, _| {
+        let (stage, pic) = until_picture(core);
+        let view = core.measure(stage).unwrap();
+        let original = core.measure(pic).unwrap().frame;
+        let position = point(view.frame.size.width * 0.4, view.frame.size.height * 0.5);
+        let wheel = nsh_core::WheelEvent::new(
+            position,
+            view.page + position,
+            nsh_core::WheelDelta::Lines(point(0., -3.)),
+            Default::default(),
+        );
+        assert!(core.component_event(stage, EventKind::Wheel, &EventPayload::Wheel(wheel)));
+        settle_layout(core, |_| {});
+        let zoomed = core.measure(pic).unwrap().frame;
+        assert!(zoomed.size.width > original.size.width);
+        let snapshot = |core: &mut TestCore| {
+            let shell = s.clone();
+            inspect(core, move || {
+                let d = shell.current().unwrap();
+                let rich = d.gate.selection_view().snapshot().unwrap();
+                let raw = d.source.snapshot().unwrap();
+                assert_eq!(d.source.text().unwrap(), source);
+                (
+                    raw.revision,
+                    raw.selections.ranges,
+                    rich.revision,
+                    rich.selections.ranges,
+                )
+            })
+        };
+        let before = snapshot(core);
+        // Include the enclosing editor in negotiation, as the Windows hit path does.
+        let mut path = Vec::new();
+        core.key_path(stage, &mut path);
+        assert_eq!(path.first(), Some(&stage));
+        assert!(path.len() > 1);
+        for (phase, timestamp, distance) in [
+            (TouchPhase::Start, 0., 0.),
+            (TouchPhase::Move, 16., 2.),
+            (TouchPhase::Move, 32., 18.),
+            (TouchPhase::Move, 48., 40.),
+            (TouchPhase::End, 64., 40.),
+        ] {
+            let location = position - point(px(distance), px(distance));
+            core.component_event(
+                ROOT_ID,
+                EventKind::Touch,
+                &EventPayload::Touch(Box::new(TouchEvent {
+                    phase,
+                    timestamp,
+                    points: vec![TouchPoint {
+                        id: 1,
+                        target: stage,
+                        path: path.clone(),
+                        page: view.page + location,
+                        location,
+                        changed: true,
+                        pointer_type: PointerType::Mouse,
+                        pressure: 0.5,
+                        tilt_x: 0.,
+                        tilt_y: 0.,
+                    }],
+                    modifiers: Default::default(),
+                    activated: None,
+                })),
+            );
+            settle_layout(core, |_| {});
+            let actual = core.measure(pic).unwrap().frame;
+            let delta = if distance <= 3. { px(0.) } else { px(distance) };
+            assert_eq!(actual.size, zoomed.size);
+            assert_eq!(
+                actual.origin,
+                zoomed.origin - point(delta, delta),
+                "{phase:?}"
+            );
+            assert_eq!(snapshot(core), before);
+        }
+        assert!(core.component_event(
+            stage,
+            EventKind::Press,
+            &EventPayload::Press(nsh_core::PressEvent {
+                position,
+                page_position: view.page + position,
+                modifiers: Default::default(),
+                clicks: 2,
+            })
+        ));
+        settle_layout(core, |_| {});
+        assert_eq!(core.measure(pic).unwrap().frame, original);
+        assert_eq!(snapshot(core), before);
+    });
+    assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
     let root = sample_dir();
     let path = root.join("diagram.md");
