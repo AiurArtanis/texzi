@@ -12,8 +12,8 @@ from threading import Timer
 import urllib.request
 import zipfile
 
-HEAD = "1e60c10cf960a0ffad6015d28cf55f4d1b61e320"
-TREE = "35c50dc86ad9576659728da5d7992fafe4d0a5ba"
+HEAD = "aef00de9df1a8fd983b37e0d7d95da88e6ace0c0"
+TREE = "f095d5d1c6d354a41ca97d33ddd7e128ec60a729"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -108,6 +108,7 @@ def session(pid):
 
 def prepare():
     ROOT.mkdir()
+    report["scene"] = os.environ["SCENE"]
     stage("session")
     require(session(os.getpid()) > 0)
     desktop = user.OpenInputDesktop(0, False, 1)
@@ -116,29 +117,77 @@ def prepare():
     passed("interactive")
     stage("inputs")
     pin = {
-        "run_id": "51614669382",
+        "run_id": "51911541990",
         "attempt": "1",
-        "artifact": "17781048629",
-        "job": "159535278334",
-        "bytes": 25555473,
-        "merge_sha": HEAD,
-        "envelope": "783984136bd8ad4a60d08f997e661d8b042dfa1cda87a776355d6d940fbaa367",
-        "portable": "f3653269b87d705a613c4a5f29c7747ea1f6901559ffb4d4b2b062fd914cb7c6",
-        "gui": "c43cfd3c8c60815d52ccf6f0d339bbfe4f6221391480416f427f562abe757a42",
-        "cli": "9556ed35355bd57a9341975a6a1db72faea1a5b156b511ca3aaaf588100d06bc"
+        "job": "160497752280",
+        "artifact": "17898098464",
+        "merge_sha": "474f274292496049d520332d4468136c047f17d3",
+        "tree": "f095d5d1c6d354a41ca97d33ddd7e128ec60a729",
+        "head": "aef00de9df1a8fd983b37e0d7d95da88e6ace0c0",
+        "bytes": 25389150,
+        "envelope_bytes": 24489721,
+        "envelope": "eee6f7e6744af7e49f35fb91029af22153a52927dbf89b4ba09a270d14fdde02",
+        "portable": "5244d04d75d26e3041f75e6c28b110afb94464e97896c46de9638ff68fafe5b3",
+        "gui": "353e9ce1f27e318bb99f0bc7f92b0fb8fa614b7d86bfe04409bca3ea81c6e1bb",
+        "cli": "fdb4de90c4eccc17a71e175468ce3ff1bcd8536dc04671517cb4f28d96fbfc54",
+        "seal_sha256": "a4f63db5466466e54fdbe9d432fe40a890c99b088c8ecb8497663f23adc02607"
     }
-    # The pinned public asset is byte-identical to the verified main CI ZIP.
-    # No authenticated Actions download or token is required.
-    pin.update(release="496326402", asset="935418776", tree=TREE)
-    rid, attempt, merge = pin["run_id"], pin["attempt"], pin["merge_sha"]
+    stage("ci-attempt")
+    rid, attempt, artifact, merge = (pin[k] for k in ("run_id", "attempt", "artifact", "merge_sha"))
+    api = "https://api.github.com/repos/" + REPO
+    token = os.environ.pop("GH_READ")
+    require(token, "missing-read")
+    def fetch(route):
+        req = urllib.request.Request(api + route)
+        req.add_unredirected_header("Authorization", "Bearer " + token)
+        with urllib.request.build_opener(NoForward).open(req, timeout=90) as stream:
+            return stream.read()
+    run = json.loads(fetch(f"/actions/runs/{rid}/attempts/{attempt}"))
+    require(run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO)
+    require(run["event"] == "pull_request" and run["path"] == ".github/workflows/windows-ci.yml"
+            and run["name"] == "Windows CI" and run["workflow_id"] == 430527811)
+    require(run["head_sha"] == run["head_commit"]["id"] == HEAD and run["head_commit"]["tree_id"] == TREE)
+    require(run["conclusion"] == "success" and run["status"] == "completed")
+    require(str(run["id"]) == rid and str(run["run_attempt"]) == attempt)
+    # Associated PR SHAs may move. Run, checkout and both parents are immutable.
+    branch = "codex/v073-pre080"
+    require(run["head_branch"] == branch and run["check_suite_id"] == 140321725832)
+    pr, = run["pull_requests"]
+    require(pr["number"] == 281 and pr["id"] == 6059915540)
+    require(pr["head"]["ref"] == branch and pr["base"]["ref"] == "main")
+    require(pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"]
+            == run["repository"]["id"] == run["head_repository"]["id"] == 1459030387)
+    stage("ci-job")
+    job = json.loads(fetch("/actions/jobs/" + pin["job"]))
+    require(str(job["id"]) == pin["job"] and job["name"] == "Windows x64 verify"
+            and job["workflow_name"] == "Windows CI" and job["labels"] == ["windows-2022"])
+    require(str(job["run_id"]) == rid and str(job["run_attempt"]) == attempt and job["head_branch"] == branch
+            and job["head_sha"] == HEAD and job["status"] == "completed" and job["conclusion"] == "success")
+    stage("ci-merge")
+    commit = json.loads(fetch(f"/git/commits/{merge}"))
+    require(commit["sha"] == merge and commit["tree"]["sha"] == TREE)
+    require([c["sha"] for c in commit["parents"]] == ["1e60c10cf960a0ffad6015d28cf55f4d1b61e320", HEAD])
+    stage("artifact")
+    base = f"/actions/artifacts/{artifact}"
+    meta = json.loads(fetch(base))
+    require(str(meta["id"]) == artifact and meta["expired"] is False)
+    origin = meta["workflow_run"]
+    require(str(origin["id"]) == rid and origin["head_sha"] == HEAD and origin["head_branch"] == branch
+            and origin["repository_id"] == origin["head_repository_id"] == 1459030387)
+    require(meta["name"] == f"texzi-win-x64-{merge}-attempt-{attempt}")
+    require(meta["digest"] == "sha256:" + pin["envelope"] and meta["size_in_bytes"] == pin["envelope_bytes"])
+    data = fetch(base + "/zip")
+    del token
+    require(len(data) == pin["envelope_bytes"])
+    outer = archive(data, pin["envelope"])
     name = f"texzi-{merge[:7]}-win-x64.zip"
-    stage("public-zip")
-    url = f"https://github.com/{REPO}/releases/download/v0.7.2-build2/{name}"
-    raw = read(url)
-    require(len(raw) == pin["bytes"], "package-length")
-    package = archive(raw, pin["portable"])
+    require(sorted(outer.namelist()) == sorted([name, "SHA256SUMS.txt"]))
+    require(outer.read("SHA256SUMS.txt").decode("ascii").split() == [pin["portable"].upper(), name])
+    stage("package")
+    require(outer.getinfo(name).file_size == pin["bytes"])
+    package = archive(outer.read(name), pin["portable"])
     identity = package.read("build-identity.txt").decode("ascii").splitlines()
-    for field in (f"commit={merge}", "version=0.7.2-build2", "target=x86_64-pc-windows-msvc",
+    for field in (f"commit={merge}", "version=0.7.3", "target=x86_64-pc-windows-msvc",
                   f"run={rid}", f"attempt={attempt}"):
         require(identity.count(field) == 1)
     sums = package.read("SHA256SUMS.txt").decode("ascii").splitlines()
@@ -789,6 +838,7 @@ def verdict():
 def observe():
     global driver, main, pid, report, schema, process, FIX, guard, prefs
     report = json.loads(REPORT.read_text(encoding="ascii"))
+    require("GH_READ" not in os.environ and "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ)
     require(report["stage"] == "driver-sealed")
     scene = os.environ["SCENE"]
     require(scene == report["scene"])
