@@ -3,7 +3,8 @@
 //! per character and cached), long lines soft-wrap at a width, and a folded
 //! range shows as its first line alone.
 //!
-//! Rows are kept in one vector with the first row of every line beside it,
+//! Large unwrapped texts with no folds use the rope's own line index.
+//! Otherwise rows live in a vector with the first row of every line beside it,
 //! so line → row is an index and row → line a field; an edit lays out only
 //! the lines it touched and shifts the rows after them. Without soft wrap a
 //! row is a line and nothing is measured while laying out: a row's width is
@@ -52,6 +53,9 @@ pub(crate) struct DisplayMap {
     metrics: Metrics,
     wrap_width: Option<Points>,
     folds: Vec<FoldRange>,
+    /// Large unwrapped, unfolded documents derive rows from the rope and
+    /// only store widths for lines visited since the most recent reflow.
+    direct_widths: Option<RefCell<std::collections::BTreeMap<usize, f32>>>,
     rows: Vec<Row>,
     /// The first row of every line; a hidden line has its fold's row.
     line_rows: Vec<usize>,
@@ -84,6 +88,7 @@ impl DisplayMap {
             metrics: Metrics::new(measure, tab_size),
             wrap_width: None,
             folds: Vec::new(),
+            direct_widths: None,
             rows: vec![Row {
                 line: 0,
                 range: 0..0,
@@ -149,12 +154,32 @@ impl DisplayMap {
         &self.folds
     }
 
+    /// Ropey can count extra Unicode separators. Buffer indexes only LF,
+    /// so use the rope's line starts only when the two indexes agree.
+    fn direct_lines(&self, buffer: &Buffer) -> bool {
+        self.wrap_width.is_none()
+            && self.folds.is_empty()
+            && buffer.line_count() > EAGER_ROWS
+            && buffer.line_count() == buffer.rope().len_lines()
+    }
+
     /// Lays the whole text out again (a new text, font, tab size, width or
     /// folds).
     pub(crate) fn rebuild(&mut self, buffer: &Buffer) {
         let rope = buffer.rope();
         let line_count = buffer.line_count();
         self.folds = valid_folds(std::mem::take(&mut self.folds), line_count);
+        if self.direct_lines(buffer) {
+            self.direct_widths = Some(RefCell::default());
+            self.rows = Vec::new();
+            self.line_rows = Vec::new();
+            self.rope = rope.clone();
+            *self.widths.get_mut() = Vec::new();
+            self.widest.set(Some(0.0));
+            self.dirty = false;
+            return;
+        }
+        self.direct_widths = None;
         let mut laid = Laid {
             rows: Vec::with_capacity(line_count),
             widths: Vec::with_capacity(line_count),
@@ -184,7 +209,11 @@ impl DisplayMap {
     /// dropped (their lines show again), those after the span shifted.
     pub(crate) fn edited(&mut self, buffer: &Buffer, span: LineSpan) {
         let rope = buffer.rope();
-        let old_lines = self.line_rows.len();
+        let old_lines = if self.direct_widths.is_some() {
+            self.rope.len_lines()
+        } else {
+            self.line_rows.len()
+        };
         let LineSpan {
             first,
             old_count,
@@ -200,6 +229,36 @@ impl DisplayMap {
             return;
         }
         let delta = new_count as isize - old_count as isize;
+
+        if let Some(widths) = &mut self.direct_widths {
+            let widths = widths.get_mut();
+            if old_count == 1 && new_count == 1 {
+                if widths
+                    .remove(&first)
+                    .is_some_and(|w| Some(w) == self.widest.get())
+                {
+                    self.widest.set(None);
+                }
+            } else {
+                let tail = widths.split_off(&(first + old_count));
+                drop(widths.split_off(&first));
+                widths.extend(tail.into_iter().map(|(line, w)| (shift(line, delta), w)));
+                self.widest.set(None);
+            }
+            if self.direct_lines(buffer) {
+                self.rope = rope.clone();
+            } else {
+                // Dropping below the threshold or inserting a separator
+                // requires explicit rows. Retain unaffected measured widths.
+                let previous = self.direct_widths.take().unwrap().into_inner();
+                self.rebuild(buffer);
+                let widths = self.widths.get_mut();
+                for (line, width) in previous {
+                    widths[line] = width;
+                }
+            }
+            return;
+        }
 
         // The old lines `a..b` are laid out again: the span's, and the
         // whole of every fold it touches.
@@ -271,18 +330,41 @@ impl DisplayMap {
 
     /// How many display rows there are (at least 1).
     pub(crate) fn row_count(&self) -> usize {
-        self.rows.len()
+        if self.direct_widths.is_some() {
+            self.rope.len_lines()
+        } else {
+            self.rows.len()
+        }
     }
 
     /// Display row `row` (clamped to the last).
-    pub(crate) fn row(&self, row: usize) -> &Row {
-        &self.rows[row.min(self.rows.len() - 1)]
+    pub(crate) fn row(&self, row: usize) -> Row {
+        let line = row.min(self.row_count() - 1);
+        if self.direct_widths.is_none() {
+            return self.rows[line].clone();
+        }
+        let start = self.rope.line_to_byte(line);
+        let end = if line + 1 == self.rope.len_lines() {
+            self.rope.len_bytes()
+        } else {
+            self.rope.line_to_byte(line + 1) - 1
+        };
+        Row {
+            line,
+            range: start..end,
+            first: true,
+            indent: Points::ZERO,
+        }
     }
 
     /// The first row of `line`, or of the fold that hides it (clamped to
     /// the last line).
     pub(crate) fn line_row(&self, line: usize) -> usize {
-        self.line_rows[line.min(self.line_rows.len() - 1)]
+        if self.direct_widths.is_some() {
+            line.min(self.row_count() - 1)
+        } else {
+            self.line_rows[line.min(self.line_rows.len() - 1)]
+        }
     }
 
     /// Whether a fold hides `line`.
@@ -368,7 +450,12 @@ impl DisplayMap {
     pub(crate) fn locate(&self, buffer: &Buffer, offset: usize) -> (usize, Points) {
         let rope = buffer.rope();
         let offset = buffer.clip(offset);
-        let line = buffer.line_of(offset).min(self.line_rows.len() - 1);
+        let line = buffer.line_of(offset);
+        if self.direct_widths.is_some() {
+            let row = self.line_row(line);
+            return (row, self.x_in_row(rope, row, offset));
+        }
+        let line = line.min(self.line_rows.len() - 1);
         if let Some(fold) = self.hiding_fold(line) {
             let row = self.line_rows[fold.start];
             let end = self.rows[row].range.end;
@@ -391,8 +478,8 @@ impl DisplayMap {
     }
 
     fn hit_offset(&self, buffer: &Buffer, row: usize, x: Points, include_wrap_end: bool) -> usize {
-        let index = row.min(self.rows.len() - 1);
-        let row = &self.rows[index];
+        let index = row.min(self.row_count() - 1);
+        let row = self.row(index);
         let text = slice_text(buffer.rope(), row.range.clone());
         let target = x.0 - row.indent.0;
         let mut cx = 0.0;
@@ -426,6 +513,11 @@ impl DisplayMap {
         if let Some(widest) = self.widest.get() {
             return Points(widest);
         }
+        if let Some(widths) = &self.direct_widths {
+            let max = widths.borrow().values().copied().fold(0.0f32, f32::max);
+            self.widest.set(Some(max));
+            return Points(max);
+        }
         let mut widths = self.widths.borrow_mut();
         let mut text = String::new();
         let mut widest = 0.0f32;
@@ -452,18 +544,22 @@ impl DisplayMap {
     /// measured as its rows show ([`EAGER_ROWS`]): the widest row grows
     /// with what was seen, as in editors that never read a long text whole.
     pub(crate) fn measure_rows(&self, range: Range<usize>) {
-        if self.rows.len() <= EAGER_ROWS {
+        if self.row_count() <= EAGER_ROWS {
             return;
         }
         let mut widths = self.widths.borrow_mut();
+        let mut direct = self.direct_widths.as_ref().map(RefCell::borrow_mut);
         let mut text = String::new();
-        let end = range.end.min(self.rows.len());
+        let end = range.end.min(self.row_count());
         for index in range.start.min(end)..end {
-            let width = &mut widths[index];
+            let width = match &mut direct {
+                Some(known) => known.entry(index).or_insert(f32::NAN),
+                None => &mut widths[index],
+            };
             if !width.is_nan() {
                 continue;
             }
-            let row = &self.rows[index];
+            let row = self.row(index);
             text.clear();
             for chunk in self.rope.byte_slice(row.range.clone()).chunks() {
                 text.push_str(chunk);
@@ -497,7 +593,7 @@ impl DisplayMap {
 
     /// The x of `offset` (clamped to the row) in row `row`.
     fn x_in_row(&self, rope: &Rope, row: usize, offset: usize) -> Points {
-        let row = &self.rows[row];
+        let row = self.row(row);
         let end = offset.clamp(row.range.start, row.range.end);
         let end = end.min(rope.len_bytes());
         let start = row.range.start.min(end);
@@ -644,7 +740,7 @@ impl RowLayout for MapLayout<'_> {
     }
 
     fn row_range(&self, row: usize) -> Range<usize> {
-        self.map.row(row).range.clone()
+        self.map.row(row).range
     }
 }
 
@@ -1649,6 +1745,33 @@ mod tests {
     }
 
     #[test]
+    fn lazy_lines_keep_widths_offsets_and_the_last_empty_row_across_edits() {
+        let mut b = Buffer::new(&("a\n".repeat(EAGER_ROWS) + "宽\tX\n"));
+        let mut m = map(&b, None, vec![]);
+        m.measure_rows(EAGER_ROWS..m.row_count());
+        assert_eq!(m.widest_row(), px(50.));
+        edit(&mut b, &mut m, 0..0, "z\n");
+        assert_eq!(m.widest_row(), px(50.));
+        let line = EAGER_ROWS + 1;
+        let at = b.line_start(line);
+        assert_eq!(m.offset_at(&b, line, px(40.)), at + 4);
+        assert_eq!(m.locate(&b, at + 4), (line, px(40.)));
+        assert_eq!(m.row(usize::MAX).range, b.len()..b.len());
+        edit(&mut b, &mut m, at..at + 5, "字");
+        m.measure_rows(line..line + 1);
+        assert_eq!(m.widest_row(), px(20.));
+        edit(&mut b, &mut m, 0..0, "\u{2028}");
+        assert_eq!(m.row(line).range, at + 3..at + 6);
+        assert_eq!(m.widest_row(), px(20.));
+        edit(&mut b, &mut m, 0..9, "");
+        assert_same_as_rebuilt(&m, &b);
+        m.set_wrap_width(Some(px(20.)));
+        m.set_folds(vec![fold(0, 4)]);
+        m.rebuild(&b);
+        assert_same_as_rebuilt(&m, &b);
+    }
+
+    #[test]
     fn a_big_file_lays_out_as_lines() {
         let text: Vec<String> = (0..100_000).map(|i| format!("line {i}\tvalue")).collect();
         let mut buffer = Buffer::new(&text.join("\n"));
@@ -1658,7 +1781,7 @@ mod tests {
         assert_eq!(map.row(50_000).line, 50_000);
         let at = buffer.line_start(99_999) + 4;
         assert_eq!(map.locate(&buffer, at), (99_999, px(40.0)));
-        // An edit near the start shifts every row after it.
+        // A change near the start shifts every subsequent source range.
         edit(&mut buffer, &mut map, 0..0, "first\n");
         assert_eq!(map.row_count(), 100_001);
         assert_eq!(map.locate(&buffer, at + 6), (100_000, px(40.0)));

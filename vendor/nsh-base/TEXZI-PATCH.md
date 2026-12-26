@@ -256,3 +256,13 @@ when the current paragraph owns a projected number. It reuses the existing
 anchor, source marks and first-text placement, including container blocks.
 No new numbering, model changes, or editor writes. Exercise the mounted
 writing_modes spotlight tests with wrapping, quotes and disabled numbers.
+
+## Large unwrapped source files (#279)
+
+When an unfolded, unwrapped buffer exceeds the eager measurement limit and
+Ropey's line index agrees with the buffer, DisplayMap obtains line starts
+from the rope. Only widths already measured need remapping on line edits.
+Unicode line separators that Ropey treats differently, folds and wrapping
+use explicit rows. Count non-LF separators by UTF-8 chunk during full
+snapshot installation. Check the display tests and opt-in mounted
+large_source_mount_resize_and_edit with the same build before and after.
