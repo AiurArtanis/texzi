@@ -9,6 +9,7 @@
 //! recovery confirmation's save picker answers its own waiting task.
 
 mod checked_trash;
+mod explorer;
 mod save_folder;
 mod save_types;
 
@@ -193,9 +194,14 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
     let mut control = None;
     surface.control(|c| control = Some(c.clone()));
     let Some(control) = control else { return };
-    // A window handle is an address the other thread only hands to the
-    // dialog as its owner.
-    let owner = surface.hwnd().0 as isize;
+    // The surface HWND is a hidden registration host. Only the unique
+    // visible workbench may authorize observation of an Explorer handoff.
+    let owner = match request {
+        FileRequest::RevealPath(_) => {
+            app_window::workbench(surface).map_or(0, |(_, h)| h.0 as isize)
+        }
+        _ => surface.hwnd().0 as isize,
+    };
     let request = request.clone();
     let spawned = std::thread::Builder::new()
         .name("nsh-paths".into())
@@ -228,7 +234,7 @@ fn answer(id: u32, owner: HWND, request: &FileRequest) -> EventPayload {
             pick_save_path(owner, dialog).map(|p| p.into_iter().collect())
         }
         FileRequest::OpenPath(path) => open(path).map(|()| Vec::new()),
-        FileRequest::RevealPath(path) => reveal(path).map(|()| Vec::new()),
+        FileRequest::RevealPath(path) => reveal(owner, path).map(|()| Vec::new()),
         FileRequest::MoveToTrash(path) => trash(path).map(|()| Vec::new()),
         other => {
             log::debug!("windows: file request {other:?} is not supported");
@@ -508,10 +514,17 @@ fn open(path: &Path) -> windows::core::Result<()> {
 }
 
 /// Shows the selected child of its containing folder, without renaming it.
-fn reveal(path: &Path) -> windows::core::Result<()> {
+fn reveal(owner: HWND, path: &Path) -> windows::core::Result<()> {
+    let guard = explorer::Guard::capture(owner, path);
     with_reveal_selection(path, |item, children, flags| {
-        // SAFETY: the absolute PIDL lives through this call in the request STA.
-        unsafe { SHOpenFolderAndSelectItems(item, children, flags) }
+        // SAFETY: the absolute PIDL lives through both calls in the request STA.
+        unsafe {
+            SHOpenFolderAndSelectItems(item, children, flags)?;
+            if let Some(guard) = guard {
+                guard.complete(item)?;
+            }
+            Ok(())
+        }
     })
 }
 

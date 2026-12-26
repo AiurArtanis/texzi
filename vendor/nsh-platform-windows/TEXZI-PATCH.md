@@ -337,12 +337,19 @@ including stale packets, missing markers, overlap and ordinary-stream rejection.
 The STA reveal request parses the checked DOS/UNC path once with
 SHParseDisplayName and passes its absolute PIDL to SHOpenFolderAndSelectItems
 with cidl=0, no children and no flags. The parent/child form opened the
-right directory without selecting an item on Server 2025. CoTaskMemFree
-releases the list after the call. Parser and dispatch failures propagate
-without retry. See explorer_selection_uses_the_inactive_tab_identity and
-reveal_passes_absolute_item_and_propagates_shell_failure. The latter
-resolves the actual Shell PIDL without opening Explorer. Only an
-independent Explorer observation can verify visible selection.
+right directory without selecting an item on Server 2025. The absolute
+form also left both rows unselected. On the same STA, after an accepted
+request from the foreground workbench, observe the resulting foreground
+Shell view for up to 1.5 seconds between COM calls. Only a unique visible
+active view of the exact immediate parent with an empty selection and the
+same child present twice may receive one IShellView::SelectItem. Keep
+both file and parent pinned and recheck their IDs, foreground and input
+tick. No window activation, synthetic input, deselection or second attempt.
+COM calls themselves can outlast the observation budget. Unavailable
+observation preserves the original dispatch result. Neither API return
+proves actual highlighting; verify in Explorer. Test coverage includes
+reveal_passes_absolute_item_and_propagates_shell_failure and
+replacement_at_the_same_name_or_in_a_replaced_folder_cancels_selection.
 
 ## Italic text leaf overhang (#271)
 
