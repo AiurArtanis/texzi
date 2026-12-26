@@ -36,6 +36,7 @@ enum Drop {
         area: Bounds<Points>,
     },
     Detach,
+    Existing,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -126,9 +127,15 @@ pub(super) struct State {
     drag: Signal<Option<Drag>>,
     returning: Signal<Option<Origin>>,
     sequence: Cell<u64>,
+    pub(super) notice_serial: Cell<u64>,
+    pub(super) incoming: Signal<bool>,
+    hover: RefCell<tab_handoff::Hover>,
 }
 
 impl State {
+    pub(super) fn local_drag(&self) -> bool {
+        self.drag.get_untracked().is_some()
+    }
     pub(super) fn new() -> Self {
         Self {
             strip: element_ref(),
@@ -139,6 +146,9 @@ impl State {
             drag: signal(None),
             returning: signal(None),
             sequence: Cell::new(0),
+            notice_serial: Cell::new(0),
+            incoming: signal(false),
+            hover: RefCell::default(),
         }
     }
 }
@@ -363,9 +373,24 @@ fn moved(shell: &Shell, position: Point<Points>) {
         return;
     };
     let window = nsh_core::element::window();
+    let outside = position.x.0 < 0.
+        || position.y.0 < 0.
+        || position.x.0 >= window.width.0
+        || position.y.0 >= window.height.0;
+    if !outside {
+        state.hover.borrow_mut().clear();
+    }
     let destination =
         if tab_actions::interactions_blocked(shell) || !tab_actions::exists(shell, drag.source) {
             None
+        } else if !cfg!(test)
+            && outside
+            && state
+                .hover
+                .borrow_mut()
+                .update(drag.source == Target::Settings)
+        {
+            Some(Drop::Existing)
         } else if outside_client(window, position) {
             Some(Drop::Detach)
         } else {
@@ -391,13 +416,20 @@ pub(super) fn cancel(shell: &Shell) -> bool {
     if active {
         shell.tab_drag.drag.set(None);
     }
+    shell.tab_drag.hover.borrow_mut().clear();
     shell.tab_drag.zones.replace(None);
     active
 }
 
 fn release(shell: &Rc<Shell>, position: Point<Points>) {
+    let previous = shell
+        .tab_drag
+        .drag
+        .get_untracked()
+        .and_then(|d| d.destination);
     moved(shell, position);
     let drag = shell.tab_drag.drag.get_untracked();
+    let peer = shell.tab_drag.hover.borrow_mut().release();
     cancel(shell);
     let Some(drag) = drag else { return };
     if !tab_actions::exists(shell, drag.source) {
@@ -406,6 +438,20 @@ fn release(shell: &Rc<Shell>, position: Point<Points>) {
     match drag.destination {
         Some(Drop::Reorder { before, .. }) => tab_actions::move_before(shell, drag.source, before),
         Some(Drop::Split { edge, .. }) => shell.request_tab_split(drag.source, edge),
+        Some(Drop::Existing) => {
+            let origin = Origin::capture(drag.sequence, drag.source, drag.anchor);
+            if let Some(peer) = peer {
+                tab_handoff::send_to(shell, drag.source, origin, Some(peer));
+            } else {
+                if let Some(origin) = origin {
+                    origin.retained(shell);
+                }
+                shell
+                    .notice
+                    .set(crate::i18n::text("transfer.unavailable").to_owned());
+            }
+        }
+        Some(Drop::Detach) if previous == Some(Drop::Existing) => {}
         Some(Drop::Detach) => tab_handoff::send(
             shell,
             drag.source,
@@ -535,10 +581,30 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
 
 pub(super) fn preview(shell: Rc<Shell>) -> impl IntoElement {
     dynamic(move || {
+        if shell.tab_drag.incoming.get() {
+            return Some(
+                view()
+                    .test_id("texzi.tabs.drop-existing")
+                    .absolute()
+                    .inset(px(4.0))
+                    .z_index(16)
+                    .pointer_events(PointerEvents::None)
+                    .border(px(2.5))
+                    .border_color(|| color("iris"))
+                    .items_center()
+                    .child(
+                        text(crate::i18n::text("transfer.appendHere"))
+                            .bg(|| color("paper"))
+                            .p(px(10.0)),
+                    )
+                    .into_element(),
+            );
+        }
         let drag = shell.tab_drag.drag.get()?;
         let (area, split) = match drag.destination? {
             Drop::Reorder { marker, .. } => (marker, false),
             Drop::Split { area, .. } => (area, true),
+            Drop::Existing => return None,
             Drop::Detach => return Some(detach_preview(&shell, drag).into_element()),
         };
         Some(

@@ -5926,6 +5926,7 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
     }
     #[cfg(not(test))]
     {
+        tab_handoff::install(&shell);
         shell.watch_open_file_locations();
         let hotkey = shell.clone();
         shell.blitz.install(move || {

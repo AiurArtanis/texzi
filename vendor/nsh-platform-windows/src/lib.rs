@@ -83,6 +83,13 @@ mod window_state;
 pub use crate::access::set_node_accelerator_key;
 pub use crate::app_window::draft_entry::DraftEntry;
 pub use crate::app_window::node_has_mica_alt;
+
+/// The one live main window in this UI task. Never the hidden registration
+/// window, draft window, or a window inferred from its caption.
+pub fn workbench_handle() -> Option<usize> {
+    let surface = crate::surface::task_surface()?;
+    crate::app_window::workbench(&surface).map(|(_, hwnd)| hwnd.0 as usize)
+}
 pub use crate::chrome::caption::{
     CaptionArtwork, CaptionButton, CaptionContrast, CaptionMotion, CaptionProvider, CaptionRequest,
     set_caption_provider,

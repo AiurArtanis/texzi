@@ -8,6 +8,9 @@ use nsh_core::{
 use std::{cell::Cell, fs, process::Stdio};
 
 mod responder;
+const EXISTING: &str =
+    "app_shell::tab_handoff::named_commit::another_running_workbench_keeps_both_tabs_after_commit";
+const EXISTING_ABORT: &str = "app_shell::tab_handoff::named_commit::another_running_workbench_rolls_back_only_the_incoming_tab";
 const RESPONDER: &str = "app_shell::tab_handoff::named_commit::dragging_the_mounted_tab_outside_commits_to_the_receiver";
 
 const PEER: &str =
@@ -75,7 +78,13 @@ thread_local! {
 
 fn command(name: &str) -> io::Result<Command> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["--exact", name, "--nocapture", "--test-threads=1"]);
+    cmd.args([
+        "--exact",
+        name,
+        "--nocapture",
+        "--test-threads=1",
+        "--include-ignored",
+    ]);
     Ok(cmd)
 }
 
@@ -238,7 +247,25 @@ fn NamedWindow() -> impl IntoElement {
                     b.retained_scroll.get()
                 );
             }
-            if paired() || std::env::var(CASE).as_deref() == Ok(RESPONDER) {
+            if std::env::var_os("TEXZI_TEST_TAB_RECEIVER").is_some() {
+                let hwnd = pipe::under_pointer().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(6);
+                let mut channel = loop {
+                    if let pipe::Hit::Connected(channel) = pipe::connect(hwnd, false) {
+                        break channel;
+                    }
+                    assert!(Instant::now() < deadline, "local receiver unavailable");
+                    let _ = next_frame().await;
+                };
+                while channel.available().unwrap() == 0 {
+                    assert!(Instant::now() < deadline);
+                    let _ = next_frame().await;
+                }
+                assert_eq!(channel.read::<1>().unwrap(), Some([1]));
+                channel.write(&[1]).unwrap();
+                let target = Target::Document(doc.id);
+                send_to(&s, target, None, Some(channel));
+            } else if paired() || std::env::var(CASE).as_deref() == Ok(RESPONDER) {
                 responder::detach(&s, Target::Document(doc.id)).await;
             } else {
                 tab_drag::detach_mounted(&s, Target::Document(doc.id));
@@ -310,6 +337,34 @@ fn NamedWindow() -> impl IntoElement {
             }
         } else {
             receiver_recovery(&s);
+            if role == "running" {
+                let old = s.current().unwrap();
+                let before = old.source.current_body().unwrap().to_utf8();
+                let hwnd = pipe::under_pointer().unwrap();
+                let mut listener = pipe::listen(hwnd);
+                let mut peer = listener.recv().await.unwrap();
+                let (token, settings) = existing::preview(&s, hwnd, &mut peer).await.unwrap();
+                assert!(!settings);
+                existing::receive(&s, token, settings).await;
+                assert!(!s.handoff_pending.get());
+                assert!(Rc::ptr_eq(&old, &s.docs.get()[0]));
+                assert_eq!(old.source.current_body().unwrap().to_utf8(), before);
+                if std::env::var(CASE).as_deref() == Ok(EXISTING_ABORT) {
+                    assert_eq!(s.docs.get().len(), 1);
+                    assert!(Rc::ptr_eq(&old, &s.current().unwrap()));
+                    eprintln!("RECEIVER FINAL=Abort");
+                } else {
+                    assert_eq!(s.docs.get().len(), 2);
+                    let doc = s.current().unwrap();
+                    assert!(!Rc::ptr_eq(&old, &doc));
+                    assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
+                    assert_eq!(doc.source.snapshot().unwrap().selections.ranges, [(3, 3)]);
+                    assert!(doc.needs_close_confirmation());
+                    eprintln!("RECEIVER FINAL=Commit");
+                }
+                DONE.set(true);
+                return;
+            }
             s.handoff_pending.set(true);
             let result = receive_inner(&s, Token::parse(&role).unwrap()).await;
             if let Err(error) = &result {
@@ -416,6 +471,11 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
                             eprintln!("PEER acknowledged={id:?} y={RIGHT}");
                         }
                     }
+                    if let nsh_core::MountItem::ViewProps { props, .. } = &item
+                        && props.test_id.as_deref() == Some("texzi.tabs.drop-existing")
+                    {
+                        eprintln!("RECEIVER drop-preview");
+                    }
                     if let nsh_core::MountItem::ViewProps { props, .. } = item
                         && props.test_id.as_deref() == Some("texzi.tabs.detach-return")
                     {
@@ -471,15 +531,33 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     } else {
         "app_shell::tab_handoff::named_commit::unchanged_named_file_retires_only_after_final_commit"
     };
-    let output = command(name)
-        .unwrap()
+    let mut sender = command(name).unwrap();
+    let running = matches!(name, EXISTING | EXISTING_ABORT).then(|| {
+        let receiver = command(name)
+            .unwrap()
+            .env(ROLE, "running")
+            .env(CASE, name)
+            .env("LOCALAPPDATA", &dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sender.env("TEXZI_TEST_TAB_RECEIVER", receiver.id().to_string());
+        receiver
+    });
+    let output = sender
         .env(CASE, name)
         .env(ROLE, "sender")
         .env("LOCALAPPDATA", &dir)
         .stderr(Stdio::piped())
         .output()
         .unwrap();
-    let log = String::from_utf8_lossy(&output.stderr);
+    let mut log = String::from_utf8_lossy(&output.stderr).into_owned();
+    if let Some(running) = running {
+        let result = running.wait_with_output().unwrap();
+        log.push_str(&String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success(), "{log}");
+        assert!(log.contains("RECEIVER drop-preview"), "{log}");
+    }
     eprintln!("{log}");
     assert!(output.status.success() && !log.contains("panicked"));
     if drag {
@@ -520,7 +598,7 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     }
     assert_eq!(
         log.contains("RETURN_OUTLINE"),
-        replace || launch_failure || refused
+        (replace && name != EXISTING_ABORT) || launch_failure || refused
     );
     if launch_failure {
         assert!(log.contains("simulated launch failure") && log.contains("SOURCE retained=true"));
@@ -545,6 +623,19 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     let temp = std::env::temp_dir().canonicalize().unwrap();
     assert_eq!(dir.canonicalize().unwrap().parent(), Some(temp.as_path()));
     fs::remove_dir_all(dir).unwrap();
+}
+
+// Real local IPC requires an ordinary interactive logon, not the elevated
+// Windows CI service token. No actual window or cursor is accessed.
+#[test]
+#[ignore = "requires same-logon medium integrity"]
+fn another_running_workbench_keeps_both_tabs_after_commit() {
+    run(false, false, Some(EXISTING))
+}
+#[test]
+#[ignore = "requires same-logon medium integrity"]
+fn another_running_workbench_rolls_back_only_the_incoming_tab() {
+    run(true, false, Some(EXISTING_ABORT))
 }
 
 #[test]
