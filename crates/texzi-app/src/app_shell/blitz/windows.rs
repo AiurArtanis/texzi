@@ -1582,6 +1582,41 @@ mod tests {
             message(edit, WM_GETTEXTLENGTH, 0, 0),
             Some(before.facts.length)
         );
+        if kind == EditKind::Standard {
+            let draft = "# 中文标题\n\n- 第一行\n- 第二行";
+            let expected = "# 中文标题\r\n\r\n- 第一行\r\n- 第二行";
+            let anchor = capture();
+            let payload = replacement(draft, anchor.facts).unwrap();
+            assert_eq!(receipt_text(draft).as_deref(), Some(expected));
+            assert!(
+                replacement(
+                    draft,
+                    EditFacts {
+                        multiline: false,
+                        ..anchor.facts
+                    }
+                )
+                .is_none()
+            );
+            assert!(unicode_batch(draft).is_none());
+            anchor
+                .dispatch(
+                    Some(capture()),
+                    || true,
+                    || message(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize),
+                )
+                .unwrap();
+            let after = capture();
+            assert!(kind.confirms(
+                anchor.facts,
+                &payload[..payload.len() - 1],
+                selection(edit).unwrap(),
+                after.facts.length
+            ));
+            assert_eq!(read(), format!("左{expected}尾"));
+            assert_ne!(message(edit, EM_UNDO, 0, 0).unwrap(), 0);
+            assert_eq!(read(), "左尾");
+        }
         assert_eq!(unsafe { IsWindowVisible(edit) }, 0);
     }
 
