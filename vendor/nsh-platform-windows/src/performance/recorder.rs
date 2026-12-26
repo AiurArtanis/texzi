@@ -211,7 +211,7 @@ impl Motion {
 
     // Called immediately before decide. Only a successful advancing
     // scroll_more for this raw witness can leave one unpaintable fraction.
-    pub(super) fn straddles_endpoint(&self, painted: f32) -> bool {
+    pub(crate) fn straddles_endpoint(&self, painted: f32) -> bool {
         let Some((raw, frame)) = self.committed else {
             return false;
         };
@@ -226,7 +226,7 @@ impl Motion {
             && self.pending[self.pending.len() - 2] == raw
     }
 
-    pub(super) fn close_endpoint(
+    pub(crate) fn close_endpoint(
         &mut self,
         presented: i64,
         tick: i64,
