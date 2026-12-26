@@ -49,9 +49,9 @@ type
   // Keep the unused COM slots in SDK order. Only invoke documented clears.
   ITexziDestinations = interface(IUnknown)
     '{12337D35-94C6-48A0-BCE7-6A9C69D4D600}'
-    procedure SetAppID(AppID: String); safecall;
+    function SetAppID(AppID: String): HResult;
     procedure UnusedRemove;
-    procedure RemoveAllDestinations; safecall;
+    function RemoveAllDestinations: HResult;
   end;
   ITexziJumpList = interface(IUnknown)
     '{6332DEBF-87B5-4670-90C0-5E57B408A49E}'
@@ -62,7 +62,7 @@ type
     procedure UnusedTasks;
     procedure UnusedCommit;
     procedure UnusedRemoved;
-    procedure DeleteList(AppID: String); safecall;
+    function DeleteList(AppID: String): HResult;
   end;
 
 var
@@ -295,15 +295,20 @@ begin
   try
     ObjectRef := CreateComObject(StringToGuid('{86C14003-4D6B-4EF3-A7B4-0506663B2E68}'));
     History := ITexziDestinations(ObjectRef);
-    History.SetAppID(JumpAppID);
-    History.RemoveAllDestinations;
+    OleCheck(History.SetAppID(JumpAppID));
+  except
+    Log('Unable to bind to the installed Texzi AppID. Skipping Jump List cleanup.');
+    exit;
+  end;
+  try
+    OleCheck(History.RemoveAllDestinations);
   except
     Log('Unable to clear the installed Texzi recent destinations.');
   end;
   try
     ObjectRef := CreateComObject(StringToGuid('{77F10CF0-3DB5-4966-B520-B7C54FD35ED6}'));
     JumpList := ITexziJumpList(ObjectRef);
-    JumpList.DeleteList(JumpAppID);
+    OleCheck(JumpList.DeleteList(JumpAppID));
   except
     Log('Unable to remove the installed Texzi Jump List.');
   end;
