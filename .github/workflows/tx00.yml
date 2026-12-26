@@ -1,13 +1,13 @@
-name: Isolated visible draft recall
+name: Isolated first focus observation
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One existing empty independent draft and a blank foreground source
+        description: One isolated check for Blitz and one synthetic input
         required: true
         type: choice
-        options: [recall]
-        default: recall
+        options: [pad]
+        default: pad
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'recall' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'pad' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:

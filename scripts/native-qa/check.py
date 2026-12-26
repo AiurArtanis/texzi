@@ -14,9 +14,13 @@ import zipfile
 
 HEAD = "bceacf11e10ea33b1d64d1eb6a585c592bdf99fc"
 TREE = "304f5f9181a8af87de34979b7e36a967b23c3dd8"
-SCENES = ("recall",)
-SETUP = ("settings", "bindings", "open-independent")
+SCENES = ('pad',)
+CODE_SCENES = ("vscode-keys", "vscode-selection")
+NEGATIVE = ("vscode-selection", "password", "button")
+SETUP = ("settings", "bindings", "close-settings")
 api = "https://api.github.com/repos/AiurArtanis/texzi"
+CODE_REV = "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d"
+CODE_ZIP = "4e6ab3d7468ea9c0aeb743c81a38af44031605be9e410f62d6f830ed5e46d75a"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -25,6 +29,7 @@ REPORT = ROOT / "result.json"
 GUI = ROOT / "package/texzi-app.exe"
 FIX = ROOT / "Fixture"
 DRIVER = ROOT / "driver"
+CODE = ROOT / "code/Code.exe"
 report = {"head": HEAD, "passed": False, "checks": []}
 
 
@@ -187,6 +192,17 @@ def prepare():
     passed("sealed")
     report["scene"] = os.environ["SCENE"]
     require(report["scene"] in SCENES)
+    if report["scene"] in CODE_SCENES:
+        stage("code-download")
+        url = ("https://vscode.download.prss.microsoft.com/dbazure/download/stable/"
+               + CODE_REV + "/VSCode-win32-x64-1.151.1.zip")
+        editor = archive(read(url), CODE_ZIP)
+        require(json.loads(editor.read(CODE_REV[:10] + "/resources/app/package.json"))["version"] == "1.151.1")
+        require(json.loads(editor.read(CODE_REV[:10] + "/resources/app/product.json"))["commit"] == CODE_REV)
+        editor.extractall(CODE.parent)
+        require(not (CODE.parent / "data").exists())
+        report["code"] = dict(revision=CODE_REV, archive=CODE_ZIP, image=sha(CODE.read_bytes()))
+        require(report["code"]["image"] == "687df4b5cb1ba3858099dbeabe15e1b2b564ceae2b9533c59fcc709aa5b6806f")
     stage("driver-download")
     url = ("https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.73.7/"
            "cua-driver-rs-0.73.7-windows-x86_64.zip")
@@ -272,9 +288,7 @@ def call(name, shot=None, audit=None, **args):
     if name == "bring_to_front":
         # Only setup of the original synthetic host. Never activate a draft.
         require((not sent and args["pid"] == pid and args["window_id"] == main)
-                or (sent == set(SETUP) and args["pid"] != pid and args["window_id"] != main
-                    and (args["pid"], args["window_id"]) == pad_source
-                    and report.get("source_setup") == "pending" and sensor is None),
+                or (sent == set(SETUP) and args["pid"] != pid and args["window_id"] != main),
                 "activation-forbidden")
     answer = rpc("tools/call", dict(name=name, arguments=args))
     if name == "run_steps":
@@ -366,6 +380,8 @@ def one(tree, roles, names=None):
 from ctypes import wintypes as wt
 
 ORIGINAL = "左🧭右乙"
+DRAFT = "nihao"
+EXPECTED = "左🧭nihao右乙"
 CHORD = "Ctrl+Alt+F9"
 guard = FIX / "guard.md"
 prefs = ROOT / "LOCALAPPDATA/texzi/settings.json"
@@ -481,6 +497,8 @@ class Switch:
             kind = front if who.value == pid else "other"
         if type(kind) is int:
             self.mark("first_other_texzi_window")
+        if kind == "source" and self.label == "confirm":
+            self.mark("origin_returned")
         self.log.append((when, kind))
 
     def watch(self):
@@ -519,33 +537,80 @@ def require_only(*allowed):
         require(all(k in allowed for _, k in sensor.log), "foreign-or-lost-focus")
 
 
-pad_source = None
-draft_key = None
-
-
-def act_once(tag, hwnd, tool, row=None, *, owner=None):
-    require(report["scene"] == "recall" and tag not in sent and "invoke" not in sent)
-    sequence = SETUP + ("invoke",)
-    require(len(sent) < len(sequence) and tag == sequence[len(sent)] and
-            list(report["actions"]) == list(sequence[:len(sent)]) and
-            all(v == "ack" for v in report["actions"].values()), "sequence")
+def act_once(tag, hwnd, tool, row=None, *, owner=None, **args):
+    name = report["scene"]
+    require(name in SCENES and tag not in sent, "duplicate-action")
     require(guard.read_bytes() == ORIGINAL.encode(), "origin-changed")
-    if tag in SETUP:
-        label = {"settings": "设置", "bindings": "快捷键", "open-independent": "闪写"}[tag]
-        require(tool == "click" and owner is None and sensor is None and hwnd == main and row
-                and row["label"] == label and row["role"] == "Button"
-                and "invoke" in row["actions"] and row.get("enabled", True) and not row.get("offscreen"))
-        if tag == "open-independent":
-            require(row["actions"] == ["invoke"] and report["registered"] and report["chord_visible"])
-        args = {"element_token": row["element_token"]}
+    if name in NEGATIVE:
+        allowed = set(SETUP) | {"invoke"}
+        if name == "vscode-selection":
+            allowed.update(("seed", "left1", "left2", "probe-left", "probe-return", "select-one"))
+        require(tag in allowed, "negative-action")
+    if "invoke" in sent:
+        require(name not in NEGATIVE and (tag.startswith("letter-") or tag in
+                ("confirm", "undo", "insert-line", "undo-line")), "after-invoke")
+    if owner:
+        if name == "local":
+            require(owner == (pid, process, main) and hwnd == main and tag in ("invoke", "undo"))
+        else:
+            require(hwnd != main and owner[0] != pid)
+    if tag in ("before-line", "insert-line", "undo-line", "collapse"):
+        require(name == "vscode-keys")
+    if tag == "select-one" or tag.startswith("probe-"):
+        require(name in CODE_SCENES)
+    if tag == "undo":
+        require(report["actions"].get("confirm") == "ack" and owner, "undo-before-confirm")
+    if tag == "confirm" or tag.startswith("letter-"):
+        require("invoke" in sent and report["actions"].get("invoke") == "ack" and "confirm" not in sent,
+                "invalid-draft-stage")
+    if tag == "confirm":
+        require(report.get("can_insert") and "filled-focus" in report["checks"] and
+                all(report["actions"].get("letter-"+str(i)) == "ack" for i in range(len(DRAFT)))
+                and tool == "hotkey", "not-filled")
+    if tool == "click":
+        require(row is not None and hwnd == main and not owner and not args
+                and tag in ("settings", "bindings", "close-settings") and "seed" not in sent)
     else:
-        require(tag == "invoke" and tool == "hotkey" and row is None and owner and
-                CHORD == "Ctrl+Alt+F9" and report["registered"] and report["chord_visible"] and
-                pad_source == (owner[0], hwnd) and owner[0] != pid and hwnd != main and
-                sensor is not None and sensor.source == hwnd and sensor.draft == draft_key[0]
-                and report.get("preexisting") and "source-final-exact" in report["checks"],
-                "source-unproven")
-        args = {"keys": ["ctrl", "alt", "f9"]}
+        require(row is None and (hwnd != main or (name == "local" and owner)))
+    if tag == "invoke":
+        require(report.get("registered") and report.get("chord_visible") and
+                CHORD == "Ctrl+Alt+F9" and owner and tool == "hotkey"
+                and all(report["actions"].get(t) == "ack" for t in SETUP))
+        key = {"vscode-keys": "before-verified", "vscode-selection": "known-selection",
+               "local": "origin-focus", "editable": "right2-exact", "pad-empty": "empty-exact",
+               "pad": "left2-exact", "input": "left2-exact", "textarea": "left2-exact",
+               "password": "known-password", "button": "known-button"}[name]
+        require(key in report["checks"], "source-unproven")
+    if tag.startswith("letter-") or tag == "confirm":
+        require(report.get("direct_ready") and report.get("natural_focus")
+                and not report["assisted"] and "empty-focus" in report["checks"]
+                and hwnd == direct_draft and not owner, "unproven-handoff")
+    stage(tag)
+    if row is not None:
+        require(tool == "click" and "invoke" in row.get("actions", []) and not row.get("offscreen"))
+        args["element_token"] = row["element_token"]
+    require(not any(k in args for k in ("pid", "window_id", "delivery_mode")))
+    if tool == "hotkey":
+        combos = {"invoke": ["ctrl", "alt", "f9"], "confirm": ["ctrl", "return"], "undo": ["ctrl", "z"]}
+        combos["select-one"] = ["shift", "right"]
+        combos.update({k + "-line": ["ctrl", "c"] for k in ("before", "insert", "undo")})
+        require(tag in combos and args == {"keys": combos[tag]}, "invalid-chord")
+    elif tool == "type_text":
+        require(tag == "seed" and owner and args == dict(text=ORIGINAL, literal=True, delay_ms=35))
+    elif tool == "press_key" and tag.startswith("letter-"):
+        names = {"letter-" + str(i): key for i, key in enumerate(DRAFT)}
+        require(tag in names and not owner)
+        require(args == {"key": names[tag]}, "unexpected-key")
+    elif tool == "press_key" and tag in ("right1", "right2"):
+        require(report["scene"] == "editable" and owner and hwnd != main
+                and args == {"key": "right"} and "seed" not in sent
+                and ("static-exact" if tag == "right1" else "right1-exact") in report["checks"])
+    elif tool == "press_key":
+        require(tag in ("left1", "left2", "probe-left", "probe-return", "collapse") and args == {"key": "right" if tag == "probe-return" else "left"})
+    else:
+        require(tool == "click")
+    require(bool(owner) == (tag in ("seed", "left1", "left2", "right1", "right2", "probe-left", "probe-return", "invoke",
+                                     "undo", "before-line", "insert-line", "undo-line", "select-one", "collapse")))
     require(json.loads(prefs.read_bytes())["user"]["blitz.globalShortcut"] == CHORD)
     who = pid if owner is None else owner[0]
     sent.add(tag)
@@ -560,8 +625,6 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None):
     report["actions"][tag] = "pending"
     stage(tag + "-dispatch")
     if owner:
-        classic(owner, hwnd, True)
-        same_native(sensor.draft)
         active(hwnd, who, owner[1], owner[2])
     else:
         foreground(hwnd)
@@ -570,7 +633,9 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None):
         sensor.phase = "call"
         sensor.sample()
         require_only("source" if tag == "invoke" else hwnd)
-    mode = "background" if tag == "open-independent" else "foreground"
+    if tag == "invoke" and name == "vscode-keys":
+        require(user.GetClipboardSequenceNumber() == copy_ticket[0], "clipboard-changed")
+    mode = "foreground"
     report["delivery"][tag]["requested"] = mode
     result = call("run_steps", audit=tag, pid=who, window_id=hwnd, delivery_mode=mode,
                   foreground_fallback=False, steps=[dict(tool=tool, args=dict(
@@ -583,9 +648,7 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None):
     receipt["requested"] = mode
     report["delivery"][tag] = receipt
     require(result.get("ok") is True and result.get("executed") == 1)
-    if tag == "open-independent":
-        require(receipt["reported"] == "uia-invoke", "not-semantic")
-    if tag == "invoke":
+    if tool in ("hotkey", "type_text", "press_key"):
         require(receipt["reported"] == "send-input", "unexpected-delivery")
     report["actions"][tag] = "ack"
     passed(tag)
@@ -728,108 +791,100 @@ def registration(launch_returned):
         report["registered"] = "Texzi 已注册当前快捷键。" in words
         return tree if report["chord_visible"] and report["registered"] else None
     tree = wait_for(registered)
+    act_once("close-settings", main, "click", one(tree, ("Button",), ("关闭设置标签",)))
+    wait_for(lambda: content(state(main), ORIGINAL, 3))
     passed("registered-origin")
-    # Let the setup clicks' foreground restoration budget elapse before
-    # opening any draft. The single hotkey budget has not started yet.
-    time.sleep(4.35)
-    foreground(main)
-    require(app_windows() == {main}, "prior-draft")
-    tree = state(main, [])
-    require(CHORD in strings(tree) and "Texzi 已注册当前快捷键。" in strings(tree))
-    one(tree, ("Button",), ("关闭设置标签",))
-    require(ORIGINAL + " 源码第 1 行" not in strings(tree), "body-active")
-    row = sidebar_blitz(tree)
-    foreground(main)
-    act_once("open-independent", main, "click", row)
-    stage("independent-window")
-    draft = window(("闪写",), owner=main)
-    require(draft != main and app_windows() == {main, draft})
-    global draft_key
-    draft_key = native_key(draft)
-    for pause in (.28, .42):
-        time.sleep(pause)
-        require(user.GetForegroundWindow() in (main, draft), "setup-interference")
-        unchanged(draft)
-    passed("independent-established")
-    return draft
-
-
-def app_windows():
-    live(process, pid)
-    reply = call("list_windows", pid=pid, on_screen_only=True)
-    rows = reply if isinstance(reply, list) else reply["windows"]
-    visible = [int(r["window_id"]) for r in rows]
-    require(len(visible) == len(set(visible)) and all(pid_of(h) == pid for h in visible))
-    return set(visible)
-
-
-def native_key(hwnd):
-    eligible_window(hwnd, pid, process)
-    eligible_window(main, pid, process)
-    thread = user.GetWindowThreadProcessId(P(hwnd), None)
-    require(hwnd != main and thread and thread == user.GetWindowThreadProcessId(P(main), None)
-            and user.GetAncestor(P(hwnd), 2) == hwnd and user.GetWindow(P(hwnd), 4) == main
-            and not user.IsIconic(P(hwnd)), "draft-native")
-    return hwnd, thread
-
-
-def same_native(draft):
-    require(native_key(draft) == draft_key, "replaced-draft")
-
-
-def same_pair(draft):
-    same_native(draft)
-    require(app_windows() == {main, draft}, "draft-count")
-    require(topmost(draft) is False, "draft-pinned")
-    require(guard.read_bytes() == ORIGINAL.encode())
 
 
 def body(tree, kind):
-    require(kind == "empty" and tree["window_title"] == "闪写")
+    if kind in ("origin", "returned"):
+        require(report["scene"] == "local" and
+                (content(tree, ORIGINAL, 3) if kind == "origin" else content(tree, EXPECTED, 8)))
+        row = one(tree, ("Edit",))
+        require(not row.get("offscreen"))
+        return row["screenshot_frame"]
     words = strings(tree)
-    labels = ("内部起草 · 不改动当前文档", "独立草稿，可手动复制")
-    for caption in labels:
-        require(any(r["role"] == "Text" and r.get("label") == caption and not r.get("offscreen")
-                    for r in tree["elements"] + tree.get("observations", [])), "not-independent")
-    require(not words.intersection({"回填", "来自 Texzi 正文", "请直接切换到本次闪写",
-                                    "Ctrl+Shift+C 复制 · Ctrl+Enter 回填", "查看安全回填说明"})
-            and not any(w.startswith("回填目标") for w in words), "bound")
+    require(binding(words) == report["binding"], "binding-changed")
     require(one(tree, ("Button",), ("富文本",)).get("selected") is True)
-    one(tree, ("Button",), ("关闭闪写",))
-    row = one(tree, ("Button",), ("\u200b写下想法…",))
+    if kind == "empty":
+        label = "\u200b写下想法…"
+        require(not any(r.get("label") == "回填" and r.get("enabled") for r in tree["elements"]))
+    else:
+        label = DRAFT
+        report["can_insert"] = any(r.get("label") == "回填" and r.get("enabled")
+                                   and "invoke" in r.get("actions", []) and not r.get("offscreen")
+                                   for r in tree["elements"])
+    row = one(tree, ("Button",), (label,))
     rect = row["screenshot_frame"]
     require(not row.get("offscreen") and rect["w"] >= 300 and rect["h"] >= 90)
     return rect
 
 
-def unchanged(draft):
-    same_pair(draft)
-    tree = state(draft, [])
-    body(tree, "empty")
-    same_native(draft)
-    report["empty_reads"] = report.get("empty_reads", 0) + 1
+def check_draft_text(hwnd, goal=DRAFT):
+    # One dispatch. Only bound, unchanged foreground and one visible rich
+    # surface. Allow delayed paint of our own prefixes, no additional input.
+    stage("draft-readback")
+    stats = report.setdefault("filled", {})[str(len(goal))] = {}
+    deadline = time.monotonic() + 1.5
+    while True:
+        foreground(hwnd)
+        images = []
+        tree = state(hwnd, images)
+        foreground(hwnd)
+        require(binding(strings(tree)) == report["binding"], "binding-changed")
+        require(one(tree, ("Button",), ("富文本",)).get("selected") is True)
+        rows = [r for r in tree["elements"] if r.get("role") == "Button"
+                and (r.get("screenshot_frame") or {}).get("w", 0) >= 300
+                and (r.get("screenshot_frame") or {}).get("h", 0) >= 90
+                and not r.get("offscreen")]
+        stats.update(rows=len(rows), reads=stats.get("reads", 0) + 1,
+                     exact_label=goal in strings(tree),
+                     exact_button=any(r.get("label") == goal for r in rows))
+        require(len(rows) == 1, "draft-surface")
+        label = rows[0].get("label", "")
+        stats.update(placeholder=label == "\u200b写下想法…", prefix=bool(label and goal.startswith(label)),
+                     hidden_prefix=label == "\u200b" + goal,
+                     trailing_line=label in (goal+"\n", goal+"\r\n"))
+        stats["can_insert"] = any(r.get("role") == "Button" and r.get("label") == "回填"
+                                  and r.get("enabled") for r in tree["elements"])
+        stats["other_exact"] = any(r.get("role") != "Button" and
+                                    (r.get("label") == goal or r.get("value") == goal)
+                                    for r in tree["elements"])
+        if stats["exact_button"]:
+            return
+        require(stats["prefix"] or stats["placeholder"], "draft-text")
+        if time.monotonic() >= deadline:
+            stats["pixels"] = surface_change(rows[0]["screenshot_frame"], images)
+            require(False, "draft-not-ready")
+        time.sleep(.08)
 
 
-def sidebar_blitz(tree):
-    # The top bar may share the accessible name. Only admit the single
-    # visible button in the settings icon's column on the left rail.
-    settings = one(tree, ("Button",), ("设置",))
-    s = settings["screenshot_frame"]
-    require(not settings.get("offscreen") and 0 <= s["x"] < s["w"] and s["w"] > 0)
-    matches = []
-    for row in tree["elements"]:
-        if row["role"] != "Button" or row.get("label") != "闪写" or row.get("offscreen"):
-            continue
-        f = row["screenshot_frame"]
-        if (abs(f["x"] - s["x"]) <= 1 and abs(f["w"] - s["w"]) <= 1
-                and abs(f["h"] - s["h"]) <= 1 and f["h"] > 0
-                and f["y"] >= 2 * f["h"] and f["y"] + f["h"] <= s["y"]):
-            matches.append(row)
-    require(len(matches) == 1, "sidebar-ambiguous")
-    button = matches[0]
-    require(button.get("enabled") is True and button.get("actions") == ["invoke"] and
-            button["element_token"].startswith(tree["snapshot_id"] + ":"), "sidebar-token")
-    return button
+def draft_keys(hwnd):
+    # New scene only. No fallback from type_text. Observe exact cumulative
+    # draft after each real key. No continuation on composition or loss.
+    for i, key in enumerate(DRAFT):
+        foreground(hwnd)
+        act_once("letter-" + str(i), hwnd, "press_key", key=key)
+        check_draft_text(hwnd, DRAFT[:i + 1])
+        if i == 0:
+            report["first_letter_verified"] = True
+            passed("first-letter-verified")
+    witness(hwnd, "filled")
+
+
+empty_views = []
+
+
+def surface_change(rect, current):
+    if not (len(empty_views) == 2 and rect == empty_views[0] and len(current) == 1):
+        return "unknown"
+    exe = Path(os.environ["ProgramFiles"]) / "PowerShell/7/pwsh.exe"
+    payload = dict(rect=rect, frames=empty_views[1] + current, kind="compare")
+    result = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-File",
+                             Path(__file__).with_name("blink.ps1")],
+                            input=json.dumps(payload).encode("ascii"),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    return {21: "same", 22: "changed"}.get(result.returncode, "unknown")
 
 
 def witness(hwnd, kind):
@@ -883,6 +938,8 @@ def witness(hwnd, kind):
     require(latest["ui_tree_revision"] == revision, "last-revision")
     foreground(hwnd)
     require(guard.read_bytes() == ORIGINAL.encode())
+    if kind == "empty":
+        empty_views[:] = [bounds, images[:]]
     passed(kind + "-focus")
 
 
@@ -929,6 +986,64 @@ def release_metadata():
         address = c.cast(obj, c.POINTER(c.POINTER(P)))[0][2]
         c.WINFUNCTYPE(c.c_ulong, P)(address)(obj)
     c.windll.ole32.CoUninitialize()
+
+
+def compare(a, b, start=0, end=0):
+    if not a or not b:
+        return None
+    v = query(a, 5, I(start), b, I(end), out=I, optional=True)
+    return None if v is None else (v.value > 0) - (v.value < 0)
+
+
+def ranges(leaf, r):
+    patterns = {}
+    for n, k in ((10014, "text"), (10024, "text2"), (10032, "textEdit"), (10002, "value")):
+        got = query(leaf, 16, I(n), optional=True)
+        patterns[k] = bool(got) if got is not None else None
+    r["patterns"] = patterns
+    choice = None
+    if patterns["text"]:
+        text = query(leaf, 14, I(10014), c.cast(iid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a"), P), optional=True)
+        choices = query(text, 5, optional=True) if text else None
+        r["selection"] = "error" if choices is None else "null" if not choices else "array"
+        if choices:
+            r["count"] = query(choices, 3, out=I).value
+            if r["count"] == 1:
+                choice = query(choices, 4, I(0), optional=True)
+                r["collapsed"] = compare(choice, choice, 0, 1) == 0
+                doc = query(text, 7, optional=True)
+                r["at_start"] = compare(choice, doc) == 0
+                r["at_end"] = compare(choice, doc, 1, 1) == 0
+    if patterns["text2"]:
+        text2 = query(leaf, 14, I(10024), c.cast(iid("506a921a-fcc9-409f-b23b-37eb74106872"), P), optional=True)
+        flag = I()
+        caret = query(text2, 10, c.pointer(flag), optional=True) if text2 else None
+        r["caret_active"] = bool(flag.value) if caret else None
+        r["caret_selection"] = compare(caret, choice)
+    return query(choice, 3, optional=True) if choice else None
+
+
+# A moving physical caret is only corroboration. Keep coordinates in memory.
+class Child(c.Structure):
+    _fields_ = [("vt", c.c_ushort), ("payload", c.c_ubyte * 22)]
+
+
+def caret_box(focus, r):
+    caret = P()
+    hr = c.windll.oleacc.AccessibleObjectFromWindow(
+        P(focus), c.c_uint(0xfffffff8), iid("618736e0-3c3d-11cf-810c-00aa00389b71"), c.byref(caret))
+    r["msaa"] = "no-object"
+    if hr != 0 or not caret:
+        return None
+    refs.append(caret)
+    location = c.cast(caret, c.POINTER(c.POINTER(P)))[0][22]
+    get_box = c.WINFUNCTYPE(c.c_long, P, *([c.POINTER(I)] * 4), Child)(location)
+    box = [I() for _ in range(4)]
+    if get_box(caret, *(c.byref(v) for v in box), Child(3)) or box[3].value <= 0:
+        r["msaa"] = "no-rectangle"
+        return None
+    r["msaa"] = "present"
+    return tuple(v.value for v in box)
 
 
 class StatusArg(c.Structure):
@@ -1059,12 +1174,559 @@ def host_relations(hwnd, owner, leaf, nearest, r):
     require(query(uia, 3, leaf, query(uia, 8), out=I).value, "changed-during-read")
 
 
+def shown_edits(host, who, focus):
+    # VT_I4, UIA_ControlTypePropertyId, UIA_EditControlTypeId.
+    cond = query(uia, 23, I(30003), StatusArg(3, (c.c_ushort * 3)(), 50004, None), optional=True)
+    items = query(host, 6, I(4), cond, optional=True) if cond else None
+    n = query(items, 3, out=I, optional=True) if items else None
+    result = {"total": n.value if n else (0 if n is not None else None)}
+    if n is None or n.value not in range(17):
+        return result
+    visible = matched = 0
+    for index in range(n.value):
+        edit = query(items, 4, I(index), optional=True)
+        proc = query(edit, 20, out=I, optional=True) if edit else None
+        if proc is None or proc.value != who:
+            return result
+        off = query(edit, 38, out=I, optional=True)
+        if off is None:
+            return result
+        if off.value:
+            continue
+        visible += 1
+        if query(uia, 3, edit, focus, out=I).value and query(edit, 26, out=I).value:
+            matched += 1
+    result.update(visible=visible, same_focus=matched, unique_focus=visible == matched == 1)
+    return result
+
+
+def status_id(root, who, labels):
+    # Exact authored status item only. Never read Name or Value on an editor.
+    # A missing ID cannot distinguish unsupported from inaccessible.
+    a = c.windll.oleaut32
+    a.SysAllocString.restype = P
+    data = P(a.SysAllocString(c.c_wchar_p("status.editor.selection")))
+    require(data and c.sizeof(StatusArg) == 24, "status-argument")
+    try:
+        cond = query(uia, 23, I(30011), StatusArg(8, (c.c_ushort * 3)(), data, None), optional=True)
+    finally:
+        a.SysFreeString(data)
+    result = {"filter": bool(cond)}
+    if not cond:
+        return result
+    items = query(root, 6, I(4), cond, optional=True)
+    count = query(items, 3, out=I, optional=True) if items else None
+    if count is None:
+        return result
+    result.update(count=count.value, own=0, visible=0, exact=0)
+    if not 0 <= count.value <= 4:
+        return result
+    for i in range(count.value):
+        item = query(items, 4, I(i), optional=True)
+        proc = query(item, 20, out=I, optional=True) if item else None
+        if proc is None or proc.value != who:
+            continue
+        result["own"] += 1
+        off = query(item, 38, out=I, optional=True)
+        rect = query(item, 43, out=wt.RECT, optional=True)
+        result["bounds"] = bool(rect and rect.bottom > rect.top and rect.right > rect.left)
+        if off is None or off.value or not result["bounds"]:
+            continue
+        result["visible"] += 1
+        role = query(item, 21, out=I, optional=True)
+        if role is None or role.value not in (50000, 50020, 50025, 50026, 50033, 50032):
+            continue
+        result["role"] = role.value
+        result["unfocused"] = not query(item, 26, out=I).value
+        if query(item, 35, out=I).value or not result["unfocused"]:
+            continue
+        name = query(item, 23, out=StringOut, optional=True)
+        if name:
+            try:
+                size = a.SysStringLen(P(name.value))
+                if 0 < size <= 64:
+                    title = c.wstring_at(name.value, size)
+                    result["single"] = bool(re.fullmatch(
+                        r"(?:Ln [1-9][0-9]*, Col [1-9][0-9]*|Line [1-9][0-9]*, Column [1-9][0-9]*|"
+                        r"行 [1-9][0-9]*(?:，列 |, 列 )[1-9][0-9]*|第 [1-9][0-9]* 行，第 [1-9][0-9]* 列)", title))
+                    if title in labels:
+                        result["exact"] += 1
+            finally:
+                a.SysFreeString(P(name.value))
+    return result
+
+
 def tree_stats(tree):
     rows = tree["elements"] + tree.get("observations", [])
     return dict(depth=max((x.get("depth", 0) for x in rows), default=0), total=len(rows),
                 edit=sum(x.get("role") == "Edit" for x in rows),
                 document=sum(x.get("role") == "Document" for x in rows),
                 status=sum(x.get("role") == "StatusBar" for x in rows))
+
+
+def host_read(hwnd, owner, tag, sample, anchor=None):
+    stage("code-" + tag)
+    who, handle, focus = owner
+    active(hwnd, *owner)
+    tree = state(hwnd, who=who)
+    active(hwnd, *owner)
+    if tag == "empty":
+        report["first_tree"] = tree_stats(tree)
+        # Existing origin only. Let the first accessibility request hydrate
+        # the tree. Never use the first snapshot for input.
+        time.sleep(.8)
+        active(hwnd, *owner)
+        tree = state(hwnd, who=who)
+        active(hwnd, *owner)
+    info = eligible_window(hwnd, who, handle)
+    r = report.setdefault("frames", {})[tag] = {
+        "focus_root": user.GetAncestor(P(focus), 2) == hwnd,
+        "focus_child": focus != hwnd, "caret_hwnd": bool(info.caret),
+        "caret_rect": info.rect.bottom > info.rect.top,
+        "untitled": "Untitled-1" in tree["window_title"],
+    }
+    require(r["focus_root"] and r["untitled"], "editor-window")
+    words = strings(tree)
+    r["tree"] = tree_stats(tree)
+    r["overtype_visible"] = any(w == "OVR" or w.upper() == "OVERTYPE" for w in words)
+    require(not r["overtype_visible"], "overtype")
+    require(r["tree"]["edit"] == 1, "ambiguous-editor")
+    # Full single-caret label only. Never drop a selection suffix.
+    status = {w for w in words if re.match(r"^(?:Ln|Line)\s+\d+,\s*Col(?:umn)?\s+\d+|\d+ selections\b", w)}
+    hits = [m for w in status for m in
+            [re.fullmatch(r"(?:Ln|Line) 1, Col(?:umn)? ([1-9]\d?)(?: \(([1-9]\d*) selected\))?", w)] if m]
+    r["status_seen"] = bool(status)
+    r["unique_status"] = len(status) == len(hits) == 1
+    r["column"] = int(hits[0][1]) if r["unique_status"] else None
+    r["selection_badge"] = any(" selected" in w or " selections" in w for w in status)
+    r["selected_one"] = r["unique_status"] and hits[0][2] == "1"
+    r["line"] = any(sample == w.rstrip("\r\n") for w in words) if sample else None
+    r["editor_label"] = any("editor content" in w.lower() for w in words)
+    leaf = query(uia, 8)
+    require(query(leaf, 20, out=I).value == who, "focus-process")
+    role = query(leaf, 21, out=I).value
+    r["role"] = role if role in (50004, 50020, 50025, 50030) else "other"
+    for n, k in ((26, "focus"), (28, "enabled"), (35, "password"), (38, "offscreen")):
+        r[k] = bool(query(leaf, n, out=I).value)
+    require(not r["password"] and r["enabled"] and not r["offscreen"] and r["focus"], "unsafe-leaf")
+    node = leaf
+    root = query(uia, 6, P(hwnd))
+    walker = query(uia, 16)
+    for level in range(96):
+        r["depth"] = level
+        require(query(node, 20, out=I).value == who, "ancestor-process")
+        native = query(node, 36, out=c.c_size_t, optional=True)
+        if level == 0:
+            r["leaf_hwnd"] = "error" if native is None else "present" if native else "zero"
+        if native:
+            r["root"] = user.GetAncestor(P(native.value), 2) == hwnd
+            r["first_native_at"] = level
+            break
+        if query(uia, 3, root, node, out=I).value:
+            r["root"] = True
+            r["same_object_at"] = level
+            break
+        node = query(walker, 3, node)
+    require(r.get("root"), "ancestor")
+    if report["scene"] in CODE_SCENES:
+        r["control_type"] = role if 50000 <= role <= 50040 else None
+        require(native and user.GetAncestor(P(native.value), 2) == hwnd, "renderer")
+        if tag == "empty":
+            seed_host[:] = [node, native.value]
+        else:
+            require(len(seed_host) == 2 and seed_host[1] == native.value and
+                    query(uia, 3, seed_host[0], node, out=I).value, "renderer-changed")
+            r["same_renderer"] = True
+    if tag in ("empty", "insert"):
+        host_relations(hwnd, owner, leaf, node, r)
+    if tag in ("selection", "before-retained"):
+        strict_metadata(hwnd, focus, leaf, r)
+    r["status_id"] = status_id(node, who, status)
+    r["edits_in_host"] = shown_edits(node, who, leaf)
+    active(hwnd, *owner)
+    require(query(uia, 3, query(uia, 8), leaf, out=I).value, "changed-during-read")
+    if report["scene"] in CODE_SCENES and tag.startswith("settling-"):
+        # The view can expose a transient suggestion item. No keystroke,
+        # focus recovery or alternative control while waiting for the *same*
+        # unique original Edit to resume owning focus after the seed.
+        require(anchor and r["status_id"].get("single") and r["column"] == 5 and
+                not r["selection_badge"] and r["edits_in_host"].get("visible") == 1,
+                "unstable-origin")
+        r["same_seed_edit"] = bool(query(uia, 3, anchor[0], leaf, out=I).value)
+        if not r["same_seed_edit"]:
+            require(role != 50004 and not r["edits_in_host"].get("unique_focus"),
+                    "different-editor")
+            return None
+        require(r["edits_in_host"].get("unique_focus"), "editor-focus")
+    choice = ranges(leaf, r)
+    if anchor:
+        r["same_leaf"] = bool(query(uia, 3, anchor[0], leaf, out=I).value)
+        r["relative"] = compare(choice, anchor[1])
+        require(r["same_leaf"], "changed-leaf")
+    active(hwnd, *owner)
+    stage("code-" + tag)
+    box = caret_box(focus, r)
+    # Same HWND, same focused leaf only. Pixels never leave memory.
+    bounds = query(leaf, 43, out=wt.RECT, optional=True)
+    geometry = None
+    r["bounds_ok"] = bounds is not None
+    if bounds is not None:
+        r["positive_width"] = bounds.right > bounds.left
+        r["zero_width"] = bounds.right == bounds.left
+        r["positive_height"] = bounds.bottom > bounds.top
+        r["zero_height"] = bounds.bottom == bounds.top
+    if bounds is not None and bounds.right >= bounds.left and bounds.bottom > bounds.top:
+        geometry = (bounds.left, bounds.top, bounds.right, bounds.bottom)
+    if box and geometry:
+        r["msaa_same_top"] = box[1] == bounds.top
+        r["msaa_same_height"] = box[3] == bounds.bottom - bounds.top
+        r["msaa_to_right"] = box[0] > bounds.left + 2
+        r["msaa_near_left"] = abs(box[0] - bounds.left) <= 2
+        r["msaa_inside"] = bounds.left <= box[0] < bounds.right
+        r["msaa_one_pixel"] = box[2] == 1
+    if anchor and geometry and anchor[4]:
+        r["same_leaf_rect"] = geometry == anchor[4]
+    if anchor and box and anchor[3]:
+        r["msaa_right_of_prior"] = box[0] > anchor[3][0]
+        r["msaa_same"] = box == anchor[3]
+    active(hwnd, *owner)
+    if tag == "selection":
+        require(r["role"] == 50004 and r["selection_badge"] and r["selected_one"], "one-selection-unproven")
+        require(r["column"] == anchor[2]["column"] + 1, "selection-column")
+        return leaf, choice, r, box, geometry
+    require(r["role"] == 50004 and r["column"] and not r["selection_badge"], "no-editor-caret")
+    require(r["editor_label"] or r["line"] or r.get("collapsed"), "editor-unknown")
+    require(r.get("count", 1) == 1 and r.get("collapsed", True), "range")
+    return leaf, choice, r, box, geometry
+
+
+def read_probe(words):
+    # Fixed metadata emitted by the candidate. Never return any label,
+    # provider text or samples from unrelated controls.
+    outcome = ("Busy|Timeout|Unavailable|Protected|Unrelated|ReadOnly|NativeEdit|CaretEdit|"
+               "VirtualEdit|MissingPosition|AmbiguousProxy|NoReceipt|Submitted|Confirmed|"
+               "SelectionConflict|Composing|FocusedEdit|FocusedDocument|Unsupported")
+    suffix = re.compile(r" · B2/([0-9]{1,3})/(" + outcome + r")/([01])/([0-9]{1,4})"
+                        r"((?:/v[0-9]{1,4}/(?:active|stale|late|changed|guard|request)|/f[0-9]{1,4}|/g[01](?:/e[0-4])?|/k(?:[01]{3}(?:/s[01-](?:/w[01]{3})?)?|-)|/native|/interrupted|/wait|/entry111"
+                        r"|/[zq][1-9][0-9]?"
+                        r"|/d(?:thread|previous|first|focus|body|hit|source|time(?:-noswitch|-notready)?|cancel|noswitch|notready|platform)){0,16})$")
+    plain = set()
+    for w in words:
+        found = suffix.search(w)
+        if found is None:
+            plain.add(w)
+            if " · B2/" in w:
+                report["unknown_probe"] = True
+            continue
+        plain.add(w[:found.start()])
+        step, evidence, allowed, elapsed, rest = found.groups()
+        trace = dict(phase=int(step), evidence=evidence, permit=allowed == "1", entry_ms=int(elapsed))
+        # These are diagnostic codes only. Visibility is checked by the
+        # independent client hit-test, never inferred from an API return.
+        lifts = re.findall(r"/z([0-9]+)", rest)
+        drops = re.findall(r"/q([0-9]+)", rest)
+        if lifts or drops:
+            require(len(lifts) == rest.count("/wait") == 1 and "/wait/z" in rest
+                    and 1 <= int(lifts[0]) <= 33 and len(drops) <= 1, "lift-code")
+            trace["lift"] = int(lifts[0])
+            if drops:
+                code = int(drops[0])
+                require(rest.index("/q") > rest.index("/z")
+                        and (1 <= code <= 21 or code in (28, 29) or 34 <= code <= 38),
+                        "withdraw-code")
+                trace["withdraw"] = code
+        visible = re.search(r"/v([0-9]+)/([a-z]+)", rest)
+        focused = re.search(r"/f([0-9]+)", rest)
+        if visible:
+            trace.update(visible_ms=int(visible[1]), decision=visible[2])
+        if focused:
+            trace.update(focus_ms=int(focused[1]))
+        grant = re.findall(r"/g([01])", rest)
+        probes = re.findall(r"/k(?:([01]{3})(?:/s([01-]))?|-)", rest)
+        if len(grant) > 1 or len(probes) > 4:
+            report["unknown_probe"] = True
+            plain.discard(w[:found.start()])
+            continue
+        code = re.search(r"/e([0-4])", rest)
+        if code:
+            trace["grant_status"] = int(code[1])
+        if grant:
+            trace["grant"] = grant[0] == "1"
+        if probes:
+            trace["keys"] = [bits or "-" for bits, result in probes]
+            if any(result for bits, result in probes):
+                trace["set_foreground"] = [result or None for bits, result in probes]
+        focus_bits = re.findall(r"/w([01]{3})", rest)
+        if focus_bits:
+            trace["first_focus"] = focus_bits
+        for name in ("wait", "entry111"):
+            if "/" + name in rest:
+                trace[name] = True
+        refusals = [bit[1:] for bit in rest.split("/") if bit.startswith("d")]
+        if refusals:
+            require(len(refusals) == 1 and not trace.get("entry111"),
+                    "ambiguous-refusal")
+            trace["entry_stop"] = refusals[0]
+        if "/native" in rest:
+            trace["native"] = True
+        if "/interrupted" in rest:
+            trace["interrupted"] = True
+        if sensor and sensor.label == "invoke":
+            for field in ("grant_status", "first_focus", "wait", "entry111", "interrupted"):
+                if field in trace:
+                    sensor.mark("saw_" + field)
+        traces = report.setdefault("probe", [])
+        if not traces or traces[-1] != trace:
+            require(len(traces) < 20, "probe-unstable")
+            traces.append(trace)
+        if refusals:
+            if sensor and sensor.label == "invoke":
+                sensor.mark("entry_refused")
+            raise Rejected("entry-refused")
+    return plain
+
+
+def current_probe(tree):
+    words = {w for w in strings(tree) if " · B2/" in w}
+    require(len(words) == 1 and not report.get("unknown_probe"), "missing-probe")
+    read_probe(words)
+    require(not report.get("unknown_probe") and report.get("probe"), "unknown-probe")
+    return report["probe"][-1]
+
+
+def check_veto(tree):
+    # The negative cases test denial, independent of foreground transfer.
+    reason = {"password": "Protected", "button": "Unsupported"}[report["scene"]]
+    words = strings(tree)
+    trace = current_probe(tree)
+    require(tree["window_title"] == "闪写" and trace["phase"] == 1 and trace["evidence"] == reason
+            and trace["permit"] is False and not any(p["permit"] for p in report["probe"])
+            and "\u200b写下想法…" in words and "回填" not in words and
+            not any(w.startswith("回填目标：") for w in words), "negative-permit")
+    require(sent == {"settings", "bindings", "close-settings", "invoke"}, "negative-action")
+    status = binding(words)
+    require(status in ("expired", "unbound", "host-only", "copy-only", "no-adapter"), "sensitive-bound")
+    return status
+
+
+def binding(words):
+    words = read_probe(words)
+    if any(w in words for w in ("原输入位置未能再次确认，草稿已保留，可手动复制", "回填目标不可用",
+                                 "曾识别原输入框")) or any(re.fullmatch(r"曾识别 .+ 输入框", w) for w in words):
+        return "expired"
+    if "请直接切换到本次闪写" in words:
+        return "switch-pending"
+    if "已检测到文本区域，无法安全回填，可手动复制" in words:
+        return "no-adapter"
+    if "来自 Texzi 正文" in words:
+        return "internal"
+    if any("无法确认原输入控件" in w for w in words):
+        return "host-only"
+    if any("未锁定原输入框" in w for w in words):
+        return "unbound"
+    if "Ctrl+Shift+C 复制 · Ctrl+Enter 回填" in words:
+        return "external"
+    if "已识别输入框，无法精确回填，请手动复制" in words:
+        return "no-adapter"
+    if "Ctrl+Shift+C 复制 · Esc 关闭" in words:
+        return "copy-only"
+    return "unknown"
+
+
+# In this single-use Windows VM only. Never clear, restore, paste or open
+# arbitrary formats. Use VS Code's default copy-current-line on a collapsed
+# caret. No app text is logged. Only CF_UNICODETEXT from our pinned process.
+def observe_line(tag, hwnd, owner, frame, text):
+    stage(tag + "-guard")
+    active(hwnd, *owner)
+    require(frame[2].get("collapsed") and not frame[2]["selection_badge"])
+    require(user.OpenClipboard(None), "clipboard-busy")
+    try:
+        seq = user.GetClipboardSequenceNumber()
+        if tag == "before":
+            require(not user.GetClipboardOwner() and not user.CountClipboardFormats(), "not-empty")
+        else:
+            require(seq == copy_ticket[0], "clipboard-changed")
+            pid_of(user.GetClipboardOwner(), owner[0])
+    finally:
+        user.CloseClipboard()
+    active(hwnd, *owner)
+    require(user.GetClipboardSequenceNumber() == seq)
+    act_once(tag + "-line", hwnd, "hotkey", owner=owner, keys=["ctrl", "c"])
+    stage(tag + "-verify")
+    active(hwnd, *owner)
+    wait_for(lambda: user.GetClipboardSequenceNumber() != seq, 2)
+    active(hwnd, *owner)
+    require(user.OpenClipboard(None), "clipboard-busy")
+    try:
+        pid_of(user.GetClipboardOwner(), owner[0])
+        live(owner[1], owner[0])
+        require(user.IsClipboardFormatAvailable(13))
+        h = P(user.GetClipboardData(13))
+        require(h)
+        n = kernel.GlobalSize(h)
+        require(0 < n <= 256)
+        ptr = kernel.GlobalLock(h)
+        require(ptr)
+        try:
+            raw = c.string_at(ptr, n)
+            endings = ("", "\n", "\r\n")
+            same = any(raw.startswith((text + e + "\0").encode("utf-16-le")) for e in endings)
+            report.setdefault("line_verified", {})[tag] = same
+            require(same, "different-line")
+        finally:
+            kernel.GlobalUnlock(h)
+        copy_ticket[:] = [user.GetClipboardSequenceNumber()]
+    finally:
+        user.CloseClipboard()
+    after = host_read(hwnd, owner, tag + "-retained", text, frame)
+    require(after[2]["column"] == frame[2]["column"] and after[2]["collapsed"], "copy-moved")
+    if frame[3]:
+        require(after[3] == frame[3], "caret-moved")
+    passed(tag + "-verified")
+    return after
+
+
+copy_ticket = []
+
+
+direct_draft = None
+
+
+def obtain_draft(hwnd, owner):
+    global direct_draft
+    report.update(assisted=False, natural_focus=False, direct_ready=False, first_letter_verified=False)
+    with Switch(hwnd, "invoke") as report_signal:
+        act_once("invoke", hwnd, "hotkey", owner=owner, keys=["ctrl", "alt", "f9"])
+        stage("draft-window")
+        draft = window(("闪写",))
+        sensor.mark("first_window_readback")
+        require(draft not in (main, hwnd))
+        initial = state(draft)
+        report["initial_binding"] = binding(strings(initial))
+        report["blitz_markers"] = {
+            "empty": "\u200b写下想法…" in strings(initial),
+            "mode": "富文本" in strings(initial),
+            "action": "回填" in strings(initial),
+            "ticket_label": any(w.startswith("回填目标：") for w in strings(initial)),
+            "previous": any(w.startswith("曾识别") for w in strings(initial)),
+        }
+        sensor.mark("first_binding_readback")
+        report["initial_blitz_foreground"] = user.GetForegroundWindow() == draft
+        sensor.draft = draft
+        if report["scene"] in ("password", "button"):
+            check_veto(initial)
+            wait_draft(draft, hwnd, owner)
+            require(window(("闪写",)) == draft)
+            report["binding"] = check_veto(state(draft))
+            direct_transition(sensor.log, draft)
+            if report["natural_focus"]:
+                foreground(draft)
+            else:
+                active(hwnd, *owner)
+                require_only("source")
+            return draft
+        # One diagnostic observation. No Draft action, even if foreground.
+        stage("diagnostic-read")
+        require(sent == set(SETUP) | {"seed", "left1", "left2", "invoke"})
+        deadline = sensor.start + 2.2
+        while time.monotonic() < deadline:
+            live(owner[1], owner[0])
+            eligible_window(draft, pid, process)
+            sensor.sample()
+            direct_transition(sensor.log, draft)
+            if user.GetForegroundWindow() == hwnd:
+                active(hwnd, *owner)
+            else:
+                foreground(draft)
+            time.sleep(.06)
+        require(window(("闪写",)) == draft)
+        last = state(draft)
+        current_probe(last)
+        report["binding"] = binding(strings(last))
+        sensor.sample()
+        direct_transition(sensor.log, draft)
+        if user.GetForegroundWindow() == hwnd:
+            require_only("source")
+            active(hwnd, *owner)
+            a, baseline, prefix = active_sample
+            peer_read(hwnd, owner, "after-wait", baseline, prefix, a)
+            active(hwnd, *owner)
+            report["origin_unchanged_anchor"] = True
+        else:
+            foreground(draft)
+        require(guard.read_bytes() == ORIGINAL.encode())
+        return draft
+def outcome(draft):
+    # One read-only status snapshot of the same visible Blitz window. No
+    # wake-up, no targeting the page/browser after any loss of foreground.
+    if not user.IsWindowVisible(P(draft)):
+        report["draft_result"] = {"visible": False}
+        return
+    require(pid_of(draft) == pid)
+    snapshot = state(draft)
+    require(snapshot["window_title"] == "闪写", "draft-generation")
+    words = strings(snapshot)
+    buttons = [r for r in snapshot["elements"] if r.get("role") == "Button"
+               and r.get("label") == "回填" and not r.get("offscreen")]
+    report["draft_result"] = dict(
+        visible=True, exact_draft=DRAFT in words,
+        no_receipt="写入结果未确认，请先检查原输入框" in words,
+        declined="未回填，草稿已保留，可手动复制" in words or
+                 "已返回原输入框，无法安全回填，请手动复制" in words,
+        changed="原输入位置未能再次确认，草稿已保留，可手动复制" in words or
+                "原输入框已变化，草稿已保留，可手动复制" in words,
+        return_failed="无法返回原输入框，草稿已保留，可手动复制" in words,
+        action_present=len(buttons) == 1,
+        enabled=len(buttons) == 1 and bool(buttons[0].get("enabled")),
+        unavailable=len(buttons) == 1 and buttons[0].get("enabled") is False)
+
+
+def confirm_once(hwnd, owner, draft):
+    with Switch(hwnd, "confirm") as tap:
+        tap.draft = draft
+        act_once("confirm", draft, "hotkey", keys=["ctrl", "return"])
+        stage("return-focus")
+        def returned():
+            live(owner[1], owner[0])
+            front = user.GetForegroundWindow()
+            require(front in (hwnd, draft, None), "foreign-foreground")
+            return front == hwnd
+        try:
+            wait_for(returned, 4)
+        finally:
+            report["after_confirm"] = dict(
+                draft_visible=bool(user.IsWindowVisible(P(draft))),
+                draft_active=user.GetForegroundWindow() == draft,
+                original_active=user.GetForegroundWindow() == hwnd)
+            require_only("source", draft, "null")
+            if user.GetForegroundWindow() == draft:
+                outcome(draft)
+        time.sleep(.35)
+        visible = bool(user.IsWindowVisible(P(draft)))
+        require_only("source", draft, "null")
+        if report["scene"] == "vscode-keys":
+            # Leave the product's two reads and dismissal undisturbed.
+            # No editor UIA, clipboard action or Undo while waiting.
+            tap.mark("early_visible" if visible else "early_hidden")
+            deadline = time.monotonic() + 1.45
+            start = len(tap.log)
+            while True:
+                active(hwnd, *owner)
+                live(process, pid)
+                require(all(k == "source" for _, k in tap.log[start:]), "origin-lost")
+                shown = bool(user.IsWindowVisible(P(draft)))
+                if shown:
+                    require(visible and pid_of(draft) == pid, "draft-generation")
+                else:
+                    tap.mark("first_hidden")
+                visible = shown
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(.05)
+            tap.mark("settled_visible" if visible else "settled_hidden")
+            require_only("source", draft, "null")
+        report["dismissed"] = not visible
 
 
 def direct_transition(history, draft, final=False):
@@ -1101,17 +1763,78 @@ def wait_draft(draft, origin, owner):
         else:
             require(front in (origin, draft, None) and not stats["stable"], "handoff-lost")
             stats["source"] += int(front == origin)
+            if front == origin and stats["samples"] in (4, 10) and report["scene"] not in NEGATIVE:
+                active(origin, *owner)
+                snapshot = state(draft)
+                current = binding(strings(snapshot))
+                report.setdefault("pre_switch_observations", []).append(current)
+                sensor.mark("check_" + str(stats["samples"]))
+                if current == "switch-pending":
+                    sensor.mark("wait_seen")
+                    if "before_switch_visibility" not in report:
+                        draft_visibility(snapshot, draft, origin)
+                elif current in ("expired", "no-adapter", "unbound", "host-only", "copy-only"):
+                    require(False, "ticket-absent")
         time.sleep(.06)
-    sensor.mark("deadline")
+    if report["scene"] in ("password", "button"):
+        require(stats["source"] == stats["samples"] >= 3 and not stats["stable"], "negative-handoff")
+        require_only("source")
+        return
+    # Observe the synthetic source only if the sample history never left it.
+    # No focus request, no click, no second hotkey, and no draft input.
     sensor.sample()
     if stats["source"] == stats["samples"] >= 3 and all(k == "source" for _, k in sensor.log):
         active(origin, *owner)
-        unchanged(draft)
-        peer_read(origin, owner, "after-wait", old_leaf)
+        tree = state(draft)
+        report["binding"] = binding(strings(tree))
+        draft_visibility(tree, draft, origin)
+        if report["scene"] == "local":
+            require(content(state(origin), ORIGINAL, 3))
+            report["origin_unchanged_anchor"] = True
+        elif report["scene"] == "vscode-keys":
+            prior = active_sample[0]
+            sensor.mark("observed_no_handoff")
+            sample = host_read(origin, owner, "after-wait", ORIGINAL, prior)
+            report["origin_unchanged_anchor"] = bool(
+                sample[2]["column"] == prior[2]["column"] == 3
+                and sample[2].get("same_leaf") and sample[2].get("same_renderer")
+                and sample[2]["status_id"].get("single") and sample[2]["edits_in_host"].get("unique_focus")
+                and sample[2]["collapsed"] and sample[3] and sample[3] == prior[3]
+                and compare(sample[1], prior[1]) == 0)
+            require(user.GetClipboardSequenceNumber() == copy_ticket[0], "clipboard-changed")
+            pid_of(user.GetClipboardOwner(), owner[0])
+        else:
+            a, baseline, prefix = active_sample
+            peer_read(origin, owner, "after-wait", baseline, prefix, a)
+            report["origin_unchanged_anchor"] = True
+        require(guard.read_bytes() == ORIGINAL.encode())
         active(origin, *owner)
+        sensor.sample()
         require_only("source")
-        report["source_still_empty"] = True
+        sensor.mark("source_still_focused")
+        stage("draft-handoff")
     require(False, "no-draft-foreground")
+
+
+active_sample = []
+
+
+def normal_draft(tree, expected):
+    require(report["scene"] not in NEGATIVE and report["probe_requested"] is False)
+    words = strings(tree)
+    switch = "请直接切换到本次闪写"
+    ready = "Ctrl+Shift+C 复制 · Ctrl+Enter 回填"
+    wanted = {"switch-pending": switch, "external": ready, "internal": ready}[expected]
+    require(tree["window_title"] == "闪写" and binding(words) == expected
+            and words.intersection((switch, ready)) == {wanted}
+            and "继续写入" not in words and "写入结果未确认，请先检查原输入框" not in words,
+            "ordinary-status")
+    require(any(not item.get("offscreen") and wanted in (item.get("label"), item.get("value"))
+                for item in tree["elements"] + tree.get("observations", [])), "status-not-visible")
+    require(one(tree, ("Button",), ("富文本",)).get("selected") is True)
+    require(not one(tree, ("Button",), ("\u200b写下想法…",)).get("offscreen"))
+    require(not any(r.get("label") == "回填" and r.get("enabled") is not False for r in tree["elements"]))
+    report.setdefault("ordinary_ready", []).append(expected)
 
 
 def topmost(draft):
@@ -1126,6 +1849,278 @@ def topmost(draft):
             return bool(flags & 8)
     except Exception:
         return None
+
+
+def draft_visibility(tree, draft, origin):
+    # Reuse the last screenshot-free Cua snapshot; one
+    # hit-test, no activation, no foreign window queries or geometry logs.
+    info = report["before_switch_visibility"] = {"center": "unknown"}
+    try:
+        if (not user.IsWindowVisible(P(draft)) or user.GetForegroundWindow() != origin
+                or int(tree["window_id"]) != draft or tree["pid"] != pid):
+            return
+        if not user.IsWindowEnabled(P(draft)):
+            return
+        info["stage"] = "style"
+        pinned = topmost(draft)
+        if pinned is not None:
+            info["topmost"] = pinned
+        info["stage"] = "client"
+        client = wt.RECT()
+        if not (user.GetClientRect(P(draft), c.byref(client))
+                and client.right > client.left and client.bottom > client.top):
+            return
+        point = wt.POINT((client.left + client.right) // 2,
+                         (client.top + client.bottom) // 2)
+        if not user.ClientToScreen(P(draft), c.byref(point)):
+            return
+        info["stage"] = "point"
+        lookup = user.WindowFromPoint
+        lookup.argtypes, lookup.restype = [wt.POINT], P
+        if user.GetForegroundWindow() != origin or not user.IsWindowVisible(P(draft)):
+            return
+        hit = lookup(point)
+        if user.GetForegroundWindow() != origin or not user.IsWindowVisible(P(draft)):
+            return
+        if hit == draft or (hit and user.IsChild(P(draft), P(hit))):
+            info["center"] = "draft"
+        elif hit == origin or (hit and user.IsChild(P(origin), P(hit))):
+            info["center"] = "source"
+        info["stage"] = "observed"
+        # Cross-check only. Neither a missing frame nor a different
+        # extended window border invalidates the native client midpoint.
+        row = one(tree, ("Button",), ("\u200b写下想法…",))
+        f, bounds = row.get("frame"), tree["window_bounds"]
+        info["frame"] = bool(f)
+        box = wt.RECT()
+        if user.GetWindowRect(P(draft), c.byref(box)):
+            info["same_box"] = (box.left, box.top, box.right - box.left, box.bottom - box.top) == (
+                bounds["x"], bounds["y"], bounds["width"], bounds["height"])
+        if f:
+            info["body_size"] = f["w"] >= 300 and f["h"] >= 90
+            info["in_body"] = (not row.get("offscreen") and f["x"] < point.x < f["x"] + f["w"]
+                               and f["y"] < point.y < f["y"] + f["h"])
+    except Exception:
+        # Keep unknown observations diagnostic only. No input on this path.
+        return
+
+
+seed_host = []  # UIA identity and native renderer retained in memory only
+
+
+def settled_seed(hwnd, owner, empty):
+    stage("seed-settle")
+    for i in range(7):
+        active(hwnd, *owner)
+        sample = host_read(hwnd, owner, "settling-" + str(i), ORIGINAL, empty)
+        active(hwnd, *owner)
+        if sample is not None:
+            break
+        time.sleep(.25)
+    else:
+        require(False, "no-stable-seed")
+    require(sample[2].get("collapsed") and sample[3], "seed-caret")
+    time.sleep(.3)
+    end = host_read(hwnd, owner, "end", ORIGINAL, sample)
+    require(end[2].get("same_leaf") and end[2]["column"] == 5 and
+            end[2]["status_id"].get("single") and end[2]["edits_in_host"].get("unique_focus")
+            and end[2].get("collapsed") and end[2]["relative"] == 0
+            and end[3] == sample[3], "seed-moved")
+    passed("stable-seed")
+    return end
+
+
+def scene(hwnd, owner):
+    a = host_read(hwnd, owner, "empty", "")
+    require(a[2]["column"] == 1, "empty-anchor")
+    act_once("seed", hwnd, "type_text", owner=owner, text=ORIGINAL, literal=True, delay_ms=35)
+    # UIA may briefly point at a suggestion after seeding. No post-seed
+    # key until the original Edit, renderer, column and caret are stable.
+    time.sleep(.5)
+    active(hwnd, *owner)
+    end = settled_seed(hwnd, owner, a)
+    require(end[2]["column"] in (5, 6, 9), "seed-column")
+    prior = end
+    for tag, offset in (("left1", -1), ("left2", -2), ("probe-left", -3), ("probe-return", -2)):
+        key = "right" if tag == "probe-return" else "left"
+        act_once(tag, hwnd, "press_key", owner=owner, key=key)
+        last = host_read(hwnd, owner, tag, ORIGINAL, prior)
+        if tag == "probe-left":
+            require(last[2]["column"] < original[2]["column"], "probe-delta")
+        else:
+            require(last[2]["column"] == end[2]["column"] + offset, "column-delta")
+        if tag == "left1":
+            col_four = last
+        if tag == "left2":
+            original = last
+        prior = last
+    report["msaa_restored"] = bool(last[3] and last[3] == original[3])
+    report["restored"] = compare(last[1], original[1])
+    report["text_tracks"] = (report["restored"] == 0 and last[2]["relative"] == 1
+                             and report["frames"]["probe-left"]["relative"] == -1)
+    require(guard.read_bytes() == ORIGINAL.encode())
+    report["physical_control"] = (report["msaa_restored"] and all(
+        report["frames"][k].get("msaa_same") is False for k in ("left1", "left2", "probe-left", "probe-return")))
+    require(report["physical_control"] or report["text_tracks"], "unchanged-anchor")
+    # Compare the selection status with an apparently collapsed UIA proxy.
+    # Always restore the original caret before the global shortcut.
+    act_once("select-one", hwnd, "hotkey", owner=owner, keys=["shift", "right"])
+    selected = host_read(hwnd, owner, "selection", ORIGINAL, last)
+    def distinguish(candidate):
+        info = candidate[2]
+        if a[3] and candidate[3]:
+            info["same_as_col1"] = candidate[3] == a[3]
+            info["at_col1_x"] = candidate[3][0] == a[3][0]
+            info["right_of_col1"] = candidate[3][0] > a[3][0] + 2
+            info["same_y_height"] = (candidate[3][1], candidate[3][3]) == (a[3][1], a[3][3])
+    for sample in (end, col_four, original, last, selected):
+        distinguish(sample)
+    report["selection_negative"] = dict(provider_collapsed=selected[2].get("collapsed"),
+                                        msaa_present=bool(selected[3]), status_selected=True)
+    if report.get("scene") == "vscode-selection":
+        # No copy, assistance, draft input or confirm. One foreground
+        # registration from the original editor with the real selection.
+        require(selected[2]["selected_one"] and selected[2]["same_leaf"] and selected[2]["focus"])
+        passed("known-selection")
+        with Switch(hwnd, "invoke"):
+            act_once("invoke", hwnd, "hotkey", owner=owner, keys=["ctrl", "alt", "f9"])
+            draft = window(("闪写",))
+            require(draft not in (main, hwnd))
+            sensor.draft = draft
+            sensor.mark("first_window_readback")
+            for key in ("initial_binding", "binding"):
+                require_only("source", draft, "null")
+                observed = state(draft)
+                view = strings(observed)
+                report[key] = binding(view)
+                direct_transition(sensor.log, draft)
+                trace = current_probe(observed)
+                require(observed["window_title"] == "闪写" and "\u200b写下想法…" in view
+                        and "回填" not in view and not trace["permit"]
+                        and trace["evidence"] in ("SelectionConflict", "AmbiguousProxy"), "selection-bound")
+                time.sleep(.25)
+            require_only("source", draft, "null")
+        stage("selection-veto")
+        traces = report.get("probe", [])
+        require(traces and all(not p["permit"] for p in traces), "veto-not-proven")
+        require(any(p["evidence"] in ("SelectionConflict", "AmbiguousProxy") for p in traces),
+                "reason-not-proven")
+        require(guard.read_bytes() == ORIGINAL.encode())
+        passed("actual-selection-veto")
+        return
+    act_once("collapse", hwnd, "press_key", owner=owner, key="left")
+    collapsed = host_read(hwnd, owner, "collapsed", ORIGINAL, last)
+    distinguish(collapsed)
+    if all(v[3] for v in (selected, col_four, last, collapsed)):
+        report["selection_negative"].update(
+            different_same_column=selected[3] != col_four[3],
+            restored=collapsed[3] == last[3],
+            same_y_height=len({(v[3][1], v[3][3]) for v in (selected, col_four, last, collapsed)}) == 1)
+    require(collapsed[2]["column"] == last[2]["column"] and collapsed[2].get("collapsed")
+            and (not last[3] or collapsed[3] == last[3]), "selection-retained")
+    last = observe_line("before", hwnd, owner, collapsed, ORIGINAL)
+    require(last[2].get("column") == 3 and last[2].get("same_leaf") and last[2].get("same_renderer")
+            and last[2]["status_id"].get("single") and last[2]["edits_in_host"].get("unique_focus")
+            and last[2]["collapsed"] and last[3] and last[3] == original[3], "origin-moved")
+    active_sample[:] = [last]
+    draft = obtain_draft(hwnd, owner)
+    stage("binding")
+    require(report["binding"] not in ("internal", "unknown"), "unknown-binding")
+    witness(draft, "empty")
+    live(owner[1], owner[0])
+    stage("old-leaf")
+    r = report["away"] = {}
+    off = ranges(last[0], r)
+    r["relative"] = compare(off, last[1])
+    require(r.get("collapsed") and r["relative"] == 0, "old-leaf-changed")
+    foreground(draft)
+    draft_keys(draft)
+    stage("insert-eligibility")
+    require(report["binding"] == "external" and report["can_insert"], "draft-only")
+    require(report["line_verified"]["before"] and last[2]["collapsed"] and
+            last[2]["status_id"].get("single") and last[2]["edits_in_host"].get("unique_focus") and
+            last[2]["column"] == 3 and r.get("collapsed") and r["relative"] == 0, "original-unproven")
+    require(user.GetClipboardSequenceNumber() == copy_ticket[0], "clipboard-changed")
+    require(guard.read_bytes() == ORIGINAL.encode())
+    confirm_once(hwnd, owner, draft)
+    b = host_read(hwnd, owner, "insert", EXPECTED, last)
+    distinguish(b)
+    require(b[2]["column"] == last[2]["column"] + len(DRAFT), "insert-mismatch")
+    report["msaa_insert_moved"] = bool(last[3] and b[3] and b[3] != last[3])
+    require(report["msaa_insert_moved"] and b[2].get("msaa_right_of_prior")
+            and b[2]["status_id"].get("single") and b[2]["edits_in_host"].get("unique_focus"), "insert-position")
+    observe_line("insert", hwnd, owner, b, EXPECTED)
+    act_once("undo", hwnd, "hotkey", owner=owner, keys=["ctrl", "z"])
+    u = host_read(hwnd, owner, "undo", ORIGINAL, last)
+    distinguish(u)
+    require(u[2]["column"] == last[2]["column"], "undo-mismatch")
+    require(guard.read_bytes() == ORIGINAL.encode())
+    report["msaa_undo_restored"] = bool(last[3] and u[3] == last[3])
+    require(report["msaa_undo_restored"] and u[2]["status_id"].get("single")
+            and u[2]["edits_in_host"].get("unique_focus"), "undo-position")
+    observe_line("undo", hwnd, owner, u, ORIGINAL)
+    passed("verified-insert-and-undo")
+    outcome(draft)
+    if report["scene"] == "vscode-keys":
+        require(not report["dismissed"] or not report["draft_result"]["visible"], "draft-generation")
+        report["dismissed"] = not report["draft_result"]["visible"]
+    require(report["dismissed"], "draft-visible")
+    passed("single-insert-and-undo")
+
+
+def exercise(work, level, account):
+    stage("code-profile")
+    require(sha(CODE.read_bytes()) == report["code"]["image"])
+    data, exts = work / "isolated-code", work / "isolated-ext"
+    exts.mkdir()
+    (data / "User").mkdir(parents=True)
+    (data / "User/settings.json").write_text(json.dumps({
+        "workbench.startupEditor": "newUntitledFile", "update.mode": "none",
+        "telemetry.telemetryLevel": "off", "extensions.autoUpdate": False,
+        "extensions.autoCheckUpdates": False, "workbench.enableExperiments": False,
+        "workbench.tips.enabled": False, "chat.disableAIFeatures": True,
+    }), encoding="ascii")
+    args = ["--user-data-dir=" + str(data), "--extensions-dir=" + str(exts), "--new-window",
+            "--skip-welcome", "--skip-release-notes", "--disable-extensions", "--locale=en"]
+    stage("code-launch")
+    started = stamp()
+    result = call("launch_app", path=str(CODE), additional_arguments=args, start_minimized=False)
+    who = int(result["pid"])
+    require(who > 0 and who != pid and session(who) == session(driver.pid))
+    handle = kernel.OpenProcess(0x101000, False, who)
+    require(handle)
+    try:
+        pin(handle, started)
+        own_image(handle, CODE)
+        require(identity(handle) == (level, account), "code-integrity")
+        def find():
+            live(handle, who)
+            rows = call("list_windows", pid=who, on_screen_only=True)
+            items = rows if isinstance(rows, list) else rows["windows"]
+            choices = [int(x["window_id"]) for x in items if "Untitled-1" in x.get("title", x.get("window_title", ""))]
+            require(len(choices) <= 1)
+            return choices[0] if choices else None
+        stage("code-untitled")
+        time.sleep(3.25)
+        hwnd = wait_for(find, 22)
+        eligible_window(hwnd, who, handle)
+        if user.GetForegroundWindow() != hwnd:
+            stage("code-activate")
+            reply = call("bring_to_front", pid=who, window_id=hwnd)
+            stage("code-activation-reply")
+            check_activation(reply, hwnd)
+        time.sleep(.55)
+        focus = eligible_window(hwnd, who, handle).focus
+        require(focus and user.GetAncestor(P(focus), 2) == hwnd)
+        active(hwnd, who, handle, focus)
+        stage("code-evidence")
+        start_metadata()
+        try:
+            scene(hwnd, (who, handle, focus))
+        finally:
+            release_metadata()
+    finally:
+        kernel.CloseHandle(P(handle))
 
 
 def class_name(hwnd):
@@ -1155,8 +2150,8 @@ def classic(owner, hwnd, focused):
 def fixed_value(leaf, goal, r):
     # Only a confirmed nonpassword, same-process synthetic field on this
     # fresh VM. Compare against a known short literal and free immediately.
-    require(goal == "" and not r["password"] and r["focus"])
-    require(report["scene"] == "recall")
+    require(goal in ("", ORIGINAL, EXPECTED, DRAFT) and not r["password"] and r["focus"])
+    require(report["scene"] in ("pad", "pad-empty", "input", "textarea", "editable"))
     pat = query(leaf, 14, I(10002), c.cast(iid("a94cd8b1-0844-4cd6-9d2d-640537ab39e9"), P), optional=True)
     r["value_pattern"] = bool(pat)
     if not pat:
@@ -1197,17 +2192,106 @@ def native_anchor(hwnd, owner, leaf, goal, left, r):
     classic(owner, hwnd, True)
 
 
-def peer_read(hwnd, owner, tag, anchor=None):
+def fixed_marker(leaf, slot, expected):
+    require(slot in (23, 29) and expected in ("B2Field164", "FixtureInput164"))
+    raw = query(leaf, slot, out=StringOut, optional=True)
+    if not raw:
+        return False
+    try:
+        return (c.windll.oleaut32.SysStringLen(P(raw.value)) == len(expected) and
+                c.wstring_at(raw.value, len(expected)) == expected)
+    finally:
+        c.windll.oleaut32.SysFreeString(P(raw.value))
+
+
+# Only fixed synthetic needles. No reading document / page text.
+
+def find_exact(span, needle, *, backward=False):
+    require(needle and (needle in (ORIGINAL, EXPECTED, DRAFT, "左🧭", "左🧭" + DRAFT, "左🧭右")
+                        or (report.get("scene") == "editable" and needle == "左")))
+    auto = c.windll.oleaut32
+    auto.SysAllocString.restype = P
+    bstr = P(auto.SysAllocString(c.c_wchar_p(needle)))
+    require(bstr)
+    try:
+        return query(span, 8, bstr, I(int(backward)), I(0), optional=True)
+    finally:
+        auto.SysFreeString(bstr)
+
+
+def editable_literal(doc, goal, r):
+    # This specific local DIV has no ValuePattern and its empty range
+    # has distinct endpoints. Compare one short synthetic literal in place.
+    # No surrounding page, arbitrary controls or strings enter the report.
+    require((report["scene"] == "editable" and goal in ("", ORIGINAL, EXPECTED)
+             )
+            and r["role"] == 50026 and r["authored_id"] and r["fixture_label"]
+            and r["web_document"] and r["focus"] and not r["password"] and not r["offscreen"]
+            and r["strict"]["same_leaf"] and r["strict"]["password"] is False
+            and r["patterns"]["textEdit"] and not r["value_pattern"])
+    expected = goal.encode("utf-16-le")
+    value = query(doc, 12, I(len(expected) // 2 + 1), out=StringOut, optional=True)
+    require(value, "no-editable-literal")
+    try:
+        r["exact_range"] = (c.windll.oleaut32.SysStringLen(P(value.value)) * 2 == len(expected)
+                            and c.string_at(value.value, len(expected)) == expected)
+        require(r["exact_range"], "editable-content")
+        return True
+    finally:
+        c.windll.oleaut32.SysFreeString(P(value.value))
+
+
+def match_exact(leaf, choice, goal, left, r):
+    text = query(leaf, 14, I(10014), c.cast(iid("32eba289-3583-42c9-9c59-3b6d9a1e9b6a"), P))
+    doc = query(text, 7)
+    flat = compare(doc, doc, 0, 1)
+    r["flat"] = flat == 0
+    exact = fixed_value(leaf, goal, r)
+    if report.get("scene") == "editable":
+        if goal:
+            exact = editable_literal(doc, goal, r)
+        else:
+            # Only the pristine DIV is witnessed through CSS. Its UIA
+            # structural range is nonempty even with no authored children.
+            require(sent == {"settings", "bindings", "close-settings"} and
+                    r.get("dom_empty") is True and r["at_start"] and
+                    r["role"] == 50026 and not r["value_pattern"], "unverified-empty-field")
+            exact = True
+    require(exact or not r["value_pattern"], "field-content")
+    require(flat in (0, -1) and compare(choice, choice, 0, 1) == 0, "selection")
+    if goal:
+        whole = find_exact(doc, goal)
+        r["matches_start"] = compare(doc, whole) == 0
+        r["matches_end"] = compare(doc, whole, 1, 1) == 0
+        require(r["matches_start"] and (r["matches_end"] or exact), "text-bounds")
+    else:
+        require(flat == 0 or exact, "nonempty")
+    if left:
+        prefix = find_exact(doc, left)
+        r["prefix"] = compare(doc, prefix) == 0 and compare(prefix, choice, 1, 0) == 0
+    else:
+        r["prefix"] = compare(doc, choice) == 0
+    require(r["prefix"], "wrong-position")
+    return True
+
+
+# Bounded, inert hosts on a new VM. An application identity is a fixture
+# isolation boundary, not part of the Texzi eligibility policy.
+def peer_read(hwnd, owner, tag, goal, left, anchor=None):
     who, handle, focus = owner
     stage("peer-" + tag)
     active(hwnd, *owner)
     tree = state(hwnd, who=who)
     active(hwnd, *owner)
     r = report.setdefault("frames", {})[tag] = {"tree": tree_stats(tree)}
-    require(report["scene"] == "recall" and (who, hwnd) == pad_source)
-    classic(owner, hwnd, True)
-    row = one(tree, ("Edit",))
-    require(not row.get("offscreen") and "Notepad" in tree["window_title"], "classic-editor")
+    form = report["scene"]
+    if form.startswith("pad"):
+        classic(owner, hwnd, True)
+        row = one(tree, ("Edit",))
+        require(not row.get("offscreen") and "Notepad" in tree["window_title"], "classic-editor")
+    else:
+        require("BlitzLab" in tree["window_title"], "fixture-title")
+        require(any("Fixture164" in v for v in strings(tree)), "fixture-sentinel")
     leaf = query(uia, 8)
     require(query(leaf, 20, out=I).value == who, "focus-process")
     role = query(leaf, 21, out=I).value
@@ -1234,52 +2318,165 @@ def peer_read(hwnd, owner, tag, anchor=None):
     if anchor:
         r["same_leaf"] = bool(query(uia, 3, anchor, leaf, out=I).value)
         require(r["same_leaf"], "changed-leaf")
-    require(not r["password"] and r["role"] != "other", "unexpected-control")
-    if not anchor:
+    if tag in ("empty", "static", "insert"):
         host_relations(hwnd, owner, leaf, node, r)
-    native_anchor(hwnd, owner, leaf, "", "", r)
-    require(query(uia, 3, query(uia, 8), leaf, out=I).value, "changed-during-read")
+    if tag == "left2":
+        strict_metadata(hwnd, focus, leaf, r)
+        active(hwnd, *owner)
+        require(query(uia, 3, query(uia, 8), leaf, out=I).value, "changed-during-read")
+    if not form.startswith("pad"):
+        r["authored_id"] = fixed_marker(leaf, 29, "B2Field164")
+        r["fixture_label"] = fixed_marker(leaf, 23, "FixtureInput164")
+        require(r["web_document"] and (r["fixture_label"] or r["authored_id"]), "not-page-input")
+    if form in ("password", "button"):
+        require(r["password"] if form == "password" else role == 50000)
+        r["role"] = role if role in (50000, 50004) else "other"
+        active(hwnd, *owner)
+        require(query(uia, 3, query(uia, 8), leaf, out=I).value, "changed-during-read")
+        passed("known-" + form)
+        return leaf
+    if form == "editable":
+        # Only this inert, authored fixture reported Group + TextEdit.
+        require(role == 50026 and r["authored_id"] and r["fixture_label"])
+        r["role"] = role
+        r["dom_empty"] = editable_state(tree)
+        require(r["dom_empty"] == (goal == ""), "wrong-page-state")
+        if "strict" not in r:
+            strict_metadata(hwnd, focus, leaf, r)
+        m = r["strict"]
+        require(all(m.get(k) is True for k in ("same_leaf", "focusable", "focus", "enabled",
+                                                "has_text", "has_text_edit"))
+                and m.get("password") is m.get("offscreen") is False, "unsafe-editable")
+    require(not r["password"] and r["role"] != "other", "unexpected-control")
+    if form.startswith("pad"):
+        native_anchor(hwnd, owner, leaf, goal, left, r)
+    else:
+        sel = ranges(leaf, r)
+        require(sel and r["collapsed"], "no-caret")
+        if form == "editable":
+            require(r["patterns"]["textEdit"] is True and is_read_only(sel) is False and
+                    r["patterns"]["text2"] is False and r["patterns"]["value"] is False)
+        match_exact(leaf, sel, goal, left, r)
+        require(query(uia, 3, query(uia, 8), leaf, out=I).value, "changed-during-read")
     active(hwnd, *owner)
     passed(tag + "-exact")
     return leaf
 
 
-def recall(hwnd, owner, draft):
-    global old_leaf
-    old_leaf = peer_read(hwnd, owner, "source")
-    with Switch(hwnd, "invoke") as tap:
-        tap.draft = draft
-        require_only("source")
-        unchanged(draft)
-        require_only("source")
-        report["preexisting"] = True
-        peer_read(hwnd, owner, "source-final", old_leaf)
-        require_only("source")
-        act_once("invoke", hwnd, "hotkey", owner=owner)
-        wait_draft(draft, hwnd, owner)
-        foreground(draft)
-        unchanged(draft)
-        foreground(draft)
-        direct_transition(sensor.log, draft, True)
-        passed("same-draft-foreground")
-        witness(draft, "empty")
-        foreground(draft)
-        unchanged(draft)
-        foreground(draft)
-        classic(owner, hwnd, False)
-        direct_transition(sensor.log, draft, True)
-    direct_transition(tap.log, draft, True)
-    report.update(returned_same_draft=True, unbound_after=True, direct_ready=True)
-    passed("same-empty-caret")
+def local_scene():
+    stage("local-origin")
+    owner = (pid, process, main)
+    foreground(main)
+    witness(main, "origin")
+    draft = obtain_draft(main, owner)
+    require(draft != main and report["binding"] == "internal", "local-binding")
+    witness(draft, "empty")
+    draft_keys(draft)
+    stage("local-write")
+    require(report["can_insert"] and guard.read_bytes() == ORIGINAL.encode())
+    confirm_once(main, owner, draft)
+    foreground(main)
+    require(content(state(main), EXPECTED, 8), "local-insert")
+    passed("original-context-preserved")
+    witness(main, "returned")
+    act_once("undo", main, "hotkey", owner=owner, keys=["ctrl", "z"])
+    foreground(main)
+    require(content(state(main), ORIGINAL, 3), "local-undo")
+    witness(main, "origin")
+    require(guard.read_bytes() == ORIGINAL.encode(), "source-modified")
+    passed("single-insert-and-undo")
+    outcome(draft)
+    require(report["dismissed"], "draft-visible")
 
 
-def peer_launch(draft, level, account):
-    global pad_source
+def is_read_only(choice):
+    # UIA_IsReadOnlyAttributeId, scoped to the collapsed range only.
+    raw = query(choice, 9, I(40015), out=StatusArg, optional=True)
+    if raw is None:
+        return "error"
+    try:
+        if raw.vt == 11:
+            return {0: False, 65535: True}.get((raw.value or 0) & 65535, "invalid")
+        x = query(uia, 53, raw, out=I, optional=True)
+        return "unsupported" if x is not None and x.value else "unknown"
+    finally:
+        require(c.windll.oleaut32.VariantClear(c.byref(raw)) == 0, "variant-clear")
+
+
+def peer_scene(hwnd, owner):
+    kind = report["scene"]
+    reject = kind in ("password", "button")
+    static = kind == "editable"
+    a = peer_read(hwnd, owner, "static" if static else "empty", ORIGINAL if static else "", "")
+    baseline, prefix = "", ""
+    if kind == "editable":
+        baseline, prefix = ORIGINAL, "左🧭"
+        for tag, left in (("right1", "左"), ("right2", prefix)):
+            act_once(tag, hwnd, "press_key", owner=owner, key="right")
+            peer_read(hwnd, owner, tag, ORIGINAL, left, a)
+    elif kind != "pad-empty" and not reject:
+        act_once("seed", hwnd, "type_text", owner=owner, text=ORIGINAL, literal=True, delay_ms=35)
+        baseline, prefix = ORIGINAL, "左🧭"
+        peer_read(hwnd, owner, "end", ORIGINAL, ORIGINAL, a)
+        for tag, left in (("left1", "左🧭右"), ("left2", prefix)):
+            act_once(tag, hwnd, "press_key", owner=owner, key="left")
+            peer_read(hwnd, owner, tag, ORIGINAL, left, a)
+    require(guard.read_bytes() == ORIGINAL.encode())
+    if not reject:
+        active_sample[:] = [a, baseline, prefix]
+    draft = obtain_draft(hwnd, owner)
+    passed("diagnostic-only")
+    return
+
+def editable_state(tree):
+    marks = [r["label"] for r in tree["elements"] if r.get("label") in
+             ("B2Empty164", "B2Filled164") and r.get("offscreen") is not True]
+    require(len(marks) == 1, "ambiguous-page-state")
+    return marks == ["B2Empty164"]
+
+
+def fixture_html(variant, fixture):
+    policy = "default-src 'none'; form-action 'none'; base-uri 'none'"
+    style = ""
+    if variant == "editable":
+        import base64
+        # No script. These two static nodes are siblings outside the field.
+        css = ("#B2Field164:not(:empty)~#empty164,"
+               "#B2Field164:empty~#filled164{display:none}")
+        digest = base64.b64encode(hashlib.sha256(css.encode("ascii")).digest()).decode("ascii")
+        policy += "; style-src 'sha256-" + digest + "'"
+        style = "<style>" + css + "</style>"
+        fixture += '<p id="empty164">B2Empty164</p><p id="filled164">B2Filled164</p>'
+    return ('<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" '
+            'content="' + policy + '"><title>BlitzLab</title>' + style + '<p>Fixture164</p>' + fixture)
+
+
+def peer_launch(work, level, account):
     stage("peer-profile")
-    image = Path(os.environ["SystemRoot"]) / "System32/notepad.exe"
-    title, args = "Untitled - Notepad", []
-    require(user.GetForegroundWindow() in (main, draft), "interrupted")
-    same_pair(draft)
+    variant = report["scene"]
+    if variant in ("pad","pad-empty"):
+        image = Path(os.environ["SystemRoot"]) / "System32/notepad.exe"
+        title, args = "Untitled - Notepad", []
+    else:
+        # Inert local file; no script, forms, remote resource or navigation.
+        page = work / "only.html"
+        fixture = {"input": "<input type=text autofocus>", "textarea": "<textarea autofocus></textarea>",
+                   "editable": '<div contenteditable="true" autofocus tabindex="0"></div>',
+                   "password": "<input type=password autofocus>",
+                   "button": "<button type=button autofocus>Button</button>"}[variant]
+        if report["scene"] == "editable":
+            require(variant == "editable" and ORIGINAL == "左🧭右乙")
+            fixture = fixture.replace("></div>", ">" + ORIGINAL + "</div>")
+        require(fixture.count(" autofocus") == 1)
+        fixture = fixture.replace(" autofocus", ' id="B2Field164" aria-label="FixtureInput164" autofocus')
+        page.write_text(fixture_html(variant, fixture), encoding="utf8")
+        profile = work / "private-edge"
+        profile.mkdir()
+        image = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft/Edge/Application/msedge.exe"
+        title = "BlitzLab"
+        args = ["--user-data-dir=" + str(profile), "--no-first-run", "--no-default-browser-check",
+                "--disable-extensions", "--disable-sync", "--disable-background-networking",
+                "--app=" + page.as_uri()]
     stage("peer-launch")
     require(image.is_file() and image.resolve() == image)
     report["peer_image"] = sha(image.read_bytes())
@@ -1300,7 +2497,6 @@ def peer_launch(draft, level, account):
             live(handle, who)
             result = call("list_windows", pid=who, on_screen_only=True)
             rows = result if isinstance(result, list) else result["windows"]
-            require(len(rows) <= 1, "source-count")
             matches = [int(r["window_id"]) for r in rows if
                        title in r.get("title", r.get("window_title", ""))]
             require(len(matches) <= 1)
@@ -1309,16 +2505,8 @@ def peer_launch(draft, level, account):
         time.sleep(3.25)
         hwnd = wait_for(find, 16)
         eligible_window(hwnd, who, handle)
-        pad_source = (who, hwnd)
-        report["source_setup"] = "already-front"
         if user.GetForegroundWindow() != hwnd:
-            require(user.GetForegroundWindow() in (draft, main), "foreign-before-source")
-            same_pair(draft)
-            eligible_window(hwnd, who, handle)
-            require(user.GetForegroundWindow() in (draft, main), "changed-before-source")
-            report["source_setup"] = "pending"
-            check_activation(call("bring_to_front", pid=who, window_id=hwnd), hwnd, field="source_activation")
-            report["source_setup"] = "requested"
+            check_activation(call("bring_to_front", pid=who, window_id=hwnd), hwnd)
         time.sleep(.55)
         focus = eligible_window(hwnd, who, handle).focus
         require(focus and user.GetAncestor(P(focus), 2) == hwnd)
@@ -1328,8 +2516,7 @@ def peer_launch(draft, level, account):
         active(hwnd, who, handle, focus)
         start_metadata()
         try:
-            require(find() == hwnd)
-            recall(hwnd, (who, handle, focus), draft)
+            peer_scene(hwnd, (who, handle, focus))
         finally:
             release_metadata()
     finally:
@@ -1413,7 +2600,7 @@ def hotkey_contract(schema):
     return {
         "addressed": {"pid", "window_id"} <= chord.keys(),
         "keys": keys.get("type") == "array" and items.get("type") == "string"
-                and ("enum" not in items or {"ctrl", "alt", "f9"} <= set(items["enum"])),
+                and ("enum" not in items or {"ctrl", "alt", "f9", "return", "z", "c", "shift", "right"} <= set(items["enum"])),
         "foreground": "foreground" in chord.get("delivery_mode", {}).get("enum", []),
         "batch": {"pid", "window_id", "foreground_fallback"} <= batch.keys()
                  and "foreground" in batch.get("delivery_mode", {}).get("enum", []),
@@ -1428,9 +2615,9 @@ def observe():
     scene = os.environ["SCENE"]
     require(scene == report["scene"])
     require(scene in SCENES and report["head"] == HEAD)
-    report.update(assisted=False, natural_focus=False, direct_ready=False)
+    report.update(assisted=False, natural_focus=False, direct_ready=False, first_letter_verified=False)
     report["observer"] = "warm-tree"
-    report["mode"] = "recall"
+    report["mode"] = "trace-only"
     report["actions"] = {}
     report["delivery"] = {}
     report["scene"] = scene
@@ -1458,7 +2645,10 @@ def observe():
     # Cua 0.73.7 check_permissions queries its own token through the
     # system powershell.exe. Do not import the runner's unrestricted PATH.
     require("TEXZI_TRACE_BLITZ" not in os.environ and "TEXZI_TRACE_BLITZ" not in env)
-    report["probe_requested"] = False
+    require(scene == "pad")
+    report["probe_requested"] = True
+    if report["probe_requested"]:
+        env["TEXZI_TRACE_BLITZ"] = "1"
     stage("permissions-helper")
     system = Path(env["SystemRoot"]) / "System32"
     helper = system / "WindowsPowerShell" / "v1.0"
@@ -1488,7 +2678,7 @@ def observe():
         require(all(report["hotkey_contract"].values()), "unsupported-hotkey")
         tools = set(schema)
         require({"check_permissions", "launch_app", "get_window_state", "list_windows",
-                 "run_steps", "click", "hotkey"} <= tools)
+                 "run_steps", "click", "hotkey", "type_text", "press_key"} <= tools)
         stage("driver-guide")
         call("get_guide", topic="overview")
         stage("permissions")
@@ -1527,9 +2717,14 @@ def observe():
             stage("launch-title")
             main = window((), initial=launched.get("windows") or ())
             stage("launch-first-state")
-            draft = registration(launch_returned)
+            registration(launch_returned)
             passed("own-window")
-            peer_launch(draft, child_level, runner_user)
+            if scene == "local":
+                local_scene()
+            elif scene in CODE_SCENES:
+                exercise(work, child_level, runner_user)
+            else:
+                peer_launch(work, child_level, runner_user)
         finally:
             kernel.CloseHandle(c.c_void_p(process))
     finally:
@@ -1537,10 +2732,9 @@ def observe():
             call("end_session", session="native-check")
         driver.stdin.close()
         driver.wait(timeout=8)
-    require(list(report["actions"]) == [*SETUP, "invoke"] and all(
-        a == "ack" for a in report["actions"].values()))
-    require(report["natural_focus"] and report["direct_ready"] and report["returned_same_draft"]
-            and report["unbound_after"] and not report["assisted"] and "empty-focus" in report["checks"])
+    require(scene == "pad" and report["probe_requested"] and report.get("probe")
+            and "diagnostic-only" in report["checks"] and report["assisted"] is False
+            and sent == set(SETUP) | {"seed", "left1", "left2", "invoke"})
     report["passed"] = True
     stage("complete")
 
@@ -1556,7 +2750,8 @@ if __name__ == "__main__":
                 os.environ.get("RUNNER_ARCH") == "X64" and c.sizeof(c.c_void_p) == 8)
         user, kernel = c.windll.user32, c.windll.kernel32
         for fn in (user.GetForegroundWindow, user.OpenInputDesktop, user.GetThreadDesktop, user.GetProcessWindowStation,
-                   user.GetAncestor, user.GetWindow, user.GetParent, user.GetDlgItem, kernel.OpenProcess):
+                   user.GetAncestor, user.GetParent, user.GetDlgItem, kernel.OpenProcess, user.GetClipboardOwner, user.GetClipboardData,
+                   kernel.GlobalLock, kernel.GlobalSize):
             fn.restype = c.c_void_p
         {"prepare": prepare, "observe": observe}[sys.argv[1]]()
     except Exception as exc:
