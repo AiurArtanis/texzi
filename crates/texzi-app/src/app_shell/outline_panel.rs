@@ -731,7 +731,7 @@ fn outline_card(
                         .child(dynamic(move || {
                             let (lo, hi) = range.get();
                             let slider = (lo < hi).then(|| {
-                                nsh_base::slider()
+                                settings_view::level_slider()
                                     .min(lo as f64)
                                     .max(hi as f64)
                                     .step(1.)
@@ -1628,6 +1628,7 @@ mod tests {
 
     thread_local! {
         static VIEWPORTS: Cell<Option<(u32, usize)>> = const { Cell::new(None) };
+        static LEVELS: Cell<[u8; 2]> = const { Cell::new([1, 6]) };
         static LONG_OUTLINE: Cell<bool> = const { Cell::new(false) };
         static LONG_OUTLINE_DOC: Cell<Option<Rc<Document>>> = const { Cell::new(None) };
     }
@@ -1716,11 +1717,11 @@ mod tests {
     #[component]
     fn OutlineLayoutFixture() -> impl IntoElement {
         let shell = Shell::new();
-        // This layout fixture explicitly exercises the sixth level.
+        // Exercise all six levels unless a test supplies a narrower range.
         assert!(shell.settings.apply(
             settings::OUTLINE_RANGE,
             None,
-            Some(serde_json::json!([1, 6]))
+            Some(serde_json::json!(LEVELS.replace([1, 6])))
         ));
         assert!(
             shell
@@ -1764,6 +1765,7 @@ mod tests {
 
     #[derive(Default)]
     struct Mounted {
+        keys: Option<std::sync::Arc<nsh_core::keymap::Keymap>>,
         handles: BTreeMap<NodeId, nsh_core::Accessibility>,
         labels: BTreeMap<NodeId, String>,
         anchors: BTreeMap<NodeId, String>,
@@ -1788,6 +1790,7 @@ mod tests {
                 if let Some(batch) = core.commit() {
                     for item in batch.items {
                         match item {
+                            MountItem::Keymap(map) => self.keys = Some(map),
                             MountItem::ViewProps { id, props } => {
                                 if let Some(access) = self.scroll_access.get_mut(&id) {
                                     *access = props.accessibility.clone();
@@ -2312,6 +2315,62 @@ mod tests {
     }
 
     #[test]
+    fn outline_level_keyboard_changes_h2_to_h4_and_single_level_has_no_thumb() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        for range in [[2, 4], [3, 3]] {
+            LEVELS.set(range);
+            let window = size(px(1030.), px(420.));
+            let mut core = Core::new(ApproxTextEngine, window);
+            core.set_tokens(crate::origami::initial_tokens());
+            core.set_environment(Environment {
+                os: nsh_core::platform::Os::Windows,
+                window,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<OutlineLayoutFixture>(|| ()));
+            let mut mounted = Mounted::default();
+            mounted.wait_for_label(&mut core, "H3 三");
+            let thumb = mounted
+                .labels
+                .iter()
+                .find_map(|(&id, name)| (name == "展开至层级").then_some(id));
+            let visible = |m: &Mounted, label: &str| m.labels.values().any(|s| s == label);
+            assert!(!visible(&mounted, "H5 五"));
+            if range == [3, 3] {
+                assert!(thumb.is_none());
+                assert!(!visible(&mounted, "H2 二") && !visible(&mounted, "H4 四"));
+                continue;
+            }
+            let thumb = thumb.unwrap();
+            assert!(visible(&mounted, "H2 二") && visible(&mounted, "H4 四"));
+            assert!(core.component_event(thumb, EventKind::Focus, &EventPayload::None));
+            mounted.settle(&mut core);
+            for (key, hi) in [("left", 3), ("left", 2), ("right", 3), ("right", 4)] {
+                let stroke = nsh_core::keymap::Keystroke::parse_with(key, false).unwrap();
+                let binding = mounted
+                    .keys
+                    .as_ref()
+                    .unwrap()
+                    .find(stroke, false, false)
+                    .fired()
+                    .unwrap();
+                assert!(core.component_event(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    &EventPayload::Value(PayloadValue::Number(binding as f64))
+                ));
+                mounted.settle(&mut core);
+                assert!(visible(&mounted, "H2 二"));
+                assert_eq!(visible(&mounted, "H3 三"), hi >= 3);
+                assert_eq!(visible(&mounted, "H4 四"), hi >= 4);
+            }
+        }
+    }
+
+    #[test]
     fn floating_outline_fits_short_content_and_uses_a_non_reflowing_ruler_when_narrow() {
         const GROUP: &str = "texzi.editor.accessory.group";
         const SURFACE: &str = "texzi.editor.accessory.surface";
@@ -2337,6 +2396,10 @@ mod tests {
             .iter()
             .find_map(|(&id, name)| (name == "展开至层级").then_some(id))
             .expect("outline depth slider");
+        let handle = core.measure(thumb).unwrap();
+        assert!(handle.frame.size.width.0 >= 14. && handle.frame.size.height.0 >= 14.);
+        let rail = core.measure(mounted.parents[&thumb]).unwrap();
+        assert!(rail.frame.size.width.0 > 60. && rail.frame.size.height.0 >= 4.);
         for (action, expanded) in [("decrement", false), ("increment", true)] {
             assert!(core.component_event(
                 thumb,

@@ -708,6 +708,28 @@ fn commit_field(
     }
 }
 
+// NSH supplies the drag and keyboard logic. The track needs a hit area
+// independent of the visible rail, including at the two end stops.
+pub(super) fn level_slider() -> nsh_base::SliderElement {
+    nsh_base::slider()
+        .track_style(|s| s.w_full().h(px(22.)).justify_center())
+        .indicator_style(|s| {
+            s.w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(|| color("muted-readable"))
+        })
+        .range_style(|s| s.rounded_full().bg(|| color("iris")))
+        .thumb_class("focus-visible:ring-2 focus-visible:ring-(--ink-1) disabled:opacity-50")
+        .thumb_style(|s| {
+            s.size(px(14.))
+                .rounded_full()
+                .border(px(2.))
+                .border_color(|| color("iris"))
+                .bg(|| color("paper"))
+        })
+}
+
 pub(super) fn level_ticks(
     lo: u8,
     hi: u8,
@@ -715,7 +737,8 @@ pub(super) fn level_ticks(
 ) -> impl IntoElement {
     view()
         .flex_row()
-        .justify_between()
+        .when(lo == hi, |v| v.justify_center())
+        .when(lo != hi, |v| v.justify_between())
         .children((lo..=hi).map(move |level| {
             text(format!("H{level}"))
                 .text_size(px(10.5))
@@ -767,7 +790,7 @@ fn control(
             .max_w(relative(1.))
             .px(px(10.))
             .child(
-                nsh_base::slider()
+                level_slider()
                     .min(1.)
                     .max(7.)
                     .step(1.)
@@ -2217,46 +2240,83 @@ mod tests {
             ApproxTextEngine, Core, EventKind, EventPayload, MountItem, PayloadValue, Size,
             element::Root,
         };
-        let mut core = Core::new(ApproxTextEngine, Size::new(px(178.), px(120.)));
-        core.mount_root(&Root::new::<OutlineRangeFixture>(|| ()));
-        let mut labels = BTreeMap::new();
-        settle_layout(&mut core, |item| match item {
-            MountItem::ViewProps { id, props }
-                if props.accessibility.role == AccessibilityRole::Adjustable =>
-            {
-                if let Some(label) = props.accessibility.label {
+        for dark in [false, true] {
+            let mut core = Core::new(ApproxTextEngine, Size::new(px(178.), px(120.)));
+            core.set_tokens(crate::origami::initial_tokens());
+            core.set_environment(nsh_core::element::Environment {
+                dark,
+                window: Size::new(px(178.), px(120.)),
+                ..Default::default()
+            });
+            let mut parents = BTreeMap::new();
+            let mut fills = BTreeMap::new();
+            core.mount_root(&Root::new::<OutlineRangeFixture>(|| ()));
+            let mut labels = BTreeMap::new();
+            settle_layout(&mut core, |item| match item {
+                MountItem::Insert { parent, child, .. } => {
+                    parents.insert(child, parent);
+                }
+                MountItem::ViewStyle { id, style } => {
+                    fills.insert(id, style.background_color);
+                }
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.role == AccessibilityRole::Adjustable =>
+                {
+                    if let Some(label) = props.accessibility.label {
+                        labels.insert(label.to_string(), id);
+                    }
+                }
+                MountItem::AccessibilityLabel {
+                    id,
+                    label: Some(label),
+                } => {
                     labels.insert(label.to_string(), id);
                 }
+                _ => {}
+            });
+            let (prefs, _) = TRANSFERRED_SETTINGS.take().unwrap();
+            for (label, action, expected) in [
+                ("大纲起始层级", "increment", (2, 5)),
+                ("大纲末尾层级", "decrement", (2, 4)),
+            ] {
+                let thumb = labels[label];
+                let bounds = core.measure(thumb).unwrap();
+                let rail = parents[&thumb];
+                let track = parents[&rail];
+                assert!(bounds.frame.size.width.0 >= 14. && bounds.frame.size.height.0 >= 14.);
+                assert!(core.measure(track).unwrap().frame.size.height.0 >= 22.);
+                let bar = core.measure(rail).unwrap();
+                assert!(bar.frame.size.width.0 > 100. && bar.frame.size.height.0 >= 4.);
+                assert_ne!(fills[&rail].0 & 255, 0);
+                assert_ne!(fills[&thumb].0 & 255, 0);
+                assert_ne!(fills[&thumb], fills[&rail]);
+                assert!(parents.iter().any(|(id, parent)| {
+                    *parent == rail
+                        && !labels.values().any(|label| label == id)
+                        && fills
+                            .get(id)
+                            .is_some_and(|fill| fill.0 & 255 != 0 && *fill != fills[&rail])
+                        && core
+                            .measure(*id)
+                            .is_some_and(|b| b.frame.size.width.0 > 30.)
+                }));
+                assert!(
+                    bounds.page.x.0 >= 0. && bounds.page.x.0 + bounds.frame.size.width.0 <= 178.
+                );
+                assert!(core.component_event(
+                    thumb,
+                    EventKind::AccessibilityAction,
+                    &EventPayload::Map(vec![("actionName", PayloadValue::Str(action.into()))])
+                ));
+                settle_layout(&mut core, |_| {});
+                let read = prefs.clone();
+                assert_eq!(
+                    inspect(&mut core, move || settings::outline_range(
+                        &read.effective(settings::OUTLINE_RANGE, None).0
+                    )),
+                    Some(expected)
+                );
             }
-            MountItem::AccessibilityLabel {
-                id,
-                label: Some(label),
-            } => {
-                labels.insert(label.to_string(), id);
-            }
-            _ => {}
-        });
-        let (prefs, _) = TRANSFERRED_SETTINGS.take().unwrap();
-        for (label, action, expected) in [
-            ("大纲起始层级", "increment", (2, 5)),
-            ("大纲末尾层级", "decrement", (2, 4)),
-        ] {
-            let thumb = labels[label];
-            let bounds = core.measure(thumb).unwrap();
-            assert!(bounds.page.x.0 >= 0. && bounds.page.x.0 + bounds.frame.size.width.0 <= 178.);
-            assert!(core.component_event(
-                thumb,
-                EventKind::AccessibilityAction,
-                &EventPayload::Map(vec![("actionName", PayloadValue::Str(action.into()))])
-            ));
-            settle_layout(&mut core, |_| {});
-            let read = prefs.clone();
-            assert_eq!(
-                inspect(&mut core, move || settings::outline_range(
-                    &read.effective(settings::OUTLINE_RANGE, None).0
-                )),
-                Some(expected)
-            );
         }
     }
 
