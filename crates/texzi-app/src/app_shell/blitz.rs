@@ -282,6 +282,7 @@ impl Invocation {
 struct UnconfirmedDrafts {
     retained: bool,
     fingerprints: HashSet<[u8; 32]>,
+    placed: HashSet<texzi_document::StateToken>,
 }
 
 #[cfg(windows)]
@@ -323,6 +324,10 @@ pub(super) struct Blitz {
     editor_generation: Signal<u64>,
     registration: Signal<Option<ShortcutRegistration>>,
     opened_once: Cell<bool>,
+    #[cfg(windows)]
+    completed: Cell<Option<(u64, bool)>>,
+    #[cfg(windows)]
+    previous_unconfirmed: Signal<bool>,
     native_title: Cell<&'static str>,
     #[cfg(windows)]
     opening_source: RefCell<Option<windows::ShortcutSource>>,
@@ -359,6 +364,15 @@ impl Blitz {
                 unconfirmed_drafts.with(|drafts| {
                     if drafts.retained {
                         return true;
+                    }
+                    if !drafts.placed.is_empty() {
+                        source.track();
+                        if source
+                            .body_snapshot()
+                            .is_none_or(|s| drafts.placed.contains(&s.token))
+                        {
+                            return true;
+                        }
                     }
                     if drafts.fingerprints.is_empty() {
                         return false;
@@ -400,6 +414,10 @@ impl Blitz {
             editor_generation: signal(0),
             registration: signal(None),
             opened_once: Cell::new(false),
+            #[cfg(windows)]
+            completed: Cell::new(None),
+            #[cfg(windows)]
+            previous_unconfirmed: signal(false),
             native_title: Cell::new(""),
             #[cfg(windows)]
             opening_source: RefCell::default(),
@@ -575,6 +593,32 @@ impl Blitz {
     fn open(self: &Rc<Self>, invocation: Invocation) {
         self.open_at(invocation, None);
     }
+    // A new confirmed receiver starts a separate undoable edit. Closing by
+    // hand, losing a receipt or merely bringing a live draft forward never
+    // crosses this boundary. Keep the previous state in the original Store.
+    #[cfg(windows)]
+    fn start_next(&self, bound: bool) {
+        self.previous_unconfirmed.set(false);
+        let Some((revision, uncertain)) = self.completed.take() else {
+            return;
+        };
+        if !bound
+            || self.gate.busy()
+            || !self.source.snapshot().is_ok_and(|s| s.revision == revision)
+        {
+            return;
+        }
+        self.clear();
+        if uncertain
+            && self
+                .source
+                .snapshot()
+                .is_ok_and(|s| s.rope.len_bytes() == 0)
+        {
+            self.previous_unconfirmed.set(true);
+        }
+    }
+
     fn open_at(self: &Rc<Self>, invocation: Invocation, anchor: Option<placement::Anchor>) {
         if self.motion.folding.get_untracked() {
             return;
@@ -583,6 +627,8 @@ impl Blitz {
             self.focus_window();
             return;
         }
+        #[cfg(windows)]
+        self.start_next(invocation.can_write_back());
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         if !self.opened_once.replace(true) {
@@ -913,6 +959,8 @@ impl Blitz {
                 _ if self.show_insert() && self.needs_prompt_confirmation() => {
                     "blitz.promptWarning"
                 }
+                #[cfg(windows)]
+                _ if self.previous_unconfirmed.get() && !self.has_draft() => "blitz.undoPrevious",
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => self.invocation.with(|mode| match mode {
                     Some(Invocation::NoAdapter(..)) => "blitz.noAdapter",
@@ -1292,14 +1340,23 @@ impl Blitz {
                 // The destination only proved placement. Retain the draft and
                 // replay guard even though the writing surface can be dismissed.
                 trace("verify", "placement_only");
-                self.remember_unknown(attempt.fingerprint);
                 if !self.gate.busy()
                     && self
                         .source
                         .snapshot()
                         .is_ok_and(|s| s.revision == attempt.revision)
+                    && let Some(body) = self.source.body_snapshot()
                 {
+                    // Undo must not re-arm this state. Independently typing
+                    // the same characters creates a distinct Store token.
+                    self.unconfirmed_drafts.update(|drafts| {
+                        drafts.retained = true;
+                        drafts.placed.insert(body.token);
+                    });
+                    self.completed.set(Some((attempt.revision, true)));
                     self.close_draft();
+                } else {
+                    self.remember_unknown(attempt.fingerprint);
                 }
             }
             Err(windows::InsertError::Unconfirmed) => {
@@ -4181,6 +4238,11 @@ mod tests {
                 }
                 assert_eq!(mounted.window, None);
                 assert_eq!(mounted.closed, 1);
+                // Reopen manually to inspect the old draft first. This
+                // must not discard the old text or give it a fresh permit.
+                mounted.open(None);
+                assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+                mounted.press("关闭闪写");
                 let reopened = probe(Ok(()), true);
                 let window = mounted.open(Some(reopened.clone()));
                 mounted.ctrl_enter(window);
@@ -4192,7 +4254,7 @@ mod tests {
                 );
                 assert_eq!(reopened.focus_attempts.get(), 0);
                 assert_eq!(mounted.window, Some(window));
-                assert_eq!(mounted.closed, 1);
+                assert_eq!(mounted.closed, 2);
                 assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
                 assert_eq!(mounted.footer(), crate::i18n::text("blitz.unknownStatus"));
                 assert!(!mounted.controls.contains_key("回填"));
@@ -4206,6 +4268,40 @@ mod tests {
                 assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
                 assert!(!mounted.controls.contains_key("回填"));
                 assert!(!mounted.controls["复制"].1);
+            }
+        }
+
+        #[test]
+        fn completed_handoff_starts_empty_and_undo_preserves_the_placement_guard() {
+            for result in [Ok(()), Err(InsertError::PlacementObserved)] {
+                let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+                let _clock = clock.enter();
+                let first = probe(result, true);
+                let mut m = MountedWriteback::new(Some(first.clone()));
+                assert!(m.ctrl_enter(m.window.unwrap()));
+                for delay in [1, 250] {
+                    clock.advance_to(now() + Duration::from_millis(delay));
+                    m.pump();
+                }
+                assert_eq!(m.window, None);
+                assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
+                let next = probe(Ok(()), true);
+                let window = m.open(Some(next.clone()));
+                assert_eq!(m.draft_and_warning(), (String::new(), None));
+                m.ctrl_enter(window);
+                m.pump();
+                assert!(next.insertions.borrow().is_empty());
+                m.press("纯文本");
+                let b = m.blitz.clone();
+                inspect(&mut m.core, move || b.gate.shell_history(true).unwrap());
+                m.pump();
+                assert_eq!(m.draft_and_warning().0, DRAFT);
+                if result.is_err() {
+                    assert_eq!(m.draft_and_warning().1, Some(DraftWarning::Unknown));
+                    m.ctrl_enter(window);
+                    m.pump();
+                    assert!(next.insertions.borrow().is_empty());
+                }
             }
         }
 

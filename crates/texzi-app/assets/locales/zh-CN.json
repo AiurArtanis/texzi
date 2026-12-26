@@ -21,6 +21,7 @@
   "blitz.aboutSafeInsertion": "查看安全回填说明",
   "blitz.inserting": "正在回填至原输入框…",
   "blitz.refusedStatus": "原输入框已变化，草稿已保留，可手动复制",
+  "blitz.undoPrevious": "上次回填未确认 · Ctrl+Z 找回上稿",
   "blitz.unknownStatus": "写入结果未确认，请先检查原输入框",
   "blitz.fieldDetected": "已识别原输入框",
   "blitz.identifiedHost": "已识别 {name} 输入框",

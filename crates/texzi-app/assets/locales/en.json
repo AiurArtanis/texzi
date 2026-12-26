@@ -21,6 +21,7 @@
   "blitz.aboutSafeInsertion": "About safe insertion",
   "blitz.inserting": "Inserting into original field…",
   "blitz.refusedStatus": "Original field changed · Draft kept, copy manually",
+  "blitz.undoPrevious": "Previous insert unconfirmed · Ctrl+Z restores draft",
   "blitz.unknownStatus": "Insertion unconfirmed · Check original field first",
   "blitz.fieldDetected": "Original field detected",
   "blitz.identifiedHost": "{name} field detected",
