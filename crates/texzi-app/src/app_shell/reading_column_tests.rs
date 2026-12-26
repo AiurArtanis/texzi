@@ -7,6 +7,7 @@ use nsh_core::{
 use std::{collections::HashMap, time::Instant};
 
 mod image_rhythm;
+mod source_scale;
 mod table_500;
 
 thread_local! {
