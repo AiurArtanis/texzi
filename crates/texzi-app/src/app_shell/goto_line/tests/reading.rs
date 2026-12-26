@@ -448,11 +448,16 @@ fn split_settings_round_trip(clipped_tail: bool) {
         let d = right.clone();
         observe(m, move || {
             let api = d.reference.api::<EditorApi>().unwrap();
-            let pos = EditorPosition::new(first.line + 1, 0);
-            api.range_bounds(nsh_base::editor::EditorRange::new(pos, pos))[0]
-                .bounds
-                .origin
-                .y
+            // Native placement can lag a synthetic scroll acknowledgment.
+            // Read both points in the same layout and subtract the live offset.
+            let y = |line| {
+                let pos = EditorPosition::new(line, 0);
+                api.range_bounds(nsh_base::editor::EditorRange::new(pos, pos))[0]
+                    .bounds
+                    .origin
+                    .y
+            };
+            y(first.line + 1) - y(0) - api.scroll_offset().y
         })
     };
     let mut positions = vec![break_y(&mut m)];

@@ -339,3 +339,7 @@ Preserve the document's vertical reading position. Selection changes, edits,
 composition, an explicit reveal or a nonzero table offset supersede this
 initial request. No session transaction or Markdown mapping changes.
 See restored_table_caret_reveals_only_its_column_once_before_input.
+
+When only the bottom of a final wrapped continuation remains, preserve the
+following source line's viewport offset through font or width changes. This
+keeps the visible break stable without persisting a scroll target (#208).

@@ -1941,7 +1941,25 @@ impl Ed {
             let row =
                 (((y - top).0 / line_height).floor() as usize).min(state.display.row_count() - 1);
             let delta = ((y - top).0 - row as f32 * line_height).clamp(0.0, line_height);
-            Some((state.display.row(row).range.start, px(delta)))
+            let first = state.display.row(row);
+            // A clipped final continuation ends at a stable source line break.
+            // Its soft start can move into an earlier wrap on every reflow.
+            // Keep the next line at the same viewport y instead of rounding
+            // back to another wrap start when the old size is restored.
+            let remaining = px(line_height - delta);
+            let mut position = (first.range.start, px(delta));
+            if !keep_visible_caret
+                && !first.first
+                && delta > 0.0
+                && remaining < self.viewport.get_untracked().height
+                && row + 1 < state.display.row_count()
+            {
+                let next = state.display.row(row + 1);
+                if next.first && next.line == first.line + 1 {
+                    position = (next.range.start, px(0.0) - remaining);
+                }
+            }
+            Some(position)
         } else {
             None
         };
