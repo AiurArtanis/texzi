@@ -44,7 +44,7 @@ impl Target {
         if !self.valid(s, &doc) {
             return Err(stale);
         }
-        let href = crate::rich_owner::relative_href(&self.path, path)
+        let href = image_href(&self.path, path)
             .filter(|p| !p.is_empty())
             .ok_or("viewer.relative")?;
         let payload = format!("![]({href})");
@@ -77,6 +77,18 @@ impl Target {
         body.notify();
         Ok(())
     }
+}
+
+// The viewer opens canonical paths. Ordinary Save As keeps the picker's
+// spelling, which may use a short name or different casing for the folder.
+// Shorten only a proven sibling link, without changing the saved identity.
+pub(super) fn image_href(note: &Path, picture: &Path) -> Option<String> {
+    let folder = note.parent()?;
+    let images = picture.parent()?;
+    if folder != images && folder.canonicalize().is_ok_and(|p| p == images) {
+        return crate::rich_owner::relative_href(&images.join(note.file_name()?), picture);
+    }
+    crate::rich_owner::relative_href(note, picture)
 }
 
 pub(super) fn insert(

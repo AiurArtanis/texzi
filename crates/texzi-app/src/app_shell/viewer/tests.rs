@@ -233,6 +233,61 @@ fn replacing_a_preview_never_edits_the_note_and_explicit_link_is_one_undo() {
 }
 
 #[test]
+fn saved_as_note_links_its_sibling_image_without_exposing_directory_aliases() {
+    let root = sample_dir();
+    let original = root.join("original.md");
+    fs::write(&original, "左右").unwrap();
+    let folder = root.join("Save As");
+    fs::create_dir(&folder).unwrap();
+    let alias = root.join("SAVE AS");
+    let canonical = folder.canonicalize().unwrap();
+    // A case-sensitive volume may give the other spelling a different identity.
+    let target = if alias.canonicalize().ok().as_ref() == Some(&canonical) {
+        alias
+    } else {
+        folder.clone()
+    }
+    .join("saved.md");
+    let image = folder.join("chart (A).png");
+    ::image::DynamicImage::new_rgba8(10, 8)
+        .save(&image)
+        .unwrap();
+    let stamp = decode::load(&image).unwrap().1;
+    let bytes = fs::read(&image).unwrap();
+    let picture = image.canonicalize().unwrap();
+    assert_eq!(
+        link::image_href(&original.canonicalize().unwrap(), &picture).as_deref(),
+        Some("Save%20As/chart%20%28A%29.png")
+    );
+    let expected = "![](chart%20%28A%29.png)左右";
+    mounted(original.clone(), false, false, |core, shell, _| {
+        let selected = target.clone();
+        let picture = image.clone();
+        inspect(core, move || {
+            let doc = shell.current().unwrap();
+            let rt = tokio::runtime::Handle::current();
+            let saved = rt
+                .block_on(doc.source.save_file(selected.clone(), false, false))
+                .unwrap();
+            let path = saved.shared_destination.as_deref().unwrap_or(&selected);
+            shell.bind_saved_path(&doc, path);
+            shell.open(&picture);
+            let generation = shell.viewer.generation.get_untracked();
+            link::insert(&shell, stamp, generation).unwrap();
+            assert_eq!(doc.source.text().unwrap(), expected);
+            rt.block_on(doc.source.save_file(path.to_owned(), true, false))
+                .unwrap();
+            let reopened = NativeView::open_file(path).unwrap();
+            assert_eq!(reopened.text().unwrap(), expected);
+        });
+    });
+    assert_eq!(fs::read(&original).unwrap(), "左右".as_bytes());
+    assert_eq!(fs::read(&target).unwrap(), expected.as_bytes());
+    assert_eq!(fs::read(&image).unwrap(), bytes);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
     let root = sample_dir();
     let path = root.join("diagram.md");
