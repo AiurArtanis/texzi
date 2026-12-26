@@ -32,6 +32,9 @@ pub const WRAP_CODE: &str = "editor.wordWrap.code";
 pub const DEFAULT_ENCODING: &str = "files.defaultEncoding";
 pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const LIST_SPACING: &str = "markdown.richListSpacing";
+pub const OUTLINE_RANGE: &str = "markdown.outlineRange";
+pub const HEADING_NUMBERS: &str = "markdown.headingNumbers";
+pub const FIT_TABLES: &str = "markdown.fitTables";
 pub const ORDERED_STYLE: &str = "markdown.orderedListStyle";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
 pub const MERMAID_PREVIEW: &str = "markdown.mermaidPreview";
@@ -72,6 +75,9 @@ pub const ENABLED: &[&str] = &[
     DEFAULT_EOL,
     MARKDOWN_VIEW,
     LIST_SPACING,
+    OUTLINE_RANGE,
+    HEADING_NUMBERS,
+    FIT_TABLES,
     ORDERED_STYLE,
     MARKDOWN_AUTO_CJK_SPACING,
     MERMAID_PREVIEW,
@@ -162,10 +168,16 @@ pub fn definition(id: &str) -> &'static Value {
         });
         return &definitions[id];
     }
-    if matches!(id, LIST_SPACING | ORDERED_STYLE) {
+    if matches!(
+        id,
+        LIST_SPACING | ORDERED_STYLE | HEADING_NUMBERS | FIT_TABLES | OUTLINE_RANGE
+    ) {
         static LISTS: OnceLock<Value> = OnceLock::new();
         return &LISTS.get_or_init(||json!({
-            LIST_SPACING:{"id":LIST_SPACING,"category":"Markdown","type":"enum","name":"列表间距","description":"仅改变富文本列表的垂直间距，不增删 Markdown 原文空行，纯文本模式不受影响。","scope":["user"],"default":"compact","apply":"立即生效","options":[{"value":"compact","label":"紧凑（默认）"},{"value":"loose","label":"松散"}]},
+            OUTLINE_RANGE:{"id":OUTLINE_RANGE,"category":"Markdown","type":"range","name":"大纲层级","description":"限定大纲可显示的标题范围。H7 为扩展显示预留，Markdown 标题最高为 H6。","scope":["user"],"default":[1,5]},
+            HEADING_NUMBERS:{"id":HEADING_NUMBERS,"category":"Markdown","type":"boolean","name":"标题编号","description":"按标题树在富文本和大纲中显示编号，不写入原文。","scope":["user"],"default":false,"options":[{"value":false,"label":"off"},{"value":true,"label":"on"}]},
+            FIT_TABLES:{"id":FIT_TABLES,"category":"Markdown","type":"boolean","name":"宽表优先折行","description":"在正文宽度内分配列宽，放不下时仅表格可横滚。关闭后按内容分配列宽。","scope":["user"],"default":true,"options":[{"value":false,"label":"off"},{"value":true,"label":"on"}]},
+            LIST_SPACING:{"id":LIST_SPACING,"category":"Markdown","type":"enum","name":"富文本间距","description":"调整段落、列表项和列表续行间距，不增删原文空行。","scope":["user"],"default":"moderate","apply":"立即生效","options":[{"value":"moderate","label":"适中（默认）"},{"value":"compact","label":"紧凑"},{"value":"loose","label":"松散"}]},
             ORDERED_STYLE:{"id":ORDERED_STYLE,"category":"Markdown","type":"enum","name":"有序列表编号样式","description":"仅改变富文本显示，不改写 Markdown 源码（复制带 Markdown 标记、撤销与导出照常）。","scope":["user"],"default":"cycle","apply":"立即生效","options":[{"value":"cycle","label":"按深度轮换（默认）"},{"value":"path","label":"层级路径"},{"value":"numeric","label":"各级数字"}]}
         }))[id];
     }
@@ -289,6 +301,14 @@ pub fn folder_supported(id: &str) -> bool {
         .is_some_and(|scopes| scopes.iter().any(|scope| scope == "workspaceLocal"))
 }
 
+pub(super) fn outline_range(value: &Value) -> Option<(u8, u8)> {
+    let [lo, hi] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let (lo, hi) = (lo.as_u64()?, hi.as_u64()?);
+    (1 <= lo && lo <= hi && hi <= 7).then_some((lo as u8, hi as u8))
+}
+
 fn validate(id: &str, value: &Value) -> bool {
     if id == BLITZ_SHORTCUT {
         return value.as_str().is_some_and(|shortcut| {
@@ -304,6 +324,7 @@ fn validate(id: &str, value: &Value) -> bool {
         Some("integer") => value.as_i64().is_some_and(|n| {
             n >= spec["min"].as_i64().unwrap() && n <= spec["max"].as_i64().unwrap()
         }),
+        Some("range") => id == OUTLINE_RANGE && outline_range(value).is_some(),
         Some("boolean") => value.is_boolean(),
         Some("string") => value.as_str().is_some_and(|value| {
             value
@@ -931,7 +952,35 @@ mod tests {
             Some(json!(DOT_OR_BACKTICK))
         ));
         for (id, default, changed) in [
-            (LIST_SPACING, "compact", "loose"),
+            (OUTLINE_RANGE, json!([1, 5]), json!([2, 4])),
+            (FIT_TABLES, json!(true), json!(false)),
+            (HEADING_NUMBERS, json!(false), json!(true)),
+        ] {
+            assert_eq!(prefs.effective(id, None).0, default);
+            assert!(prefs.apply(id, None, Some(changed.clone())));
+            assert_eq!(
+                Settings::with_path(Some(path.clone()))
+                    .effective(id, None)
+                    .0,
+                changed
+            );
+            assert!(!prefs.apply(id, Some(folder), Some(default)));
+        }
+        for bad in [
+            json!([0, 2]),
+            json!([2, 8]),
+            json!([4, 3]),
+            json!([1, 2, 3]),
+            json!(1),
+            json!(["1", 3]),
+        ] {
+            assert!(!prefs.apply(OUTLINE_RANGE, None, Some(bad)));
+        }
+        assert!(prefs.apply(OUTLINE_RANGE, None, Some(json!([7, 7]))));
+        assert!(prefs.apply(OUTLINE_RANGE, None, None));
+        assert_eq!(prefs.effective(OUTLINE_RANGE, None).0, json!([1, 5]));
+        for (id, default, changed) in [
+            (LIST_SPACING, "moderate", "loose"),
             (ORDERED_STYLE, "cycle", "path"),
         ] {
             assert_eq!(prefs.effective(id, None).0, json!(default));

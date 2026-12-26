@@ -5036,7 +5036,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     // A zero-width layout is a real report. Only before the first report can
     // a normal, inline sidebar seed the table tracks from the paper cap.
     let provisional = signal(initial_table);
+    let table_preferences = s.clone();
     let table_display_width = computed(move || {
+        if table_preferences.preference(settings::FIT_TABLES) == false {
+            return None;
+        }
         let paper = match provisional.get() {
             Some(limit) => reading_width.get().map_or(limit, |w| w.0.min(limit)),
             None => paper_size.get().width.0,

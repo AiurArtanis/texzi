@@ -70,6 +70,9 @@ pub struct RichEditorClasses {
     /// Display only: cycle (default), numeric, or path.
     #[prop(skip_none)]
     pub ordered_list_style: Option<SharedString>,
+    /// Optional view-only labels, keyed by the block's document position.
+    #[prop(skip_none)]
+    pub heading_numbers: Option<BTreeMap<String, String>>,
     /// Sorted positions of items preceded by a blank source line.
     #[prop(skip_none)]
     pub loose_list_items: Option<Vec<u32>>,

@@ -302,7 +302,7 @@ fn standard_picture_rhythm_uses_one_block_gap_at_both_zooms() {
 
     for (case, percent, sample) in measurements {
         let scale = percent as f32 / 100.0;
-        let expected_top = if case == "first" { 16.0 } else { 22.0 * scale };
+        let expected_top = if case == "first" { 16.0 } else { 23.0 * scale };
         assert!(
             (sample.top_gap - expected_top).abs() <= 1.0,
             "{case} {percent}: {sample:?}"
@@ -323,8 +323,8 @@ fn standard_picture_rhythm_uses_one_block_gap_at_both_zooms() {
         }
         if let Some(width) = sample.mixed_card_width {
             assert!((width - 32.0).abs() <= 1.0, "{case} {percent}: {sample:?}");
-            assert!((sample.list_item_gap.unwrap() - 3.0 * scale).abs() <= 1.0);
-            assert!((sample.quote_to_list.unwrap() - 16.0 * scale).abs() <= 1.0);
+            assert!((sample.list_item_gap.unwrap() - 5.0 * scale).abs() <= 1.0);
+            assert!((sample.quote_to_list.unwrap() - 14.0 * scale).abs() <= 1.0);
         }
     }
 }

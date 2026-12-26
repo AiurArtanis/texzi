@@ -708,6 +708,35 @@ fn commit_field(
     }
 }
 
+pub(super) fn level_ticks(
+    lo: u8,
+    hi: u8,
+    range: impl Fn() -> (u8, u8) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .justify_between()
+        .children((lo..=hi).map(move |level| {
+            text(format!("H{level}"))
+                .text_size(px(10.5))
+                .text_color(move || {
+                    let (start, end) = range();
+                    color(if (start..=end).contains(&level) {
+                        "ink-1"
+                    } else {
+                        "muted-readable"
+                    })
+                })
+                .style_when(
+                    move || {
+                        let (start, end) = range();
+                        level == start || level == end
+                    },
+                    |v| v.font_weight(FontWeight::BOLD),
+                )
+        }))
+}
+
 fn control(
     settings: Rc<settings::Settings>,
     id: &'static str,
@@ -724,6 +753,47 @@ fn control(
         return font_picker::control(settings, id, state, root);
     }
     let spec = settings::definition(id);
+    if id == settings::OUTLINE_RANGE {
+        let read = settings.clone();
+        let drag = signal(None::<nsh_base::SliderValue>);
+        let selected = computed(move || {
+            let range = settings::outline_range(&read.effective(id, None).0).unwrap_or((1, 5));
+            drag.get()
+                .unwrap_or(nsh_base::SliderValue::Range(range.0 as f64, range.1 as f64))
+        });
+        let enabled = state.clone();
+        return view()
+            .w(px(210.))
+            .max_w(relative(1.))
+            .px(px(10.))
+            .child(
+                nsh_base::slider()
+                    .min(1.)
+                    .max(7.)
+                    .step(1.)
+                    .value(move || Some(selected.get()))
+                    .accessibility_label(Some(SharedString::from(i18n::text("outline.lastLevel"))))
+                    .start_accessibility_label(Some(SharedString::from(i18n::text(
+                        "outline.firstLevel",
+                    ))))
+                    .disabled(move || !enabled.can_apply(root) || enabled.folder_scope.get())
+                    .on_change(move |value: &nsh_base::SliderValue| drag.set(Some(*value)))
+                    .on_change_end(move |value: &nsh_base::SliderValue| {
+                        drag.set(None);
+                        if state.can_apply(root) && !state.folder_scope.get() {
+                            settings.apply(
+                                id,
+                                None,
+                                Some(serde_json::json!([value.start() as u8, value.end() as u8])),
+                            );
+                        }
+                    }),
+            )
+            .child(level_ticks(1, 7, move || {
+                (selected.get().start() as u8, selected.get().end() as u8)
+            }))
+            .into_element();
+    }
     if id == settings::PALETTE {
         return palette_choices(settings, state, root).into_element();
     }
@@ -2130,6 +2200,64 @@ mod tests {
         let view = Rc::new(SettingsView::new());
         TRANSFERRED_SETTINGS.set(Some((preferences.clone(), view.clone())));
         control(preferences, settings::FONT_SIZE, view, signal(None))
+    }
+
+    #[component]
+    fn OutlineRangeFixture() -> impl IntoElement {
+        let preferences = Rc::new(settings::Settings::new());
+        let state = Rc::new(SettingsView::new());
+        TRANSFERRED_SETTINGS.set(Some((preferences.clone(), state.clone())));
+        control(preferences, settings::OUTLINE_RANGE, state, signal(None))
+    }
+
+    #[test]
+    fn outline_range_thumbs_adjust_independently_in_the_narrow_control() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, EventPayload, MountItem, PayloadValue, Size,
+            element::Root,
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(178.), px(120.)));
+        core.mount_root(&Root::new::<OutlineRangeFixture>(|| ()));
+        let mut labels = BTreeMap::new();
+        settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.role == AccessibilityRole::Adjustable =>
+            {
+                if let Some(label) = props.accessibility.label {
+                    labels.insert(label.to_string(), id);
+                }
+            }
+            MountItem::AccessibilityLabel {
+                id,
+                label: Some(label),
+            } => {
+                labels.insert(label.to_string(), id);
+            }
+            _ => {}
+        });
+        let (prefs, _) = TRANSFERRED_SETTINGS.take().unwrap();
+        for (label, action, expected) in [
+            ("大纲起始层级", "increment", (2, 5)),
+            ("大纲末尾层级", "decrement", (2, 4)),
+        ] {
+            let thumb = labels[label];
+            let bounds = core.measure(thumb).unwrap();
+            assert!(bounds.page.x.0 >= 0. && bounds.page.x.0 + bounds.frame.size.width.0 <= 178.);
+            assert!(core.component_event(
+                thumb,
+                EventKind::AccessibilityAction,
+                &EventPayload::Map(vec![("actionName", PayloadValue::Str(action.into()))])
+            ));
+            settle_layout(&mut core, |_| {});
+            let read = prefs.clone();
+            assert_eq!(
+                inspect(&mut core, move || settings::outline_range(
+                    &read.effective(settings::OUTLINE_RANGE, None).0
+                )),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

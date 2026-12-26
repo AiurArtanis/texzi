@@ -994,6 +994,16 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             };
             props.classes.with(|c| {
                 let mut list = parts::node_classes(c, &it.node);
+                if it.parent == DOC
+                    && it.node.ty().name() == "paragraph"
+                    && !it.context.image_paragraph
+                    && let Some(class) = c
+                        .block_contexts
+                        .as_ref()
+                        .and_then(|m| m.get("documentParagraph"))
+                {
+                    list.push(class.clone());
+                }
                 it.context.extend_classes(c, &mut list);
                 if matches!(it.node.ty().name(), "listItem" | "taskItem")
                     && let Some(items) = &c.loose_list_items
@@ -1134,6 +1144,37 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                         )
                 },
             ))
+    } else {
+        wrapper
+    };
+    // A separate label keeps selection, copy, text layout and caret offsets
+    // relative to the original leaf. set_text_frame records its actual x.
+    let wrapper = if first.node.ty().name() == "heading" && !terminal {
+        let number_rv = rv.clone();
+        wrapper
+            .style_when(
+                move || {
+                    props
+                        .classes
+                        .with(|classes| classes.heading_numbers.is_some())
+                },
+                |style| style.flex_row(),
+            )
+            .child(dynamic(move || {
+                props.classes.with(|classes| {
+                    let numbers = classes.heading_numbers.as_ref()?;
+                    number_rv.doc_rev.get();
+                    let key = number_rv.block_pos(id)?.to_string();
+                    let label = numbers.get(&key)?;
+                    Some(
+                        text(label.clone())
+                            .pointer_events(PointerEvents::None)
+                            .number_of_lines(1)
+                            .max_w(relative(0.4))
+                            .mr(px(6.)),
+                    )
+                })
+            }))
     } else {
         wrapper
     };
@@ -2029,6 +2070,15 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
             }
             strokes
         }));
+    let body = if block.node.ty().name() == "heading" && !crate::terminal::is_terminal() {
+        let classes = rv.props.classes;
+        body.style_when(
+            move || classes.with(|classes| classes.heading_numbers.is_some()),
+            |style| style.flex_1().min_w(px(0.)),
+        )
+    } else {
+        body
+    };
     if code_scroller {
         super::code_scroll::render(rv, id, owner, body).into_element()
     } else {

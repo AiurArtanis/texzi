@@ -6,6 +6,10 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 
 The Rust EditorApi and RichEditorApi expose only the mounted input NodeId for the Blitz handoff. The app tests both modes and sibling groups via spotlight_tests::blitz_origin.
 
+## Display-only heading numbers (#211)
+
+`rich_editor/view/parts.rs` accepts optional numbering by document position. In `view/render.rs` each number is a separate label next to the existing heading text box. The text box still reports its own frame for pointer, selection and caret geometry. Numbers never enter inline text, source mapping, clipboard or history. The workbench derives labels from the complete projection before folding.
+
 ## Source editor
 
 - Display rows already split by the source editor keep their natural single-line shape. An embedded mandatory line separator retains the line clamp. The viewport, scrolling, soft wrapping, input and document bytes are unchanged (#182).
