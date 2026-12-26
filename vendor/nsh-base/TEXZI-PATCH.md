@@ -328,3 +328,13 @@ Revealing a source position or the primary caret only advances the text
 revision when the reveal actually unfolds a row. Keep scrolling, anchoring
 and selection handling as before. Check the source reveal and folded-row
 workbench tests after rebasing.
+
+## Restored Markdown table caret (#298)
+
+The first layout of a mounted Markdown editor may already have a collapsed
+text selection in a wide table. Once its text geometry, cell and horizontal
+viewport are available, use the existing cell reveal once for that view.
+Preserve the document's vertical reading position. Selection changes, edits,
+composition, an explicit reveal or a nonzero table offset supersede this
+initial request. No session transaction or Markdown mapping changes.
+See restored_table_caret_reveals_only_its_column_once_before_input.
