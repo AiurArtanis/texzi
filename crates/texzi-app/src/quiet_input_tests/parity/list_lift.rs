@@ -44,17 +44,31 @@ fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
                     0,
                 )
             } else {
-                (format!("{left}{lifted}ta\n{suffix}"), "doc/paragraph", 0)
+                // The existing separator already reopens as the authored
+                // ordered remainder. Do not insert a blank line before it.
+                (format!("{left}{lifted}ta{suffix}"), "doc/paragraph", 0)
+            };
+            let start = if id == "bullet" { 17 } else { 8 };
+            let split_at = start + if hard { 1 } else { 4 };
+            let lifted_at = if hard {
+                start
+            } else if id == "bullet" {
+                23
+            } else {
+                12
             };
             let case = json!({
                 "id":format!("286-{id}-{}", if hard {"hard"} else {"split"}),
                 "source":source,"switchFromSource":true,"exactKeySequence":true,
                 "untouchedSuffix":suffix,"final":output,
                 "steps":[
-                    {"key":if hard {"shift+enter"} else {"enter"},"save":true,"ownUndo":true,"raw":split},
-                    {"text":"λ","save":true,"ownUndo":true,"raw":format!("{left}{separator}λta{suffix}")},
-                    {"key":"backspace","save":true,"ownUndo":true,"raw":split},
-                    {"key":"backspace","save":true,"ownUndo":true,"raw":output,"path":path,"offset":offset}
+                    {"key":if hard {"shift+enter"} else {"enter"},"save":true,"ownUndo":true,"raw":split,
+                     "selection":[split_at,split_at]},
+                    {"text":"λ","save":true,"ownUndo":true,"raw":format!("{left}{separator}λta{suffix}"),
+                     "selection":[split_at+1,split_at+1]},
+                    {"key":"backspace","save":true,"ownUndo":true,"raw":split,"selection":[split_at,split_at]},
+                    {"key":"backspace","save":true,"ownUndo":true,"raw":output,"path":path,"offset":offset,
+                     "selection":[lifted_at,lifted_at]}
                 ]
             });
             for eol in ["\n", "\r\n"] {
