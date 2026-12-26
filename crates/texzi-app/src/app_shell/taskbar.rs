@@ -157,7 +157,7 @@ struct Options {
     labels: [&'static str; 4],
 }
 enum Event {
-    Configure(Options),
+    Configure(Options, Option<crate::settings::TaskbarReset>),
     Open(PathBuf, bool),
 }
 pub(super) fn opened(path: &Path, folder: bool) {
@@ -181,7 +181,10 @@ pub(super) fn watch(shell: &Rc<Shell>) {
         let history = settings.effective(crate::settings::TASKBAR_HISTORY, None).0 == true;
         let labels =
             ["jump.window", "jump.blitz", "jump.files", "jump.folders"].map(crate::i18n::text);
-        let _ = tx.send(Event::Configure(Options { history, labels }));
+        let _ = tx.send(Event::Configure(
+            Options { history, labels },
+            settings.taskbar_reset(&instance.id),
+        ));
     };
     // Explicit startup requests can open files before the first effect.
     configure();

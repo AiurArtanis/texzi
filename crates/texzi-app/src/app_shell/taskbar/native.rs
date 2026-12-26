@@ -36,39 +36,153 @@ pub(super) fn run(instance: &Instance, rx: mpsc::Receiver<Event>) {
     if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
         return;
     }
-    let mut previous = None;
-    let mut last = None;
+    let mut state = Publication::default();
     for event in rx {
-        let (options, opened, clear) = match event {
-            Event::Configure(options) => {
-                if previous == Some(options) {
-                    continue;
-                }
-                let clear = previous.is_some_and(|o: Options| o.history) && !options.history;
-                previous = Some(options);
-                last = None;
-                (options, None, clear)
-            }
-            Event::Open(path, folder) => {
-                let Some(options) = previous.filter(|o| o.history) else {
-                    continue;
-                };
-                let Some(path) = local(&path) else { continue };
-                let item = Item { path, folder };
-                if last.as_ref() == Some(&item) || !item.exists() {
-                    continue;
-                }
-                last = Some(item.clone());
-                (options, Some(item), false)
-            }
-        };
-        if let Err(error) = publish(instance, options, opened, clear) {
-            last = None;
+        if let Err(error) = state.handle(event, &instance.id, |options, item, clear| {
+            publish(instance, options, item, clear)
+        }) {
             log::warn!("Jump List update failed ({:?})", error.code());
         }
     }
     // SAFETY: all interfaces in publish have gone out of scope.
     unsafe { CoUninitialize() }
+}
+
+// Only successful publications enable Open events. A failed opt-out
+// invalidates the old configuration immediately and survives a quick opt-in.
+#[derive(Default)]
+struct Publication {
+    published: Option<Options>,
+    clear_pending: bool,
+    cleared: Option<u64>,
+    last: Option<Item>,
+}
+
+impl Publication {
+    fn handle(
+        &mut self,
+        event: Event,
+        id: &str,
+        mut send: impl FnMut(Options, Option<Item>, bool) -> Result<()>,
+    ) -> Result<()> {
+        match event {
+            Event::Configure(options, reset) => {
+                let reset = reset.filter(|r| Some(r.epoch) != self.cleared);
+                if reset.is_none() && self.published == Some(options) {
+                    return Ok(());
+                }
+                let was_off = self.published.take().is_some_and(|old| !old.history);
+                self.last = None;
+                // On restart with history disabled, the previous process may
+                // have exited before its STA completed the cleanup.
+                self.clear_pending |= reset.is_some() || (!options.history && !was_off);
+                if self.clear_pending {
+                    let tasks = Options {
+                        history: false,
+                        ..options
+                    };
+                    send(tasks, None, true)?;
+                    if let Some(reset) = reset {
+                        if let Err(error) = reset.complete(id) {
+                            log::warn!(
+                                "Jump List cleanup acknowledgement failed ({:?})",
+                                error.kind()
+                            );
+                            return Ok(());
+                        }
+                        self.cleared = Some(reset.epoch);
+                    }
+                    self.clear_pending = false;
+                    self.published = Some(tasks);
+                }
+                if self.published != Some(options) {
+                    send(options, None, false)?;
+                    self.published = Some(options);
+                }
+            }
+            Event::Open(path, folder) => {
+                let Some(options) = self.published.filter(|o| o.history) else {
+                    return Ok(());
+                };
+                let Some(path) = local(&path) else {
+                    return Ok(());
+                };
+                let item = Item { path, folder };
+                if self.last.as_ref() != Some(&item) && item.exists() {
+                    self.last = None;
+                    send(options, Some(item.clone()), false)?;
+                    self.last = Some(item);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn history_is_not_republished_until_the_disabled_list_commits() {
+    let on = Options {
+        history: true,
+        labels: ["a"; 4],
+    };
+    let off = Options {
+        history: false,
+        ..on
+    };
+    let mut state = Publication::default();
+    let mut calls = Vec::new();
+    let mut run = |state: &mut Publication, options, fail| {
+        state.handle(
+            Event::Configure(options, None),
+            "fixture",
+            |next, item, clear| {
+                assert!(item.is_none());
+                calls.push((next.history, clear));
+                if fail {
+                    assert!(clear && !next.history);
+                    return Err(E_ACCESSDENIED.into());
+                }
+                Ok(())
+            },
+        )
+    };
+    run(&mut state, on, false).unwrap();
+    assert!(run(&mut state, off, true).is_err());
+    assert!(state.published.is_none() && state.clear_pending);
+    assert!(run(&mut state, on, true).is_err());
+    assert!(state.published.is_none() && state.clear_pending);
+    run(&mut state, on, false).unwrap();
+    run(&mut state, on, false).unwrap();
+    assert!(run(&mut state, off, true).is_err());
+    run(&mut state, off, false).unwrap();
+    let mut restarted = Publication::default();
+    run(&mut restarted, off, false).unwrap();
+    run(&mut restarted, off, false).unwrap();
+    run(
+        &mut restarted,
+        Options {
+            labels: ["b"; 4],
+            ..off
+        },
+        false,
+    )
+    .unwrap();
+    let clear = (false, true);
+    let show = (true, false);
+    assert_eq!(
+        calls,
+        [
+            show,
+            clear,
+            clear,
+            clear,
+            show,
+            clear,
+            clear,
+            clear,
+            (false, false)
+        ]
+    );
 }
 
 fn make_link(instance: &Instance, args: &str, title: &str) -> Result<IShellLinkW> {

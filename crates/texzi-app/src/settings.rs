@@ -494,6 +494,16 @@ fn legacy_command_trigger(value: &Value) -> bool {
 }
 
 fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>) -> io::Result<()> {
+    if id == TASKBAR_HISTORY && root.is_none() && value != Some(Value::Bool(true)) {
+        // Commit the opt-out and its cleanup intent in the same settings write.
+        // A quick re-enable must not forget a failed or interrupted STA job.
+        let next = data["taskbarReset"]["epoch"]
+            .as_u64()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        data["taskbarReset"] = json!({"epoch":next,"done":{}});
+    }
     let scope = match root {
         Some(root) => &mut data["folders"][folder_key(root)],
         None => &mut data["user"],
@@ -515,6 +525,48 @@ fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>)
         object.remove(id);
     }
     Ok(())
+}
+
+pub(crate) struct TaskbarReset {
+    path: PathBuf,
+    pub(crate) epoch: u64,
+}
+
+impl TaskbarReset {
+    fn pending(data: &Value, id: &str, path: &Path) -> Option<Self> {
+        let reset = data.get("taskbarReset")?;
+        if reset["done"][id] == true {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            epoch: reset["epoch"].as_u64()?,
+        })
+    }
+
+    // The STA acknowledges a completed AppID-scoped clear only. A later
+    // opt-out, a failed lock or a missing settings file never becomes a proof.
+    pub(crate) fn complete(&self, id: &str) -> io::Result<()> {
+        write_locked(&self.path, false, |data| {
+            let reset = &mut data["taskbarReset"];
+            if reset["epoch"].as_u64() != Some(self.epoch) {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            reset["done"]
+                .as_object_mut()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+                .insert(id.to_owned(), Value::Bool(true));
+            Ok(())
+        })
+        .map(|_| ())
+    }
+}
+
+impl Settings {
+    pub(crate) fn taskbar_reset(&self, id: &str) -> Option<TaskbarReset> {
+        self.data
+            .with(|data| TaskbarReset::pending(data, id, self.path.as_deref()?))
+    }
 }
 
 fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<Value> {
@@ -584,6 +636,31 @@ fn write_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taskbar_opt_out_survives_rapid_reenable_restart_and_late_completion() {
+        let root = std::env::temp_dir().join(format!("texzi-history-reset-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let toggle = |enabled| {
+            write(&path, |data| {
+                change(data, TASKBAR_HISTORY, None, Some(json!(enabled)))
+            })
+            .unwrap()
+        };
+        let pending = |id: &str| TaskbarReset::pending(&read(&path).unwrap(), id, &path);
+        toggle(false);
+        let old = pending("app1").unwrap();
+        toggle(true);
+        assert!(pending("app1").is_some());
+        toggle(false);
+        toggle(true);
+        assert!(old.complete("app1").is_err());
+        pending("app1").unwrap().complete("app1").unwrap();
+        assert!(pending("app1").is_none() && pending("app2").is_some());
+        assert_eq!(read(&path).unwrap()["user"][TASKBAR_HISTORY], true);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn blitz_migrates_the_old_chord_and_keeps_a_cleared_binding_after_restart() {
