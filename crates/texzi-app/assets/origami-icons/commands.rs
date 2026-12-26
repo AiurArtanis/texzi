@@ -84,6 +84,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("texzi.tab.reopenClosed", "tab-reopen"),
     ("texzi.text.transform", "text-transform"),
     ("texzi.tools.formatDocument", "file-code"),
+    ("texzi.updates.open", "update-download"),
     ("texzi.view.exitZen", "zen-exit"),
     ("texzi.view.openPagedPreview", "paged-preview"),
     ("texzi.view.pageZoomIn", "zoom-in"),

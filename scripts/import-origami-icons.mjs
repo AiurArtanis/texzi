@@ -12,8 +12,13 @@ const save = (file, data) => {
   else writeFileSync(dest(file), data);
 };
 assert.equal(src('LICENSE'), read('LICENSE'));
-const manifest = JSON.parse(src('dist/manifest.json')).icons;
-assert.equal(manifest.length, 149);
+const upstream = JSON.parse(src('dist/manifest.json')).icons;
+assert.equal(upstream.length, 149);
+// Keep the pinned manifest intact for validation and for the original
+// slice boundary. The retired collection action has no workbench surface.
+const retained = icon => icon.id !== 'blitz-collect';
+const manifest = upstream.filter(retained);
+assert.equal(manifest.length, 148);
 const { icons, render } = await import('data:text/javascript;base64,' + Buffer.from(src('src/v2-art.mjs')).toString('base64'));
 assert.equal(icons.length, 29);
 const roles = JSON.parse(src('spec/resolved.json'));
@@ -131,7 +136,7 @@ for (const id of ['folder', 'settings-logs']) {
 import { lineStrip } from './origami-line-motion.mjs';
 const css = src('src/motion.css');
 const ids = manifest.map(x => x.id).sort();
-for (const id of ['blitz-bolt', 'chevron-down', 'chevron-right', ...manifest.slice(101).map(x => x.id)]) {
+for (const id of ['blitz-bolt', 'chevron-down', 'chevron-right', ...upstream.slice(101).filter(retained).map(x => x.id)]) {
   for (const style of ['outline', 'duotone']) {
     const { svg, frames } = lineStrip(css, lineArt(style, id, true), id);
     save(style + '/' + id + '.svg', svg + '\n');
@@ -152,12 +157,15 @@ const { commands } = JSON.parse(src('spec/command-icon-map.json'));
 assert.equal(new Set(commands.map(x => x.commandId)).size, 94);
 assert.equal(new Set(commands.map(x => x.iconId)).size, 91);
 commands.push({ commandId: 'texzi.tools.formatDocument', iconId: 'file-code' });
-const pairs = commands.map(({ commandId, iconId }) => {
+commands.push({ commandId: 'texzi.updates.open', iconId: 'update-download' });
+const active = commands.filter(c => c.commandId !== 'texzi.blitz.collect');
+assert.equal(active.length, 95);
+const pairs = active.map(({ commandId, iconId }) => {
   assert(ids.includes(iconId), iconId);
   return '    ("' + commandId + '", "' + iconId + '"),';
 });
 save('commands.rs', header + 'pub(super) const COMMANDS: &[(&str, &str)] = &[\n' + pairs.sort().join('\n') + '\n];\n');
-console.log('Verified 94 + 1 commands, 149 mappings, 29 reversible pilots, 120 line fallbacks.');
+console.log('Verified 93 + 2 commands, 148 mappings, 29 reversible pilots, 119 line fallbacks.');
 
 // #192: interpolate the two 16 DIP masters, keeping the back plate fixed.
 // Use the same palette tuple slots as the reversible Fluid catalog.

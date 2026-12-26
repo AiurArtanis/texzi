@@ -469,7 +469,8 @@ mod tests {
 
     #[test]
     fn palette_commands_resolve_native_art() {
-        assert_eq!(commands::COMMANDS.len(), 94);
+        assert_eq!(commands::COMMANDS.len(), 95);
+        assert_eq!(command_icon("texzi.blitz.collect"), None);
         for &(command, icon) in commands::COMMANDS {
             assert_eq!(command_icon(command), Some(icon));
             assert!(catalog::ASSETS.iter().any(|item| item.0 == icon));
@@ -478,6 +479,7 @@ mod tests {
             command_icon("texzi.tools.formatDocument"),
             Some("file-code")
         );
+        assert_eq!(command_icon("texzi.updates.open"), Some("update-download"));
         assert_eq!(command_icon("texzi.unknown"), None);
     }
 

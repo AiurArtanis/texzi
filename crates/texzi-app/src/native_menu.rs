@@ -219,6 +219,13 @@ fn bundled_commands() -> Vec<Command> {
             keys: vec![],
         },
         Command {
+            id: "texzi.updates.open".into(),
+            name: "关于与更新".into(),
+            group: "帮助与外观".into(),
+            keywords: vec!["Check for updates".into(), "检查更新".into()],
+            keys: vec![],
+        },
+        Command {
             id: "texzi.tools.formatDocument".into(),
             name: "格式化文档".into(),
             group: "文本处理".into(),

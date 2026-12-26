@@ -4256,6 +4256,10 @@ impl Shell {
             "texzi.commandPalette.open" => self.open_spotlight(QuickScope::Commands),
             "texzi.navigation.spotlight" => self.open_spotlight(QuickScope::All),
             "texzi.navigation.quickOpen" => self.open_spotlight(QuickScope::Files),
+            "texzi.updates.open" => {
+                self.settings_view.open_updates();
+                self.open_settings(true);
+            }
             "texzi.settings.open" => {
                 self.settings_view.open_appearance();
                 self.open_settings(true);
@@ -4678,6 +4682,7 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.navigation.spotlight"
                 | "texzi.navigation.quickOpen"
                 | "texzi.settings.open"
+                | "texzi.updates.open"
                 | "texzi.view.openPagedPreview"
                 | "texzi.navigation.gotoLine"
                 | text_transform_panel::FORMAT
@@ -5916,6 +5921,7 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
             if normal_start {
                 shell.updates.watch_install_result(&shell);
             }
+            shell.updates.watch_native(&shell);
             if shell
                 .preference(settings::UPDATE_CHECK_ON_STARTUP)
                 .as_bool()
@@ -7835,6 +7841,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 })
             })
             .child(save_status::primary(shell.clone()))
+            .child(updates::badge(shell.clone()))
             .child(notifications::status_badge(shell.notifications.clone()))
             .child(dynamic(move || {
                 let (message, tone) = status.get();

@@ -78,6 +78,7 @@ pub fn defaults() -> &'static Map {
             "texzi.compare.open",
             "texzi.find.openResultsAsDocument",
             "texzi.tools.formatDocument",
+            "texzi.updates.open",
             "texzi.help.guide",
             "texzi.help.about",
             "texzi.appearance.light",
