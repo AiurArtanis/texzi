@@ -209,6 +209,19 @@ fn single_markdown_paragraph_edit_and_undo() {
         let snapshot = inspect(&mut core, move || file.source.snapshot().unwrap());
         assert!(snapshot.rope == raw.as_str());
         let pos = 34 + usize::from(insert);
-        assert_eq!(snapshot.selections.ranges, [(pos, pos)]);
+        let file = doc.clone();
+        inspect(&mut core, move || {
+            let expected = file
+                .gate
+                .with_visible_projection(snapshot.revision, |p| p.rich_position(pos))
+                .flatten()
+                .unwrap() as u32;
+            let selected = file
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .selection();
+            assert_eq!((selected.anchor, selected.head), (expected, expected));
+        });
     }
 }
