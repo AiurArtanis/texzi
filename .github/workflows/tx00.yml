@@ -1,13 +1,13 @@
-name: Isolated first focus observation
+name: Isolated Server 2022 draft region
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One isolated check for Blitz and one synthetic input
+        description: One background sidebar Invoke on a synthetic workspace
         required: true
         type: choice
-        options: [pad-empty]
-        default: pad-empty
+        options: [old-region]
+        default: old-region
 
 permissions:
   contents: read
@@ -15,8 +15,8 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'pad-empty' && github.run_attempt == '1'
-    runs-on: windows-2025
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'old-region' && github.run_attempt == '1'
+    runs-on: windows-2022
     timeout-minutes: 7
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
