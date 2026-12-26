@@ -1,13 +1,13 @@
-name: Isolated viewer pointer check R8
+name: Isolated Code return observation
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One isolated PNG viewer wheel drag fit fullscreen and Esc
+        description: One isolated check for Blitz and one synthetic input
         required: true
         type: choice
-        options: [png-gesture]
-        default: png-gesture
+        options: [vscode-keys]
+        default: vscode-keys
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'png-gesture' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'vscode-keys' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
