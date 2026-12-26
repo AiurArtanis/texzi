@@ -2755,7 +2755,7 @@ def gui_rpc(driver, method, params, notify=False):
 
 
 
-def check_driver_scope(proc, started, binary, level, ident):
+def check_driver_process(proc, started, binary, level, ident):
     # Inspect only the already pinned Popen process and one of its own
     # threads. No system-wide process or thread enumeration. No input APIs.
     require(proc.poll() is None)
@@ -2766,6 +2766,11 @@ def check_driver_scope(proc, started, binary, level, ident):
     times = [c.c_ulonglong() for _ in range(4)]
     require(kernel.GetProcessTimes(h, *(c.byref(t) for t in times)))
     require(started <= times[0].value <= stamp(), "driver-generation")
+    return h
+
+
+def check_driver_scope(proc, started, binary, level, ident):
+    h = check_driver_process(proc, started, binary, level, ident)
     thread = P()
     getter = c.windll.ntdll.NtGetNextThread
     getter.restype = c.c_long
@@ -2826,12 +2831,14 @@ def gui_launch(binary, options, launch_env, runner_level, runner_user, main_caps
     try:
         require(proc.pid > 0 and proc.pid != driver.pid and session(proc.pid) == session(driver.pid))
         stage("launcher-identity")
-        check_driver_scope(proc, started, binary, runner_level, runner_user)
-        bits["peer_identity"] = True
+        check_driver_process(proc, started, binary, runner_level, runner_user)
         stage("launcher-hello")
         hello = gui_rpc(proc, "initialize", dict(protocolVersion="2025-06-18", capabilities={},
                        clientInfo=dict(name="texzi-launch", version="1")))
         require(hello["serverInfo"]["version"] == "0.73.7")
+        stage("launcher-desktop")
+        check_driver_scope(proc, started, binary, runner_level, runner_user)
+        bits["peer_identity"] = True
         gui_rpc(proc, "notifications/initialized", {}, True)
         rows = gui_rpc(proc, "tools/list", {})["tools"]
         tools = {t["name"]: t["inputSchema"].get("properties", {}) for t in rows}
