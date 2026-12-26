@@ -51,6 +51,7 @@ const COMMON: &[&str] = &[
     settings::UI_LANGUAGE,
     settings::THEME,
     settings::PALETTE,
+    settings::UI_ZOOM,
     settings::FONT_SIZE,
     settings::UI_FONT,
     settings::BODY_FONT,
@@ -448,14 +449,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                         .flex_shrink_0()
                         .child(crate::origami_icons::glyph(icon, 16.0)),
                 )
-                .child(
-                    text(category_label(category))
-                        .text_size(px(font_size("label")))
-                        .style_when(
-                            move || section.get() == category,
-                            |style| style.font_weight(FontWeight::SEMIBOLD),
-                        ),
-                )
+                .child(text(category_label(category)).text_size(px(font_size("label"))))
                 .on_press(move |_: &()| {
                     if transfer_pending.get_untracked() {
                         return;
@@ -736,6 +730,7 @@ fn control(
     if matches!(
         id,
         settings::DEFAULT_ENCODING
+            | settings::UI_ZOOM
             | settings::TAB_DISPLAY_WIDTH
             | settings::ORDERED_STYLE
             | settings::LIST_SPACING
@@ -1094,6 +1089,16 @@ fn category_label(category: &'static str) -> &'static str {
 }
 
 fn current_description(settings: &settings::Settings, id: &str) -> String {
+    if id == settings::UI_ZOOM {
+        let requested = settings.effective(id, None).0.as_u64().unwrap() as f32;
+        let actual = super::window_metrics::ui_scale(settings) * 100.0;
+        if actual + 0.01 < requested {
+            return i18n::format(
+                "settings.zoomLimited",
+                &[("percent", &format!("{actual:.0}"))],
+            );
+        }
+    }
     if id == settings::MARKDOWN_VIEW {
         let key = settings
             .shortcut_hint(crate::shortcuts::MODE)
@@ -1395,6 +1400,13 @@ fn localized_content(
     let show_explorer = computed(move || {
         section.get() == "窗口与标签" && term.with(String::is_empty) && target.get().is_none()
     });
+    // On short clients keep the live search and category navigation.
+    // Suppress the two duplicate headings before they consume the viewport.
+    let metrics = settings.clone();
+    let short = computed(move || {
+        super::window_metrics::responsive_client_height()
+            .is_some_and(|height| height / super::window_metrics::ui_scale(&metrics) < 410.0)
+    });
     let retry_settings = settings.clone();
     let retry_scope = state.clone();
     let scroll_y = state.scroll_y;
@@ -1433,11 +1445,27 @@ fn localized_content(
                 .flex_1()
                 .min_h(px(0.0))
                 .px(move || px(if narrow.get() { 12.0 } else { 34.0 }))
-                .pt(move || px(if narrow.get() { 12.0 } else { 22.0 }))
-                .pb(move || px(if narrow.get() { 12.0 } else { 32.0 }))
+                .pt(move || {
+                    px(if short.get() {
+                        4.0
+                    } else if narrow.get() {
+                        12.0
+                    } else {
+                        22.0
+                    })
+                })
+                .pb(move || {
+                    px(if short.get() {
+                        4.0
+                    } else if narrow.get() {
+                        12.0
+                    } else {
+                        32.0
+                    })
+                })
                 .child(
                     view()
-                        .pb(px(10.0))
+                        .pb(move || px(if short.get() { 4.0_f32 } else { 10.0_f32 }))
                         .border_b(border_width)
                         .border_color(quiet_divider_color)
                         .flex_row()
@@ -1453,6 +1481,7 @@ fn localized_content(
                                 .max_w(relative(1.0))
                                 .items_center()
                                 .gap(px(14.0))
+                                .style_when(short, |style| style.hidden())
                                 .child(
                                     text(i18n::text("common.settings"))
                                         .text_size(px(20.0))
@@ -1592,6 +1621,7 @@ fn localized_content(
                         .h(px(50.0))
                         .flex_shrink_0()
                         .test_id("texzi.settings.heading")
+                        .style_when(short, |style| style.hidden())
                         .justify_center()
                         .bg(|| {
                             let paper = color("paper");
@@ -2824,7 +2854,9 @@ mod tests {
     fn DropdownFixture(props: AppearanceLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
         let view = Rc::new(SettingsView::new());
-        view.locate(if props.setting == settings::TAB_DISPLAY_WIDTH {
+        view.locate(if props.setting == settings::UI_ZOOM {
+            settings::UI_ZOOM
+        } else if props.setting == settings::TAB_DISPLAY_WIDTH {
             settings::TAB_DISPLAY_WIDTH
         } else {
             settings::DEFAULT_ENCODING
@@ -2836,6 +2868,13 @@ mod tests {
     fn default_encoding_combobox_contains_all_seven_real_encodings() {
         for (width, narrow) in [(800.0, false), (335.0, true)] {
             assert_dropdown_options(width, narrow, settings::DEFAULT_ENCODING, "新文件默认编码");
+        }
+    }
+
+    #[test]
+    fn ui_zoom_combobox_offers_all_eight_levels() {
+        for (width, narrow) in [(800.0, false), (335.0, true)] {
+            assert_dropdown_options(width, narrow, settings::UI_ZOOM, "UI 缩放");
         }
     }
 
@@ -2937,6 +2976,8 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(stops, [1, 2, 4]);
             assert_eq!(expected.len(), 3);
+        } else if setting == settings::UI_ZOOM {
+            assert_eq!(expected.len(), 8);
         } else {
             assert_eq!(expected.len(), 7);
         }

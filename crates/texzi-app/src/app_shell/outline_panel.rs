@@ -144,12 +144,17 @@ fn configured(shell: &Shell, doc: &Document) -> Option<(Side, Kind)> {
 }
 
 fn configured_accessory(shell: &Shell, doc: &Document) -> Option<(Side, Kind)> {
+    let kind = kind(doc)?;
+    if kind == Kind::Minimap && shell.preference(settings::MINIMAP_STYLE) == "off" {
+        return None;
+    }
     let side = match shell.preference(settings::MINIMAP).as_str() {
         Some("left") => Side::Left,
         Some("right") => Side::Right,
+        _ if kind == Kind::Minimap => Side::Right,
         _ => return None,
     };
-    Some((side, kind(doc)?))
+    Some((side, kind))
 }
 
 pub(super) fn minimap_visible(shell: &Shell, doc: &Document) -> bool {
@@ -194,12 +199,13 @@ pub(super) fn toggle(shell: &Rc<Shell>) {
     let pane = doc.auxiliary;
     if configured(shell, &doc).is_none() {
         let root = shell.root.get();
-        let (_, source) = shell.settings.effective(settings::MINIMAP, root.as_deref());
+        let (setting, value) = match kind {
+            Kind::Outline => (settings::MINIMAP, "right"),
+            Kind::Minimap => (settings::MINIMAP_STYLE, "lines"),
+        };
+        let (_, source) = shell.settings.effective(setting, root.as_deref());
         let scope = root.as_deref().filter(|_| source == "当前文件夹");
-        if !shell
-            .settings
-            .apply(settings::MINIMAP, scope, Some("right".into()))
-        {
+        if !shell.settings.apply(setting, scope, Some(value.into())) {
             return;
         }
         pane.collapsed.set(false);
@@ -292,8 +298,20 @@ pub(super) fn layout(
         })
     });
     let drawer_scope = scope.clone();
+    let previous_style = Cell::new(None);
     effect(move || {
         let shell = &drawer_scope.shell;
+        if kind(&drawer_scope.doc) == Some(Kind::Minimap) {
+            let style = shell.preference(settings::MINIMAP_STYLE);
+            let enabled = style != "off";
+            if previous_style
+                .replace(Some(style.clone()))
+                .is_some_and(|old| old != style)
+                && enabled
+            {
+                pane.collapsed.set(false);
+            }
+        }
         let usable = configured_accessory(shell, &drawer_scope.doc)
             .is_some_and(|(_, kind)| shell.zen_layout_is_transient() || pane.narrow(shell, kind));
         if !usable
@@ -458,6 +476,7 @@ fn minimap_surface(
         .child(minimap::render(
             scope.doc.source.clone(),
             pane.viewport,
+            move || scope.shell.preference(settings::MINIMAP_STYLE) == "blocks",
             move |line| {
                 scroll.scroll_code(line);
             },
@@ -1529,6 +1548,8 @@ mod tests {
         let code = shell.mount_split(&code, false).unwrap();
         let left = shell.clone();
         let right = shell.clone();
+        let map_settings = shell.settings.clone();
+        let block_settings = shell.settings.clone();
         let source = markdown.gate.clone();
         let map_view = code.reference;
         let outline_view = markdown.gate.clone();
@@ -1536,6 +1557,24 @@ mod tests {
             .size_full()
             .child(
                 view().h(px(25.0)).flex_row().children([
+                    nsh_base::button()
+                        .accessibility_label("测试关闭缩略图")
+                        .on_press(move |_: &()| {
+                            assert!(map_settings.apply(
+                                settings::MINIMAP_STYLE,
+                                None,
+                                Some("off".into())
+                            ));
+                        }),
+                    nsh_base::button()
+                        .accessibility_label("测试代码块")
+                        .on_press(move |_: &()| {
+                            assert!(block_settings.apply(
+                                settings::MINIMAP_STYLE,
+                                None,
+                                Some("blocks".into())
+                            ));
+                        }),
                     nsh_base::button()
                         .accessibility_label("测试开启辅助区")
                         .on_press(move |_: &()| toggle(&left)),
@@ -2060,10 +2099,21 @@ mod tests {
         let mut mounted = Mounted::default();
         mounted.settle(&mut core);
         assert_eq!(mounted.count(GROUP), 2);
-        assert_eq!(mounted.count(SURFACE), 0, "old preferences default off");
+        assert_eq!(mounted.count(SURFACE), 1, "new code files default to lines");
+        assert!(mounted.labels.values().any(|name| name == "缩略图滚动位置"));
         assert_eq!(mounted.count(TRIGGER), 0);
         assert_eq!(mounted.count(RULER), 0);
 
+        let before = mounted.widths(&core, "texzi.editor.reading-column");
+        mounted.press(&mut core, "测试关闭缩略图");
+        assert_eq!(mounted.count(SURFACE), 0);
+        assert_eq!(mounted.count(TRIGGER), 0);
+        let off = mounted.widths(&core, "texzi.editor.reading-column");
+        assert!(off[1] > before[1], "off must release the code strip");
+        mounted.press(&mut core, "测试代码块");
+        assert_eq!(mounted.count(SURFACE), 1);
+        assert_eq!(mounted.widths(&core, "texzi.editor.reading-column"), before);
+        assert_eq!(mounted.count(RULER), 0);
         mounted.press(&mut core, "测试开启辅助区");
         let groups = mounted.left_edges(&core, GROUP);
         let panels = mounted.left_edges(&core, SURFACE);

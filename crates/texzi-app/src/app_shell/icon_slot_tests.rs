@@ -678,6 +678,107 @@ fn mounted_edition_changes_pilot_ink_in_place_and_reuses_line_for_save_as() {
 }
 
 #[test]
+fn scaled_settings_keep_folder_tabs_and_edits_independent() {
+    const WEST: &str = r"D:\west\notes";
+    const EAST: &str = r"D:\east\notes";
+    let mut app = Workbench::new(960.0);
+    let _entered = app._runtime.handle().clone();
+    let _guard = _entered.enter();
+    app.update(|shell, _| {
+        assert!(
+            shell
+                .settings
+                .apply(settings::UI_ZOOM, None, Some(205.into()))
+        );
+        shell.show_settings();
+    });
+    let shell = app.shell.clone();
+    let root = inspect(&mut app.core, move || {
+        assert!((shell.content_width() * 2.05 - 960.0).abs() < 0.01);
+        assert!((shell.rich_body_font_size() * 2.05 - font_size("richBody")).abs() < 0.01);
+        assert!((shell.source_font_size() * 2.05 - 16.0).abs() < 0.01);
+        shell.draft_dialog_host.node().unwrap()
+    });
+    let extent = app.core.measure(root).unwrap();
+    assert!(
+        (extent.frame.size.width.0 * 2.05 - 960.0).abs() < 2.1,
+        "{extent:?}"
+    );
+    let button = app.category_button("文件夹");
+    app.click(button);
+    assert!(
+        app.texts
+            .values()
+            .any(|s| s == crate::i18n::text("folders.empty"))
+    );
+    app.update(|shell, _| shell.workspace_history.set(vec![WEST.into()]));
+    let west = app.named(AccessibilityRole::Tab, WEST);
+    assert!(app.props[&west].accessibility.state.selected);
+    app.update(|shell, _| shell.workspace_history.set(vec![WEST.into(), EAST.into()]));
+    let scroll = *app
+        .props
+        .iter()
+        .find(|(_, p)| p.test_id.as_deref() == Some("texzi.settings.scroll"))
+        .unwrap()
+        .0;
+    let height = app.core.measure(scroll).unwrap().frame.size.height.0;
+    assert!(height >= 60.0, "settings viewport {height}");
+    let offset = |app: &mut Workbench, y: f32| {
+        app.core
+            .set_scroll_offset(scroll, point(px(0.0), px(y)), u32::MAX);
+        app.settle();
+    };
+    let edit = |app: &mut Workbench, value: &str| {
+        let mut pos = 0.0;
+        loop {
+            offset(app, pos);
+            if let Some((&input, _)) = app
+                .props
+                .iter()
+                .find(|(_, p)| p.test_id.as_deref() == Some("folders.limit"))
+            {
+                app.input(input, value);
+                break;
+            }
+            assert!(
+                pos + height < app.scroll_content[&scroll].height.0,
+                "no scan limit"
+            );
+            pos += height / 2.0;
+        }
+        offset(app, 0.);
+    };
+    let save = |app: &mut Workbench| {
+        offset(app, app.scroll_content[&scroll].height.0 - height);
+        app.click(app.owner_of_text("保存此目录规则"));
+        offset(app, 0.);
+    };
+    edit(&mut app, "3000");
+    app.click(app.named(AccessibilityRole::Tab, EAST));
+    edit(&mut app, "4000");
+    save(&mut app);
+    app.click(app.named(AccessibilityRole::Tab, WEST));
+    save(&mut app);
+    app.update(|shell, _| {
+        assert_eq!(
+            shell.settings.folder_rules(Path::new(WEST)).max_scan_files,
+            3000
+        );
+        assert_eq!(
+            shell.settings.folder_rules(Path::new(EAST)).max_scan_files,
+            4000
+        );
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+    });
+    assert!(app.core.measure(root).is_some());
+    app.category_button("常用");
+}
+
+#[test]
 fn mounted_bookshelf_settings_use_left_accent_and_group_names_without_headings() {
     let mut app = Workbench::new(960.0);
     app.update(|shell, _| {

@@ -31,6 +31,119 @@ fn ReadingColumnFixture() -> impl IntoElement {
 }
 
 #[component]
+fn SqlItalicColumns() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture("--历史\nSELECT 1;\n-- 历史记录，中文斜体 ABC\n历史\n"),
+        Some("ink.sql".into()),
+        Some(false),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+#[test]
+fn sql_italic_rows_keep_both_han_clusters_and_the_adjacent_code_line() {
+    use nsh_core::TextEngine;
+    use nsh_platform_windows::DWriteTextEngine;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let window = Size::new(px(1200.0), px(720.0));
+    let engine = Rc::new(DWriteTextEngine::default());
+    let mut core = Core::new(engine.clone(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<SqlItalicColumns>(|| ()));
+    let mut rows = HashMap::new();
+    let mut state = None;
+    for size in [16, 20, 24] {
+        if let Some((ref shell, _)) = state {
+            let prefs = Rc::<Shell>::clone(shell).settings.clone();
+            inspect(&mut core, move || {
+                assert!(prefs.apply(settings::FONT_SIZE, None, Some(size.into())))
+            });
+        }
+        settle_layout(&mut core, |item| match item {
+            MountItem::Text {
+                id,
+                text,
+                layout,
+                content,
+            } if text.text.contains("历史") || text.text.contains("SELECT 1;") => {
+                rows.insert(id, (text, layout, content));
+            }
+            MountItem::Delete { id } => {
+                rows.remove(&id);
+            }
+            _ => {}
+        });
+        if state.is_none() {
+            state = MOUNTED.with(|m| m.take());
+        }
+        let mut previous_bottom = 0.;
+        for sample in ["--历史", "SELECT 1;", "-- 历史记录，中文斜体 ABC", "历史"] {
+            let (&id, (text, layout, content)) = rows
+                .iter()
+                .find(|(_, (text, _, _))| text.visible_text() == sample)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {sample}: {:?}",
+                        rows.values()
+                            .map(|(t, _, _)| t.visible_text())
+                            .collect::<Vec<_>>()
+                    )
+                });
+            let frame = core.measure(id).unwrap();
+            let lines = engine.lines(layout);
+            assert_eq!(lines.len(), 1);
+            let line = &lines[0];
+            assert_eq!(line.end - line.start, sample.encode_utf16().count() as u32);
+            assert!(
+                frame.page.y.0 >= previous_bottom - 1.0,
+                "adjacent rows overlap at {size}: {sample}"
+            );
+            previous_bottom = frame.page.y.0 + frame.frame.size.height.0;
+            let start = sample.find("历史").unwrap_or_default() as u32;
+            let style = text.span_at(start).unwrap().style;
+            assert_eq!(style.italic, sample.starts_with("--"), "{sample}");
+            assert_eq!(style.font_size, px(size as f32));
+            for index in start..start + 2 {
+                let mut boxes = Vec::new();
+                engine.range_rects(layout, index..index + 1, &mut boxes);
+                assert_eq!(boxes.len(), 1);
+                let rect = boxes[0];
+                assert!(rect.size.width.0 > 0.0 && rect.size.height.0 > 0.0);
+                let center = rect.origin.y + rect.size.height * 0.5;
+                for (fraction, want) in [(0.2, index), (0.8, index + 1)] {
+                    assert_eq!(
+                        engine
+                            .hit_test(
+                                layout,
+                                Point::new(rect.origin.x + rect.size.width * fraction, center)
+                            )
+                            .offset,
+                        want
+                    );
+                }
+                // Typographic boxes only. The final ink can extend beyond
+                // these edges and requires a separate renderer/pixel check.
+                assert!(
+                    rect.origin.x.0 + rect.size.width.0 <= content.size.width.0 + 1.0,
+                    "{sample} at {size}: {rect:?} in {content:?}"
+                );
+            }
+        }
+    }
+}
+
+#[component]
 fn StickyToolbarFixture() -> impl IntoElement {
     let shell = Shell::new();
     let mut source = format!("{TOOLBAR_SCROLL_MARKER}\n\n# {TOOLBAR_FOLD_MARKER}\n\n");

@@ -1190,17 +1190,19 @@ impl Shell {
 
     fn source_font_size(&self) -> f32 {
         self.preference(settings::FONT_SIZE).as_u64().unwrap() as f32
+            / window_metrics::ui_scale(&self.settings)
     }
 
     fn rich_body_font_size(&self) -> f32 {
         let (size, scope) = self
             .settings
             .effective(settings::FONT_SIZE, self.root.get().as_deref());
-        if scope == "默认" {
+        let points = if scope == "默认" {
             font_size("richBody")
         } else {
             size.as_u64().unwrap() as f32
-        }
+        };
+        points / window_metrics::ui_scale(&self.settings)
     }
 
     fn source_font_family(&self, doc: &Document) -> String {
@@ -1603,7 +1605,7 @@ impl Shell {
             self.window
                 .state()
                 .map_or(880.0, |state| state.content_bounds.size.width.0)
-        })
+        }) / window_metrics::ui_scale(&self.settings)
     }
 
     fn content_height(&self) -> f32 {
@@ -1611,11 +1613,12 @@ impl Shell {
             self.window
                 .state()
                 .map_or(600.0, |state| state.content_bounds.size.height.0)
-        })
+        }) / window_metrics::ui_scale(&self.settings)
     }
 
     fn title_room(&self) -> f32 {
-        self.content_width() - self.window.title_bar().right.0
+        self.content_width()
+            - self.window.title_bar().right.0 / window_metrics::ui_scale(&self.settings)
     }
 
     fn quick_panel_width(&self) -> Points {
@@ -4928,6 +4931,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             return None;
         }
         window_metrics::responsive_client_width().and_then(|client| {
+            let client = client / window_metrics::ui_scale(&s.settings);
             let side = window_metrics::sidebar_width(client, s.sidebar_preference(), false);
             // Both group margins, the paper border and a rounding allowance.
             let width = client - metric("rail") - side - 2.0 * (4.0 + shell_border().0);
@@ -5891,6 +5895,7 @@ fn title_bar(
 ) -> impl IntoElement {
     let focus_scope = shell.goto_line.chrome_focus();
     let window = shell.window.clone();
+    let caption_scale = shell.settings.clone();
     let workspace = shell.clone();
     let search = shell.clone();
     let sidebar = shell.clone();
@@ -5916,7 +5921,7 @@ fn title_bar(
             .items_center()
             .h(px(metric("title")))
             .flex_shrink_0()
-            .pr(move || window.title_bar().right)
+            .pr(move || px(window.title_bar().right.0 / window_metrics::ui_scale(&caption_scale)))
             .border_b(shell_border)
             .border_color(shell_divider)
             .test_id("texzi.frame.caption")
@@ -6909,7 +6914,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let inset = s.clone();
     let compact = s.clone();
     let left = s.clone();
-    let right = s.window.clone();
+    let right = s.clone();
     view()
         .element_ref(&s.goto_line.chrome_focus())
         .accessibility_elements_hidden(spotlight_covers_controls(s.panel))
@@ -6929,7 +6934,11 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .pointer_events(PointerEvents::BoxNone)
                     .top_0()
                     .left(move || px(TITLE_ICON_WIDTH + left.title_workspace_slot()))
-                    .right(move || px(right.title_bar().right.0 + TITLE_DRAG_MIN))
+                    .right(move || {
+                        px(right.window.title_bar().right.0
+                            / window_metrics::ui_scale(&right.settings)
+                            + TITLE_DRAG_MIN)
+                    })
                     .h(px(metric("title")))
             },
         )
@@ -7386,10 +7395,21 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         .flatten()
                 })),
         );
+    let preferences = s.settings.clone();
+    let ui = computed(move || window_metrics::ui_scale(&preferences));
     crate::origami::mica_shell(view())
         .element_ref(&s.draft_dialog_host)
         .relative()
-        .size_full()
+        .flex_shrink_0()
+        .w(move || relative(1.0 / ui.get()))
+        .h(move || relative(1.0 / ui.get()))
+        .transform_origin(nsh_core::TransformOrigin {
+            x: relative(0.),
+            y: relative(0.),
+            z: px(0.),
+        })
+        .scale_x(move || ui.get())
+        .scale_y(move || ui.get())
         .text_color(|| color("ink-1"))
         .text_size(px(font_size("bodyUI")))
         .style_when(move || zen.get(), |style| style.bg(|| color("paper")))

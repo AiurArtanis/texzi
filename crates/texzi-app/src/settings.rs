@@ -17,6 +17,7 @@ pub const ICON_EDITION: &str = "appearance.iconEdition";
 pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
 pub const PALETTE: &str = "appearance.palette";
+pub const UI_ZOOM: &str = "appearance.uiZoom";
 pub const UI_FONT: &str = "appearance.uiFont";
 pub const BODY_FONT: &str = "editor.proseFont";
 pub const FONT_FAMILY: &str = "editor.monoFont";
@@ -43,6 +44,7 @@ pub const SPLIT_DIRECTION: &str = "workbench.splitDirection";
 pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
+pub const MINIMAP_STYLE: &str = "editor.minimapStyle";
 pub const RESTORE: &str = "session.restoreOnStartup";
 pub const DEFAULT_BLITZ_SHORTCUT: &str = "Ctrl+Win+B";
 pub const BLITZ_SHORTCUT: &str = "blitz.globalShortcut";
@@ -55,6 +57,7 @@ pub const ENABLED: &[&str] = &[
     THEME,
     PALETTE,
     ICON_EDITION,
+    UI_ZOOM,
     FONT_SIZE,
     UI_FONT,
     BODY_FONT,
@@ -77,6 +80,7 @@ pub const ENABLED: &[&str] = &[
     TAB_CLOSE,
     AUTO_SAVE,
     MINIMAP,
+    MINIMAP_STYLE,
     RESTORE,
     BLITZ_SHORTCUT,
     UPDATE_CHECK_ON_STARTUP,
@@ -155,6 +159,30 @@ pub fn definition(id: &str) -> &'static Value {
             LIST_SPACING:{"id":LIST_SPACING,"category":"Markdown","type":"enum","name":"列表间距","description":"仅改变富文本列表的垂直间距，不增删 Markdown 原文空行，纯文本模式不受影响。","scope":["user"],"default":"compact","apply":"立即生效","options":[{"value":"compact","label":"紧凑（默认）"},{"value":"loose","label":"松散"}]},
             ORDERED_STYLE:{"id":ORDERED_STYLE,"category":"Markdown","type":"enum","name":"有序列表编号样式","description":"仅改变富文本显示，不改写 Markdown 源码（复制带 Markdown 标记、撤销与导出照常）。","scope":["user"],"default":"cycle","apply":"立即生效","options":[{"value":"cycle","label":"按深度轮换（默认）"},{"value":"path","label":"层级路径"},{"value":"numeric","label":"各级数字"}]}
         }))[id];
+    }
+    if id == MINIMAP_STYLE {
+        static STYLE: OnceLock<Value> = OnceLock::new();
+        return STYLE.get_or_init(|| json!({
+            "id": MINIMAP_STYLE, "category": "编辑器", "type": "enum",
+            "name": "代码缩略图", "description": "在代码文件中显示行轮廓或代码块。关闭后不占用空间，不影响 Markdown 大纲。",
+            "options": [
+                {"value":"off","label":"关闭"},
+                {"value":"lines","label":"线条"},
+                {"value":"blocks","label":"代码块"}
+            ], "default":"lines", "scope":["user","workspaceLocal"]
+        }));
+    }
+    if id == UI_ZOOM {
+        static LEVELS: OnceLock<Value> = OnceLock::new();
+        return LEVELS.get_or_init(|| {
+            let options = [100, 115, 130, 145, 160, 175, 190, 205]
+                .map(|n| json!({"value":n, "label":format!("{n}%")}));
+            json!({
+                "id": UI_ZOOM, "category": "编辑器", "name": "UI 缩放",
+                "description": "按当前屏幕的系统比例缩放工作台控件和文字，不调整正文或代码字号。",
+                "type":"enum", "options":options, "default":100, "scope":["user"]
+            })
+        });
     }
     if id == TAB_DISPLAY_WIDTH {
         static STOPS: OnceLock<Value> = OnceLock::new();
@@ -381,6 +409,14 @@ fn effective(data: &Value, id: &str, root: Option<&Path>) -> (Value, &'static st
     if let Some(value) = scoped_value(&data["user"], id) {
         return (value, "用户");
     }
+    // Preserve an explicit opt-out in pre-style preferences, but not the
+    // old default of hiding both accessories on a fresh installation.
+    if id == MINIMAP_STYLE {
+        let (side, origin) = effective(data, MINIMAP, root);
+        if side == "off" && origin != "默认" {
+            return (side, origin);
+        }
+    }
     (definition(id)["default"].clone(), "默认")
 }
 
@@ -522,6 +558,33 @@ mod tests {
     }
 
     #[test]
+    fn ui_zoom_and_code_map_reopen_independently_of_font_and_outline() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let root = std::env::temp_dir().join(format!("texzi-ui-zoom-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let prefs = Settings::update_fixture(path.clone());
+        assert_eq!(prefs.effective(UI_ZOOM, None).0, 100);
+        assert!(!validate(UI_ZOOM, &json!(125)));
+        assert!(!folder_supported(UI_ZOOM));
+        for (key, value) in [
+            (FONT_SIZE, json!(17)),
+            (MINIMAP, json!("off")),
+            (UI_ZOOM, json!(205)),
+            (MINIMAP_STYLE, json!("blocks")),
+        ] {
+            assert!(prefs.apply(key, None, Some(value.clone())));
+        }
+        let opened = Settings::update_fixture(path.clone());
+        assert_eq!(opened.effective(UI_ZOOM, None).0, 205);
+        assert_eq!(opened.effective(FONT_SIZE, None).0, 17);
+        assert_eq!(opened.effective(MINIMAP_STYLE, None).0, "blocks");
+        assert_eq!(opened.effective(MINIMAP, None).0, "off");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_fonts_keep_scope_until_replaced_or_reset() {
         let root = Path::new("font-workspace");
         let mut data = json!({
@@ -588,6 +651,21 @@ mod tests {
                 (json!(mode), "用户")
             );
         }
+    }
+
+    #[test]
+    fn code_minimap_style_is_independent_of_the_markdown_outline() {
+        let mut data = empty();
+        assert_eq!(effective(&data, MINIMAP_STYLE, None).0, "lines");
+        change(&mut data, MINIMAP, None, Some(json!(false))).unwrap();
+        assert_eq!(effective(&data, MINIMAP_STYLE, None).0, "off");
+        change(&mut data, MINIMAP_STYLE, None, Some(json!("blocks"))).unwrap();
+        let path = Path::new(r"D:\notes");
+        change(&mut data, MINIMAP_STYLE, Some(path), Some(json!("lines"))).unwrap();
+        assert_eq!(effective(&data, MINIMAP_STYLE, Some(path)).0, "lines");
+        assert_eq!(effective(&data, MINIMAP_STYLE, None).0, "blocks");
+        assert_eq!(effective(&data, MINIMAP, None).0, "off");
+        assert!(!validate(MINIMAP_STYLE, &json!("right")));
     }
 
     #[test]
