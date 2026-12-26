@@ -44,9 +44,9 @@ use windows::{
                 FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_RECYCLEONDELETE,
                 FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
                 FOS_PICKFOLDERS, FileOpenDialog, FileOperation, FileSaveDialog, IFileDialog,
-                IFileOpenDialog, IFileOperation, IFileSaveDialog, ILClone, ILFindLastID,
-                ILRemoveLastID, IShellItem, SHCreateItemFromParsingName,
-                SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH, ShellExecuteW,
+                IFileOpenDialog, IFileOperation, IFileSaveDialog, IShellItem,
+                SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName,
+                SIGDN_FILESYSPATH, ShellExecuteW,
             },
             WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_SHOWNORMAL},
         },
@@ -509,9 +509,9 @@ fn open(path: &Path) -> windows::core::Result<()> {
 
 /// Shows the selected child of its containing folder, without renaming it.
 fn reveal(path: &Path) -> windows::core::Result<()> {
-    with_reveal_selection(path, |parent, children| {
-        // SAFETY: both lists live through this synchronous call in the request STA.
-        unsafe { SHOpenFolderAndSelectItems(parent, Some(children), 0) }
+    with_reveal_selection(path, |item, children, flags| {
+        // SAFETY: the absolute PIDL lives through this call in the request STA.
+        unsafe { SHOpenFolderAndSelectItems(item, children, flags) }
     })
 }
 
@@ -519,35 +519,31 @@ struct ShellList(*mut ITEMIDLIST);
 
 impl Drop for ShellList {
     fn drop(&mut self) {
-        // SAFETY: owns one COM task allocation, never a borrowed child.
+        // SAFETY: owns the COM task allocation returned by SHParseDisplayName.
         unsafe { CoTaskMemFree(Some(self.0.cast())) }
     }
 }
 
 fn with_reveal_selection(
     path: &Path,
-    select: impl FnOnce(*const ITEMIDLIST, &[*const ITEMIDLIST; 1]) -> windows::core::Result<()>,
+    select: impl FnOnce(
+        *const ITEMIDLIST,
+        Option<&[*const ITEMIDLIST]>,
+        u32,
+    ) -> windows::core::Result<()>,
 ) -> windows::core::Result<()> {
-    use windows::Win32::Foundation::{E_OUTOFMEMORY, E_UNEXPECTED};
-    // SAFETY: parse the checked name once. Shorten only the owned clone;
-    // ILFindLastID borrows its single relative child from the intact original.
+    let mut list = std::ptr::null_mut();
+    // SAFETY: a checked DOS/UNC name, with storage for one absolute PIDL.
     unsafe {
-        let mut list = std::ptr::null_mut();
         SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut list, 0, None)?;
-        if list.is_null() {
-            return Err(E_UNEXPECTED.into());
-        }
-        let original = ShellList(list);
-        let parent = ShellList(ILClone(original.0));
-        if parent.0.is_null() {
-            return Err(E_OUTOFMEMORY.into());
-        }
-        let child = ILFindLastID(original.0);
-        if child.is_null() || !ILRemoveLastID(Some(parent.0)).as_bool() {
-            return Err(E_UNEXPECTED.into());
-        }
-        select(parent.0, &[child])
     }
+    if list.is_null() {
+        return Err(windows::Win32::Foundation::E_UNEXPECTED.into());
+    }
+    let item = ShellList(list);
+    // cidl=0 asks Explorer to open the parent and select this exact item.
+    // A separate parent/child request could open the folder with no selection.
+    select(item.0, None, 0)
 }
 
 /// Moves `path` to the Recycle Bin, without asking or showing progress.
@@ -576,11 +572,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reveal_passes_one_relative_child_and_propagates_shell_failure() {
-        use windows::Win32::{
-            Foundation::E_ABORT,
-            UI::Shell::{ILCombine, SHGetPathFromIDListW},
-        };
+    fn reveal_passes_absolute_item_and_propagates_shell_failure() {
+        use windows::Win32::{Foundation::E_ABORT, UI::Shell::SHGetPathFromIDListW};
         std::thread::spawn(|| {
             with_com(|| {
                 let root = std::env::temp_dir().join(format!(
@@ -592,37 +585,36 @@ mod tests {
                         .as_nanos()
                 ));
                 std::fs::create_dir(&root).unwrap();
-                let target = root.join("西 乙,同名.md");
-                let other = root.join("东 甲,同名.md");
+                let folder = root.join("西 乙");
+                let other_folder = root.join("东 甲");
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::create_dir(&other_folder).unwrap();
+                let target = folder.join("同名, 文件.md");
+                let other = other_folder.join("同名, 文件.md");
                 std::fs::write(&target, b"target").unwrap();
                 std::fs::write(&other, b"other").unwrap();
                 let mut calls = 0;
-                let result = with_reveal_selection(&target, |parent, &[child]| {
+                let result = with_reveal_selection(&target, |item, children, flags| {
                     calls += 1;
-                    // SAFETY: both arguments are live for the callback. Recombine
-                    // them with the real Shell parser without opening Explorer.
-                    unsafe {
-                        let resolve = |id| {
-                            let mut path = [0u16; 260];
-                            assert!(SHGetPathFromIDListW(id, &mut path).as_bool());
-                            let end = path.iter().position(|c| *c == 0).unwrap();
-                            PathBuf::from(String::from_utf16(&path[..end]).unwrap())
-                                .canonicalize()
-                                .unwrap()
-                        };
-                        assert_eq!(resolve(parent), root.canonicalize().unwrap());
-                        assert_eq!(ILFindLastID(child).cast_const(), child);
-                        let joined = ShellList(ILCombine(Some(parent), Some(child)));
-                        assert!(!joined.0.is_null());
-                        assert_eq!(resolve(joined.0), target.canonicalize().unwrap());
-                        assert_ne!(resolve(joined.0), other.canonicalize().unwrap());
-                    }
+                    assert!(children.is_none());
+                    assert_eq!(flags, 0);
+                    let mut path = [0u16; 260];
+                    // SAFETY: the parser's PIDL is live for the callback.
+                    assert!(unsafe { SHGetPathFromIDListW(item, &mut path) }.as_bool());
+                    let end = path.iter().position(|c| *c == 0).unwrap();
+                    let actual = PathBuf::from(String::from_utf16(&path[..end]).unwrap())
+                        .canonicalize()
+                        .unwrap();
+                    assert_eq!(actual, target.canonicalize().unwrap());
+                    assert_ne!(actual, other.canonicalize().unwrap());
                     Err(E_ABORT.into())
                 });
                 assert_eq!(calls, 1);
                 assert_eq!(result.unwrap_err().code(), E_ABORT);
                 std::fs::remove_file(target).unwrap();
                 std::fs::remove_file(other).unwrap();
+                std::fs::remove_dir(folder).unwrap();
+                std::fs::remove_dir(other_folder).unwrap();
                 std::fs::remove_dir(root).unwrap();
             })
             .unwrap()

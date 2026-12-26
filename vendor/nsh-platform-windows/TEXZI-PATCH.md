@@ -328,13 +328,14 @@ including stale packets, missing markers, overlap and ordinary-stream rejection.
 
 ## Explorer selection (#252)
 
-The STA reveal request parses the checked DOS/UNC path once. It removes
-the last ID from an ILClone and passes the parent plus exactly one child
-borrowed from the original to SHOpenFolderAndSelectItems. Both allocations
-use CoTaskMemFree. Parser and dispatch failures propagate without retry.
-See explorer_selection_uses_the_inactive_tab_identity and
-reveal_passes_one_relative_child_and_propagates_shell_failure. The latter
-recombines the actual Shell lists without opening Explorer. Only an
+The STA reveal request parses the checked DOS/UNC path once with
+SHParseDisplayName and passes its absolute PIDL to SHOpenFolderAndSelectItems
+with cidl=0, no children and no flags. The parent/child form opened the
+right directory without selecting an item on Server 2025. CoTaskMemFree
+releases the list after the call. Parser and dispatch failures propagate
+without retry. See explorer_selection_uses_the_inactive_tab_identity and
+reveal_passes_absolute_item_and_propagates_shell_failure. The latter
+resolves the actual Shell PIDL without opening Explorer. Only an
 independent Explorer observation can verify visible selection.
 
 ## Italic text leaf overhang (#271)
