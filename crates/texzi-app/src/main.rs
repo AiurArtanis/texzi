@@ -326,7 +326,7 @@ mod app {
             ),
             platform::AppOptions {
                 title: WINDOW_TITLE.to_owned(),
-                app_id: "dev.texzi.tx00".to_owned(),
+                app_id: crate::app_shell::taskbar::app_id(),
                 size: (960, 640),
                 host_full_screen_shortcut: false,
                 work_area_window: Some(crate::app_shell::WORK_AREA_WINDOW),
@@ -357,6 +357,12 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
             workspace::StartupMode::RestoreAll
+        } else if let Some(route) = app_shell::taskbar::startup(&args) {
+            let Ok(route) = route else {
+                log::error!("Stale or invalid taskbar shortcut");
+                return std::process::ExitCode::from(2);
+            };
+            route
         } else {
             match workspace::parse_gui_args(args) {
                 Ok(startup) => startup,

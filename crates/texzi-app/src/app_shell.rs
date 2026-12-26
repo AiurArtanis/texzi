@@ -63,6 +63,7 @@ mod tab_scroll_tests;
 #[cfg(all(test, windows))]
 mod table_header_fill_tests;
 mod table_hud;
+pub(crate) mod taskbar;
 mod templates;
 mod text_transform_panel;
 mod title_menu;
@@ -2209,6 +2210,7 @@ impl Shell {
         );
     }
     fn remember(&self, path: &Path) {
+        taskbar::opened(path, false);
         self.recent.update(|paths| {
             paths.retain(|old| !old.as_os_str().eq_ignore_ascii_case(path.as_os_str()));
             paths.insert(0, path.to_path_buf());
@@ -2501,6 +2503,7 @@ impl Shell {
     fn show_folder(&self, path: PathBuf) {
         self.limited_scan.take();
         self.failed_root.set(None);
+        taskbar::opened(&path, true);
         workspace_menu::remember(self, &path);
         self.root.set(Some(path));
         self.sidebar.set(true);
@@ -5927,7 +5930,16 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
             &[("error", &error)],
         ));
     }
+    #[cfg(not(test))]
+    taskbar::watch(&shell);
     match startup {
+        StartupMode::TaskbarBlitz => {
+            let blitz = shell.blitz.clone();
+            spawn(async move {
+                let _ = next_frame().await;
+                blitz.open_internal();
+            });
+        }
         StartupMode::Explicit(request) => shell.open_launch_request(request),
         StartupMode::TabTransfer(token) => tab_handoff::receive(&shell, token),
         _ => {}

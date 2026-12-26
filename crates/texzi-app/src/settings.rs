@@ -54,6 +54,7 @@ pub const MINIMAP_STYLE: &str = "editor.minimapStyle";
 pub const RESTORE: &str = "session.restoreOnStartup";
 pub const DEFAULT_BLITZ_SHORTCUT: &str = "Ctrl+Win+B";
 pub const BLITZ_SHORTCUT: &str = "blitz.globalShortcut";
+pub const TASKBAR_HISTORY: &str = "workbench.taskbarHistory";
 pub const UPDATE_CHECK_ON_STARTUP: &str = "updates.checkOnStartup";
 pub const HUGE_FILE_THRESHOLD: &str = "performance.hugeFileThresholdMiB";
 pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
@@ -93,6 +94,7 @@ pub const ENABLED: &[&str] = &[
     MINIMAP_STYLE,
     RESTORE,
     BLITZ_SHORTCUT,
+    TASKBAR_HISTORY,
     UPDATE_CHECK_ON_STARTUP,
     HUGE_FILE_THRESHOLD,
     PAGED_PREVIEW_LINES,
@@ -104,6 +106,7 @@ pub fn definition(id: &str) -> &'static Value {
         id,
         BLITZ_SHORTCUT
             | MERMAID_PREVIEW
+            | TASKBAR_HISTORY
             | UPDATE_CHECK_ON_STARTUP
             | BOOKSHELF_DESK_SHARE
             | UI_FONT
@@ -151,6 +154,17 @@ pub fn definition(id: &str) -> &'static Value {
                     "description": "在富文本的 Mermaid 代码块下离线显示图表。关闭后只显示源码。",
                     "type": "boolean", "options": [{"label":"on","value":true},{"label":"off","value":false}],
                     "default": true, "apply":"立即生效", "scope":["user"]
+                },
+                TASKBAR_HISTORY: {
+                    "id": TASKBAR_HISTORY,
+                    "category": "窗口与标签",
+                    "name": "任务栏最近资料",
+                    "description": "允许 Windows 在 Texzi 的跳转列表中记录和展示新打开的本地文件与文件夹。关闭会清除本入口的历史，固定项由你管理。",
+                    "type": "boolean",
+                    "options": [{"label": "on", "value": true},{"label": "off", "value": false}],
+                    "default": false,
+                    "apply": "立即生效",
+                    "scope": ["user"]
                 },
                 UPDATE_CHECK_ON_STARTUP: {
                     "id": UPDATE_CHECK_ON_STARTUP,

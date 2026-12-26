@@ -55,6 +55,7 @@ pub enum StartupMode {
     RestoreWindow(String),
     Explicit(StartupLaunchRequest),
     TabTransfer(String),
+    TaskbarBlitz,
 }
 
 #[derive(Debug, PartialEq, Eq)]
