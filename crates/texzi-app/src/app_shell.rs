@@ -4,6 +4,7 @@ mod activity_geometry_tests;
 mod blitz;
 #[cfg(windows)]
 pub(crate) use blitz::{BLITZ_KEYBOARD_INPUT_ID, WORK_AREA_WINDOW};
+mod bookmarks;
 mod bookshelf;
 mod bookshelf_new_file;
 mod breadcrumbs;
@@ -20,6 +21,7 @@ mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+mod reading;
 use sidebar_search::results;
 mod hints;
 #[cfg(all(test, windows))]
@@ -27,6 +29,7 @@ mod icon_slot_tests;
 mod language_picker;
 mod large_file;
 mod line_endings;
+mod link_completion;
 mod list_display;
 mod mode_switch;
 pub(crate) mod notifications;
@@ -359,6 +362,7 @@ struct Document {
     import_complete: Cell<bool>,
     body: ElementRef,
     page_zoom: workspace_motion::PageZoom,
+    reading: reading::State,
     auxiliary: outline_panel::PaneState,
 }
 // Use the tested, opaque contrast pair only on syntax-highlighted source.
@@ -744,6 +748,7 @@ struct Shell {
     quick_scope: Signal<QuickScope>,
     quick_all_miss: Signal<bool>,
     quick_generation: Cell<u64>,
+    link_index_epoch: Cell<u64>,
     quick_focus_origin: RefCell<Option<QuickFocusOrigin>>,
     quick_command: ComponentRef<nsh_base::Command>,
     quick_composing: Signal<bool>,
@@ -1307,6 +1312,7 @@ impl Shell {
             quick_scope: signal(QuickScope::All),
             quick_all_miss: signal(false),
             quick_generation: Cell::new(0),
+            link_index_epoch: Cell::new(0),
             quick_focus_origin: RefCell::new(None),
             quick_command: component_ref(),
             quick_composing: signal(false),
@@ -1926,6 +1932,7 @@ impl Shell {
             import_complete: Cell::new(false),
             body: self.owner.run(element_ref),
             page_zoom: self.owner.run(workspace_motion::PageZoom::new),
+            reading: Default::default(),
             auxiliary: self.owner.run(outline_panel::PaneState::new),
         })
     }
@@ -2062,6 +2069,7 @@ impl Shell {
                                 pinned: pin,
                             },
                         );
+                        bookmarks::moved(&shell, &old, &new);
                         shell.bind_saved_path(&doc, &new);
                         changed = true;
                     }
@@ -2996,6 +3004,7 @@ impl Shell {
         });
     }
     fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
+        bookmarks::saved(self, doc, path);
         self.pin_file_location(doc.id, path);
         save_status::show_clock(self, doc.id);
         self.last_save_receipt.set(Some(save_status::SaveReceipt {
@@ -3665,6 +3674,7 @@ impl Shell {
         let controls = RichControlSet::new(&gate, &source);
         let wrap = signal(doc.wrap.get());
         Ok(Rc::new(Document {
+            reading: Default::default(),
             id: doc.id,
             untitled_number: Cell::new(doc.untitled_number.get()),
             path: doc.path,
@@ -4383,6 +4393,9 @@ impl Shell {
                         (retiring_rich && doc.displayed_rich() && doc.gate.session().is_focused())
                             .then(|| shell.goto_line.focus_epoch());
                     let viewport_top = doc.viewport_caret_top();
+                    let reading = (!restore_position && viewport_top.is_none())
+                        .then(|| reading::capture_mode(&doc))
+                        .flatten();
                     let trace = std::env::var_os("TEXZI_TRACE_IME").as_deref()
                         == Some(std::ffi::OsStr::new("1"));
                     if trace {
@@ -4419,7 +4432,7 @@ impl Shell {
                             && (!retiring_rich || retiring_focus == Some(focus_epoch));
                         if target_rich {
                             if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
-                                if !restore_position {
+                                if !restore_position && !reading::restore_mode(&doc, reading) {
                                     api.reveal_primary_caret(viewport_top);
                                 }
                                 if active {
@@ -4427,7 +4440,9 @@ impl Shell {
                                 }
                             }
                         } else if let Some(api) = doc.reference.api::<EditorApi>() {
-                            api.reveal_primary_caret(viewport_top);
+                            if !reading::restore_mode(&doc, reading) {
+                                api.reveal_primary_caret(viewport_top);
+                            }
                             if active {
                                 api.focus();
                             }
@@ -4848,6 +4863,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             && shell.current().is_some_and(|d| Rc::ptr_eq(&d, &pane))
     });
     provide_context(doc.source.buffer());
+    reading::bind(&s, &doc);
     let document = doc.id;
     let reference = doc.reference;
     let rich_reference = doc.rich_reference;
@@ -5373,7 +5389,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.line_number = Some("text-(--muted-readable)".into());
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
                 classes.active_line = Some("bg-(--paper-active-line)".into());
+                let links = link_completion::Provider::new(&source_focus_shell, &source_focus_doc);
                 let editor = nsh_base::editor::editor()
+                    .completion(move || markdown.get())
+                    .completion_trigger_characters(vec!["](".into(), "#".into(), "/".into(), ".".into(), " ".into(), "\\".into()])
+                    .on_completion_request(move |request: &nsh_base::editor::EditorCompletionRequest| links.request(request))
                     .styles(move || source_selection_style(syntax.get()))
                     .application_shortcuts(move || shortcut_table.with(shortcut_routes::retired_editor_keys))
                     .initial_scroll_offset(initial_scroll)
@@ -6167,6 +6187,16 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
                     .into_element(),
                 );
             }
+            let saved = shell.clone();
+            entries.push(
+                breadcrumbs::file_row("history", bookmarks::title().into(), false)
+                    .accessibility_label(bookmarks::title())
+                    .on_select(move |_: &()| {
+                        saved.open_spotlight(QuickScope::All);
+                        saved.palette_query.set(bookmarks::title().into());
+                    })
+                    .into_element(),
+            );
             scroll().max_h(px(142.0)).child(
                 view()
                     .w_full()

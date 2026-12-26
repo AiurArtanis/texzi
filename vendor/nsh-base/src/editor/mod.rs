@@ -622,6 +622,30 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
+    /// Observe the laid-out source reading row. Unlike scroll_offset, this
+    /// subscribes to scrolling, the initial-offset acknowledgement, and (away
+    /// from the document start) changes to the displayed text.
+    pub fn observe_reading_top(&self) -> Option<f32> {
+        self.ed.initial_y.get();
+        self.ed.initial_x.get();
+        let y = self.ed.scroll_y.get().0;
+        if y > 0.5 {
+            self.ed.text_rev.get();
+        }
+        (!self.initial_scroll_pending()).then_some(y)
+    }
+
+    /// Present a list whose custom ranges expire with their application context.
+    pub fn present_guarded_completions(
+        &self,
+        id: u32,
+        items: Vec<EditorCompletionItem>,
+        current: impl Fn() -> bool + 'static,
+    ) {
+        self.ed.present_completions(id, items, true);
+        self.ed.guard_completions(id, std::rc::Rc::new(current));
+    }
+
     /// Mounted input identity only, without accessing its text.
     pub fn input_node(&self) -> Option<nsh_core::NodeId> {
         self.ed.input.node()

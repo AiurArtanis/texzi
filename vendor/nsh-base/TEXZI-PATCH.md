@@ -289,3 +289,20 @@ selection. An active IME composition, bidi text, grapheme extensions,
 tabs, syntax and decorated spans retain whole-row rendering. Check End,
 type, delete and Home using single_line_reaches_last_word_and_returns_home,
 and the overlap / hit tests in editor::display.
+
+## Source link completion guard (#210)
+
+EditorApi::present_guarded_completions pairs an application validity check
+with a completion request ID. Recheck it before accepting any custom range
+(mouse or keyboard). A stale response cannot replace a newer guard. The
+ordinary completion API, selection mapping and undo transaction are unchanged.
+Exercise the mounted reading_link_completion tests on changes to this path.
+
+## Per-view reading position (#208)
+
+EditorApi::observe_reading_top subscribes to the source viewport and
+startup scroll acknowledgement, and to displayed text changes below the
+top. RichEditorApi::observe_reading_top watches startup and scroll without
+looking up visible geometry at the top. Neither operation changes a
+selection or content.
+The app follows edits with the Store's receipt mapping.

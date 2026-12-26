@@ -1387,6 +1387,38 @@ impl Settings {
             .with(|data| crate::i18n::Language::from_setting(data["user"][UI_LANGUAGE].as_str()))
     }
 
+    pub(crate) fn has_reading_marks(&self) -> bool {
+        self.data.with_untracked(|data| {
+            data["readingBookmarks"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
+    }
+    pub(crate) fn reading_marks<T: serde::de::DeserializeOwned>(&self) -> Vec<T> {
+        self.data.with(|data| {
+            serde_json::from_value(data["readingBookmarks"].clone()).unwrap_or_default()
+        })
+    }
+    pub(crate) fn edit_reading_marks<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        edit: impl FnOnce(&mut Vec<T>) -> bool,
+    ) -> io::Result<bool> {
+        let mut changed = false;
+        let data = self.write_settings(|data| {
+            let mut rows = match data.get("readingBookmarks") {
+                None => Vec::new(),
+                Some(raw) => serde_json::from_value(raw.clone())?,
+            };
+            changed = edit(&mut rows);
+            if changed {
+                data["readingBookmarks"] = serde_json::to_value(rows)?;
+            }
+            Ok(())
+        })?;
+        self.data.set(data);
+        Ok(changed)
+    }
+
     pub(crate) fn update_preferences(&self) -> UpdatePreferences {
         self.data.with(read_update_preferences)
     }

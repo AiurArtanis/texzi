@@ -68,7 +68,7 @@ enum Side {
 pub(super) struct PaneState {
     width: Signal<f32>,
     height: Signal<f32>,
-    rich_reading_view: Signal<Option<nsh_core::NodeId>>,
+    pub(super) rich_reading_view: Signal<Option<nsh_core::NodeId>>,
     outline_width: Signal<f32>,
     outline_hovered: Signal<bool>,
     collapsed: Signal<bool>,

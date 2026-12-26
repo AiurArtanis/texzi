@@ -634,6 +634,7 @@ impl FolderPins {
 }
 
 fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
+    super::bookmarks::moved(s, &old.path, target);
     // A newly opened tab has its own binding, even if it is a hard link
     // to the moved document. Only the original view set follows this move.
     s.recent

@@ -444,6 +444,14 @@ impl RichOwner {
         let previous = self.status.get_untracked();
         let url = match self.link_address(target)? {
             rich_links::LinkAddress::Web(url) => url,
+            rich_links::LinkAddress::Markdown(href) => {
+                return self
+                    .request_markdown(href.to_owned())
+                    .then_some(())
+                    .ok_or_else(|| {
+                        crate::i18n::text("wiki.theDestinationTextIsNotAvailableYet").to_owned()
+                    });
+            }
             rich_links::LinkAddress::Pdf(name) => {
                 let snapshot = self.native.snapshot()?;
                 if snapshot.revision != self.revision.get_untracked()

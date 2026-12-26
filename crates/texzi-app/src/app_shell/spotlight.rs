@@ -475,7 +475,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     command_shell.settings.app_shortcuts().apply(&mut registry);
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
-                        return palette_commands(&command_shell, &registry, &folded, false);
+                        let mut items=palette_commands(&command_shell, &registry, &folded, false);
+                        items.extend(query.with(|q|bookmarks::items(&command_shell,q)));
+                        return items;
                     }
                     let active = scope.get();
                     if !spotlight || active == QuickScope::Files {
@@ -503,6 +505,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     items.extend(commands.into_iter()
                         .filter(|item| active != QuickScope::All || !QUICK_ACTIONS.contains(&item.id.as_ref()))
                         .map(|item| item.group(crate::i18n::text("spotlight.commands"))));
+                    items.extend(query.with(|q|bookmarks::items(&command_shell,q)));
                     items.extend(settings.iter().cloned().map(|item| item.group(crate::i18n::text("spotlight.commands"))));
                     items
                 })
@@ -702,6 +705,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                 .on_select(move |id: &SharedString| {
                     if composing.get() || nested.active() {
                         return;
+                    }
+                    if let Some(action)=id.strip_prefix("reading:"){
+                        return bookmarks::run(&run,action);
                     }
                     let command = id.strip_prefix("action:").unwrap_or(id);
                     if spotlight && matches!(command, "texzi.edit.selectAll" | "texzi.selection.line")
