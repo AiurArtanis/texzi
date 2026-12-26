@@ -1366,6 +1366,9 @@ fn selection_source_point(p: &Projection, pos: usize, collapsed: bool) -> Option
 /// a change to an opaque block. Selection-only transactions have no steps.
 fn protect_raw_blocks(p: &Projection, transactions: &[Transaction]) -> Result<(), String> {
     use nsh_base::rich_editor::transform::{Mappable, ReplaceStep};
+    if p.opaque_free.get().is_some() {
+        return Ok(());
+    }
     let mut offset = 0;
     let mut protected = Vec::new();
     for block in &p.blocks {
@@ -1376,6 +1379,7 @@ fn protect_raw_blocks(p: &Projection, transactions: &[Transaction]) -> Result<()
         offset = end;
     }
     if protected.is_empty() {
+        p.opaque_free.get_or_init(|| ());
         return Ok(());
     }
     for transaction in transactions {
@@ -2310,6 +2314,7 @@ mod tests {
     use super::*;
     use nsh_base::editor::ExternalEditKind;
     use nsh_base::rich_editor::state::TextSelection;
+    mod opaque_proof;
     mod tag_lifetime;
     mod terminal_break;
     fn run(f: impl FnOnce()) {

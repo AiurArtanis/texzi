@@ -199,10 +199,13 @@ pub(super) fn project(
     if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
         log::info!("RICH_PROJECTION action=local_insert bytes={}", text.len());
     }
-    Some((
-        (at..to, text.into()),
-        rebuilt(next, source, blocks, literal_footnotes),
-    ))
+    let mut updated = rebuilt(next, source, blocks, literal_footnotes);
+    if kind == BlockKind::Paragraph {
+        // The target was non-opaque, reimported as a paragraph, and all
+        // other blocks were checked and cloned without changing their kind.
+        updated.opaque_free = current.opaque_free.clone();
+    }
+    Some(((at..to, text.into()), updated))
 }
 
 fn rebuilt(
@@ -215,6 +218,7 @@ fn rebuilt(
         source,
         doc: next.clone(),
         blocks,
+        opaque_free: Default::default(),
         paragraph_lines: Default::default(),
         handle_siblings: Default::default(),
         footnote_index: Default::default(),
@@ -282,7 +286,9 @@ impl Projection {
         );
         let step = ReplaceStep::new(pos, pos, slice, false);
         let next = step.apply(previous).ok()?;
-        let ((range, inserted), projected) = project(self, &next, &step)?;
+        let ((range, inserted), mut projected) = project(self, &next, &step)?;
+        // A peer refresh starts with its own guard, just like a cold import.
+        projected.opaque_free.take();
         (range == (at..at) && inserted == text && projected.source == source).then_some(projected)
     }
 }
