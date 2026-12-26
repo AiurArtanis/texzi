@@ -5,8 +5,12 @@
 
 use super::*;
 
-const MIN: usize = 256 * 1024;
-const WINDOW: usize = 32 * 1024;
+// Below this size the extra native probes can cost more than full layout.
+const MIN: usize = 768 * 1024;
+// Very short layouts can use different fallback runs. Never leave a short
+// last fragment, and never sub-divide into the small-layout regime.
+const MIN_WINDOW: usize = 32 * 1024;
+const WINDOW: usize = 48 * 1024;
 const LOOKAHEAD: usize = 512;
 
 /// Attached only to the Prepared that owns this text, font and direction.
@@ -47,14 +51,8 @@ pub(super) fn eligible(t: &AttributedText, rtl: bool, len: usize) -> bool {
         && t.text
             .contains(|ch: char| matches!(ch, '\u{4e00}'..='\u{9fff}'))
         && t.text.chars().all(|ch| match ch {
-            'A'..='Z'
-            | 'a'..='z'
-            | '0'..='9'
-            | ' '
-            | '|'
-            | '\u{4e00}'..='\u{9fff}'
-            | '\u{1f600}'..='\u{1f64f}' => true,
-            _ => false,
+            ' '..='~' | '\u{4e00}'..='\u{9fff}' | '\u{1f600}'..='\u{1f64f}' => true,
+            punctuation => "，。！？：；、（）“”‘’《》·…—".contains(punctuation),
         })
 }
 
@@ -118,7 +116,7 @@ fn matches_run(a: &RawRun, b: &RawRun) -> bool {
 }
 
 fn window_end(text: &[u16], from: usize) -> Option<usize> {
-    if text.len() - from <= WINDOW + LOOKAHEAD {
+    if text.len() - from <= WINDOW + LOOKAHEAD + MIN_WINDOW {
         return Some(text.len());
     }
     ((from + WINDOW)..(from + WINDOW + LOOKAHEAD)).find(|&k| text[k - 1] == 32 && strong(text[k]))
@@ -155,7 +153,7 @@ pub(super) fn plan(engine: &DWriteTextEngine, p: &Prepared, width: f32) -> Optio
             for (i, line) in lines.iter().enumerate().rev() {
                 next -= line.length as usize;
                 if i + 3 <= lines.len()
-                    && next >= from + WINDOW / 2
+                    && next >= from + MIN_WINDOW
                     && p.text[next - 1] == 32
                     && strong(p.text[next])
                 {
@@ -257,7 +255,7 @@ mod tests {
 
     #[test]
     fn complex_context_stays_on_the_original_path() {
-        let mut s = "abc 汉字 ".repeat(45_000);
+        let mut s = "abc 汉字 ".repeat(120_000);
         let n = s.len();
         for suffix in [
             "e\u{301}",
@@ -268,7 +266,7 @@ mod tests {
             "\r",
             "\n",
             "\t",
-            "。",
+            "\u{ad}",
             "\u{fe0f}",
         ] {
             s.truncate(n);
@@ -314,11 +312,11 @@ mod tests {
     }
 
     fn oracle(engine: &DWriteTextEngine, t: &AttributedText, width: f32, require_join: bool) {
-        let run = |windowed| {
+        let run = |windowed: bool| {
             let start = Instant::now();
             let mut p = engine.prepare(t);
-            assert!(p.long_ltr);
-            p.long_ltr = windowed;
+            assert_eq!(p.long_ltr, p.text.len() >= MIN);
+            p.long_ltr &= windowed;
             let size = engine.measure(&p, Some(px(width)));
             let measured = start.elapsed();
             let layout = engine.layout(&p, size);
@@ -429,5 +427,32 @@ mod tests {
         // safe seam, so compare the complete fallback in that case too.
         let another = "English 中文 上海 abc23 12345678 汉 字   ".repeat(8_500);
         oracle(&engine, &sample(&another, 19.5, false), 721.25, false);
+        oracle(
+            &engine,
+            &sample(&another.repeat(3), 19.5, false),
+            721.25,
+            true,
+        );
+        let para = "清晨，江边起了雾。 Last night, I left my notebook on the desk. 我在窗边写下今天的日程：沿江走一段，回家整理照片，再给朋友写信。 At noon I will take the train and call home. ";
+        for (id, signature, n, expect) in [
+            ("brief", "", 3000, false),
+            ("plain", "", 9000, true),
+            ("briefSmile", "😀 ", 3000, false),
+            ("smile", "😀 ", 9000, true),
+            (
+                "denseSmile",
+                "今天开心 😀 去公园！ 😀 一起散步 😀 ",
+                9000,
+                true,
+            ),
+        ] {
+            eprintln!("CASE {id}");
+            let body = format!("{para}{signature}").repeat(n);
+            let mut t = sample(&body, 14.5, false);
+            t.spans[0].style.font_family = Some(nsh_core::FontFamily::new("system-ui"));
+            oracle(&engine, &t, 586., expect);
+        }
+        let han = "长江流域风景宜人，春季最适合出门游玩。 早晨我们在河边喝了杯咖啡，便沿着林间小道去车站。 ".repeat(21000);
+        oracle(&engine, &sample(&han, 14.5, false), 586., false);
     }
 }
