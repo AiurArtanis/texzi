@@ -2001,7 +2001,9 @@ mod tests {
         assert_ne!(&taskbar.disk.path, &old_path);
         assert!(!directory.join("401.lock").exists());
         assert_eq!(fs::read(&old_path).unwrap(), old_bytes);
+        let blitz_lock = taskbar.disk.path.with_extension("lock");
         drop(taskbar);
+        fs::remove_file(blitz_lock).unwrap();
 
         let startup = StartupMode::Explicit(crate::workspace::StartupLaunchRequest {
             workspace: Some(directory.join("B")),

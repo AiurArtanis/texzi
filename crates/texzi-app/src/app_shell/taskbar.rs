@@ -167,7 +167,7 @@ pub(super) fn opened(path: &Path, folder: bool) {
 }
 
 pub(super) fn watch(shell: &Rc<Shell>) {
-    use nsh_core::prelude::*;
+    use nsh_core::prelude::effect;
     let Some(instance) = instance() else { return };
     let tx = QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
