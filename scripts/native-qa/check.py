@@ -1205,7 +1205,7 @@ def exercise(returned):
 # Disposable GitHub Windows Server only. No SPI operation in prepare.
 from contextlib import contextmanager
 
-SCOPE_SCENE = "cal226-wheel"
+SCOPE_SCENE = "active226-wheel"
 SCOPE_REF = "refs/heads/codex/v073-qa"
 SCOPE_PATH = ".github/workflows/tx00.yml"
 SCOPE_LABEL = "Isolated synthetic wheel observation"
