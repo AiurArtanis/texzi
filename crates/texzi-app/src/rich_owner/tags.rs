@@ -27,7 +27,9 @@ impl PluginSpec for Tags {
         if !owner.session.state().doc().ptr_eq(state.doc()) {
             return None;
         }
-        let revision = owner.revision.get_untracked();
+        // A retained session can still request decorations while its reactive
+        // scope is being torn down. Don't serve a cached set after disposal.
+        let revision = nsh_core::element::untracked(|| owner.revision.try_get())?;
         let mut last = self.last.lock().ok()?;
         if let Some((saved, set)) = last.as_ref()
             && *saved == revision

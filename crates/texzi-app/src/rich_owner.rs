@@ -1452,6 +1452,9 @@ pub(crate) struct FocusSelection {
 }
 
 pub struct ModeGate {
+    // A command may outlive the menu or button that initiated it. The
+    // projected editor's signals and Store subscription belong to this gate.
+    reactive_owner: Owner,
     wiki_images: RefCell<Arc<crate::rich_projection::wiki_images::Scope>>,
     auto_cjk_spacing: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
@@ -1518,6 +1521,7 @@ impl ModeGate {
     }
     pub fn new(source: Rc<NativeView>, rich: Rc<NativeView>) -> Rc<Self> {
         Rc::new(Self {
+            reactive_owner: Owner::current(),
             wiki_images: RefCell::default(),
             pdf_document_path: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
@@ -1959,7 +1963,7 @@ impl ModeGate {
         if self.rich_mode.get() {
             return Ok(());
         }
-        let next = prepare()?;
+        let next = self.reactive_owner.run(prepare)?;
         next.pdf_document_path.set(self.pdf_document_path.get());
         next.auto_cjk_spacing.set(self.auto_cjk_spacing.get());
         next.slash_trigger.set(self.slash_trigger.get());
@@ -2267,6 +2271,7 @@ mod tests {
     use super::*;
     use nsh_base::editor::ExternalEditKind;
     use nsh_base::rich_editor::state::TextSelection;
+    mod tag_lifetime;
     mod terminal_break;
     fn run(f: impl FnOnce()) {
         let runtime = nsh_core::element::Runtime::default();
