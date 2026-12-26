@@ -64,7 +64,7 @@
   "blitz.thisShortcutIsNotRegisteredYet": "Texzi 尚未注册当前快捷键。",
   "blitz.unregistered": "系统未注册闪写快捷键，请检查占用。",
   "blitz.waitingForTexziToRegisterThisShortcut": "等待 Texzi 注册当前快捷键。",
-  "blitz.windowsCouldNotRegisterTheUse1409": "Windows 拒绝注册当前快捷键，组合已被占用（1409）。",
+  "blitz.windowsCouldNotRegisterTheUse1409": "快捷键已被占用（1409）。请退出其他实例或占用程序后重启 Texzi，或更换组合。",
   "blitz.writeAThought": "写下想法…",
   "blitz.writebackTargetUnavailable": "回填目标不可用",
   "block.bulletedList": "无序列表",

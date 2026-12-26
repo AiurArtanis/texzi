@@ -64,7 +64,7 @@
   "blitz.thisShortcutIsNotRegisteredYet": "This shortcut is not registered yet.",
   "blitz.unregistered": "Windows could not register the Blitz shortcut. Check for conflicts.",
   "blitz.waitingForTexziToRegisterThisShortcut": "Waiting for Texzi to register this shortcut.",
-  "blitz.windowsCouldNotRegisterTheUse1409": "Windows could not register the shortcut. It is already in use (1409).",
+  "blitz.windowsCouldNotRegisterTheUse1409": "Shortcut already in use (1409). Close other instances or the conflicting app and restart Texzi, or change the shortcut.",
   "blitz.writeAThought": "Write a thought…",
   "blitz.writebackTargetUnavailable": "Writeback target unavailable",
   "block.bulletedList": "Bulleted List",

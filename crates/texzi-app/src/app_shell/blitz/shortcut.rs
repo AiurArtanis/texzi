@@ -77,6 +77,7 @@ pub(super) fn install(
         else {
             return;
         };
+        probe::warm_client();
         if untracked(|| blitz.feedback.try_get()).flatten() == Some(Feedback::ShortcutUnavailable) {
             let _ = blitz.feedback.try_set(None);
         }
