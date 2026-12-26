@@ -164,8 +164,10 @@ impl FirstClaim {
     ) -> Option<bool> {
         match self.stage() {
             8 if draft_foreground() => None,
-            0 | 8 if current() => Some(true),
             0 | 8 => {
+                if current() {
+                    return Some(true);
+                }
                 // Remember a real departure even if the engine has not yet
                 // received this answer when first_show tries the guard.
                 self.0.store(3, Ordering::Release);
