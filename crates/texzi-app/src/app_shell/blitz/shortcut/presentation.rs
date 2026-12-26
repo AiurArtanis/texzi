@@ -154,6 +154,28 @@ impl FirstClaim {
         self.stage() == 8
     }
 
+    // Called on the same UI queue as prepare and first_show. Once prepare
+    // starts, it owns both source rechecks and the sole activation attempt.
+    // A queued monitor must not interpret the resulting handoff as a loss.
+    pub(in crate::app_shell::blitz) fn observe_before_show(
+        &self,
+        draft_foreground: impl FnOnce() -> bool,
+        current: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        match self.stage() {
+            8 if draft_foreground() => None,
+            0 | 8 if current() => Some(true),
+            0 | 8 => {
+                // Remember a real departure even if the engine has not yet
+                // received this answer when first_show tries the guard.
+                self.0.store(3, Ordering::Release);
+                Some(false)
+            }
+            3 => Some(false),
+            _ => None,
+        }
+    }
+
     pub(super) fn prepare(
         &self,
         opening: Opening,
@@ -280,6 +302,36 @@ mod tests {
         point: (5, 6),
         held: 7,
     };
+    #[test]
+    fn a_late_source_poll_cannot_undo_a_native_handoff_or_revive_a_lost_source() {
+        let claim = FirstClaim::default();
+        assert_eq!(claim.observe_before_show(|| false, || true), Some(true));
+        // A poll queued while the source still held focus runs only after
+        // first_show on this queue. It cannot re-read the old HWND.
+        for phase in [1, 8] {
+            claim.0.store(phase, Ordering::Release);
+            assert_eq!(
+                claim.observe_before_show(|| true, || panic!("already claimed")),
+                None
+            );
+        }
+        assert!(claim.requested());
+        // The OS request alone is insufficient: a third foreground is final.
+        assert_eq!(claim.observe_before_show(|| false, || false), Some(false));
+        assert_eq!(claim.observe_before_show(|| true, || true), Some(false));
+        assert!(!claim.requested());
+
+        let lost = FirstClaim::default();
+        assert_eq!(lost.observe_before_show(|| false, || false), Some(false));
+        assert_eq!(lost.observe_before_show(|| true, || true), Some(false));
+        assert!(
+            lost.0
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        );
+        assert!(!lost.requested());
+    }
+
     #[test]
     fn cold_open_accepts_only_releases_and_a_local_record_boundary() {
         let half = Stamp {

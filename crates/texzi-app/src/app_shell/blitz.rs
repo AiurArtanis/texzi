@@ -1726,6 +1726,7 @@ impl Blitz {
             let requested = nsh_core::time::now();
             let deadline = requested + FIRST_PRESENT_LIMIT;
             let first = self.first_claimed.borrow().clone();
+            let watch = first.clone();
             // Native first_show drains and paints before the first visible
             // report. While waiting, never reacquire a departed source.
             let early = Rc::new(Cell::new(false));
@@ -1741,20 +1742,44 @@ impl Blitz {
                     if generation != owner.generation.get() || slot.borrow().is_none() {
                         return;
                     }
-                    if windows::active_blitz(owner.native_title.get()).is_some() {
+                    let current = if let Some(claim) = watch.clone() {
+                        // Serialize the pre-show observation with the OS request.
+                        // Do not hold a borrow or the activation guard across await.
+                        let Some(original) = slot.borrow().clone() else {
+                            return;
+                        };
+                        let result = run_on_main_thread(move || {
+                            claim.observe_before_show(
+                                || {
+                                    registration
+                                        .and_then(|r| r.draft_focus_snapshot())
+                                        .is_some_and(|(_, foreground, ..)| foreground)
+                                },
+                                || original.is_current(),
+                            )
+                        })
+                        .await;
+                        if generation != owner.generation.get() || slot.borrow().is_none() {
+                            return;
+                        }
+                        match result {
+                            Ok(None) => return, // Native guard owns the transition.
+                            Ok(Some(same)) => same,
+                            Err(_) => false,
+                        }
+                    } else if windows::active_blitz(owner.native_title.get()).is_some() {
                         seen.set(true);
                         // Actual activation may precede the engine's state report.
                         if let Some(report) = report {
                             report.update(|line| line.push_str("/native"));
                         }
                         return;
-                    }
-                    if nsh_core::time::now() >= deadline
-                        || !slot
-                            .borrow()
+                    } else {
+                        slot.borrow()
                             .as_ref()
                             .is_some_and(windows::ShortcutSource::is_current)
-                    {
+                    };
+                    if nsh_core::time::now() >= deadline || !current {
                         slot.take();
                         owner.revoke();
                         if let Some(report) = report {
@@ -1773,14 +1798,16 @@ impl Blitz {
                     .saturating_duration_since(requested)
                     .as_millis()
                     .min(9999);
-                let result = if state.focused {
-                    "active"
-                } else if generation != blitz.generation.get()
+                let result = if generation != blitz.generation.get()
                     || blitz.motion.folding.get_untracked()
                 {
                     "stale"
                 } else if nsh_core::time::now() >= deadline {
                     "late"
+                } else if first.as_ref().is_some_and(|claim| claim.stage() == 3) {
+                    "changed"
+                } else if state.focused {
+                    "active"
                 } else if let Some(claimed) = &first {
                     // An attempted OS request consumes this opening even if
                     // denied. Never issue a second request from the engine.
