@@ -124,7 +124,7 @@ impl Controller {
             }
         }
     }
-    pub(super) fn watch_native(self: &Rc<Self>, shell: &Rc<Shell>) {
+    pub(in crate::app_shell) fn watch_native(self: &Rc<Self>, shell: &Rc<Shell>) {
         if self.distribution != Distribution::Native {
             return;
         }
