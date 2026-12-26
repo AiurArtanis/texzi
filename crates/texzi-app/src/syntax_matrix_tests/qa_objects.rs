@@ -8,6 +8,7 @@ use crate::{
 use serde_json::json;
 use std::{
     fs,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -86,8 +87,11 @@ fn exercise(id: &str, eol: &str, route: &str) {
     assert!(a < b);
     let (anchor, head) = if route == "reverse" { (b, a) } else { (a, b) };
     let original = raw.replace('\n', eol);
+    // Parallel routes can observe the same Windows clock tick.
+    static NEXT_ROUTE: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "texzi-qa-object-{}-{}",
+        "texzi-qa-object-{}-{}-{}",
+        NEXT_ROUTE.fetch_add(1, Ordering::Relaxed),
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
