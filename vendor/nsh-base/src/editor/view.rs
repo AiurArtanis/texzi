@@ -1328,6 +1328,30 @@ fn row_view(
         }
     }
     let native = use_context::<super::EditorTextWindow>();
+    // A viewport setup can notify text_rev several times without changing
+    // this row. Check the actual source generation and geometry first. The
+    // content dependency below also checks syntax and decoration changes.
+    let row_key = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            let st = ed.st.borrow();
+            let index = row();
+            if index >= st.display.row_count() {
+                return None;
+            }
+            let info = st.display.row(index);
+            if !info.first || info.indent.0 != 0. || info.range.len() < 65536 {
+                return None;
+            }
+            Some((
+                st.buffer.version(),
+                st.font.clone(),
+                info.range,
+                pixel_ratio(),
+            ))
+        })
+    };
     let stops = {
         let ed = ed.clone();
         computed(move || {
@@ -1347,20 +1371,13 @@ fn row_view(
                 {
                     return None;
                 }
-                ed.text_rev.get();
+                let (_, font, range, _) = row_key.get()?;
                 let st = ed.st.borrow();
-                let index = row();
-                if index >= st.display.row_count() {
-                    return None;
-                }
-                let info = st.display.row(index);
-                if !info.first
-                    || info.indent.0 != 0.
-                    || info.range.len() != span.text.len()
+                if range.len() != span.text.len()
                     || st
                         .buffer
                         .rope()
-                        .byte_slice(info.range)
+                        .byte_slice(range)
                         .chunks()
                         .any(|s| s.contains('\t'))
                 {
@@ -1381,7 +1398,7 @@ fn row_view(
                     return None;
                 }
                 let stops = st.display.checked_stops(&span.text)?;
-                let font = nsh_core::canvas::CanvasFont::parse(&st.font.css())?;
+                let font = nsh_core::canvas::CanvasFont::parse(&font.css())?;
                 Some(RowStops(stops, Some(check(&font, &span.text)?)))
             })
         })

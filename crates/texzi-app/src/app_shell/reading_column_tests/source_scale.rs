@@ -607,7 +607,7 @@ fn native_source_end_hit_on_long_rows() {
         let start_x = core.measure(leaf.0).unwrap().page.x.0;
         let half = raw.encode_utf16().count() as u32 / 2;
         eprintln!("PROOFS name={name} mount={}", PROOFS.take());
-        for step in 0..7 {
+        for step in 0..8 {
             let file = doc.clone();
             let t = Instant::now();
             inspect(&mut core, move || {
@@ -623,7 +623,8 @@ fn native_source_end_hit_on_long_rows() {
                     }
                     4 => api.run(EditorCommand::MoveLineStart),
                     5 => api.run(EditorCommand::DeleteForward),
-                    _ => api.reveal_position(EditorPosition::new(0, half), true),
+                    6 => api.reveal_position(EditorPosition::new(0, half), true),
+                    _ => api.reveal_primary_caret(None),
                 }
             });
             settle_layout(&mut core, |item| {
@@ -709,6 +710,15 @@ fn native_source_end_hit_on_long_rows() {
                 "SOURCE_NATIVE name={name} step={step} mount_us={mounted} elapsed_us={elapsed} units={units} paint_units={n} line_end={} x={right} scroll={scroll} caret={probe} hit={hit} end_hit={end_hit} proofs={proofs}",
                 line.end
             );
+            if matches!(name, "latin" | "mixed")
+                && std::env::var_os("TEXZI_TEST_NATIVE_FULL").is_none()
+            {
+                assert_eq!(
+                    proofs > 0,
+                    matches!(step, 1 | 2 | 5),
+                    "unexpected full-row verification in {name} step {step}"
+                );
+            }
             if step < 3 {
                 assert!(raw.ends_with(text.text.as_str()));
                 // DirectWrite's line.width excludes trailing ASCII spaces.
@@ -735,6 +745,54 @@ fn native_source_end_hit_on_long_rows() {
                 assert_eq!(hit, 0);
                 assert!(raw.starts_with(text.text.as_str()));
                 assert_eq!(scroll, 0.);
+            }
+        }
+        if name == "latin" && std::env::var_os("TEXZI_TEST_NATIVE_FULL").is_none() {
+            for (ratio, scale) in [(1.25, 1.), (1.25, 1.25), (1., 1.)] {
+                core.set_environment(Environment {
+                    os: Os::Windows,
+                    window,
+                    pixel_ratio: ratio,
+                    font_scale: scale,
+                    ..Default::default()
+                });
+                settle_layout(&mut core, |_| {});
+                let proofs = PROOFS.take();
+                eprintln!("NATIVE_SCALE ratio={ratio} scale={scale} proofs={proofs}");
+                assert!(proofs > 0);
+                let file = doc.clone();
+                inspect(&mut core, move || {
+                    file.reference
+                        .api::<EditorApi>()
+                        .unwrap()
+                        .run(EditorCommand::MoveLineEnd)
+                });
+                let mut drawn = None;
+                settle_layout(&mut core, |item| {
+                    if let MountItem::Text {
+                        id, text, layout, ..
+                    } = item
+                        && text.text.contains("abcdefgh")
+                    {
+                        drawn = Some((id, text, layout));
+                    }
+                });
+                let (id, text, layout) = drawn.expect("end leaf after changing scale");
+                let right = core.measure(id).unwrap().page.x.0 + engine.lines(&layout)[0].width.0;
+                assert!(raw.ends_with(text.text.as_str()));
+                assert!(
+                    (760.0..=960.0).contains(&right),
+                    "end after scale at {right}"
+                );
+                let file = doc.clone();
+                inspect(&mut core, move || {
+                    file.reference
+                        .api::<EditorApi>()
+                        .unwrap()
+                        .run(EditorCommand::MoveLineStart)
+                });
+                settle_layout(&mut core, |_| {});
+                PROOFS.set(0);
             }
         }
     }
