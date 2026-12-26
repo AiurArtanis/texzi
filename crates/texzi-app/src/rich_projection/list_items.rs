@@ -10,6 +10,8 @@ use nsh_base::rich_editor::{
 };
 use std::ops::Range;
 
+mod nested_lift;
+
 type Edit = (Range<usize>, String);
 const EMPTY_ITEM_IMPORT: &str = "\u{e000}";
 
@@ -1295,8 +1297,8 @@ fn clear_nested_text(p: &Projection, next: &Node, step: &ReplaceStep) -> Option<
 }
 
 impl Projection {
-    /// NSH clones the old list start when lifting its first item. The new
-    /// first item already has an authored number, which need not be start+1.
+    /// NSH clones the old list start when lifting an item. The first item
+    /// of the remainder already has an authored number, even after a split.
     /// Align that one attribute before validating the original lift step.
     pub(crate) fn ordered_remainder(
         &self,
@@ -1309,10 +1311,7 @@ impl Projection {
             return None;
         };
         let step = step.as_any().downcast_ref::<ReplaceAroundStep>()?;
-        if step.insert != 0
-            || step.slice.open_start != 0
-            || step.slice.open_end != 1
-            || step.slice.content.child_count() != 1
+        if step.slice.open_end != 1
             || step.structure
             || input.docs.first()? != &self.doc
             || !old.selection().empty()
@@ -1322,16 +1321,33 @@ impl Projection {
             return None;
         }
         let caret = old.selection().resolved_from();
-        if caret.depth != 3 || caret.index(1) != 0 || caret.node(1).ty().name() != "orderedList" {
+        if caret.depth != 3 || caret.node(1).ty().name() != "orderedList" {
             return None;
         }
         let block = self.blocks.get(caret.index(0))?;
         let list = &block.node;
-        let first = list.first_child()?;
-        if list.child_count() < 2
-            || first.child_count() != 1
-            || !step.slice.content.child(0).same_markup(list)
-            || step.from != caret.before(1)
+        let index = caret.index(1);
+        let lifted = list.maybe_child(index)?;
+        // An interior item closes the preceding list before emitting its
+        // paragraph. Recognize only the exact two empty list wrappers.
+        let leading = usize::from(index != 0);
+        if index + 1 >= list.child_count()
+            || lifted.child_count() != 1
+            || (index != 0 && (caret.parent_offset != 0 || caret.parent().content().size() == 0))
+            || step.insert != leading
+            || step.slice.open_start != leading
+            || step.slice.content.child_count() != leading + 1
+            || !step
+                .slice
+                .content
+                .iter()
+                .all(|wrapper| wrapper.same_markup(list) && wrapper.child_count() == 0)
+            || step.from
+                != if index == 0 {
+                    caret.before(1)
+                } else {
+                    caret.before(2)
+                }
             || step.to != caret.after(2)
             || step.gap_from != caret.start(2)
             || step.gap_to != caret.end(2)
@@ -1339,8 +1355,11 @@ impl Projection {
             return None;
         }
         let items = item_sources(block, &self.source, LaterParagraphs::Allow)?;
-        let following = items.get(1)?;
-        if following.parent.is_some() || following.previous != Some(0) {
+        let current = items.iter().position(|item| {
+            item.parent.is_none() && item.rich.start == caret.before(2) - caret.before(1)
+        })?;
+        let following = items.get(current + 1)?;
+        if following.parent.is_some() || following.previous != Some(current) {
             return None;
         }
         let marker = self.source.get(following.head.marker.clone())?;
@@ -1348,9 +1367,10 @@ impl Projection {
         if list.attrs().get("start")?.as_u64()? == u64::from(number) {
             return None;
         }
-        let at = step.from + first.child(0).node_size();
+        let at = step.from + leading + lifted.child(0).node_size();
         let remainder = next.doc().node_at(at)?;
-        if !remainder.same_markup(list) || remainder.child_count() + 1 != list.child_count() {
+        if !remainder.same_markup(list) || remainder.child_count() + index + 1 != list.child_count()
+        {
             return None;
         }
         let mut normalize = next.tr();
@@ -1383,6 +1403,9 @@ pub(super) fn transaction_edits(
                 return Ok(Some(vec![edit]));
             }
             if let Some(edits) = hoist_branching_list(projection, next, tr) {
+                return Ok(Some(edits));
+            }
+            if let Some(edits) = nested_lift::middle_bullet(projection, next, tr) {
                 return Ok(Some(edits));
             }
         }

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod editing_073;
+mod list_lift;
 mod paragraph_join;
 mod sibling_rows;
 mod table_html_atoms;
