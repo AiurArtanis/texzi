@@ -1229,9 +1229,24 @@ pub(super) fn delete_items(
     let i = items
         .iter()
         .position(|it| it.rich.start + base == step.from && it.parent.is_none())?;
-    let j = items
-        .iter()
-        .position(|it| it.rich.start + base == step.to && it.parent.is_none())?;
+    let tail = step.to == b.end(1);
+    let j = if tail {
+        let last = items.last()?;
+        if i == 0
+            || i + 1 >= items.len()
+            || last.rich.end + base != step.to
+            || last.parent.is_some()
+            || p.source.get(last.span.clone())?.contains('\n')
+            || items[i..].iter().any(|it| it.paragraph.is_empty())
+        {
+            return None;
+        }
+        items.len() - 1
+    } else {
+        items
+            .iter()
+            .position(|it| it.rich.start + base == step.to && it.parent.is_none())?
+    };
     // Never consume a hidden reference definition, another block, or its trivia.
     for pair in items.get(i..=j)?.windows(2) {
         if pair[0].parent.is_some()
@@ -1245,7 +1260,23 @@ pub(super) fn delete_items(
             return None;
         }
     }
-    let range = items[i].span.start..items[j].span.start;
+    let range = if tail {
+        // Leave the survivor's EOL in place whenever the removed item
+        // owns a terminator. At EOF consume just the preceding LF instead.
+        let start = items[i].span.start;
+        let end = items[j].span.end;
+        if p.source.as_bytes().get(end) == Some(&b'\n') {
+            start..end + 1
+        } else if end == p.source.len()
+            && p.source.as_bytes().get(start.checked_sub(1)?) == Some(&b'\n')
+        {
+            start - 1..end
+        } else {
+            return None;
+        }
+    } else {
+        items[i].span.start..items[j].span.start
+    };
     let mut raw = p.source.clone();
     raw.replace_range(range.clone(), "");
     let projected = Projection::parse_live(next, raw).ok()?;

@@ -40,16 +40,32 @@ pub(super) fn delete_items(state: &EditorState) -> Option<Transaction> {
     } else {
         return None;
     };
-    if first >= last
-        || end >= list.child_count()
-        || (first..end).any(|i| {
-            list.child(i).child_count() != 1 || list.child(i).child(0).ty().name() != "paragraph"
-        })
-        || list.child(end).child(0).ty().name() != "paragraph"
-    {
+    let simple = |i| {
+        let item = list.child(i);
+        item.child_count() == 1 && item.child(0).ty().name() == "paragraph"
+    };
+    if first >= last || !(first..end).all(simple) {
         return None;
     }
     let from = a.start(2) - 1;
+    let caret = if end == list.child_count() {
+        // No next sibling. Only remove complete, nonempty items with a
+        // surviving paragraph immediately before them. A single selected
+        // body still clears in place, as does an author-created empty item.
+        if first == 0
+            || !simple(first - 1)
+            || !matches!(list.ty().name(), "orderedList" | "bulletList")
+            || (first..end).any(|i| list.child(i).child(0).content().size() == 0)
+        {
+            return None;
+        }
+        from.checked_sub(2)?
+    } else {
+        if list.child(end).child(0).ty().name() != "paragraph" {
+            return None;
+        }
+        from + 2
+    };
     let to = b.start(2) - 1
         + if end == last {
             0
@@ -58,7 +74,7 @@ pub(super) fn delete_items(state: &EditorState) -> Option<Transaction> {
         };
     let mut tr = state.tr();
     tr.delete(from, to).ok()?;
-    tr.set_selection(TextSelection::create(tr.doc(), from + 2, None));
+    tr.set_selection(TextSelection::create(tr.doc(), caret, None));
     tr.set_meta("texziDeleteWholeItems", true.into());
     tr.scroll_into_view();
     Some(tr)
