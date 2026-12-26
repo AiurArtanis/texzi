@@ -49,6 +49,11 @@ pub(super) fn profile_directory(
     leaf: &str,
     create: bool,
 ) -> io::Result<Option<PathBuf>> {
+    // Both callers pass a canonical parent and one fixed ASCII child.
+    // Never create first and only then discover a nested or absolute path.
+    if !parent.is_absolute() || Path::new(leaf).file_name() != Some(std::ffi::OsStr::new(leaf)) {
+        return Err(invalid("共享保存目录不在当前用户配置中。"));
+    }
     let path = parent.join(leaf);
     if create {
         match fs::create_dir(&path) {
@@ -57,12 +62,28 @@ pub(super) fn profile_directory(
             Err(error) => return Err(error),
         }
     }
-    match checked_directory(&path) {
-        Ok(exact) if exact.as_os_str() == path.as_os_str() => Ok(Some(exact)),
-        Ok(_) => Err(invalid("共享保存目录不在当前用户配置中。")),
-        Err(error) if !create && error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let exact = match checked_directory(&path) {
+        Ok(exact) => exact,
+        Err(error) if !create && error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if exact.as_os_str() != path.as_os_str() {
+        // Windows may return the stored spelling (e.g. Texzi). A spelling
+        // match alone cannot identify a directory on a case-sensitive volume.
+        if exact.parent().map(Path::as_os_str) != Some(parent.as_os_str())
+            || !exact
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new(leaf)))
+        {
+            return Err(invalid("共享保存目录不在当前用户配置中。"));
+        }
+        let requested = super::shared_draft::pin_directory(&path)?;
+        let resolved = super::shared_draft::pin_directory(&exact)?;
+        if SaveFileIdentity::of(&requested)? != SaveFileIdentity::of(&resolved)? {
+            return Err(invalid("共享保存目录不在当前用户配置中。"));
+        }
     }
+    Ok(Some(exact))
 }
 
 pub(super) fn profile() -> Option<PathBuf> {
