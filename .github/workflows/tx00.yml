@@ -1,13 +1,13 @@
-name: Isolated viewer fullscreen R9
+name: Isolated first focus observation
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One isolated PNG fullscreen and Esc
+        description: One isolated check for Blitz and one synthetic input
         required: true
         type: choice
-        options: [png-full]
-        default: png-full
+        options: [textarea, editable]
+        default: textarea
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'png-full' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && (inputs.scene == 'textarea' || inputs.scene == 'editable') && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
