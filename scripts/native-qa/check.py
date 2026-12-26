@@ -14,7 +14,7 @@ import zipfile
 
 HEAD = "350706189b6e850dd4fbcfc47f50ea033ba37e9d"
 TREE = "696a2ff46daa33625c65ad418d0340b945cdf3cf"
-SCENES = ('vscode-keys', 'pad', 'pad-empty', 'input', 'vscode-selection', 'password', 'button')
+SCENES = ('pad-empty',)
 CODE_SCENES = ("vscode-keys", "vscode-selection")
 NEGATIVE = ("vscode-selection", "password", "button")
 SETUP = ("settings", "bindings", "close-settings")
@@ -283,8 +283,8 @@ def delivery(data, tool):
 def call(name, shot=None, audit=None, **args):
     require(name in ("get_guide", "check_permissions", "launch_app", "list_windows",
                      "get_window_state", "bring_to_front", "run_steps", "end_session"), "unknown-tool")
-    if readonly:
-        require(name in ("list_windows", "get_window_state", "end_session"), "confirmation-uncertain")
+    if "first" in report:
+        require(name in ("list_windows", "get_window_state", "run_steps", "end_session"), "no-relaunch")
     attempted = report.get("r8", {})
     if attempted.get("invoked") and (attempted.get("ack") is not True or report["scene"] in NEGATIVE):
         require(name in ("list_windows", "get_window_state", "end_session"), "read-only-after-invoke")
@@ -597,7 +597,7 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None, **args):
     if tag == "invoke":
         require(report.get("registered") and report.get("chord_visible") and
                 CHORD == "Ctrl+Alt+F9" and owner and tool == "hotkey"
-                and all(report["actions"].get(t) == "ack" for t in SETUP))
+                and all(report.get("first", report)["actions"].get(t) == "ack" for t in SETUP))
         key = {"vscode-keys": "before-verified", "vscode-selection": "known-selection",
                "local": "origin-focus", "editable": "right2-exact", "pad-empty": "empty-exact",
                "pad": "left2-exact", "input": "left2-exact", "textarea": "left2-exact",
@@ -635,6 +635,7 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None, **args):
                                      "undo", "before-line", "insert-line", "undo-line", "select-one", "collapse")))
     require(json.loads(prefs.read_bytes())["user"]["blitz.globalShortcut"] == CHORD)
     who = pid if owner is None else owner[0]
+    guard_order(tag)
     sent.add(tag)
     report["actions"][tag] = "precheck"
     stage(tag)
@@ -1898,153 +1899,10 @@ def outcome(draft):
         unavailable=len(buttons) == 1 and buttons[0].get("enabled") is False)
 
 
-# Dedicated synthetic workspace only. These witnesses never authorize an action.
-workspace = []
-slot = []
-readonly = False
-
-
-def direct_child(parent, directory):
-    import stat
-    entries = list(parent.iterdir())
-    require(len(entries) == 1)
-    child = entries[0]
-    require(re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", child.name))
-    check_entry(child, directory)
-    return child
-
-
-def check_entry(path, directory):
-    import stat
-    s = path.lstat()
-    require(not s.st_file_attributes & 1024 and path.resolve(strict=True) == path)
-    require(stat.S_ISDIR(s.st_mode) if directory else
-            stat.S_ISREG(s.st_mode) and 0 < s.st_size <= 4096 and s.st_nlink == 1)
-    return s
-
-
-def inspect_slot(before=False):
-    witness = report.setdefault("private_origin" if before else "private_result", {})
-    try:
-        root, stamp0 = workspace
-        require(root.name == "isolated-code" and check_entry(root, True).st_ino == stamp0 and stamp0)
-        bak = root / "Backups"
-        check_entry(bak, True)
-        witness["root"] = True
-        space = direct_child(bak, True)
-        area = space / "untitled"
-        check_entry(area, True)
-        key = direct_child(area, False)
-        ident = (key, bak.stat().st_ino, space.stat().st_ino, area.stat().st_ino)
-        require(all(ident))
-        if not before:
-            require(slot == [ident])
-        witness["unique"] = True
-        st = check_entry(key, False)
-        with key.open("rb") as stream:
-            start = os.fstat(stream.fileno())
-            require(start.st_ino == st.st_ino and start.st_nlink == 1)
-            row = stream.read(4097)
-            end = os.fstat(stream.fileno())
-        require(end.st_size == start.st_size == st.st_size == len(row) and
-                st.st_mtime_ns == start.st_mtime_ns == end.st_mtime_ns and
-                check_entry(key, False).st_ino == end.st_ino)
-        heading, sep, body = row.partition(b"\n")
-        require(sep and heading.split(b" ", 1)[0] == b"untitled:Untitled-1")
-        witness["untitled"] = True
-        same = body == ORIGINAL.encode()
-        if before:
-            require(not slot and same)
-            slot.append(ident)
-            witness["bound"] = True
-        else:
-            witness.update(before=same, exact=body == EXPECTED.encode(),
-                           left=body.startswith("左🧭".encode()), right=body.endswith("右乙".encode()),
-                           once=body.count(DRAFT.encode()) == 1)
-        return body == EXPECTED.encode()
-    except Exception:
-        witness["unavailable"] = True
-        return False
-
-
-def safe_origin(hwnd, owner, draft, tap):
-    require_only("source", draft, "null")
-    require(tap is sensor and tap.source == hwnd and tap.draft == draft)
-    active(hwnd, *owner)
-    live(process, pid)
-    require(guard.read_bytes() == ORIGINAL.encode() and
-            user.GetClipboardSequenceNumber() == copy_ticket[0], "origin-changed")
-    # Once the origin reappears, no transition to another surface is allowed.
-    values = [k for _, k in tap.log]
-    require("source" in values and all(k == "source" for k in values[values.index("source"):]))
-
-
-def passive_after(hwnd, owner, draft, tap, anchor):
-    audit = report["passive"] = {}
-    until = time.monotonic() + 3
-    while time.monotonic() < until:
-        require_only("source", draft, "null")
-        front = user.GetForegroundWindow()
-        require(front in (hwnd, draft, None))
-        if front == hwnd:
-            break
-        time.sleep(.04)
-    audit["front_return"] = user.GetForegroundWindow() == hwnd
-    audit["draft_visible_early"] = bool(user.IsWindowVisible(P(draft)))
-    if not audit["front_return"]:
-        if user.GetForegroundWindow() == draft:
-            foreground(draft)
-            outcome(draft)
-        return
-    for _ in range(36):
-        safe_origin(hwnd, owner, draft, tap)
-        time.sleep(.05)
-    audit["stable"] = True
-    audit["draft_visible_late"] = bool(user.IsWindowVisible(P(draft)))
-    try:
-        if slot:
-            start = time.monotonic()
-            while True:
-                safe_origin(hwnd, owner, draft, tap)
-                if inspect_slot() or time.monotonic() - start > 2:
-                    break
-                time.sleep(.15)
-        safe_origin(hwnd, owner, draft, tap)
-        result = host_read(hwnd, owner, "passive", EXPECTED, anchor)
-        row = result[2]
-        audit.update(single=row["status_id"].get("single") is True,
-                     exact_position=row["column"] == 8, previous_position=row["column"] == 3,
-                     same_leaf=row.get("same_leaf") is True and row.get("same_renderer") is True,
-                     same_row=bool(result[3] and anchor[3] and result[3][1:] == anchor[3][1:]),
-                     moved_right=row.get("msaa_right_of_prior") is True,
-                     unique=row["edits_in_host"].get("unique_focus") is True)
-        safe_origin(hwnd, owner, draft, tap)
-    finally:
-        safe_origin(hwnd, owner, draft, tap)
-        outcome(draft)
-        safe_origin(hwnd, owner, draft, tap)
-
-
 def confirm_once(hwnd, owner, draft):
-    global readonly
     with Switch(hwnd, "confirm") as tap:
         tap.draft = draft
-        try:
-            act_once("confirm", draft, "hotkey", keys=["ctrl", "return"])
-        except Exception as exc:
-            readonly = True
-            original_stage = report["stage"]
-            report["confirm_unknown"] = True
-            if report["actions"].get("confirm") == "pending" and tap.start is not None:
-                tap.mark("unknown_reply")
-                tap.phase = "after"
-                tap.sample()
-                try:
-                    passive_after(hwnd, owner, draft, tap, active_sample[0])
-                except Exception as read_error:
-                    report["read_stop"] = failure(read_error)
-                report["stage"] = original_stage
-            raise
+        act_once("confirm", draft, "hotkey", keys=["ctrl", "return"])
         stage("return-focus")
         def returned():
             live(owner[1], owner[0])
@@ -2391,9 +2249,6 @@ def scene(hwnd, owner):
             and last[2]["status_id"].get("single") and last[2]["edits_in_host"].get("unique_focus")
             and last[2]["collapsed"] and last[3] and last[3] == original[3], "origin-moved")
     active_sample[:] = [last]
-    active(hwnd, *owner)
-    inspect_slot(True)
-    active(hwnd, *owner)
     draft = obtain_draft(hwnd, owner)
     stage("binding")
     require(report["binding"] not in ("internal", "unknown"), "unknown-binding")
@@ -2420,12 +2275,6 @@ def scene(hwnd, owner):
     report["msaa_insert_moved"] = bool(last[3] and b[3] and b[3] != last[3])
     require(report["msaa_insert_moved"] and b[2].get("msaa_right_of_prior")
             and b[2]["status_id"].get("single") and b[2]["edits_in_host"].get("unique_focus"), "insert-position")
-    if slot:
-        active(hwnd, *owner)
-        inspect_slot()
-    outcome(draft)
-    active(hwnd, *owner)
-    require(not readonly and report["actions"].get("confirm") == "ack")
     observe_line("insert", hwnd, owner, b, EXPECTED)
     act_once("undo", hwnd, "hotkey", owner=owner, keys=["ctrl", "z"])
     u = host_read(hwnd, owner, "undo", ORIGINAL, last)
@@ -2459,8 +2308,6 @@ def exercise(work, level, account):
     }), encoding="ascii")
     args = ["--user-data-dir=" + str(data), "--extensions-dir=" + str(exts), "--new-window",
             "--skip-welcome", "--skip-release-notes", "--disable-extensions", "--locale=en"]
-    workspace.append((data, check_entry(data, True).st_ino))
-    require(not (data / "Backups").exists())
     stage("code-launch")
     started = stamp()
     result = call("launch_app", path=str(CODE), additional_arguments=args, start_minimized=False)
@@ -2782,11 +2629,128 @@ def is_read_only(choice):
         require(c.windll.oleaut32.VariantClear(c.byref(raw)) == 0, "variant-clear")
 
 
-def peer_scene(hwnd, owner):
+def history(rows,start,dest,required):
+    if not rows or len(rows)>64:return False
+    seq=[]
+    phases=[]
+    for phase,key,count in rows:
+        if phase not in ('pre','call','after') or key not in (start,'null',dest) or type(count)!=int or count<1:
+            return False
+        seq.append(key)
+        phases.append(('pre','call','after').index(phase))
+    if set(phases)!={0,1,2} or phases[0]!=0 or phases[-1]!=2 or seq[0]!=start:return False
+    # Two samplers can append out of phase at the call boundary. Preserve
+    # strict ownership order; only tolerate a one-read label lag on the same owner.
+    for i in range(1,len(seq)):
+        if phases[i]<phases[i-1] and not (phases[i]+1==phases[i-1] and rows[i][2]==1
+            and seq[i]==seq[i-1] and i+1<len(seq) and phases[i+1]==phases[i-1] and seq[i]==seq[i+1]):
+            return False
+    if dest in seq:
+        return all(k==dest for k in seq[seq.index(dest):])
+    return not required
+
+
+ROUND_KEYS = ("invoke", "letter-0", "letter-1", "letter-2", "letter-3", "letter-4", "confirm", "undo")
+dispatch_log = []
+
+
+def guard_order(tag):
+    # This single lifetime budget is never reset, including between rounds.
+    allowed = SETUP + ROUND_KEYS + ROUND_KEYS
+    n = len(dispatch_log)
+    require(n < len(allowed) and tuple(dispatch_log) == allowed[:n] and tag == allowed[n],
+            "action-out-of-order")
+    second = n >= len(SETUP) + len(ROUND_KEYS)
+    require(report["scene"] == "pad-empty" and ("first" in report) == second
+            and DRAFT == ("world" if second else "nihao"), "round-mismatch")
+    if second:
+        require(report["first"].get("round_complete") and report.get("resumed_same_leaf"),
+                "first-incomplete")
+    dispatch_log.append(tag)
+
+
+def same_source(hwnd, owner, ticket):
+    live(process, pid)
+    classic(owner, hwnd, True)
+    require((main, pid, process, hwnd, owner) == ticket[:5] and pid_of(main) == pid,
+            "changed-process")
+    require(tuple(user.GetWindowThreadProcessId(P(h), None) for h in (main, hwnd, owner[2])) == ticket[5]
+            and all(ticket[5]), "changed-thread")
+    require(guard.read_bytes() == ORIGINAL.encode() and
+            json.loads(prefs.read_bytes())["user"]["blitz.globalShortcut"] == CHORD)
+    active(hwnd, *owner)
+
+
+def closed_surface(hwnd, owner, ticket, old_draft):
+    same_source(hwnd, owner, ticket)
+    require(not user.IsWindowVisible(P(old_draft)), "still-visible")
+    visible = call("list_windows", pid=pid, on_screen_only=True)
+    rows = visible if isinstance(visible, list) else visible["windows"]
+    require([int(r["window_id"]) for r in rows] == [main] and pid_of(main) == pid,
+            "other-surface")
+    same_source(hwnd, owner, ticket)
+
+
+def native_trace():
+    trace = report.get("probe", [])
+    require(trace and not report.get("unknown_probe") and
+            all(p.get("permit") is True and p.get("evidence") == "NativeEdit" and
+                not any(p.get(k) for k in ("entry111", "interrupted", "entry_stop")) for p in trace)
+            and len(trace[-1].get("keys", [])) == 4, "unexpected-probe")
+
+
+def round_guard(draft, hwnd, owner, label):
+    require(draft == direct_draft and window(("闪写",)) == draft)
+    foreground(draft)
+    native_trace()
+    r6_anchor(hwnd, owner, label)
+    foreground(draft)
+
+
+def two_calls(hwnd, owner):
+    global report, sent, direct_draft, DRAFT
+    require(report["scene"] == "pad-empty" and DRAFT == "nihao" and "first" not in report
+            and sent == set(SETUP) and tuple(dispatch_log) == SETUP and not active_sample)
+    ticket = (main, pid, process, hwnd, owner,
+              tuple(user.GetWindowThreadProcessId(P(h), None) for h in (main, hwnd, owner[2])))
+    same_source(hwnd, owner, ticket)
+    # Separate all per-entry evidence. Setup and launch are recorded only in first.
+    second = {k:report[k] for k in ("head", "passed", "candidate", "texzi.exe", "texzi-app.exe",
+              "scene", "observer", "mode", "probe_requested", "channels", "hotkey_contract", "levels",
+              "driver_agrees", "generation", "peer_image", "data_root", "registered", "chord_visible")}
+    first_leaf, first_draft = peer_scene(hwnd, owner)
+    closed_surface(hwnd, owner, ticket, first_draft)
+    require(tuple(dispatch_log) == SETUP + ROUND_KEYS and sent == set(dispatch_log)
+            and report["round_complete"] and sensor is None and direct_draft == first_draft)
+    report["closed_before_repeat"] = True
+    second.update(first=report, checks=[], delivery={}, actions={}, assisted=False)
+    report = second
+    stage("repeat-origin")
+    DRAFT, direct_draft, sent = "world", None, set()
+    active_sample.clear()
+    empty_views.clear()
+    closed_surface(hwnd, owner, ticket, first_draft)
+    leaf, last_draft = peer_scene(hwnd, owner, first_leaf)
+    closed_surface(hwnd, owner, ticket, last_draft)
+    require(query(uia, 3, leaf, first_leaf, out=I).value and sensor is None and
+            query(uia, 3, query(uia, 8), first_leaf, out=I).value, "final-leaf")
+    same_source(hwnd, owner, ticket)
+    require(tuple(dispatch_log) == SETUP + ROUND_KEYS + ROUND_KEYS and sent == set(ROUND_KEYS))
+    report["repeat"] = dict(same_process_and_windows=True, same_final_leaf=True, single_setup=True,
+                            distinct_payloads=True, ordered_dispatch=True, closed=True)
+
+
+def peer_scene(hwnd, owner, previous=None):
     kind = report["scene"]
     reject = kind in ("password", "button")
     static = kind == "editable"
     a = peer_read(hwnd, owner, "static" if static else "empty", ORIGINAL if static else "", "")
+    require(kind == "pad-empty" and report["frames"]["empty"]["role"] == 50004)
+    if previous is not None:
+        require(query(uia, 3, previous, a, out=I).value and
+                query(uia, 3, query(uia, 8), previous, out=I).value, "different-editor")
+        classic(owner, hwnd, True)
+        report["resumed_same_leaf"] = True
     baseline, prefix = "", ""
     if kind == "editable":
         baseline, prefix = ORIGINAL, "左🧭"
@@ -2809,22 +2773,35 @@ def peer_scene(hwnd, owner):
         require(report["binding"] in ("expired", "unbound", "host-only", "copy-only", "no-adapter"), "sensitive-bound")
         passed("negative-no-text-sent")
         return
-    require(report["binding"] not in ("internal", "unknown"), "unknown-binding")
+    require(report["binding"] == "external" and not report["assisted"] and
+            history(report["switch"]["invoke"], "source", "draft", True), "invalid-entry")
     witness(draft, "empty")
     live(owner[1], owner[0])
     foreground(draft)
+    round_guard(draft, hwnd, owner, "before_letter")
     draft_keys(draft)
     stage("insert-eligibility")
     require(report["binding"] == "external" and report["can_insert"], "draft-only")
+    round_guard(draft, hwnd, owner, "before_submit")
     require(guard.read_bytes() == ORIGINAL.encode())
     live(owner[1], owner[0])
     confirm_once(hwnd, owner, draft)
+    require(report.get("dismissed") and not user.IsWindowVisible(P(draft))
+            and report["after_confirm"]["original_active"] and
+            history(report["switch"]["confirm"], "draft", "source", True), "uncertain-return")
     peer_read(hwnd, owner, "insert", EXPECTED if prefix else DRAFT, prefix + DRAFT, a)
+    require(report["frames"]["insert"]["exact_value"] and not user.IsWindowVisible(P(draft)))
     act_once("undo", hwnd, "hotkey", owner=owner, keys=["ctrl", "z"])
     peer_read(hwnd, owner, "undo", baseline, prefix, a)
     outcome(draft)
     require(guard.read_bytes() == ORIGINAL.encode() and report["dismissed"])
+    require(report["draft_result"] == {"visible": False} and not report["assisted"]
+            and report["natural_focus"] and report["direct_ready"] and report["first_letter_verified"])
+    require(all(report["actions"].get(k) == "ack" for k in ROUND_KEYS))
+    native_trace()
+    report["round_complete"] = True
     passed("single-insert-and-undo")
+    return a, draft
 
 def editable_state(tree):
     marks = [r["label"] for r in tree["elements"] if r.get("label") in
@@ -2914,7 +2891,7 @@ def peer_launch(work, level, account):
         active(hwnd, who, handle, focus)
         start_metadata()
         try:
-            peer_scene(hwnd, (who, handle, focus))
+            two_calls(hwnd, (who, handle, focus))
         finally:
             release_metadata()
     finally:
@@ -3200,7 +3177,7 @@ def observe():
     # Cua 0.73.7 check_permissions queries its own token through the
     # system powershell.exe. Do not import the runner's unrestricted PATH.
     require("TEXZI_TRACE_BLITZ" not in os.environ and "TEXZI_TRACE_BLITZ" not in env)
-    require(scene == "vscode-keys")
+    require(scene in SCENES)
     gui_flags = {}
     report["probe_requested"] = True
     if report["probe_requested"]:
@@ -3306,6 +3283,8 @@ def observe():
     require(all(report["r8"].get(k) is True for k in ("invoked", "ack", "pointer_same_at_return",
                 "pointer_same", "read_complete")))
     require(scene in NEGATIVE or report["r8"].get("draft_foreground_observed") is True)
+    require(report["round_complete"] and report["first"]["round_complete"] and
+            all(report["repeat"].values()), "repeat-incomplete")
     report["passed"] = True
     stage("complete")
 
