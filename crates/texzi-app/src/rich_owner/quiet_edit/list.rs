@@ -3,9 +3,42 @@
 //! supplies a structural step for the matching item in the source projection.
 use nsh_base::rich_editor::{
     commands::{BoxCommand, Dispatch, lift_list_item, sink_list_item, split_list_item},
+    extensions::input_rules::undo_input_rule,
     model::{Node, NodeType, ResolvedPos},
     state::{EditorState, KeyEvent, Transaction},
+    transform::lift_target,
 };
+
+/// Backspace removes the bullet, not a level of indentation. Lift only
+/// the paragraph into its parent item, splitting the nested list around
+/// it. Explicit Shift+Tab still lifts the item with the following siblings.
+pub(super) fn nested_backspace(state: &EditorState) -> Option<Transaction> {
+    let sel = state.selection();
+    let at = sel.resolved_head();
+    if at.depth != 5
+        || at.parent_offset != 0
+        || at.parent().ty().name() != "paragraph"
+        || at.parent().content().size() == 0
+        || at.node(1).ty().name() != "bulletList"
+        || at.node(3).ty().name() != "bulletList"
+        || at.index(3) == 0
+        || at.index(3) + 1 >= at.node(3).child_count()
+        || at.node(4).child_count() != 1
+        || sel.as_text().is_none()
+        || undo_input_rule(state, None)
+    {
+        return None;
+    }
+    let range = at.block_range(at, None)?;
+    if lift_target(&range) != Some(2) {
+        return None;
+    }
+    let mut tr = state.tr();
+    tr.lift(&range, 2).ok()?;
+    tr.set_meta("texziNestedContinuation", true.into());
+    tr.scroll_into_view();
+    Some(tr)
+}
 
 /// When a text selection covers entire sibling items, deleting just the
 /// inline slice would join two empty paragraphs and leave a phantom marker.

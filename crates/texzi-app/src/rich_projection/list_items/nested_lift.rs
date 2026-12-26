@@ -1,9 +1,59 @@
-//! Lifting a middle item of a nested list reattaches the remaining siblings
-//! as its children. In Markdown their source lines can stay exactly in place.
+//! Keep a nested item's neighbours byte-exact for both paragraph demotion
+//! (Backspace) and explicit item outdent (Shift+Tab).
 use super::{
     Edit, LaterParagraphs, Node, Projection, ReplaceAroundStep, Transaction, indent_candidates,
     item_sources, verified,
 };
+
+pub(super) fn continuation(
+    projection: &Projection,
+    next: &Node,
+    applied: &[Transaction],
+) -> Option<Vec<Edit>> {
+    let [tr] = applied else { return None };
+    let [step] = tr.steps.as_slice() else {
+        return None;
+    };
+    let lift = step.as_any().downcast_ref::<ReplaceAroundStep>()?;
+    let caret = tr.selection();
+    let at = projection.doc.resolve(caret.head()).ok()?;
+    // The previous list's closing token replaces the item's opening token.
+    // The paragraph (the entire gap) stays at exactly the same rich position.
+    if tr.docs.first()? != &projection.doc
+        || tr.doc() != next
+        || !caret.empty()
+        || !lift.structure
+        || at.depth != 5
+        || at.parent_offset != 0
+        || at.node(1).ty().name() != "bulletList"
+        || at.node(3).ty().name() != "bulletList"
+        || at.index(3) == 0
+        || at.index(3) + 1 >= at.node(3).child_count()
+        || at.node(4).child_count() != 1
+        || (lift.from, lift.to) != (at.before(4), at.after(4))
+        || (lift.gap_from, lift.gap_to) != (at.before(5), at.after(5))
+        || (lift.slice.open_start, lift.slice.open_end, lift.insert) != (1, 1, 1)
+    {
+        return None;
+    }
+    let block = projection.blocks.get(at.index(0))?;
+    let items = item_sources(block, &projection.source, LaterParagraphs::Reject)?;
+    let item = items
+        .iter()
+        .find(|i| i.rich.start == at.before(4) - at.before(1))?;
+    if item.paragraph.is_empty() || item.paragraph_source_end != item.head.body.end {
+        return None;
+    }
+    // Try just removing the marker and padding. In a tight list this
+    // would often make a lazy continuation of the *preceding child*.
+    // Insert a separator only if the entire desired tree requires it.
+    let head = &item.head;
+    let remove = (head.marker.start..head.body.start, String::new());
+    verified(projection, next, vec![remove.clone()]).or_else(|| {
+        let start = head.prefix.start;
+        verified(projection, next, vec![(start..start, "\n".into()), remove])
+    })
+}
 
 pub(super) fn middle_bullet(
     projection: &Projection,

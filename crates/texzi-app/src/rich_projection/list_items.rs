@@ -1430,6 +1430,14 @@ pub(super) fn transaction_edits(
     if &projection.doc == next {
         return Ok(None);
     }
+    if applied
+        .iter()
+        .any(|tr| tr.get_meta("texziNestedContinuation").is_some())
+    {
+        return nested_lift::continuation(projection, next, applied)
+            .map(Some)
+            .ok_or_else(|| "该列表结构操作暂不能保真映射，原文未变".into());
+    }
     let steps: Vec<_> = applied.iter().flat_map(|tr| tr.steps.iter()).collect();
     let [step] = steps.as_slice() else {
         if let [tr] = applied {

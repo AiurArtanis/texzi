@@ -268,6 +268,10 @@ impl PluginSpec for QuietInput {
         if event.key != "Backspace" {
             return false;
         }
+        if let Some(tr) = list::nested_backspace(state) {
+            dispatch(tr);
+            return true;
+        }
         if at.parent_offset != 0 || at.parent().content().size() != 0 {
             return false;
         }

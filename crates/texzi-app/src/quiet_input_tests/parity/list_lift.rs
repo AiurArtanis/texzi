@@ -20,7 +20,10 @@ fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
     for (id, left, marker, siblings, lifted) in SEEDS {
         let suffix = format!("{siblings}\n\nQA-tail\n");
         let source = format!("{left}|ta{suffix}");
-        for hard in [false, true] {
+        for (hard, outdent) in [(false, false), (true, false), (false, true)] {
+            if outdent && id != "bullet" {
+                continue;
+            }
             let separator = if hard {
                 format!("\\\n{}", " ".repeat(marker.len()))
             } else {
@@ -37,9 +40,17 @@ fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
                     },
                     5,
                 )
-            } else if id == "bullet" {
+            } else if outdent {
                 (
                     format!("{left}{lifted}ta{suffix}"),
+                    "doc/bulletList/listItem/paragraph",
+                    0,
+                )
+            } else if id == "bullet" {
+                // A single LF here would join "ta" to the preceding child.
+                // The bullet after it already interrupts a paragraph.
+                (
+                    format!("{left}\n\n  ta{suffix}"),
                     "doc/bulletList/listItem/paragraph",
                     0,
                 )
@@ -52,13 +63,15 @@ fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
             let split_at = start + if hard { 1 } else { 4 };
             let lifted_at = if hard {
                 start
-            } else if id == "bullet" {
+            } else if outdent {
                 23
+            } else if id == "bullet" {
+                split_at
             } else {
                 12
             };
             let case = json!({
-                "id":format!("286-{id}-{}", if hard {"hard"} else {"split"}),
+                "id":format!("286-{id}-{}", if hard {"hard"} else if outdent {"outdent"} else {"split"}),
                 "source":source,"switchFromSource":true,"exactKeySequence":true,
                 "untouchedSuffix":suffix,"final":output,
                 "steps":[
@@ -67,13 +80,35 @@ fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
                     {"text":"λ","save":true,"ownUndo":true,"raw":format!("{left}{separator}λta{suffix}"),
                      "selection":[split_at+1,split_at+1]},
                     {"key":"backspace","save":true,"ownUndo":true,"raw":split,"selection":[split_at,split_at]},
-                    {"key":"backspace","save":true,"ownUndo":true,"raw":output,"path":path,"offset":offset,
+                    {"key":if outdent {"shift+tab"} else {"backspace"},"save":true,"ownUndo":true,"raw":output,"path":path,"offset":offset,
                      "selection":[lifted_at,lifted_at]}
                 ]
             });
             for eol in ["\n", "\r\n"] {
                 run_case(&case, eol);
             }
+        }
+    }
+}
+
+#[test]
+fn nested_backspace_preserves_authored_gaps_and_the_parent_of_repeated_siblings() {
+    for (before, after) in [("\n\n", "\n"), ("\n", "\n\n"), ("\n \t\n", "\n  \n")] {
+        let left = "*   甲 &amp;\n    *  头 __keep__";
+        let gap = if before == "\n" { "\n\n" } else { before };
+        let tail = format!("{after}    *  two\n    *  two\n*   尾\n\nTail  \n");
+        let case = json!({
+            "id":"296-authored","source":format!("{left}{before}    *  |two{tail}"),
+            "bom":true,"switchFromSource":true,"exactKeySequence":true,"untouchedSuffix":tail,
+            "steps":[
+                {"key":"backspace","save":true,"ownUndo":true,"path":"doc/bulletList/listItem/paragraph","offset":0,
+                 "raw":format!("{left}{gap}    two{tail}"),"selection":[20,20]},
+                {"text":"续","save":true,"ownUndo":true,"offset":1,"selection":[21,21]}
+            ],
+            "final":format!("{left}{gap}    续two{tail}")
+        });
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
         }
     }
 }
