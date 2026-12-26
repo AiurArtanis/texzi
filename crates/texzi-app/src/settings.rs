@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod portable;
+
 pub const ICON_EDITION: &str = "appearance.iconEdition";
 pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
@@ -502,6 +504,14 @@ fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>)
 }
 
 fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<Value> {
+    write_locked(path, true, edit)
+}
+
+fn write_locked(
+    path: &Path,
+    migrate_legacy: bool,
+    edit: impl FnOnce(&mut Value) -> io::Result<()>,
+) -> io::Result<Value> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = path.parent().expect("settings path has a parent");
     fs::create_dir_all(directory)?;
@@ -511,9 +521,13 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
         .create(true)
         .truncate(false)
         .open(directory.join("settings.lock"))?;
-    lock.lock()?;
+    if migrate_legacy {
+        lock.lock()?;
+    } else {
+        lock.try_lock().map_err(io::Error::from)?;
+    }
     let mut data = read(path)?;
-    if legacy_blitz_default(&data["user"][BLITZ_SHORTCUT]) {
+    if migrate_legacy && legacy_blitz_default(&data["user"][BLITZ_SHORTCUT]) {
         change(
             &mut data,
             BLITZ_SHORTCUT,
@@ -521,7 +535,7 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
             Some(json!(DEFAULT_BLITZ_SHORTCUT)),
         )?;
     }
-    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER]) {
+    if migrate_legacy && legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER]) {
         change(
             &mut data,
             MARKDOWN_COMMAND_TRIGGER,
