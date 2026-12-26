@@ -315,6 +315,12 @@ workbench's `disabled_image_is_pickable_but_not_a_keyboard_stop`.
 
 The opt-in manual probe carries the editor paint offset on the matching engine batch. Only the bound scroll and a frame for its own paint layer can attest which queued request supplied a rounded pixel. Present, activity, direction and final queue checks stay in force. Test rounded_neighbours and only_the_bound_scroll.
 
+For #297 a successful forward Present matching that batch can also settle
+one remaining request exactly equal to the rounded-up painted endpoint.
+It counts one movement frame regardless of whether the final tick arrived
+before or after Present. Repaints, stale submissions, ambiguous offsets
+and longer tails do not qualify. See exact_wheel_endpoint tests.
+
 ## Synthetic rich edit phase boundaries (#129, #226)
 
 On the existing ten-edit rich COST1 gate only, carry an in-process batch stamp
