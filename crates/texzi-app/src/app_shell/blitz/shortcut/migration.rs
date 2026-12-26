@@ -191,12 +191,28 @@ pub(super) async fn after_exit(active: impl Fn() -> bool) -> bool {
     {
         return false;
     }
-    let Ok(Some((processes, installed))) = rx.await else {
+    let Ok(snapshot) = rx.await else { return false };
+    wait_snapshot(
+        snapshot,
+        active,
+        || update_native::installation().is_some(),
+        started,
+    )
+    .await
+}
+
+pub(super) async fn wait_snapshot(
+    snapshot: Option<(Vec<OwnedHandle>, bool)>,
+    active: impl Fn() -> bool,
+    installed_now: impl Fn() -> bool,
+    started: Instant,
+) -> bool {
+    let Some((processes, installed)) = snapshot else {
         return false;
     };
-    if processes.is_empty() {
-        return false;
-    }
+    // A normal empty snapshot can mean the old owner exited between
+    // ERROR_HOTKEY_ALREADY_REGISTERED and enumeration. Give it the same
+    // one-shot grace as a clean exit. An unreadable candidate returned None.
     while active() && started.elapsed() < Duration::from_secs(120) {
         let mut all_done = true;
         for process in &processes {
@@ -218,7 +234,7 @@ pub(super) async fn after_exit(active: impl Fn() -> bool) -> bool {
         if all_done {
             // Let the shared preferences watcher observe a concurrent Clear.
             timer(super::RETRY_SHORTCUT_INTERVAL).await;
-            return active() && update_native::installation().is_some() == installed;
+            return active() && installed_now() == installed;
         }
         timer(Duration::from_secs(1)).await;
     }

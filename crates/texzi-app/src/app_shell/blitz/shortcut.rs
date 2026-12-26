@@ -800,6 +800,61 @@ mod tests {
         assert!(receive.try_recv().is_err());
     }
 
+    thread_local! {
+        static EXIT_RESULTS: std::cell::Cell<[Option<bool>;4]> = const {std::cell::Cell::new([None;4])};
+    }
+
+    #[component]
+    fn EmptySnapshot() -> impl IntoElement {
+        for (index, (complete, active_after, installed_after)) in [
+            (true, true, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            spawn(async move {
+                let start = now();
+                let ok = migration::wait_snapshot(
+                    complete.then_some((Vec::new(), false)),
+                    || now() == start || active_after,
+                    || installed_after,
+                    Instant::now(),
+                )
+                .await;
+                let mut results = EXIT_RESULTS.get();
+                results[index] = Some(ok);
+                EXIT_RESULTS.set(results);
+            });
+        }
+        view()
+    }
+
+    #[test]
+    fn normal_empty_snapshot_waits_once_and_keeps_clear_and_install_guards() {
+        EXIT_RESULTS.set([None; 4]);
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(800.), px(600.)));
+        core.mount_root(&Root::of::<EmptySnapshot>());
+        let mut pump = || {
+            for _ in 0..8 {
+                core.run_component_tasks();
+                core.run_frame(now());
+                core.commit();
+            }
+            EXIT_RESULTS.get()
+        };
+        let waiting = [None, None, None, Some(false)];
+        assert_eq!(pump(), waiting);
+        clock.advance_to(now() + RETRY_SHORTCUT_INTERVAL - Duration::from_millis(1));
+        assert_eq!(pump(), waiting);
+        clock.advance_to(now() + Duration::from_millis(1));
+        assert_eq!(pump(), [Some(true), Some(false), Some(false), Some(false)]);
+    }
+
     type Publications = Rc<RefCell<Vec<Option<ShortcutRegistration>>>>;
 
     const CONFLICT: u32 = 0x8007_0581;
