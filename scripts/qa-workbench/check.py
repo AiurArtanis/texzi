@@ -782,9 +782,14 @@ def click(tag,t,label):
         report["dirty-tabs"]=len(rr)
         # Both the tree and the tab can expose the dirty suffix. Bind the
         # actual visible tab in the top strip; never fall back to a row.
-        rr=[r for r in rr if "select" in r.get("actions",[]) and
-            0<=r["screenshot_frame"]["y"]<32 and r["screenshot_frame"]["x"]>=160
-            and not r.get("selected")]
+        holders={r["parent_index"] for r in t["elements"] if r.get("label")=="关闭此标签"}
+        report["candidates"]=[dict(top=r["screenshot_frame"]["y"]<32,
+             same_parent=r.get("parent_index") in holders,selected=r.get("selected")==True) for r in rr]
+        # An inactive tab only has Invoke in Cua. A matching visible close
+        # affordance in the same pane distinguishes it from a tree row.
+        rr=[r for r in rr if r.get("parent_index") in holders and not r.get("selected")]
+        if len(rr)>1:
+            rr=[r for r in rr if 0<=r["screenshot_frame"]["y"]<32]
         report["dirty-strip"]=len(rr)
     require(len(rr)==1,"invoke-target")
     return send(tag,t,"click",element_token=rr[0]["element_token"])
