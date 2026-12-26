@@ -2,6 +2,12 @@
 
 按 Texzi 版本倒序。每条记录保留日期、变更前后身份、选择原因、影响面、核验和回退。每次筹备版本先按[复核流程](README.md)检查上游，再决定是否改锁。
 
+## 0.7.4 · 2026-12-27
+
+- 从 0.7.3 的 `abc8f8bb` 到 `bba2537a`，仅工作区应用包更新版本。Windows 仍用 windows-sys 0.61.2 和 windows 0.62.2，前者为移签启用 Win32_System_Pipes，后者为跳转列表声明 Shell_Common、Shell_PropertiesSystem 和 Com_StructuredStorage。复核目标窗口身份、旧窗口退出、系统策略和已移除项目。
+- [Quiet 表情数据](../vendor/quiet-core/TEXZI-PATCH.md)改用共享静态引用，TSV、许可与上游修订不变。Windows 平台补丁同步登记跨窗移签入口。回退任一功能时还原相应清单特性及补丁说明，再复查实际依赖图。
+- 按锁生成和复查，374 包中普通 255、构建 50、测试 2、其他 67，与上一版相同。打包时仍须另核许可与资源。
+
 ## 0.7.3 · 2026-12-26
 
 [PR #281](https://github.com/AiurArtanis/texzi/pull/281) 开发期输入 `ee9aaee8e9f6b8900107dc8566e6303596e6917c`。对照为 0.7.2-build2 的 `1e60c10cf960a0ffad6015d28cf55f4d1b61e320`。以下均说明本次盘点范围，发布验收另看正式 CI。
