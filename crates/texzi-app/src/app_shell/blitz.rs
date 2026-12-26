@@ -200,6 +200,14 @@ enum Feedback {
     Copy(u64, ClipboardWrite),
 }
 
+fn copy_status(result: ClipboardWrite) -> &'static str {
+    match result {
+        ClipboardWrite::Written => crate::i18n::text("blitz.draftCopied"),
+        ClipboardWrite::Failed => crate::i18n::text("blitz.clipboardUnavailableDraftRetained"),
+        ClipboardWrite::Requested => crate::i18n::text("blitz.copyRequested"),
+    }
+}
+
 #[derive(Clone)]
 enum Invocation {
     Workbench(Rc<workbench::Origin>),
@@ -216,6 +224,20 @@ enum Invocation {
 }
 
 impl Invocation {
+    #[cfg(windows)]
+    fn input_limit(&self) -> Option<windows::InputLimit> {
+        match self {
+            Self::External(target) => Some(target.input_limit()),
+            #[cfg(test)]
+            Self::WritebackProbe(probe) if probe.prompt.get() => {
+                Some(windows::InputLimit::UnicodeLine)
+            }
+            #[cfg(test)]
+            Self::WritebackProbe(probe) => probe.limit.get(),
+            _ => None,
+        }
+    }
+
     fn external(&self) -> bool {
         !matches!(self, Self::Internal)
     }
@@ -308,6 +330,8 @@ pub(super) struct Blitz {
     unconfirmed_drafts: Signal<UnconfirmedDrafts>,
     #[cfg(windows)]
     blocked_draft: Memo<bool>,
+    #[cfg(windows)]
+    payload_issue: Memo<Option<windows::PayloadIssue>>,
     feedback: Signal<Option<Feedback>>,
     copy_request: Cell<u64>,
     show_safety: Signal<bool>,
@@ -363,6 +387,20 @@ impl Blitz {
         );
         #[cfg(windows)]
         let unconfirmed_drafts = signal(UnconfirmedDrafts::default());
+        let invocation: Signal<Option<Invocation>> = signal_with(None, SignalEquals::Never);
+        #[cfg(windows)]
+        let payload_issue = {
+            let source = source.clone();
+            computed(move || {
+                let limit =
+                    invocation.with(|mode| mode.as_ref().and_then(Invocation::input_limit))?;
+                source.track();
+                match source.snapshot() {
+                    Ok(snapshot) => limit.check(snapshot.rope.len_bytes(), snapshot.rope.chunks()),
+                    Err(_) => Some(windows::PayloadIssue::Unavailable),
+                }
+            })
+        };
         #[cfg(windows)]
         let blocked_draft = {
             let source = source.clone();
@@ -397,7 +435,9 @@ impl Blitz {
             motion: motion::Motion::new(),
             source,
             gate,
-            invocation: signal_with(None, SignalEquals::Never),
+            invocation,
+            #[cfg(windows)]
+            payload_issue,
             warning: signal(None),
             prompt_confirmation: signal(None),
             #[cfg(windows)]
@@ -1020,6 +1060,18 @@ impl Blitz {
         });
     }
 
+    #[cfg(windows)]
+    fn payload_hint(&self) -> Option<&'static str> {
+        use windows::PayloadIssue::*;
+        Some(match self.payload_issue.get()? {
+            LineBreak => "blitz.removeBreaks",
+            Control => "blitz.removeControls",
+            TooLong => "blitz.draftTooLong",
+            Capacity => "blitz.fieldFull",
+            Unavailable => "blitz.unavailableDraft",
+        })
+    }
+
     fn footer_status(&self) -> String {
         #[cfg(windows)]
         if self.switch_pending.get() {
@@ -1029,15 +1081,28 @@ impl Blitz {
             return crate::i18n::text("blitz.inserting").into();
         }
         let edit_status = self.gate.status.get();
+        #[cfg(windows)]
+        if self.show_insert()
+            && !self.gate.busy()
+            && let Some(key) = self.payload_hint()
+        {
+            let hint = crate::i18n::text(key);
+            if !edit_status.is_empty() {
+                return format!("{hint} · {edit_status}");
+            }
+            match self.feedback.get() {
+                Some(Feedback::Copy(_, result)) => {
+                    return format!("{hint} · {}", copy_status(result));
+                }
+                Some(Feedback::CopyPending(_)) => {
+                    return format!("{hint} · {}", crate::i18n::text("blitz.copyingDraft"));
+                }
+                _ => return hint.into(),
+            }
+        }
         match self.feedback.get() {
             Some(Feedback::Copy(_, result)) => {
-                let message = match result {
-                    ClipboardWrite::Written => crate::i18n::text("blitz.draftCopied"),
-                    ClipboardWrite::Failed => {
-                        crate::i18n::text("blitz.clipboardUnavailableDraftRetained")
-                    }
-                    ClipboardWrite::Requested => crate::i18n::text("blitz.copyRequested"),
-                };
+                let message = copy_status(result);
                 if edit_status.is_empty() {
                     message.into()
                 } else {
@@ -1064,6 +1129,16 @@ impl Blitz {
                     && !self.has_draft() =>
                 {
                     "blitz.undoPrevious"
+                }
+                #[cfg(windows)]
+                _ if self.show_insert()
+                    && self.invocation.with(|i| {
+                        i.as_ref()
+                            .and_then(Invocation::input_limit)
+                            .is_some_and(windows::InputLimit::single_line)
+                    }) =>
+                {
+                    "blitz.singleLineInsert"
                 }
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => self.invocation.with(|mode| match mode {
@@ -1170,6 +1245,7 @@ impl Blitz {
                 && !self.sending.get()
                 && !self.gate.busy()
                 && self.has_draft()
+                && self.payload_issue.get().is_none()
         }
         #[cfg(not(windows))]
         false
@@ -1189,6 +1265,15 @@ impl Blitz {
             let Ok((snapshot, text)) = self.markdown_payload() else {
                 return;
             };
+            // Reject locally before taking the ticket even when a queued
+            // command precedes the UI update for this exact revision.
+            if invocation.input_limit().is_some_and(|limit| {
+                limit
+                    .check(text.len(), std::iter::once(text.as_str()))
+                    .is_some()
+            }) {
+                return;
+            }
             if self.is_console()
                 && !prompt_ready(
                     self.prompt_confirmation.get_untracked(),
@@ -2312,10 +2397,7 @@ impl Blitz {
                     action_button(
                         "texzi.blitz.confirm-prompt",
                         crate::i18n::text("blitz.confirmPrompt"),
-                        move || {
-                            !available.can_send()
-                                || !available.draft().is_ok_and(|text| prompt_line(&text))
-                        },
+                        move || !available.can_send(),
                         || true,
                         move || confirm.confirm_prompt(),
                     )
@@ -2342,6 +2424,10 @@ impl Blitz {
         #[cfg(windows)]
         if warning == Some(DraftWarning::Unknown) {
             return "error-fg";
+        }
+        #[cfg(windows)]
+        if self.show_insert() && self.payload_issue.get().is_some() {
+            return "warning-fg";
         }
         if warning.is_some_and(|message| message != DraftWarning::Unavailable) {
             return "warning-fg";
@@ -3284,6 +3370,7 @@ mod tests {
 
         pub(in super::super) struct WritebackProbe {
             pub(in super::super) prompt: Cell<bool>,
+            pub(in super::super) limit: Cell<Option<windows::InputLimit>>,
             pub(in super::super) delivery: Result<(), InsertError>,
             pub(in super::super) insertions: RefCell<Vec<String>>,
             focus_restored: bool,
@@ -3557,6 +3644,7 @@ mod tests {
         ) -> Rc<WritebackProbe> {
             Rc::new(WritebackProbe {
                 prompt: Cell::new(false),
+                limit: Cell::new(None),
                 delivery,
                 insertions: RefCell::default(),
                 focus_restored,
@@ -3970,6 +4058,137 @@ mod tests {
             mounted.pump();
             assert_eq!((target.insertions.borrow().len(), mounted.closed), (0, 0));
             assert_eq!(mounted.draft_and_warning().0, format!("X{DRAFT}"));
+        }
+
+        #[test]
+        fn external_line_limit_blocks_before_restore_then_allows_the_corrected_draft() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let target = probe(Ok(()), true);
+            target.limit.set(Some(windows::InputLimit::UnicodeLine));
+            let mut m = MountedWriteback::with_draft(Some(target.clone()), "你好😀\n第二行");
+            let window = m.window.unwrap();
+            assert_eq!(m.footer(), "仅限单行，请移除换行");
+            assert!(m.controls["回填"].1);
+            assert!(!m.controls["复制"].1);
+            // Consume the shortcut locally. Letting it fall through can edit the draft.
+            assert!(m.ctrl_enter(window));
+            assert_eq!(m.draft_and_warning(), ("你好😀\n第二行".into(), None));
+            assert_eq!(target.focus_attempts.get(), 0);
+            assert!(target.insertions.borrow().is_empty());
+            assert!(m.blitz.ticket.borrow().is_some());
+            m.press("纯文本");
+            let b = m.blitz.clone();
+            inspect(&mut m.core, move || {
+                let before = b.source.snapshot().unwrap();
+                b.source
+                    .edit_scoped(
+                        before.revision,
+                        before.view_epoch,
+                        vec![("你好😀".len()..before.rope.len_bytes(), String::new())],
+                        ExternalSelections {
+                            ranges: vec![(0, 0)],
+                            primary: 0,
+                        },
+                        texzi_document::InputKind::Structural,
+                    )
+                    .unwrap();
+            });
+            m.pump();
+            assert!(!m.controls["回填"].1);
+            assert_eq!(m.footer(), "仅限单行 · Ctrl+Enter 回填");
+            for composing in [true, false] {
+                let b = m.blitz.clone();
+                inspect(&mut m.core, move || b.source.set_composing(composing));
+                m.pump();
+                assert_eq!(m.controls["回填"].1, composing);
+                if composing {
+                    assert!(!m.ctrl_enter(window));
+                    assert_eq!(target.focus_attempts.get(), 0);
+                }
+            }
+            assert!(m.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            m.pump();
+            clock.advance_to(now() + FOCUS_SETTLE_INTERVAL);
+            m.pump();
+            assert_eq!(target.focus_attempts.get(), 1);
+            assert_eq!(&*target.insertions.borrow(), &["你好😀"]);
+        }
+
+        #[test]
+        fn external_limits_are_accessible_and_never_revive_a_lost_ticket() {
+            let target = probe(Ok(()), true);
+            target.limit.set(Some(windows::InputLimit::UnicodeLine));
+            let mut m = MountedWriteback::new(None);
+            m.press("关闭闪写");
+            inspect(&mut m.core, || {
+                nsh_core::prelude::global::<crate::i18n::Language>()
+                    .set(crate::i18n::Language::English)
+            });
+            TARGET.with(|slot| slot.replace(Some(target.clone())));
+            assert!(
+                m.core
+                    .component_event(m.launcher, EventKind::Press, &EventPayload::None)
+            );
+            let mut seen = [false; 2];
+            m.observe(|item| {
+                if let MountItem::ViewProps { props, .. } = item {
+                    match props.test_id.as_deref() {
+                        Some("texzi.blitz.send") => {
+                            seen[0] |= props.accessibility.state.disabled
+                                && label(item, "Insert").is_some()
+                        }
+                        Some("texzi.blitz.status") => {
+                            seen[1] |=
+                                label(item, "Single line only. Remove line breaks.").is_some()
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            assert_eq!(seen, [true, true]);
+            let b = m.blitz.clone();
+            inspect(&mut m.core, move || {
+                b.revoke();
+                b.clear();
+            });
+            m.pump();
+            inject_edit(&mut m);
+            m.pump();
+            assert!(m.blitz.ticket.borrow().is_none());
+            assert!(!m.ctrl_enter(m.window.unwrap()));
+            assert_eq!(target.focus_attempts.get(), 0);
+            assert!(target.insertions.borrow().is_empty());
+        }
+
+        #[test]
+        fn multiline_needs_native_room_and_never_confirms_a_prompt() {
+            for (multiline, remaining, disabled) in
+                [(false, 99, true), (true, 4, true), (true, 5, false)]
+            {
+                let target = probe(Ok(()), true);
+                target.limit.set(Some(windows::InputLimit::Standard {
+                    multiline,
+                    remaining,
+                }));
+                let mut m = MountedWriteback::with_draft(Some(target.clone()), "中\n😀");
+                assert_eq!(m.controls["回填"].1, disabled);
+                if disabled {
+                    assert!(m.ctrl_enter(m.window.unwrap()));
+                    assert!(m.blitz.ticket.borrow().is_some());
+                }
+                assert_eq!(target.focus_attempts.get(), 0);
+                assert_eq!(m.draft_and_warning(), ("中\n😀".to_owned(), None));
+            }
+            let target = probe(Ok(()), true);
+            target.prompt.set(true);
+            let mut m = MountedWriteback::with_draft(Some(target.clone()), "a\nb");
+            assert!(m.controls["已确认普通提示符"].1);
+            assert!(m.ctrl_enter(m.window.unwrap()));
+            assert!(!m.controls.contains_key("回填"));
+            assert!(m.blitz.ticket.borrow().is_some());
+            assert_eq!(target.focus_attempts.get(), 0);
         }
 
         #[test]

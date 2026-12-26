@@ -363,6 +363,73 @@ pub(super) enum ObservedDelta {
 }
 pub(super) const MAX_RECEIPT_BYTES: usize = 32768;
 
+/// Limits known from the original target. Passing these checks never grants
+/// authority to insert; the original position and capacity are checked again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputLimit {
+    UnicodeLine,
+    Standard { multiline: bool, remaining: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PayloadIssue {
+    LineBreak,
+    Control,
+    TooLong,
+    Capacity,
+    Unavailable,
+}
+
+impl InputLimit {
+    pub(super) fn single_line(self) -> bool {
+        !matches!(
+            self,
+            Self::Standard {
+                multiline: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn check<'a>(
+        self,
+        bytes: usize,
+        chunks: impl Iterator<Item = &'a str>,
+    ) -> Option<PayloadIssue> {
+        if bytes > MAX_RECEIPT_BYTES {
+            return Some(PayloadIssue::TooLong);
+        }
+        let mut expanded = bytes;
+        let mut units = 0usize;
+        for chunk in chunks {
+            for c in chunk.chars() {
+                if self.single_line() && matches!(c, '\n' | '\r')
+                    || self == Self::UnicodeLine && matches!(c, '\u{2028}' | '\u{2029}')
+                {
+                    return Some(PayloadIssue::LineBreak);
+                }
+                if matches!(c, '\r' | '\0') || self == Self::UnicodeLine && c.is_control() {
+                    return Some(PayloadIssue::Control);
+                }
+                if c == '\n' {
+                    expanded += 1;
+                    units += 1;
+                }
+                units += c.len_utf16();
+            }
+        }
+        if expanded > MAX_RECEIPT_BYTES {
+            return Some(PayloadIssue::TooLong);
+        }
+        if let Self::Standard { remaining, .. } = self
+            && units > remaining
+        {
+            return Some(PayloadIssue::Capacity);
+        }
+        None
+    }
+}
+
 // Bound the CRLF-expanded UTF-8 needle separately from native UTF-16 capacity.
 fn receipt_text(text: &str) -> Option<String> {
     if text.is_empty() || text.len() > MAX_RECEIPT_BYTES || text.contains(['\r', '\0']) {
@@ -370,6 +437,84 @@ fn receipt_text(text: &str) -> Option<String> {
     }
     let bytes = text.len() + text.bytes().filter(|&b| b == b'\n').count();
     (bytes <= MAX_RECEIPT_BYTES).then(|| text.replace('\n', "\r\n"))
+}
+
+#[test]
+fn preview_matches_the_external_transport_for_unicode_and_expanded_limits() {
+    let line = InputLimit::UnicodeLine;
+    for text in [
+        "你好😀",
+        "e\u{301}👩‍💻",
+        "甲\n乙",
+        "甲\t乙",
+        "\0",
+        "\r",
+        "\u{2028}",
+        "\u{2029}",
+        "\u{1b}",
+    ] {
+        assert_eq!(
+            line.check(text.len(), std::iter::once(text)).is_none(),
+            unicode_batch(text).is_some()
+        );
+    }
+    let standard = |multiline, remaining| InputLimit::Standard {
+        multiline,
+        remaining,
+    };
+    let issue = |limit: InputLimit, text: &str| limit.check(text.len(), std::iter::once(text));
+    assert_eq!(issue(standard(false, 3), "中😀"), None);
+    assert_eq!(
+        issue(standard(false, 2), "中😀"),
+        Some(PayloadIssue::Capacity)
+    );
+    assert_eq!(
+        issue(standard(false, 99), "中\n😀"),
+        Some(PayloadIssue::LineBreak)
+    );
+    assert_eq!(
+        issue(standard(true, 4), "中\n😀"),
+        Some(PayloadIssue::Capacity)
+    );
+    assert_eq!(issue(standard(true, 5), "中\n😀"), None);
+    assert_eq!(issue(standard(true, 5), "中\t😀"), None);
+    for multiline in [false, true] {
+        for remaining in [2, 4, 5, 99] {
+            let facts = EditFacts {
+                multiline,
+                caret: 1,
+                length: 3,
+                capacity: 3 + remaining,
+            };
+            for text in [
+                "你好",
+                "中😀",
+                "中\n😀",
+                "a\tb",
+                "e\u{301}",
+                "a\r",
+                "\0",
+                "a\u{2028}b",
+            ] {
+                assert_eq!(
+                    issue(standard(multiline, remaining), text).is_none(),
+                    receipt_text(text).is_some() && replacement(text, facts).is_some()
+                );
+            }
+        }
+    }
+    let prefix = "中".repeat(10922);
+    let edit = standard(true, 32768);
+    assert_eq!(
+        edit.check(prefix.len() + 1, [prefix.as_str(), "\n"].into_iter()),
+        None
+    );
+    assert_eq!(
+        edit.check(prefix.len() + 2, [prefix.as_str(), "a", "\n"].into_iter()),
+        Some(PayloadIssue::TooLong)
+    );
+    assert_eq!(issue(line, &"😀".repeat(8192)), None);
+    assert_eq!(issue(line, &"😀".repeat(8193)), Some(PayloadIssue::TooLong));
 }
 
 #[test]
@@ -560,6 +705,16 @@ impl Target {
     pub(super) fn on_display(mut self, display: Option<DisplayId>) -> Self {
         self.display = display;
         self
+    }
+
+    pub(super) fn input_limit(&self) -> InputLimit {
+        match &self.native {
+            Some((_, anchor)) => InputLimit::Standard {
+                multiline: anchor.facts.multiline,
+                remaining: anchor.facts.capacity.saturating_sub(anchor.facts.length),
+            },
+            None => InputLimit::UnicodeLine,
+        }
     }
 
     pub(super) fn console(&self) -> bool {
