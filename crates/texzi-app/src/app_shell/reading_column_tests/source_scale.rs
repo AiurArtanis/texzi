@@ -488,12 +488,15 @@ fn source_width_feedback_preserves_offscreen_longest_row() {
             {
                 let lines = engine.lines(&layout);
                 assert_eq!(lines.len(), 1);
-                item = Some((id, lines[0].clone()));
+                item = Some((id, text, lines[0].clone()));
             }
         });
-        let (id, line) = item.unwrap();
+        let (id, text, line) = item.unwrap();
         let expected = if step == 1 { "X" } else { "" };
-        assert_eq!(line.text, format!("{end}{expected}"));
+        // Native TextLine holds geometry. The text belongs to the mounted leaf.
+        assert_eq!(text.text.as_str(), format!("{end}{expected}"));
+        assert_eq!(line.start, 0);
+        assert_eq!(line.end, text.text.encode_utf16().count() as u32);
         let page = core.measure(id).unwrap().page;
         let file = doc.clone();
         let (offset, snapshot) = inspect(&mut core, move || {
