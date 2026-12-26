@@ -326,7 +326,7 @@ pub(super) struct Blitz {
     #[cfg(windows)]
     first_focus: RefCell<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
     #[cfg(windows)]
-    first_claimed: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    first_claimed: RefCell<Option<std::sync::Arc<shortcut::FirstClaim>>>,
     editor_generation: Signal<u64>,
     registration: Signal<Option<ShortcutRegistration>>,
     opened_once: Cell<bool>,
@@ -1693,7 +1693,7 @@ impl Blitz {
                     // denied. Never issue a second request from the engine.
                     blitz.first_focus.take();
                     blitz.first_claimed.take();
-                    if claimed.load(std::sync::atomic::Ordering::Acquire) {
+                    if claimed.requested() {
                         "request"
                     } else {
                         "guard"
@@ -1722,7 +1722,12 @@ impl Blitz {
                     blitz.revoke();
                 }
                 if let Some(report) = report {
-                    report.update(|line| line.push_str(&format!("/v{visible}/{result}")));
+                    report.update(|line| {
+                        line.push_str(&format!("/v{visible}/{result}"));
+                        if let Some(claim) = &first {
+                            line.push_str(&format!("/p{}", claim.stage()));
+                        }
+                    });
                 }
             });
         }

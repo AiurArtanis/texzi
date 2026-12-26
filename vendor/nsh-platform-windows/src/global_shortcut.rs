@@ -117,6 +117,11 @@ pub(crate) fn first_draft_guard(
 }
 
 impl NativeShortcutRegistration {
+    /// The exact Win32 key and modifier mask that passed WM_HOTKEY validation.
+    pub fn registered_chord(self) -> (u16, u16) {
+        (self.vk, self.modifiers)
+    }
+
     /// Synchronous focus for an existing internal draft only. A dispatched
     /// request consumes the hotkey irrespective of the OS return value.
     pub fn recall_visible_draft(self, current: impl Fn() -> bool) -> bool {

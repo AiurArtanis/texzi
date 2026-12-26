@@ -428,3 +428,9 @@ unrelated document, a previous revision or a previous soft-wrap width.
 Check text::long_ltr against the native whole layout before changing these
 limits. Compare the mounted single_markdown_paragraph_edit_and_undo and
 single_line_source_scale opt-in fixtures under the same profile.
+
+## Registered chord for first draft presentation (#164)
+
+Expose the registered virtual key and modifier mask from the existing native
+registration. This keeps the application from remapping a key under a changed
+keyboard layout. No change to registration, delivery, or window activation.

@@ -1,7 +1,9 @@
 //! A Windows hot key binds to the source observed by the native dispatch.
 
 pub(super) mod migration;
+mod presentation;
 use super::{probe, trace};
+pub(super) use presentation::FirstClaim;
 use std::{
     future::Future,
     rc::Rc,
@@ -154,6 +156,10 @@ pub(super) fn install(
                 Capture::Bound(source) if !draft_open => Some(source.identity.clone()),
                 _ => None,
             };
+            let presentation = match &notice.source {
+                Capture::Bound(source) => Some(source.presentation),
+                _ => None,
+            };
             let started = match &notice.source {
                 Capture::Bound(source) if report.is_some() => Some(source.started),
                 _ => None,
@@ -189,23 +195,25 @@ pub(super) fn install(
                         let ms = start.elapsed().as_millis().min(9999);
                         line.push_str(&format!("/b{confirmed}/h{ms}"));
                     }
-                    if let (Some(source), Invocation::External(target)) =
-                        (opening.clone(), &invocation)
+                    if let (Some(source), Invocation::External(target), Some(presentation)) =
+                        (opening.clone(), &invocation, presentation)
                         && !blitz.motion.folding.get_untracked()
                         && !draft_open
                     {
                         let target = target.clone();
                         let expires = Instant::now() + super::FIRST_PRESENT_LIMIT;
-                        let claimed = Arc::new(AtomicBool::new(false));
+                        let claimed = Arc::new(FirstClaim::default());
                         let used = claimed.clone();
                         let active = Arc::downgrade(&owner);
                         let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                            Instant::now() < expires
-                                && source.is_current()
-                                && target.has_focus()
-                                && active.upgrade().is_some_and(|r| r.is_active())
-                                && Instant::now() < expires
-                                && !used.swap(true, Ordering::AcqRel)
+                            let current = || {
+                                Instant::now() < expires
+                                    && source.is_current()
+                                    && target.has_focus()
+                                    && active.upgrade().is_some_and(|r| r.is_active())
+                                    && Instant::now() < expires
+                            };
+                            used.prepare(presentation, &source, active.clone(), current)
                         });
                         owner.arm_first_draft(&guard);
                         blitz.first_focus.replace(Some(guard));
@@ -363,7 +371,7 @@ async fn register(
                             Instant::now() + budget,
                         )
                     } else {
-                        Source::capture(budget)
+                        Source::capture(budget, registration)
                     }
                 }
             });
@@ -375,6 +383,7 @@ async fn register(
 }
 
 struct Source {
+    presentation: presentation::Opening,
     preflight: Option<probe::Preflight>,
     foreground_grant: bool,
     grant_error: u8,
@@ -411,7 +420,7 @@ pub(super) fn declined(
 }
 
 impl Source {
-    fn capture(budget: Duration) -> Capture<Self> {
+    fn capture(budget: Duration, registration: NativeShortcutRegistration) -> Capture<Self> {
         let started = Instant::now();
         let Some(window) = windows::foreground_window() else {
             return Capture::CopyOnly {
@@ -419,6 +428,10 @@ impl Source {
                 display: None,
             };
         };
+        let presentation = presentation::Opening::capture(registration, started + budget);
+        if !windows::foreground_is(window) {
+            return Capture::Changed;
+        }
         // The draft does not exist yet. Preserve only this process's
         // WM_HOTKEY foreground entitlement across the UIA and mount hops.
         // Windows rejects an ineligible caller and revokes the grant on
@@ -462,6 +475,7 @@ impl Source {
         let display = display_for_window(window);
         if identity.is_current() {
             Capture::Bound(Self {
+                presentation,
                 preflight: Some(preflight),
                 foreground_grant,
                 grant_error,
