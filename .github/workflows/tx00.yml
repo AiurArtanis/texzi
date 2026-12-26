@@ -1,20 +1,21 @@
-name: Isolated Win32 hotkey baseline
+name: Isolated viewer pointer check
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One native collector and one blank source. No Texzi.
+        description: One isolated PNG viewer wheel drag fit fullscreen and Esc
         required: true
         type: choice
-        options: [native-focus]
-        default: native-focus
+        options: [png-gesture]
+        default: png-gesture
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'native-focus' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'png-gesture' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
@@ -28,6 +29,7 @@ jobs:
         shell: pwsh
         env:
           RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
+          GH_READ: ${{ github.token }}
           SCENE: ${{ inputs.scene }}
         run: python -I -B scripts/native-qa/check.py prepare
       - name: Observe one synthetic scene via Cua stdio
