@@ -1,4 +1,4 @@
-name: Isolated Win32 hotkey baseline
+name: Isolated Win32 show baseline
 on:
   workflow_dispatch:
     inputs:
@@ -6,15 +6,15 @@ on:
         description: One native collector and one blank source. No Texzi.
         required: true
         type: choice
-        options: [native-focus]
-        default: native-focus
+        options: [native-show]
+        default: native-show
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'native-focus' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'native-show' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:

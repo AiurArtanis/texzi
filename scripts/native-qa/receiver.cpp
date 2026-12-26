@@ -123,13 +123,22 @@ LRESULT CALLBACK route(HWND h,UINT event,WPARAM key,LPARAM chord) {
            age>=120 || GetTickCount64()-pair.at>8000 || !valid()){
             retire();SetWindowTextW(h,L"NF refused");return 0;
         }
-        // The only activation request, directly on this message stack.
-        const BOOL result=SetForegroundWindow(h);
-        bool fg=GetForegroundWindow()==h;
-        bool focus=fg && GetFocus()==h && GetActiveWindow()==h;
+        // One fixed sequence on the already visible, owned receiver. These
+        // return values have different meanings; none establishes focus.
+        const BOOL brought=BringWindowToTop(h);
+        const BOOL previouslyVisible=ShowWindow(h,SW_SHOW);
+        const bool previousActive=SetActiveWindow(h)!=nullptr;
+        const bool fg=GetForegroundWindow()==h;
+        const bool active=GetActiveWindow()==h;
+        const bool focus=GetFocus()==h;
         retire();
-        wchar_t marker[]=L"NF result 000";
-        marker[10]=result?L'1':L'0';marker[11]=fg?L'1':L'0';marker[12]=focus?L'1':L'0';
+        wchar_t marker[]=L"NF result 000000";
+        marker[10]=brought?L'1':L'0';
+        marker[11]=previouslyVisible?L'1':L'0';
+        marker[12]=previousActive?L'1':L'0';
+        marker[13]=fg?L'1':L'0';
+        marker[14]=active?L'1':L'0';
+        marker[15]=focus?L'1':L'0';
         SetWindowTextW(h,marker);
         return 0;
     }

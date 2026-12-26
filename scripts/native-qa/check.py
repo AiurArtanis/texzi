@@ -15,8 +15,8 @@ import zipfile
 import re,struct
 P=c.c_void_p
 HEAD=os.environ["GITHUB_SHA"]
-SCENES=("native-focus",)
-CPP="b6a06195e628497e0ab21ab6d6d0fbb1eb87e0dd1bd13257d0927125eae2191d"
+SCENES=("native-show",)
+CPP="f0693de2068e23204335e145249489027f4920c4f4023949352609651af53e0a"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -640,7 +640,7 @@ def verify_origin():
 def receiver_label():
     h,title=only_window(pid,process,main)
     require(class_name(h)=="TXHostedNativeBaseline")
-    require(re.fullmatch(r"NF (waiting|ready|busy|expired|refused|unbound|result [01]{3})",title),"unknown-state")
+    require(re.fullmatch(r"NF (waiting|ready|busy|expired|refused|unbound|result [01]{6})",title),"unknown-state")
     return title[3:]
 
 
@@ -678,7 +678,8 @@ def send_once():
 
 
 def watch_result():
-    stats=report["handoff"]=dict(samples=0,source=0,stable=0)
+    stats=report["handoff"]=dict(samples=0,source=0,stable=0,
+        receiver_foreground=0,receiver_active=0,receiver_focus=0)
     while time.monotonic()<sensor.start+3.0:
         live(origin[1],origin[0])
         info=eligible_window(main,pid,process)
@@ -686,6 +687,9 @@ def watch_result():
         sensor.sample()
         direct_transition(sensor.log,main)
         stats["samples"]+=1
+        stats["receiver_foreground"]+=int(front==main)
+        stats["receiver_active"]+=int(info.active==main)
+        stats["receiver_focus"]+=int(info.focus==main)
         if front==main and info.active==info.focus==main:
             stats["stable"]+=1
             if stats["stable"]==3:
@@ -702,14 +706,16 @@ def watch_result():
     label=receiver_label()
     report["callback"]=label if not label.startswith("result ") else "result"
     if report["callback"]=="result":
-        report["native"]=dict(s=label[-3]=="1",foreground=label[-2]=="1",focus=label[-1]=="1")
+        report["native"]=dict(bring_window_to_top_ok=label[-6]=="1",
+            show_previously_visible=label[-5]=="1",previous_active_present=label[-4]=="1",
+            foreground=label[-3]=="1",active=label[-2]=="1",focus=label[-1]=="1")
     if not report["natural_focus"] and stats["samples"]==stats["source"] and all(v=="source" for _,v in sensor.log):
         verify_origin()
         require_only("source")
         report["unchanged_source"]=True
     stage("observation")
     require(report["natural_focus"],"no-receiver-focus")
-    require(report["callback"]=="result" and report["native"]["s"],"no-positive-native")
+    require(report["callback"]=="result","no-callback-record")
     active(main,pid,process,main)
     direct_transition(sensor.log,main,True)
 
@@ -766,7 +772,7 @@ def run_pair(work, system, account, runner, controller, caps):
             send_once()
             watch_result()
         direct_transition(tap.log,main,True)
-        passed("native-focus")
+        passed("native-show")
     finally:
         for handle in handles:kernel.CloseHandle(P(handle))
 
@@ -780,7 +786,7 @@ def observe():
     require(scene in SCENES and report["head"] == HEAD)
     report.update(assisted=False, natural_focus=False)
     report["observer"] = "warm-tree"
-    report["mode"] = "native-focus"
+    report["mode"] = "native-show"
     report["actions"] = {}
     report["delivery"] = {}
     report["scene"] = scene
