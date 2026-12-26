@@ -41,6 +41,17 @@ def expected(corpus):
                 continue
             yield x,level,eol,action
 
+# #307: retain the historical replacement receipts in reference.json. These
+# four expectations differ only in the save-final and redo-1 disk hashes and
+# sizes (alpha | betaQ or alphaQ | beta). Last-cell Tab remains pinned there.
+CELL_END = {'SCOPE-CELL-TAB': ('beta',35), 'SCOPE-CELL-BACKTAB': ('alpha',27)}
+APPEND_PROOF = {
+    'SCOPE-CELL-TAB-0-LF-sequence': 'ac673a890d427a3863616ecf456abe0ce683c347b3aeff2c133e720519e63bc5',
+    'SCOPE-CELL-TAB-0-CRLF-sequence': '5770f7c485150c9480d445f3757f7460451687393635d0ea378542394427a633',
+    'SCOPE-CELL-BACKTAB-0-LF-sequence': '5c69ab3314a21ee02b93a8d6ac3ea03be03d7ca8769a9fec5b6a8cacd532d624',
+    'SCOPE-CELL-BACKTAB-0-CRLF-sequence': 'fb5589a2325e53430a4a15aacbe39d08db2ff2a110c00296e886e00d2e97ae4f',
+}
+
 def new_oracle(case, action):
     """Previously refused inputs. Keep link destination, code prefix and quote/task bytes exact."""
     if case=='MD08-auto':
@@ -116,6 +127,18 @@ def capture(p,r,x,g):
         def encode(content):
             return ('\ufeff' if x.get('bom') else '')+content.replace('\n','\r\n' if r['eol']=='CRLF' else '\n')
         orig=x.get('originalDisk',encode(raw))
+        if g=='hierarchy-table' and x['id'] in CELL_END:
+            label,pos=CELL_END[x['id']]
+            moved=states['step-1']
+            verify(moved['selection']==[pos,pos] and moved['textContent']==label
+                   and moved['raw']==raw and moved['model']==start['model']
+                   and moved['revision']==start['revision'] and not moved['dirty']
+                   and not moved['undos'],'Tab must move only to the cell end')
+            verify(depth==1 and not notes and finish['disk']==encode(x['source'].replace(label,label+'Q'))
+                   and finish['selection']==[pos+1,pos+1],'typing must append to the target cell')
+            if depth==1:
+                verify(states['undo-0']['selection']==[pos,pos]
+                       and states['redo-1']['selection']==finish['selection'],'cell caret history')
         if depth:
             restored=states['undo-0']
             verify(restored['disk']==orig and restored['model']==start['model'],'undo')
@@ -363,6 +386,8 @@ def audit(roots,out,groups):
                     item['keys']=x.get('key') or ' → '.join(str(step.get('key') or next(iter(step),'?')) for step in x.get('steps',[]) if isinstance(step,dict))
                 if g in data:
                     old,proof=ref[g][name]
+                    if g=='hierarchy-table' and x['id'] in CELL_END:
+                        proof=APPEND_PROOF[name]
                     item['baseline']=old
                     fixed=(g=='syntax-actions' and new_oracle(x['id'],action) is not None)
                     if fixed and 'routes' in groups:

@@ -1,5 +1,7 @@
-//! Installed Enter bindings through ModeGate -> RichOwner -> NativeView ->
+//! Installed table bindings through ModeGate -> RichOwner -> NativeView ->
 //! Store. Selection moves; body, revision, token, dirty and history do not.
+mod tab;
+
 use crate::{
     editor_owner::NativeView,
     rich_owner::ModeGate,
