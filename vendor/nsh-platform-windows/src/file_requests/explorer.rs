@@ -59,6 +59,19 @@ fn view_deadline(captured: Instant, accepted: Instant) -> Instant {
     (captured + TOTAL_LIMIT).min(accepted + VIEW_LIMIT)
 }
 
+// The last COM check can itself run past the deadline. Never renew the
+// capture, wait for another cycle, or issue a second selection.
+fn select_once(
+    still_current: impl Fn() -> bool,
+    verify: impl FnOnce() -> Result<bool>,
+    select: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if still_current() && verify()? && still_current() {
+        return select();
+    }
+    Ok(())
+}
+
 pub(super) struct Guard<'a> {
     path: &'a Path,
     file: File,
@@ -100,7 +113,7 @@ impl<'a> Guard<'a> {
                 return Ok(());
             };
             let mut destination = None;
-            let mut ready = None;
+            let mut ready: Option<(IShellBrowser, IShellView, HWND)> = None;
             while live() {
                 let foreground = GetForegroundWindow();
                 if foreground == self.source && destination.is_none() {
@@ -110,13 +123,28 @@ impl<'a> Guard<'a> {
                 if foreground.0.is_null() || *destination.get_or_insert(foreground) != foreground {
                     break;
                 }
-                let Some(view) = active_view(&windows, foreground) else {
-                    if ready.is_some() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(40));
-                    continue;
-                };
+                // After the first unique match, stay on that browser's active
+                // view. A new ShellWindows sweep can stall behind unrelated
+                // windows and must not substitute another browser or tab.
+                let (browser, view, previous) =
+                    if let Some((browser, original, hwnd)) = ready.take() {
+                        let Ok(view) = browser.QueryActiveShellView() else {
+                            break;
+                        };
+                        if !same_view(&original, &view) || view.GetWindow().ok() != Some(hwnd) {
+                            break;
+                        }
+                        (browser, view, Some(hwnd))
+                    } else if let Some((browser, view)) = active_view(&windows, foreground) {
+                        (browser, view, None)
+                    } else {
+                        std::thread::sleep(Duration::from_millis(40));
+                        continue;
+                    };
+                let current = || live() && GetForegroundWindow() == foreground;
+                if !current() {
+                    break;
+                }
                 let Some((folder, parent)) = matching_folder(&view, foreground, item) else {
                     break;
                 };
@@ -129,7 +157,7 @@ impl<'a> Guard<'a> {
                     break;
                 };
                 let Ok(listed) = listed_child(parent.0, item, count, |index| {
-                    if !live() || GetForegroundWindow() != foreground {
+                    if !current() {
                         return Err(E_ABORT.into());
                     }
                     Ok(ShellList(folder.Item(index)?))
@@ -141,28 +169,31 @@ impl<'a> Guard<'a> {
                         break;
                     }
                     let hwnd = view.GetWindow()?;
-                    if let Some(previous) = ready {
+                    if let Some(previous) = previous {
                         if previous != hwnd {
                             break;
                         }
-                        if !same_item(self.path, &self.file, &self.folder)? {
-                            return Err(E_ABORT.into());
-                        }
-                        if matching_folder(&view, foreground, item).is_some()
-                            && folder.ItemCount(SVGIO_SELECTION)? == 0
-                            && live()
-                            && GetForegroundWindow() == foreground
-                        {
-                            // Never deselect another item or switch windows.
-                            return view.SelectItem(
-                                child.0,
-                                (SVSI_SELECT.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32,
-                            );
-                        }
-                        break;
+                        return select_once(
+                            current,
+                            || {
+                                if !same_item(self.path, &self.file, &self.folder)? {
+                                    return Err(E_ABORT.into());
+                                }
+                                Ok(matching_folder(&view, foreground, item).is_some()
+                                    && folder.ItemCount(SVGIO_SELECTION)? == 0)
+                            },
+                            || {
+                                // Never deselect another item or switch windows.
+                                view.SelectItem(
+                                    child.0,
+                                    (SVSI_SELECT.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32,
+                                )
+                            },
+                        );
                     }
-                    ready = Some(hwnd);
-                } else if ready.is_some() {
+                    ready = Some((browser, view, hwnd));
+                    continue;
+                } else if previous.is_some() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(40));
@@ -202,9 +233,19 @@ unsafe fn listed_child(
     Ok(found)
 }
 
+fn same_view(original: &IShellView, current: &IShellView) -> bool {
+    use windows::core::IUnknown;
+    original.as_raw() == current.as_raw()
+        || matches!((original.cast::<IUnknown>(),current.cast::<IUnknown>()),
+            (Ok(a),Ok(b)) if a.as_raw()==b.as_raw())
+}
+
 // Read only the top-level handle of unrelated entries. A background tab in
 // the same frame must not be used, even when it shows the same directory.
-unsafe fn active_view(windows: &IShellWindows, foreground: HWND) -> Option<IShellView> {
+unsafe fn active_view(
+    windows: &IShellWindows,
+    foreground: HWND,
+) -> Option<(IShellBrowser, IShellView)> {
     unsafe {
         let mut found = None;
         for index in 0..windows.Count().ok()? {
@@ -221,7 +262,7 @@ unsafe fn active_view(windows: &IShellWindows, foreground: HWND) -> Option<IShel
                 if found.is_some() {
                     return None;
                 }
-                found = Some(view);
+                found = Some((shell, view));
             }
         }
         found
@@ -249,6 +290,62 @@ unsafe fn matching_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_item_must_survive_the_last_check_before_the_original_deadline() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // R18: accepted at 2115, first match at 2808. The old full rescan
+        // was still enumerating at 3999, with no change of input.
+        let until = view_deadline(start, at(2115));
+        assert_eq!(until, at(3615));
+        for (finished, unchanged, empty, expected) in [
+            (2809, true, true, 1),
+            (3614, true, true, 1),
+            (3615, true, true, 0),
+            (3999, true, true, 0),
+            (2810, false, true, 0),
+            (2810, true, false, 0),
+        ] {
+            let now = Cell::new(at(2808));
+            let live = Cell::new(true);
+            let mut calls = 0;
+            select_once(
+                || live.get() && now.get() < until,
+                || {
+                    now.set(at(finished));
+                    live.set(unchanged);
+                    Ok(empty)
+                },
+                || {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(calls, expected);
+        }
+        select_once(
+            || false,
+            || panic!("expired before verification"),
+            || panic!("late selection"),
+        )
+        .unwrap();
+        let mut calls = 0;
+        assert!(
+            select_once(
+                || true,
+                || Ok(true),
+                || {
+                    calls += 1;
+                    Err(E_ABORT.into())
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn details_view_uses_the_unique_listed_child_without_layout_coordinates() {

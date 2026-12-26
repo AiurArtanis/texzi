@@ -482,3 +482,8 @@ For #252 verify membership using the active view's enumerated child PIDLs.
 Details layouts need not expose coordinates. Require a unique matching
 absolute PIDL in both snapshots, retain the original file and folder pins,
 and select the fresh child once under the existing foreground/input guards.
+
+For #252 recheck the first matching browser's active view immediately,
+without sleeping or searching the global ShellWindows collection again.
+Both listings, the view HWND, original file and folder, empty selection,
+input, foreground and both existing deadlines remain mandatory.
