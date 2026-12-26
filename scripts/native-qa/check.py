@@ -364,13 +364,51 @@ def editor(t):
     require(len(matches)==1,"edit-ambiguous")
     return matches[0]
 
+def caption_proxy(t,record=False):
+    # Windows localizes the non-client UIA proxy independently of Texzi.
+    es=t["elements"]
+    bars=[e for e in es if e["role"]=="TitleBar"]
+    menus=[e for e in es if e["role"]=="MenuItem"]
+    closes=[e for e in es if e["role"]=="Button" and e.get("label") in ("Close","关闭")]
+    if record:
+        report["frame"]["one_bar"]=len(bars)==1
+        report["frame"]["one_menu"]=len(menus)==1
+        report["frame"]["one_close"]=len(closes)==1
+        report["frame"]["system_en"]=len(menus)==1 and menus[0].get("label")=="System"
+        report["frame"]["system_zh"]=len(menus)==1 and menus[0].get("label")=="系统"
+    require(len(bars)==len(menus)==len(closes)==1,"caption-count")
+    bar,menu,close=bars[0],menus[0],closes[0]
+    require(not any(e["role"] in ("Menu","Dialog") for e in es),"unexpected-menu")
+    require(bar.get("depth")==1 and bar["element_index"]==0 and bar.get("parent_index") is None
+            and bar.get("label")==t["window_title"],"caption-root")
+    require((menu.get("label"),close.get("label")) in (("System","Close"),("系统","关闭")),"caption-locale")
+    require(menu["parent_index"]==close["parent_index"]==bar["element_index"] and
+            menu["element_index"]==1 and menu["depth"]==3 and close["depth"]==2 and
+            menu["actions"] in (["expand"],["invoke","expand"]) and not menu.get("expanded")
+            and close["actions"]==["invoke"] and all(e.get("enabled") is True and not e.get("offscreen")
+            and not e.get("is_password") for e in (bar,menu,close)),"caption-role")
+    require(not any(e.get("parent_index")==menu["element_index"] for e in es),"menu-child")
+    return close
+
+def verify_snapshot(t):
+    f=report["frame"]=dict(pid_ok=t.get("pid")==pid,
+        handle_ok=str(t.get("window_id"))==str(main),
+        relative=t.get("coordinate_frame")=="window",
+        complete=t.get("elements_complete") is True,untruncated=t.get("truncated") is False)
+    require(f["pid_ok"] and f["handle_ok"] and int(t["window_id"])==main,"snapshot-owner")
+    require(f["relative"],"snapshot-coordinates")
+    require(f["complete"] and f["untruncated"],"snapshot-incomplete")
+    caption_proxy(t,True)
+    lang="en" if f["system_en"] else "zh"
+    require(report.setdefault("caption_language",lang)==lang,"caption-changed")
+
 def geometry(t,cal):
     tab(t,True,cal)
     require(t["coordinate_frame"]=="window" and t["elements_complete"] and t["truncated"] is False,"frame-state")
     editor(t)
     w,h=t["screenshot_width"],t["screenshot_height"]
     es=t["elements"]
-    require(not any(e["role"]=="MenuItem" and e.get("label")!="系统" for e in es),"menu")
+    caption_proxy(t)
     origins=[]
     for e in es:
         f,r=e.get("frame"),e.get("screenshot_frame")
@@ -715,9 +753,7 @@ def view():
     require(single(),"other-window")
     t=call("get_window_state",pid=pid,window_id=main,tree_format="elements",
            max_elements=1500,include_screenshot=True,max_image_dimension=0,timeout_ms=4000)
-    require(t["pid"]==pid and int(t["window_id"])==main and t["coordinate_frame"]=="window"
-            and t["elements_complete"] is True and t["truncated"] is False and
-            not any(e["role"]=="MenuItem" and e.get("label")!="系统" for e in t["elements"]),"snapshot")
+    verify_snapshot(t)
     stable_native()
     rect=wt.RECT()
     require(user.GetWindowRect(P(main),c.byref(rect)),"window-bounds")
@@ -729,7 +765,7 @@ def token(t,n,action):
     f=n["screenshot_frame"]
     require(n.get("enabled") is True and not n.get("offscreen") and not n.get("is_password")
             and action in n["actions"] and f["w"]>0 and f["h"]>0
-            and (n.get("label")=="关闭" or (0<=f["x"]<f["x"]+f["w"]<=t["screenshot_width"]
+            and ((n.get("label") in ("关闭","Close") and n is caption_proxy(t)) or (0<=f["x"]<f["x"]+f["w"]<=t["screenshot_width"]
             and 0<=f["y"]<f["y"]+f["h"]<=t["screenshot_height"])),"control")
     tag=n["element_token"]
     require(tag==t["snapshot_id"]+":"+str(n["element_index"]) and
@@ -754,11 +790,12 @@ def background(t,key):
         tool,needle="set_value","UIA ValuePattern"
     else:
         name,role,verb=operations[key]
-        n,=[e for e in t["elements"] if e.get("label")==name and e["role"]==role and e.get("enabled")]
         if key=="close":
+            n=caption_proxy(t)
             title,=[e for e in t["elements"] if e["role"]=="TitleBar"]
             require(n["parent_index"]==title["element_index"] and n["actions"]==["invoke"],"close-control")
         else:
+            n,=[e for e in t["elements"] if e.get("label")==name and e["role"]==role and e.get("enabled")]
             tab(t,False,False)
         args.update(element_token=token(t,n,verb))
         tool,needle="click","Performed UIA "+verb.title()
