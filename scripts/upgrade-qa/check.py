@@ -507,7 +507,19 @@ def settings_ok(checked):
 def download(pid):
     # The native updater creates exactly one per-process temporary folder.
     matches = set()
-    for directory in {Path(env["TEMP"]), Path(env["TMP"]), local / "Temp"}:
+    # TEMP may use an 8.3 alias. Enumerate only preverified long roots.
+    profile, runner = plain(local / "Temp"), plain(root.parent)
+    directories = {profile}
+    for key in ("TEMP", "TMP"):
+        raw = Path(env[key])
+        require(raw.is_absolute() and raw.drive in (profile.drive, runner.drive)
+                and ".." not in raw.parts, "temp-path")
+        for part in [*reversed(raw.parents), raw]:
+            require(not (part.lstat().st_file_attributes & 0x400), "temp-reparse")
+        resolved = raw.resolve(strict=True)
+        require(resolved in (profile, runner) and raw.samefile(resolved), "temp-identity")
+        directories.add(resolved)
+    for directory in directories:
         for candidate in directory.glob(f"texzi-update-{pid}-*"):
             if re.fullmatch(r"texzi-update-\d+-\d+-\d+", candidate.name):
                 f = plain(candidate) / "texzi-update.nsh.zip"
