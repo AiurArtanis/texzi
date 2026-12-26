@@ -1,13 +1,13 @@
-name: Isolated plain mode admission
+name: Isolated viewer fullscreen R9
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One isolated check for Blitz and one synthetic input
+        description: One isolated PNG fullscreen and Esc
         required: true
         type: choice
-        options: [pad-empty]
-        default: pad-empty
+        options: [png-full]
+        default: png-full
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'pad-empty' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'png-full' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
