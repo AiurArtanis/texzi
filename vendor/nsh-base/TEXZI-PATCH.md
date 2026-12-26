@@ -274,3 +274,14 @@ The memo belongs to the editor, so removing the first cell cannot detach
 its observers. It follows the hovered cell, document and selection like
 the grip overlay. No change to selection, geometry or pointer targeting.
 Check table_header_fill_tests and large_table_hover_tracks_the_current_row.
+
+## Horizontal document paint windows (#282)
+
+An unwrapped, long, plain source row can paint a bounded fragment when
+its script and its word boundaries permit it. The editor keeps the full
+rope, coordinates, accessible row name and scroll width. Fragments are
+positioned from the same cumulative advances used by hit testing and
+selection. An active IME composition, bidi text, grapheme extensions,
+tabs, syntax and decorated spans retain whole-row rendering. Check End,
+type, delete and Home using single_line_reaches_last_word_and_returns_home,
+and the overlap / hit tests in editor::display.

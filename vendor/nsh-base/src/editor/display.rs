@@ -406,8 +406,9 @@ impl DisplayMap {
         let mut text = String::with_capacity(source.len());
         let mut tabs = Vec::new();
         let space = self.metrics.space();
-        let mut x = 0.0;
+        let mut pen = Pen::default();
         for (at, grapheme) in graphemes(&source) {
+            let x = pen.position();
             let width = self.metrics.advance(grapheme, x);
             let byte = range.start + at;
             measure(
@@ -433,7 +434,7 @@ impl DisplayMap {
             } else {
                 text.push_str(grapheme);
             }
-            x += width;
+            pen.add(width);
         }
         RowText { text, range, tabs }
     }
@@ -482,15 +483,16 @@ impl DisplayMap {
         let row = self.row(index);
         let text = slice_text(buffer.rope(), row.range.clone());
         let target = x.0 - row.indent.0;
-        let mut cx = 0.0;
+        let mut pen = Pen::default();
         let mut last = None;
         for (at, grapheme) in graphemes(&text) {
+            let cx = pen.position();
             let width = self.metrics.advance(grapheme, cx);
             let edge = if self.cells { width } else { width / 2.0 };
             if target < cx + edge {
                 return row.range.start + at;
             }
-            cx += width;
+            pen.add(width);
             last = Some(at);
         }
         // At a soft wrap, keep the caret before the last grapheme so it stays
@@ -593,8 +595,30 @@ impl DisplayMap {
 
     /// The x of `offset` (clamped to the row) in row `row`.
     fn x_in_row(&self, rope: &Rope, row: usize, offset: usize) -> Points {
-        let row = self.row(row);
+        let index = row;
+        let row = self.row(index);
         let end = offset.clamp(row.range.start, row.range.end);
+        // End and selection updates often request exactly the full row
+        // width already measured for scrolling. Never borrow a width
+        // during a model change or from another rope.
+        if row.range.len() >= 65536
+            && end == row.range.end
+            && !self.dirty
+            && self.wrap_width.is_none()
+            && self.rope.is_instance(rope)
+        {
+            let width = match &self.direct_widths {
+                Some(known) => known.try_borrow().ok().and_then(|m| m.get(&index).copied()),
+                None => self
+                    .widths
+                    .try_borrow()
+                    .ok()
+                    .and_then(|v| v.get(index).copied()),
+            };
+            if let Some(width) = width.filter(|w| w.is_finite()) {
+                return Points(width);
+            }
+        }
         let end = end.min(rope.len_bytes());
         let start = row.range.start.min(end);
         let text = slice_text(rope, start..end);
@@ -608,10 +632,11 @@ impl DisplayMap {
         let info = self.row(row);
         let text = slice_text(buffer.rope(), info.range.clone());
         let mut out: Vec<Whitespace> = Vec::new();
-        let mut x = 0.0;
+        let mut pen = Pen::default();
         // The previous grapheme was a space: a space extends its run.
         let mut after_space = false;
         for (_, grapheme) in graphemes(&text) {
+            let x = pen.position();
             let width = self.metrics.advance(grapheme, x);
             match grapheme {
                 " " => match out.last_mut() {
@@ -635,7 +660,7 @@ impl DisplayMap {
                 _ => {}
             }
             after_space = grapheme == " ";
-            x += width;
+            pen.add(width);
         }
         out
     }
@@ -1094,11 +1119,94 @@ impl Metrics {
 
     /// The width of `text` from x 0.
     fn run_width(&self, text: &str) -> f32 {
-        let mut x = 0.0;
+        let mut pen = Pen::default();
         for (_, grapheme) in graphemes(text) {
-            x += self.advance(grapheme, x);
+            pen.add(self.advance(grapheme, pen.position()));
         }
-        x
+        pen.position()
+    }
+}
+
+/// DIPs remain f32 in public geometry. For a multi-million-column line,
+/// rounding every individual advance to that precision can lose a sizeable
+/// fraction of a DIP per character. Keep ordinary row arithmetic unchanged.
+#[derive(Default)]
+struct Pen(f64);
+impl Pen {
+    fn position(&self) -> f32 {
+        self.0 as f32
+    }
+    fn add(&mut self, width: f32) {
+        if self.0 < 65536.0 {
+            self.0 = f64::from(self.position() + width);
+        } else {
+            self.0 += f64::from(width);
+        }
+    }
+}
+
+/// A source row remains one logical line. These are paint boundaries at
+/// ordinary spaces between independent words, never editor positions.
+#[derive(Clone, PartialEq)]
+pub(super) struct HorizontalStops(Vec<(usize, f32)>);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PaintRange {
+    pub bytes: Range<usize>,
+    pub origin: Points,
+}
+
+impl HorizontalStops {
+    pub(super) fn visible(&self, scroll: Points, width: Points) -> PaintRange {
+        let left = scroll.0.max(0.);
+        let right = left + if width.0 > 0. { width.0 } else { 2048. };
+        let stops = &self.0;
+        // Stable margins keep both joins outside the visible region,
+        // even while a clipped fragment on either edge is scrolling.
+        let first = stops
+            .partition_point(|&(_, x)| x <= left - 128.)
+            .saturating_sub(1)
+            .min(stops.len() - 2);
+        let last = stops
+            .partition_point(|&(_, x)| x < right + 128.)
+            .min(stops.len() - 1);
+        PaintRange {
+            bytes: stops[first].0..stops[last].0,
+            origin: Points(stops[first].1),
+        }
+    }
+}
+
+impl DisplayMap {
+    pub(super) fn horizontal_stops(&self, text: &str) -> Option<HorizontalStops> {
+        if self.wrap_width.is_some() || text.len() < 65536 {
+            return None;
+        }
+        let mut pen = Pen::default();
+        let mut stops = vec![(0, 0.)];
+        let mut after_space = false;
+        for (at, ch) in text.char_indices() {
+            if !matches!(ch,' '..='~'|'\u{4e00}'..='\u{9fff}') {
+                return None;
+            }
+            if after_space
+                && (ch.is_ascii_alphanumeric() || matches!(ch, '\u{4e00}'..='\u{9fff}'))
+                && pen.position() - stops.last()?.1 >= 128.
+            {
+                stops.push((at, pen.position()));
+            }
+            if at - stops.last()?.0 > 2048 {
+                return None;
+            }
+            after_space = ch == ' ';
+            let width = self.metrics.width(&text[at..at + ch.len_utf8()]);
+            pen.add(width);
+        }
+        if stops.len() == 1 || !pen.position().is_finite() {
+            return None;
+        }
+        stops.push((text.len(), pen.position()));
+        Some(HorizontalStops(stops))
     }
 }
 
@@ -1769,6 +1877,48 @@ mod tests {
         m.set_folds(vec![fold(0, 4)]);
         m.rebuild(&b);
         assert_same_as_rebuilt(&m, &b);
+    }
+
+    #[test]
+    fn horizontal_source_stops_preserve_far_carets_and_overlapping_text() {
+        let text = "alpha 测试 beta ".repeat(100_000);
+        let buffer = Buffer::new(&text);
+        let mut map = DisplayMap::new(Rc::new(|_| px(8.625)), 4);
+        map.rebuild(&buffer);
+        let stops = map.horizontal_stops(&text).unwrap();
+        let last = map.locate(&buffer, text.len());
+        assert_eq!(last.1, px(12_075_000.));
+        assert_eq!(map.widest_row(), last.1);
+        let mut through = 0;
+        for x in (0..12_075_000).step_by(512) {
+            let range = stops.visible(px(x as f32), px(640.));
+            assert!(range.bytes.start <= through && range.bytes.end > through.min(text.len() - 1));
+            assert!(range.origin.0 <= x as f32);
+            assert!(text.get(range.bytes.clone()).is_some());
+            through = range.bytes.end;
+        }
+        assert_eq!(through, text.len());
+        for at in [0, text.len() / 2, text.len() - 1, text.len()] {
+            let (_, x) = map.locate(&buffer, at);
+            assert_eq!(map.offset_at(&buffer, 0, x), at);
+            let range = stops.visible((x - px(590.)).max(px(0.)), px(640.));
+            assert_eq!(range.origin, map.locate(&buffer, range.bytes.start).1);
+            assert!(range.bytes.start <= at && range.bytes.end >= at);
+        }
+        for suffix in [
+            "\t",
+            "\n",
+            "a\u{301}",
+            "א",
+            "ع",
+            "😀",
+            "👨\u{200d}👩",
+            "\u{200b}",
+        ] {
+            assert!(map.horizontal_stops(&format!("{suffix}{text}")).is_none());
+        }
+        map.set_wrap_width(Some(px(640.)));
+        assert!(map.horizontal_stops(&text).is_none());
     }
 
     #[test]

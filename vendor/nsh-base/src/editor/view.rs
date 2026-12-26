@@ -1313,9 +1313,70 @@ fn row_view(
             st.row_content_for_palette(row, selected_keyword_ink)
         })
     };
+    // The buffer, selection, line number, input sink and accessible name
+    // still refer to the entire line. Only its paint leaf is windowed.
+    // Rebuild the stops on content/font changes, never on horizontal scroll.
+    let stops = {
+        let ed = ed.clone();
+        computed(move || {
+            if !props.preserve_small_han_strokes.get() || props.soft_wrap.get() {
+                return None;
+            }
+            content.with(|value| {
+                let [span] = value.spans.as_slice() else {
+                    return None;
+                };
+                if value.folded
+                    || span.spacer.is_some()
+                    || span.text.len() < 65536
+                    || span.token.is_some()
+                    || !span.decorations.is_empty()
+                    || !span.tags.is_empty()
+                {
+                    return None;
+                }
+                ed.text_rev.get();
+                let st = ed.st.borrow();
+                let index = row();
+                if index >= st.display.row_count() {
+                    return None;
+                }
+                let info = st.display.row(index);
+                if !info.first
+                    || info.indent.0 != 0.
+                    || info.range.len() != span.text.len()
+                    || st
+                        .buffer
+                        .rope()
+                        .byte_slice(info.range)
+                        .chunks()
+                        .any(|s| s.contains('\t'))
+                {
+                    return None;
+                }
+                st.display.horizontal_stops(&span.text)
+            })
+        })
+    };
+    let window = {
+        let ed = ed.clone();
+        computed(move || {
+            stops.with(|stops| {
+                let stops = stops.as_ref()?;
+                ed.sel_rev.get();
+                if ed.st.borrow().composition.is_some() {
+                    return None;
+                }
+                Some(stops.visible(ed.scroll_x.get(), ed.text_width.get()))
+            })
+        })
+    };
     let indent = {
         let ed = ed.clone();
         move || {
+            if let Some(range) = window.get() {
+                return range.origin;
+            }
             ed.text_rev.get();
             let row = row();
             let st = ed.st.borrow();
@@ -1377,8 +1438,9 @@ fn row_view(
             // Padding attachments are silent. Keep the original expanded row
             // name, including the fold placeholder, only where one is used.
             .optional_label(move || {
+                let full = stops.with(Option::is_some);
                 content.with(|row| {
-                    if !row.spans.iter().any(|s| s.spacer.is_some()) {
+                    if !full && !row.spans.iter().any(|s| s.spacer.is_some()) {
                         return None;
                     }
                     let mut name: String = row.spans.iter().map(|s| s.text.as_str()).collect();
@@ -1416,7 +1478,22 @@ fn row_view(
                     PointerEvents::None
                 }
             })
-            .child(dynamic(move || spans(span_ed.clone(), slot, content.get()))),
+            .child(dynamic(move || {
+                if let Some(range) = window.get() {
+                    // A single plain span, without syntax or decorations.
+                    // Tracked stops and content change as one computation.
+                    let slice = content.with(|row| {
+                        row.spans
+                            .first()
+                            .and_then(|s| s.text.get(range.bytes))
+                            .map(str::to_owned)
+                    });
+                    if let Some(slice) = slice {
+                        return vec![text(slice).into_element()];
+                    }
+                }
+                spans(span_ed.clone(), slot, content.get())
+            })),
     )
     .child(dynamic(move || {
         content.with(|row| {

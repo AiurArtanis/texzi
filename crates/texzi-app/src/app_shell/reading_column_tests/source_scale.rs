@@ -225,3 +225,185 @@ fn single_markdown_paragraph_edit_and_undo() {
         });
     }
 }
+
+/// A single line stays editable through its last visible glyph. The
+/// paint fragment may be shorter than the accessibility name or model.
+#[test]
+#[ignore = "opt-in source End, edit and Home on an unwrapped megabyte"]
+fn single_line_reaches_last_word_and_returns_home() {
+    use nsh_core::TextEngine;
+    let mut raw = (1..=20_000)
+        .map(|j| format!("B{j:05} EDITOR279   0123456789 abcdefghijklmnopqrstuvwxyz   测试 end"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(raw.len(), 1_399_999);
+    SAMPLE.with(|s| s.replace(raw.clone()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let window = Size::new(px(960.), px(720.));
+    let mut core = Core::new(DWriteTextEngine::default(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    core.set_task_runtime(rt.handle().clone());
+    core.mount_root(&Root::of::<SourceScaleFixture>());
+    settle_layout(&mut core, |_| {});
+    SAMPLE.with(|s| s.take());
+    let (_shell, doc) = MOUNTED.with(|f| f.take().unwrap());
+    let inspect_layout = DWriteTextEngine::default();
+    for step in 0..4 {
+        let file = doc.clone();
+        inspect(&mut core, move || {
+            let api = file.reference.api::<EditorApi>().unwrap();
+            match step {
+                0 => api.run(EditorCommand::MoveLineEnd),
+                1 => api.insert("X".into()),
+                2 => api.run(EditorCommand::DeleteBackward),
+                _ => api.run(EditorCommand::MoveLineStart),
+            }
+        });
+        if step == 1 {
+            raw.push('X');
+        }
+        if step == 2 {
+            assert_eq!(raw.pop(), Some('X'));
+        }
+        let mut leaf = None;
+        settle_layout(&mut core, |item| {
+            if let MountItem::Text {
+                id, text, layout, ..
+            } = item
+                && text.text.contains("EDITOR279")
+            {
+                let lines = inspect_layout.lines(&layout);
+                assert_eq!(lines.len(), 1);
+                leaf = Some((id, text, lines[0].clone()));
+            }
+        });
+        let (id, text, line) = leaf.expect("the new paint window was mounted");
+        let page = core.measure(id).unwrap().page;
+        let end = page.x.0 + line.x.0 + line.width.0;
+        let file = doc.clone();
+        let expected = if step == 3 {
+            0
+        } else {
+            raw.encode_utf16().count() as u32
+        };
+        let (snapshot, offset) = inspect(&mut core, move || {
+            let api = file.reference.api::<EditorApi>().unwrap();
+            assert_eq!(
+                api.selections(),
+                vec![EditorSelection::caret(EditorPosition::new(0, expected))]
+            );
+            (file.source.snapshot().unwrap(), api.scroll_offset())
+        });
+        assert!(snapshot.rope == raw.as_str());
+        eprintln!(
+            "END step={step} offset={} page={} line_end={end} units={}",
+            offset.x.0, page.x.0, line.end
+        );
+        assert!(text.text.len() < 8_192);
+        if step == 3 {
+            assert!(text.text.starts_with("B00001 "));
+            assert_eq!(offset.x, px(0.));
+        } else {
+            assert!(text.text.ends_with(if step == 1 {
+                "测试 endX"
+            } else {
+                "测试 end"
+            }));
+            assert!(raw.ends_with(text.text.as_str()));
+            assert!(offset.x.0 > 1_000_000.);
+            assert!((810.0..=960.0).contains(&end), "last glyph at {end}");
+        }
+    }
+}
+
+/// scripts/windows_performance.py's 20 MiB source fixture. This exercises
+/// the mounted editor's viewport, not OS wheel delivery or frame timing.
+#[test]
+#[ignore = "opt-in scroll and edit a 20 MiB source through Core"]
+fn large_source_viewport_steps_preserve_the_full_draft() {
+    let mut raw = format!("{:.<127}\n", "TEXZI-LARGE-BODY").repeat(163_840);
+    raw.replace_range(20..21, "\n");
+    assert_eq!(raw.len(), 20 * 1024 * 1024);
+    SAMPLE.with(|s| s.replace(raw.clone()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let window = Size::new(px(960.), px(720.));
+    let mut core = Core::new(DWriteTextEngine::default(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    core.set_task_runtime(rt.handle().clone());
+    let start = Instant::now();
+    core.mount_root(&Root::of::<SourceScaleFixture>());
+    settle_layout(&mut core, |_| {});
+    let mount = start.elapsed();
+    SAMPLE.with(|s| s.take());
+    let (_shell, doc) = MOUNTED.with(|f| f.take().unwrap());
+    let edit = Instant::now();
+    let file = doc.clone();
+    inspect(&mut core, move || {
+        file.reference
+            .api::<EditorApi>()
+            .unwrap()
+            .insert("~".into())
+    });
+    settle_layout(&mut core, |_| {});
+    let edit = edit.elapsed();
+    raw.insert(0, '~');
+    let mut cost = Vec::new();
+    let mut last = 0;
+    for k in (1..=120).chain([10000, 20000, 25000, 0]) {
+        let file = doc.clone();
+        let y = px(96. * k as f32);
+        let start = Instant::now();
+        inspect(&mut core, move || {
+            file.reference
+                .api::<EditorApi>()
+                .unwrap()
+                .set_scroll_offset(Point::new(px(0.), y))
+        });
+        settle_layout(&mut core, |_| {});
+        let dt = start.elapsed();
+        let file = doc.clone();
+        let row = inspect(&mut core, move || {
+            let api = file.reference.api::<EditorApi>().unwrap();
+            assert_eq!(api.scroll_offset().y, y);
+            api.visible_range().start.line
+        });
+        if k == 0 {
+            assert_eq!(row, 0);
+        } else {
+            assert!(row > last);
+        }
+        last = row;
+        if (1..=120).contains(&k) {
+            cost.push(dt.as_micros());
+        }
+    }
+    cost.sort_unstable();
+    eprintln!(
+        "VIEWPORT mount_us={} edit_us={} steps={} median_us={} p95_us={} max_us={}",
+        mount.as_micros(),
+        edit.as_micros(),
+        cost.len(),
+        cost[59],
+        cost[113],
+        cost[119]
+    );
+    let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
+    assert!(snapshot.rope == raw.as_str());
+    assert_eq!(snapshot.selections.ranges, [(1, 1)]);
+}
