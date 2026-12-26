@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn fluid_pilots_resolve_all_palette_pairs_and_explicit_fallbacks() {
-        assert_eq!(EDITIONS.len(), 149);
+        assert_eq!(EDITIONS.len(), 148);
         assert_eq!(EDITIONS.len(), catalog::ASSETS.len());
         assert_eq!(TRACKS, 29);
         assert!(

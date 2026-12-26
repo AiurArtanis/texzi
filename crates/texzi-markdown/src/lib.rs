@@ -7,6 +7,7 @@ pub mod change;
 pub mod incremental;
 pub mod list;
 pub mod mapping;
+pub mod mermaid;
 pub mod outline;
 pub mod references;
 pub mod rendered;

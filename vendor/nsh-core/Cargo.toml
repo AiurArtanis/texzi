@@ -1,0 +1,78 @@
+# Imported from longbridge/nsh. See TEXZI-PATCH.md.
+[package]
+name = "nsh-core"
+description = "Platform-independent core: shadow tree, styles, layout and mount instructions."
+version = "0.7.1"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+homepage = "https://nsh.dev"
+readme = "README.md"
+repository = "https://github.com/longbridge/nsh"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unreachable_pub = "deny"
+private_interfaces = "deny"
+
+[dependencies]
+unicode-linebreak = { version = "0.1.5" }
+unicode-properties = { version = "0.1.3", default-features = false, features = ["emoji"] }
+rustc-hash = { version = "2.1" }
+slab = { version = "0.4" }
+taffy = { version = "0.16", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+rust-i18n = { version = "4.2.4" }
+nsh-macros = { version = "0.7.1", git = "https://github.com/longbridge/nsh", rev = "f78eace7af23a9c1c72605c7ee46204f57f3e8e6" }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+log = { version = "0.4" }
+ordered-float = { version = "5", default-features = false }
+resvg = { version = "=0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"], optional = true }
+flate2 = { version = "1", optional = true }
+url = { version = "2.5" }
+percent-encoding = { version = "2.3" }
+sha2 = { version = "0.10" }
+imagesize = { version = "0.15" }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+gif = { version = "0.14", optional = true }
+simplecss = { version = "0.2", optional = true }
+naga = { version = "29", default-features = false, features = ["wgsl-in"], optional = true }
+wuff = { version = "0.2.9" }
+ttf-parser = { version = "0.25" }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+
+[features]
+svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]
+animation = ["dep:image", "image/gif", "image/webp"]
+loader = ["dep:ureq"]
+shader = ["dep:naga"]
+glsl = ["shader", "naga/glsl-out"]
+declarations = []
+websocket = ["dep:futures-util", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-platform-verifier"]
+updater = ["dep:nsh-updater"]
+
+[target."cfg(not(target_arch = \"wasm32\"))".dependencies]
+tokio = { version = "1", default-features = false, features = ["net", "io-util", "sync", "macros"] }
+cap-std = { version = "4.0.3" }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+httpdate = { version = "1" }
+ureq = { version = "~3.5.2", features = ["platform-verifier", "socks-proxy"], optional = true }
+crc32fast = { version = "1" }
+nsh-updater = { version = "0.7.1", git = "https://github.com/longbridge/nsh", rev = "f78eace7af23a9c1c72605c7ee46204f57f3e8e6", optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+
+[target."cfg(any(not(target_arch = \"wasm32\"), target_os = \"emscripten\"))".dependencies]
+libc = { version = "0.2" }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+nsh-core = { path = ".", features = ["shader"] }
+futures-util = { version = "0.3", features = ["sink"] }
+syn = { version = "2", features = ["full", "visit"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time"] }

@@ -60,6 +60,7 @@ mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
+mod tags;
 mod terminal_break;
 pub(crate) use terminal_break::PendingBreak;
 mod text_breaks;
@@ -75,9 +76,16 @@ pub use resources::{ResourceKind, ResourceTarget, ResourceValues};
 pub fn manager() -> ExtensionManager {
     ExtensionManager::with_core(vec![
         kit::starter_kit().configure(
-            json!({"history":false,"trailingNode":false,"typography":false,
+            json!({"history":false,"trailingNode":false,"typography":false,"code":false,
                 "codeBlock":{"enableTabIndentation":true,"tabSize":4,"exitOnTripleEnter":false}}),
         ),
+        // Keep the kit's commands and rules. A caret freshly resolved at
+        // the closing delimiter continues in prose, just as after typing it.
+        kit::code().with_mark_spec(|_| {
+            let mut spec = nsh_base::rich_editor::extensions::starter::marks::code().1;
+            spec.inclusive = false;
+            spec
+        }),
         kit::table_kit().configure(json!({"table": {"allowTableNodeSelection": true}})),
         frontmatter::extension(),
         table_inline::extension(),
@@ -207,6 +215,7 @@ fn message(e: impl std::fmt::Display) -> String {
 }
 fn parse_options() -> ParseOptions {
     let mut options = ParseOptions::gfm();
+    options.empty_child_marker = true;
     options.constructs.math_flow = true;
     options.constructs.math_text = true;
     options
@@ -217,7 +226,9 @@ fn import_format() -> MarkdownFormat {
 }
 
 fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Message> {
-    import_format().parse_mdast(input, &ParseOptions::gfm())
+    let mut options = ParseOptions::gfm();
+    options.empty_child_marker = true;
+    import_format().parse_mdast(input, &options)
 }
 
 fn paragraph_mark_edges(raw: &str, range: Range<usize>) -> Option<(String, String)> {

@@ -47,7 +47,8 @@ Pinned upstream ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe supersedes the
 earlier export for Blitz, the 29 Fluid pilots and the 48 new command icons.
 Run `node scripts/import-origami-icons.mjs <origami-icon checkout> --check`.
 The importer checks the MIT license, reads Git objects, verifies the canonical
-24 DIP tracks, and generates all 149 rows. The 120 explicit Line fallbacks
+24 DIP tracks, and omits the retired collection icon from the 149 original rows. The 119 explicit Line fallbacks
 are the None entries in motion/editions.rs. New Line animations sample
-src/motion.css into SVG strips at 60 Hz. commands.rs contains the 94 upstream
-commandId/iconId pairs and the local formatDocument reuse of file-code.
+src/motion.css into SVG strips at 60 Hz. commands.rs contains the 93 retained upstream
+commandId/iconId pairs and two local mappings. formatDocument reuses file-code
+and updates.open reuses update-download.

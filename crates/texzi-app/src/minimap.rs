@@ -11,9 +11,11 @@ const MAX_PREFIX: usize = 72;
 struct Miniature {
     lines: usize,
     bands: Vec<(u8, u8)>,
+    blocks: Vec<(usize, u8, u8)>,
 }
 
-fn sample(body: &Body) -> Miniature {
+fn sample(body: &Body, code_blocks: bool) -> Miniature {
+    let mut blocks = Vec::new();
     let lines = body.logical_line_count();
     let count = lines.min(MAX_BANDS);
     let bands = (0..count)
@@ -21,6 +23,7 @@ fn sample(body: &Body) -> Miniature {
             let line = band * lines / count;
             let range = body.logical_line_bytes(line).unwrap();
             let prefix = body.source().byte_slice(range);
+            let mut start = None;
             let mut indentation = 0;
             let mut non_space_end = 0;
             let mut seen_text = false;
@@ -29,11 +32,22 @@ fn sample(body: &Body) -> Miniature {
                     break;
                 }
                 if !ch.is_whitespace() {
+                    if code_blocks {
+                        start.get_or_insert(index);
+                    }
                     seen_text = true;
                     non_space_end = index + 1;
-                } else if !seen_text {
-                    indentation += 1;
+                } else {
+                    if !seen_text {
+                        indentation += 1;
+                    }
+                    if let Some(first) = start.take() {
+                        blocks.push((band, first as u8, (index - first) as u8));
+                    }
                 }
+            }
+            if let Some(first) = start {
+                blocks.push((band, first as u8, (non_space_end - first) as u8));
             }
             (
                 indentation as u8,
@@ -41,15 +55,25 @@ fn sample(body: &Body) -> Miniature {
             )
         })
         .collect();
-    Miniature { lines, bands }
+    Miniature {
+        lines,
+        bands,
+        blocks,
+    }
 }
 
 pub(super) fn render(
     source: Rc<NativeView>,
     viewport: Signal<(u32, u32)>,
+    code_blocks: impl Fn() -> bool + 'static,
     navigate: impl Fn(u32) + 'static,
 ) -> impl IntoElement {
-    let image = computed(move || source.current_body().map(|body| sample(&body)));
+    let code_blocks = computed(code_blocks);
+    let image = computed(move || {
+        source
+            .current_body()
+            .map(|body| sample(&body, code_blocks.get()))
+    });
     let line_count =
         computed(move || image.with(|picture| picture.as_ref().map_or(0, |p| p.lines)));
     let extent = computed(move || {
@@ -127,29 +151,55 @@ pub(super) fn render(
                 .min_h(px(3.0))
                 .bg(selected_surface),
         )
-        .child(dynamic(move || {
-            let image = image.get()?;
-            let count = image.bands.len();
-            Some(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .pointer_events(PointerEvents::None)
-                    .accessible(false)
-                    .children(image.bands.into_iter().enumerate().map(
-                        move |(index, (indentation, length))| {
-                            view()
-                                .absolute()
-                                .top(relative(index as f32 / count as f32))
-                                .left(px(4.0 + f32::from(indentation) * 0.75))
-                                .w(px(f32::from(length) * 0.75))
-                                .h(px(1.5))
-                                .bg(secondary_foreground)
-                                .opacity(0.48)
-                        },
-                    )),
-            )
-        }))
+        // One paint list even for alternating spaces and symbols. Scrolling
+        // moves the viewport marker without sampling or rebuilding this layer.
+        .child(
+            canvas(move || {
+                let mut painter = Painter::new();
+                let h = height.get();
+                let muted = secondary_foreground();
+                let accent = super::indicator();
+                let blocks = code_blocks.get();
+                image.with(|image| {
+                    let Some(image) = image else { return painter };
+                    let step = h / image.bands.len().max(1) as f32;
+                    if blocks {
+                        for &(row, x, w) in &image.blocks {
+                            painter = painter
+                                .fill_color(if x < 8 { accent } else { muted })
+                                .fill_rect(
+                                    px(4.0 + f32::from(x) * 0.75),
+                                    px(row as f32 * step),
+                                    px(f32::from(w) * 0.75),
+                                    px((step * 0.68).clamp(1.0, 3.0)),
+                                );
+                        }
+                    } else {
+                        painter = painter.fill_color(muted);
+                        for (row, &(x, w)) in image.bands.iter().enumerate() {
+                            painter = painter.fill_rect(
+                                px(4.0 + f32::from(x) * 0.75),
+                                px(row as f32 * step),
+                                px(f32::from(w) * 0.75),
+                                px(1.5),
+                            );
+                        }
+                    }
+                    painter
+                })
+            })
+            .absolute()
+            .inset_0()
+            .pointer_events(PointerEvents::None)
+            .accessible(false)
+            .opacity(move || {
+                if code_blocks.get() {
+                    0.67_f32
+                } else {
+                    0.48_f32
+                }
+            }),
+        )
 }
 
 #[cfg(test)]
@@ -170,15 +220,32 @@ mod tests {
         let _entered = runtime.enter();
         let repeated = " xyz\n".repeat(3_000);
         let source = NativeView::fixture(&format!("    fn main() {{\u{2028}}}\n{repeated}"));
-        let image = sample(&source.current_body().unwrap());
+        let image = sample(&source.current_body().unwrap(), false);
         assert_eq!(image.lines, 3002);
         assert_eq!(image.bands.len(), MAX_BANDS);
         assert_eq!(image.bands[0].0, 4);
         assert_eq!(image.bands[1], (1, 3));
 
         let single = NativeView::fixture(&"x".repeat(5_000));
-        let image = sample(&single.current_body().unwrap());
+        let image = sample(&single.current_body().unwrap(), false);
         assert_eq!(image.bands, vec![(0, MAX_PREFIX as u8)]);
+    }
+
+    #[test]
+    fn blocks_keep_internal_gaps_and_bound_sampling_by_lines_and_columns() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let source = NativeView::fixture("  let a = 42;\n\n    代码");
+        let body = source.current_body().unwrap();
+        let map = sample(&body, true);
+        assert_eq!(
+            map.blocks,
+            [(0, 2, 3), (0, 6, 1), (0, 8, 1), (0, 10, 3), (2, 4, 2)]
+        );
+        assert!(sample(&body, false).blocks.is_empty());
+        let many = NativeView::fixture(&format!("{}\n", "x ".repeat(300)).repeat(300));
+        let map = sample(&many.current_body().unwrap(), true);
+        assert_eq!(map.blocks.len(), MAX_BANDS * MAX_PREFIX / 2);
     }
 
     thread_local! {

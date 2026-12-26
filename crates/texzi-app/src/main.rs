@@ -46,6 +46,8 @@ mod rich_links;
 #[cfg(windows)]
 mod settings;
 mod shortcuts;
+#[cfg(windows)]
+mod static_svg;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;
 #[cfg(windows)]
@@ -298,6 +300,9 @@ mod app {
             .default_size(size(px(960.0), px(640.0)))
             .content(move || {
                 provide_context(nsh_base::editor::EditorTextAdvance(source_text_advance));
+                provide_context(nsh_base::editor::EditorTextWindow(
+                    platform::DWriteTextEngine::source_window,
+                ));
                 crate::app_shell::view_shell(STARTUP.get().expect("startup request"))
             })
     }

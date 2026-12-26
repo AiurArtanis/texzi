@@ -25,64 +25,132 @@ pub(super) fn panel(
     let prefs = shell.settings.clone();
     let selected = signal(None::<PathBuf>);
     let drafts = Drafts::default();
-    dynamic(move || {
+    let folders = computed(move || {
         let mut folders = history.get();
         if let Some(root) = current.get() {
             folders.retain(|p| !p.as_os_str().eq_ignore_ascii_case(root.as_os_str()));
             folders.insert(0, root);
         }
-        let Some(active) = selected
-            .get()
-            .filter(|path| folders.contains(path))
-            .or_else(|| folders.first().cloned())
-        else {
-            return text(i18n::text("folders.empty"))
-                .text_color(secondary_foreground)
-                .into_element();
-        };
-        let buttons = folders.into_iter().map(|path| {
-            let name = super::super::display_path(&path);
-            let picked = path == active;
-            let ready = state.clone();
-            nsh_base::button()
-                .accessibility_label(name.clone())
-                .selected(picked)
-                .h(px(30.0))
-                .w_full()
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .justify_center()
-                .app_class(CONTROL_STATES)
-                .bg(move || {
-                    color(if picked {
-                        "selected-bg"
-                    } else {
-                        "control-face"
+        folders
+    });
+    let active = computed(move || {
+        folders.with(|paths| {
+            selected
+                .get()
+                .filter(|p| paths.contains(p))
+                .or_else(|| paths.first().cloned())
+        })
+    });
+    let tabs = state.clone();
+    view()
+        .gap(px(8.0))
+        .min_w(px(0.0))
+        .child(dynamic(move || {
+            let roots = folders.get();
+            if roots.is_empty() {
+                return None;
+            }
+            let strip = element_ref();
+            let buttons = roots.iter().map(|path| {
+                let name = super::super::display_path(path);
+                let caption = tab_caption(path, &roots);
+                let target = path.clone();
+                let check = path.clone();
+                let picked = computed(move || active.with(|p| p.as_ref() == Some(&check)));
+                let ready = tabs.clone();
+                nsh_base::button()
+                    .role(AccessibilityRole::Tab)
+                    .accessibility_label(name.clone())
+                    .selected(picked)
+                    .disabled(ready.transfer_pending)
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .max_w(px(222.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .justify_center()
+                    .app_class(CONTROL_STATES)
+                    .bg(move || {
+                        color(if picked.get() {
+                            "selected-bg"
+                        } else {
+                            "control-face"
+                        })
                     })
-                })
-                .text_color(move || color(if picked { "selected-text" } else { "ink-2" }))
-                .child(nsh_base::tooltip().child(text(name.clone()).max_w(px(420.0))))
-                .child(
-                    text(name)
-                        .number_of_lines(1)
-                        .text_overflow(nsh_core::EllipsizeMode::Middle),
-                )
-                .on_press(move |_: &()| {
-                    if !ready.composing() && !ready.transfer_pending.get_untracked() {
-                        selected.set(Some(path.clone()))
-                    }
-                })
-        });
-        view()
-            .gap(px(8.0))
-            .child(
-                scroll()
-                    .max_h(px(120.0))
-                    .child(view().gap(px(2.0)).children(buttons)),
+                    .text_color(move || {
+                        color(if picked.get() {
+                            "selected-text"
+                        } else {
+                            "ink-2"
+                        })
+                    })
+                    .child(nsh_base::tooltip().child(text(name).max_w(px(420.0))))
+                    .child(
+                        text(caption)
+                            .number_of_lines(1)
+                            .text_overflow(nsh_core::EllipsizeMode::Middle),
+                    )
+                    .on_press(move |_: &()| {
+                        if !ready.composing() && !ready.transfer_pending.get_untracked() {
+                            selected.set(Some(target.clone()))
+                        }
+                    })
+            });
+            Some(
+                view()
+                    .relative()
+                    .w_full()
+                    .h(px(40.0))
+                    .flex_shrink_0()
+                    .child(
+                        scroll()
+                            .element_ref(&strip)
+                            .horizontal()
+                            .scrollbar(false)
+                            .size_full()
+                            .child(
+                                view()
+                                    .role(AccessibilityRole::Tablist)
+                                    .label(i18n::text("folders.tabs"))
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .children(buttons),
+                            ),
+                    )
+                    .child(
+                        nsh_base::scrollbar()
+                            .scroll(nsh_base::ScrollbarTarget::Ref(strip))
+                            .axis(nsh_core::geometry::Axis::Horizontal)
+                            .mode(nsh_base::ScrollbarMode::Always)
+                            .accessibility_label(i18n::text("folders.scroll"))
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(8.0)),
+                    ),
             )
-            .child(editor(prefs.clone(), active, state.clone(), drafts.clone()))
-            .into_element()
-    })
+        }))
+        .child(dynamic(move || match active.get() {
+            Some(path) => editor(prefs.clone(), path, state.clone(), drafts.clone()).into_element(),
+            None => text(i18n::text("folders.empty"))
+                .text_color(secondary_foreground)
+                .into_element(),
+        }))
+}
+
+// Show only the shortest distinct suffix. The full path remains the accessible
+// label, tooltip and heading, and the path itself always owns edits.
+fn tab_caption(path: &Path, folders: &[PathBuf]) -> String {
+    for parent in path.ancestors().skip(1) {
+        let Ok(suffix) = path.strip_prefix(parent) else {
+            break;
+        };
+        if folders.iter().all(|p| p == path || !p.ends_with(suffix)) {
+            return suffix.to_string_lossy().into_owned();
+        }
+    }
+    super::super::display_path(path)
 }
 
 fn editor(
@@ -231,4 +299,21 @@ fn editor(
                     },
                 )),
         )
+}
+
+#[test]
+fn folder_tabs_disambiguate_same_leaf_and_grandparent_and_keep_volume_roots() {
+    let paths = [
+        r"D:\west\notes\drafts",
+        r"D:\east\notes\drafts",
+        r"D:\east\other",
+        "E:\\",
+    ]
+    .map(PathBuf::from);
+    let labels = paths.each_ref().map(|p| tab_caption(p, &paths));
+    assert_eq!(
+        labels,
+        [r"west\notes\drafts", r"east\notes\drafts", "other", "E:\\"]
+    );
+    assert_eq!(tab_caption(&paths[0], &paths[..1]), "drafts");
 }

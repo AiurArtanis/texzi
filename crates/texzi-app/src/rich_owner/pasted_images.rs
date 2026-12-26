@@ -400,7 +400,7 @@ impl Prepared {
     }
 }
 
-fn relative_href(doc: &Path, source: &Path) -> Option<String> {
+pub(crate) fn relative_href(doc: &Path, source: &Path) -> Option<String> {
     let document = Url::from_file_path(doc).ok()?;
     let asset = Url::from_file_path(source).ok()?;
     let volume = |url: &Url| {

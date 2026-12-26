@@ -147,6 +147,7 @@ pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl In
 pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl IntoElement {
     let strip = shell.tab_drag.strip;
     let strip_width = shell.tab_drag.strip_width;
+    let viewer_shell = shell.clone();
     let layout = shell.clone();
     view()
         .relative()
@@ -189,7 +190,8 @@ pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl
                         .h(px(metric("tabTrack")))
                         .gap(px(4.0))
                         .pl(px(metric("splitGap")))
-                        .child(tabs),
+                        .child(tabs)
+                        .child(viewer::tab(viewer_shell, false)),
                 ),
         )
         .child(
@@ -355,8 +357,13 @@ pub(super) fn exists(shell: &Shell, target: Target) -> bool {
 }
 
 pub(super) fn interactions_blocked(shell: &Shell) -> bool {
-    shell.modal.get()
-        || shell.handoff_pending.get()
+    shell.modal.get() || workbench_blocked(shell)
+}
+
+// A native modal blocks the window and is checked again on dispatch. It
+// uses a Cell, so do not let it short-circuit persistent reactive bindings.
+pub(super) fn workbench_blocked(shell: &Shell) -> bool {
+    shell.handoff_pending.get()
         || shell.zen.get()
         || shell
             .panel

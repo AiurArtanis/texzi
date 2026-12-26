@@ -51,6 +51,7 @@ const COMMON: &[&str] = &[
     settings::UI_LANGUAGE,
     settings::THEME,
     settings::PALETTE,
+    settings::UI_ZOOM,
     settings::FONT_SIZE,
     settings::UI_FONT,
     settings::BODY_FONT,
@@ -448,14 +449,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                         .flex_shrink_0()
                         .child(crate::origami_icons::glyph(icon, 16.0)),
                 )
-                .child(
-                    text(category_label(category))
-                        .text_size(px(font_size("label")))
-                        .style_when(
-                            move || section.get() == category,
-                            |style| style.font_weight(FontWeight::SEMIBOLD),
-                        ),
-                )
+                .child(text(category_label(category)).text_size(px(font_size("label"))))
                 .on_press(move |_: &()| {
                     if transfer_pending.get_untracked() {
                         return;
@@ -714,6 +708,35 @@ fn commit_field(
     }
 }
 
+pub(super) fn level_ticks(
+    lo: u8,
+    hi: u8,
+    range: impl Fn() -> (u8, u8) + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .justify_between()
+        .children((lo..=hi).map(move |level| {
+            text(format!("H{level}"))
+                .text_size(px(10.5))
+                .text_color(move || {
+                    let (start, end) = range();
+                    color(if (start..=end).contains(&level) {
+                        "ink-1"
+                    } else {
+                        "muted-readable"
+                    })
+                })
+                .style_when(
+                    move || {
+                        let (start, end) = range();
+                        level == start || level == end
+                    },
+                    |v| v.font_weight(FontWeight::BOLD),
+                )
+        }))
+}
+
 fn control(
     settings: Rc<settings::Settings>,
     id: &'static str,
@@ -730,12 +753,54 @@ fn control(
         return font_picker::control(settings, id, state, root);
     }
     let spec = settings::definition(id);
+    if id == settings::OUTLINE_RANGE {
+        let read = settings.clone();
+        let drag = signal(None::<nsh_base::SliderValue>);
+        let selected = computed(move || {
+            let range = settings::outline_range(&read.effective(id, None).0).unwrap_or((1, 5));
+            drag.get()
+                .unwrap_or(nsh_base::SliderValue::Range(range.0 as f64, range.1 as f64))
+        });
+        let enabled = state.clone();
+        return view()
+            .w(px(210.))
+            .max_w(relative(1.))
+            .px(px(10.))
+            .child(
+                nsh_base::slider()
+                    .min(1.)
+                    .max(7.)
+                    .step(1.)
+                    .value(move || Some(selected.get()))
+                    .accessibility_label(Some(SharedString::from(i18n::text("outline.lastLevel"))))
+                    .start_accessibility_label(Some(SharedString::from(i18n::text(
+                        "outline.firstLevel",
+                    ))))
+                    .disabled(move || !enabled.can_apply(root) || enabled.folder_scope.get())
+                    .on_change(move |value: &nsh_base::SliderValue| drag.set(Some(*value)))
+                    .on_change_end(move |value: &nsh_base::SliderValue| {
+                        drag.set(None);
+                        if state.can_apply(root) && !state.folder_scope.get() {
+                            settings.apply(
+                                id,
+                                None,
+                                Some(serde_json::json!([value.start() as u8, value.end() as u8])),
+                            );
+                        }
+                    }),
+            )
+            .child(level_ticks(1, 7, move || {
+                (selected.get().start() as u8, selected.get().end() as u8)
+            }))
+            .into_element();
+    }
     if id == settings::PALETTE {
         return palette_choices(settings, state, root).into_element();
     }
     if matches!(
         id,
         settings::DEFAULT_ENCODING
+            | settings::UI_ZOOM
             | settings::TAB_DISPLAY_WIDTH
             | settings::ORDERED_STYLE
             | settings::LIST_SPACING
@@ -1094,6 +1159,16 @@ fn category_label(category: &'static str) -> &'static str {
 }
 
 fn current_description(settings: &settings::Settings, id: &str) -> String {
+    if id == settings::UI_ZOOM {
+        let requested = settings.effective(id, None).0.as_u64().unwrap() as f32;
+        let actual = super::window_metrics::ui_scale(settings) * 100.0;
+        if actual + 0.01 < requested {
+            return i18n::format(
+                "settings.zoomLimited",
+                &[("percent", &format!("{actual:.0}"))],
+            );
+        }
+    }
     if id == settings::MARKDOWN_VIEW {
         let key = settings
             .shortcut_hint(crate::shortcuts::MODE)
@@ -1395,6 +1470,13 @@ fn localized_content(
     let show_explorer = computed(move || {
         section.get() == "窗口与标签" && term.with(String::is_empty) && target.get().is_none()
     });
+    // On short clients keep the live search and category navigation.
+    // Suppress the two duplicate headings before they consume the viewport.
+    let metrics = settings.clone();
+    let short = computed(move || {
+        super::window_metrics::responsive_client_height()
+            .is_some_and(|height| height / super::window_metrics::ui_scale(&metrics) < 410.0)
+    });
     let retry_settings = settings.clone();
     let retry_scope = state.clone();
     let scroll_y = state.scroll_y;
@@ -1433,11 +1515,27 @@ fn localized_content(
                 .flex_1()
                 .min_h(px(0.0))
                 .px(move || px(if narrow.get() { 12.0 } else { 34.0 }))
-                .pt(move || px(if narrow.get() { 12.0 } else { 22.0 }))
-                .pb(move || px(if narrow.get() { 12.0 } else { 32.0 }))
+                .pt(move || {
+                    px(if short.get() {
+                        4.0
+                    } else if narrow.get() {
+                        12.0
+                    } else {
+                        22.0
+                    })
+                })
+                .pb(move || {
+                    px(if short.get() {
+                        4.0
+                    } else if narrow.get() {
+                        12.0
+                    } else {
+                        32.0
+                    })
+                })
                 .child(
                     view()
-                        .pb(px(10.0))
+                        .pb(move || px(if short.get() { 4.0_f32 } else { 10.0_f32 }))
                         .border_b(border_width)
                         .border_color(quiet_divider_color)
                         .flex_row()
@@ -1453,6 +1551,7 @@ fn localized_content(
                                 .max_w(relative(1.0))
                                 .items_center()
                                 .gap(px(14.0))
+                                .style_when(short, |style| style.hidden())
                                 .child(
                                     text(i18n::text("common.settings"))
                                         .text_size(px(20.0))
@@ -1592,6 +1691,7 @@ fn localized_content(
                         .h(px(50.0))
                         .flex_shrink_0()
                         .test_id("texzi.settings.heading")
+                        .style_when(short, |style| style.hidden())
                         .justify_center()
                         .bg(|| {
                             let paper = color("paper");
@@ -2100,6 +2200,64 @@ mod tests {
         let view = Rc::new(SettingsView::new());
         TRANSFERRED_SETTINGS.set(Some((preferences.clone(), view.clone())));
         control(preferences, settings::FONT_SIZE, view, signal(None))
+    }
+
+    #[component]
+    fn OutlineRangeFixture() -> impl IntoElement {
+        let preferences = Rc::new(settings::Settings::new());
+        let state = Rc::new(SettingsView::new());
+        TRANSFERRED_SETTINGS.set(Some((preferences.clone(), state.clone())));
+        control(preferences, settings::OUTLINE_RANGE, state, signal(None))
+    }
+
+    #[test]
+    fn outline_range_thumbs_adjust_independently_in_the_narrow_control() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, EventPayload, MountItem, PayloadValue, Size,
+            element::Root,
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(178.), px(120.)));
+        core.mount_root(&Root::new::<OutlineRangeFixture>(|| ()));
+        let mut labels = BTreeMap::new();
+        settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.role == AccessibilityRole::Adjustable =>
+            {
+                if let Some(label) = props.accessibility.label {
+                    labels.insert(label.to_string(), id);
+                }
+            }
+            MountItem::AccessibilityLabel {
+                id,
+                label: Some(label),
+            } => {
+                labels.insert(label.to_string(), id);
+            }
+            _ => {}
+        });
+        let (prefs, _) = TRANSFERRED_SETTINGS.take().unwrap();
+        for (label, action, expected) in [
+            ("大纲起始层级", "increment", (2, 5)),
+            ("大纲末尾层级", "decrement", (2, 4)),
+        ] {
+            let thumb = labels[label];
+            let bounds = core.measure(thumb).unwrap();
+            assert!(bounds.page.x.0 >= 0. && bounds.page.x.0 + bounds.frame.size.width.0 <= 178.);
+            assert!(core.component_event(
+                thumb,
+                EventKind::AccessibilityAction,
+                &EventPayload::Map(vec![("actionName", PayloadValue::Str(action.into()))])
+            ));
+            settle_layout(&mut core, |_| {});
+            let read = prefs.clone();
+            assert_eq!(
+                inspect(&mut core, move || settings::outline_range(
+                    &read.effective(settings::OUTLINE_RANGE, None).0
+                )),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
@@ -2824,7 +2982,9 @@ mod tests {
     fn DropdownFixture(props: AppearanceLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
         let view = Rc::new(SettingsView::new());
-        view.locate(if props.setting == settings::TAB_DISPLAY_WIDTH {
+        view.locate(if props.setting == settings::UI_ZOOM {
+            settings::UI_ZOOM
+        } else if props.setting == settings::TAB_DISPLAY_WIDTH {
             settings::TAB_DISPLAY_WIDTH
         } else {
             settings::DEFAULT_ENCODING
@@ -2836,6 +2996,13 @@ mod tests {
     fn default_encoding_combobox_contains_all_seven_real_encodings() {
         for (width, narrow) in [(800.0, false), (335.0, true)] {
             assert_dropdown_options(width, narrow, settings::DEFAULT_ENCODING, "新文件默认编码");
+        }
+    }
+
+    #[test]
+    fn ui_zoom_combobox_offers_all_eight_levels() {
+        for (width, narrow) in [(800.0, false), (335.0, true)] {
+            assert_dropdown_options(width, narrow, settings::UI_ZOOM, "UI 缩放");
         }
     }
 
@@ -2937,6 +3104,8 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(stops, [1, 2, 4]);
             assert_eq!(expected.len(), 3);
+        } else if setting == settings::UI_ZOOM {
+            assert_eq!(expected.len(), 8);
         } else {
             assert_eq!(expected.len(), 7);
         }

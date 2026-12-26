@@ -5,6 +5,23 @@ use nsh_base::editor::{
 };
 use nsh_core::element::{ClipboardWrite, set_clipboard};
 
+fn independent(shell: &Shell, text: &str) -> Result<Rc<NativeView>, String> {
+    let source = shell.owner.run(NativeView::reader_placeholder);
+    let snap = source.snapshot()?;
+    source.edit_scoped(
+        snap.revision,
+        snap.view_epoch,
+        vec![(0..0, text.into())],
+        nsh_base::editor::ExternalSelections {
+            ranges: vec![(0, 0)],
+            primary: 0,
+        },
+        texzi_document::InputKind::Structural,
+    )?;
+    source.notify();
+    Ok(source)
+}
+
 pub(in crate::app_shell) struct State {
     pub(in crate::app_shell) active: Signal<Option<u64>>,
     tabs: Signal<Vec<Rc<Page>>>,
@@ -101,22 +118,6 @@ impl Page {
             }
         }
         out
-    }
-    fn collect(&self) -> Vec<collect::Hit> {
-        self.rows()
-            .filter_map(|h| {
-                let (range, body) = line(h)?;
-                let draft = h.stamp.as_ref()?.draft;
-                Some(collect::Hit {
-                    raw_digest: h.stamp.as_ref()?.raw_digest,
-                    path: h.path.is_absolute().then(|| h.path.clone()),
-                    doc: draft.map(|v| v.0),
-                    revision: draft.map(|v| v.1),
-                    range: range.clone(),
-                    text: body.to_string(),
-                })
-            })
-            .collect()
     }
 }
 fn folder_summary(status: &SearchStatus) -> String {
@@ -246,15 +247,6 @@ fn select(s: &Rc<Shell>, id: u64) {
     s.leave_editor_document(None);
     s.show_documents();
     s.results.active.set(Some(id));
-}
-pub(in crate::app_shell) fn collect_active(s: &Rc<Shell>) -> bool {
-    let Some(id) = s.results.active.get() else {
-        return false;
-    };
-    if let Some(page) = s.results.get(id) {
-        collect::results(s, page.collect());
-    }
-    true
 }
 pub(in crate::app_shell) fn open(s: &Rc<Shell>) {
     let id = s.results.next.get();
@@ -467,30 +459,15 @@ fn copy(s: &Shell, payload: String) {
     });
 }
 pub(in crate::app_shell) fn actions(s: Rc<Shell>) -> View {
-    let open_doc = s.clone();
-    view()
-        .flex_row()
-        .gap(px(6.))
-        .child(
-            icon_button(
-                "search-to-doc",
-                tr("command.texzi.find.openResultsAsDocument"),
-                28.,
-                16.,
-            )
-            .on_press(move |_: &()| open_doc.run("texzi.find.openResultsAsDocument")),
+    view().child(
+        icon_button(
+            "search-to-doc",
+            tr("command.texzi.find.openResultsAsDocument"),
+            28.,
+            16.,
         )
-        .child(
-            icon_button("blitz-collect", tr("command.texzi.blitz.collect"), 28., 16.).on_press(
-                move |_: &()| {
-                    if let Some(page) = capture(&s, 0) {
-                        collect::results(&s, page.collect())
-                    } else {
-                        s.notice.set(tr("resultsDoc.empty").into())
-                    }
-                },
-            ),
-        )
+        .on_press(move |_: &()| s.run("texzi.find.openResultsAsDocument")),
+    )
 }
 pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
     let open = s.clone();
@@ -627,8 +604,6 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
     let copy_p = page.clone();
     let edit = s.clone();
     let editable = page.clone();
-    let gather = s.clone();
-    let collected = page.clone();
     let listing = Rc::new(Listing::from_page(&page));
     let focused = signal(false);
     let select_text = signal(false);
@@ -724,21 +699,12 @@ fn with_editor(s: Rc<Shell>, id: u64, reference: ComponentRef<Editor>) -> View {
         .child(
             view::folder_search_button(tr("resultsDoc.edit"), true)
                 .accessibility_label(tr("resultsDoc.edit"))
-                .on_press(
-                    move |_: &()| match collect::independent(&edit, &editable.plain()) {
-                        Ok(source) => {
-                            edit.add_with_mode(source, None, Some(false));
-                        }
-                        Err(e) => edit.notice.set(e),
-                    },
-                ),
-        )
-        .child(
-            icon_button("blitz-collect", tr("command.texzi.blitz.collect"), 30., 16.)
-                .border(border_width)
-                .border_color(|| color("seam-strong"))
-                .bg(|| color("paper"))
-                .on_press(move |_: &()| collect::results(&gather, collected.collect())),
+                .on_press(move |_: &()| match independent(&edit, &editable.plain()) {
+                    Ok(source) => {
+                        edit.add_with_mode(source, None, Some(false));
+                    }
+                    Err(e) => edit.notice.set(e),
+                }),
         );
     let navigation = tools()
         .child(step_button(&s, &page, &listing, reference, true))
@@ -938,7 +904,7 @@ impl Listing {
                         let source = if hit.stamp.as_ref().is_some_and(|st| st.draft.is_some()) {
                             "savestatus.saved"
                         } else {
-                            "collect.disk"
+                            "resultsDoc.disk"
                         };
                         heading.push_str(" · ");
                         heading.push_str(tr(source));
@@ -1381,7 +1347,6 @@ mod tests {
         assert_eq!(listing.step(Some(last.start), false), Some(initial));
         assert_eq!(listing.text.matches(&prefix).count(), 2);
         assert_eq!(p.plain().matches(&prefix).count(), 2);
-        assert_eq!(p.collect().len(), 2);
         for (i, (row, col)) in [(1, 363), (1, 366), (3, 363), (3, 366)]
             .into_iter()
             .enumerate()
@@ -1561,7 +1526,7 @@ mod tests {
             doc.source.snapshot().unwrap().selections.ranges,
             vec![(9, 12)]
         );
-        let copy = collect::independent(&s, &p.plain()).unwrap();
+        let copy = independent(&s, &p.plain()).unwrap();
         s.add_with_mode(copy.clone(), None, Some(false));
         assert!(copy.is_dirty().unwrap());
         assert_eq!(

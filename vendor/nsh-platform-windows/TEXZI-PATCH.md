@@ -397,3 +397,62 @@ draft. A positive popup result still vetoes a lift. For the existing
 opt-in Blitz diagnostics only, report the first level
 request outcome and first withdrawal reason as bounded categories. No
 window identifiers, popup details, coordinates or text are recorded.
+
+## Texzi v0.7.3 - Blitz first focus (#164)
+
+The native registration retains a weak, single-use guard for the bound
+draft. After first paint and nonactivating show, check the attached input
+and original foreground before one ordinary focus request. An already
+visible empty internal draft can consume the hotkey on the native stack.
+Neither route grants writeback, retries activation or changes other windows.
+Only the existing opt-in diagnostic reads the draft first-show stage.
+It distinguishes a missing guard, input readiness, a declined guard and
+the OS request without reading text or returning window identities.
+For a guarded first show, defer reentrant state reports until the
+original foreground check decides the sole request. Keep only a weak
+reference during ShowWindow so cancellation cannot resurrect a guard.
+
+### Long mixed-script DirectWrite cost (#129, #279)
+
+Keep DirectWrite for all glyphs, wrapping and metrics. A long, single-style,
+leading LTR leaf with a small independent-scalar alphabet may use bounded
+native layouts from 768 Ki UTF-16 units. Include ASCII punctuation and a
+bounded set of Chinese punctuation. Require at least 32 Ki units in each
+accepted fragment, including the last. Short tails can resolve fallback
+runs differently. Wrapped joins require a measured space break and matching
+overlap. Skip impossible tails when there cannot be two lexical breaks
+for the last probe. Keep recording the complete accepted fragments, but
+limit temporary overlap recordings to those three lines, preserving the
+running text offset even for discarded glyph runs.
+
+Within a single call at a fixed width, only if the entire next non-final
+probe (including overlap) equals the current probe in UTF-16, carry its
+two DirectWrite layouts forward for that iteration. This uses the same
+single span and native format. Recheck both joins, run positions and
+widths as usual. The two temporary layouts do not escape this call.
+Leave unwrapped text on its existing path, including long single
+lines. Fall back to the whole layout for custom spacing, complex context,
+clipping, uncertain joins and native call failures. Storage is confined to one prepared text. Never retain an
+unrelated document, a previous revision or a previous soft-wrap width.
+
+Check text::long_ltr against the native whole layout before changing these
+limits. Compare the mounted single_markdown_paragraph_edit_and_undo and
+single_line_source_scale opt-in fixtures under the same profile.
+
+### Unbroken source paint windows (#282)
+
+The editor can ask DWriteTextEngine::source_window to verify a plain
+unwrapped row. Compare every scalar's native font face, size, cluster
+index, glyph, advance and offsets against the complete native row.
+Retain at most 256 distinct scalar shapes. Do not cache the text or its
+full layout. Unknowns, substitutions, repeated clusters and direction
+changes refuse the window. Keep the normal path for other editors.
+
+Check native_source_end_hit_on_long_rows with the real canvas provider,
+including End, insertion and deletion, middle hit, Home and first deletion.
+
+## Registered chord for first draft presentation (#164)
+
+Expose the registered virtual key and modifier mask from the existing native
+registration. This keeps the application from remapping a key under a changed
+keyboard layout. No change to registration, delivery, or window activation.

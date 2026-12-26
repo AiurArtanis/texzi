@@ -45,6 +45,7 @@ impl NodeView for CodeCard {
             .and_then(serde_json::Value::as_str)
             .filter(|language| !language.is_empty())
             .map(str::to_owned);
+        let diagram = crate::app_shell::viewer::inline(cx);
         let get_pos = cx.get_pos();
         let context = use_context::<RawBlockContext>();
         let tools = dynamic(move || {
@@ -124,6 +125,7 @@ impl NodeView for CodeCard {
             .gap(px(8.0))
             .child(view().flex_1().min_w(px(0.0)).children(cx.take_content()))
             .child(tools)
+            .children(diagram)
             .into_element()
     }
 }

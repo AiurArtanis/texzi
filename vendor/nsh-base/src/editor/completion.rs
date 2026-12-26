@@ -503,6 +503,7 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Completion {
     inner: Rc<RefCell<Inner>>,
+    pub(super) guard: Rc<RefCell<Option<(u32, Rc<dyn Fn() -> bool>)>>>,
     /// The list changed: items, matches, selection.
     rev: Signal<u64>,
     /// The list shows (a session with matches).
@@ -521,6 +522,7 @@ impl Completion {
     pub(crate) fn new() -> Completion {
         Completion {
             inner: Rc::default(),
+            guard: Rc::default(),
             rev: signal(0),
             open: signal(false),
             ghost: signal(false),
@@ -854,6 +856,7 @@ impl Ed {
             self.hide_completions();
             return;
         }
+        self.completion.guard.borrow_mut().take();
         if let Some(s) = &mut self.completion.inner.borrow_mut().session {
             s.menu = Some(Menu {
                 items,
@@ -865,6 +868,19 @@ impl Ed {
         }
         self.hide_inline_completion();
         self.refine_completions();
+    }
+
+    pub(crate) fn guard_completions(&self, id: u32, guard: Rc<dyn Fn() -> bool>) {
+        if self
+            .completion
+            .inner
+            .borrow()
+            .session
+            .as_ref()
+            .is_some_and(|s| s.id == id && s.menu.is_some())
+        {
+            *self.completion.guard.borrow_mut() = Some((id, guard));
+        }
     }
 
     /// Filters the list by the query as it is now, the best match selected.
@@ -902,6 +918,7 @@ impl Ed {
 
     /// Closes the list and forgets the session.
     pub(crate) fn hide_completions(&self) {
+        self.completion.guard.borrow_mut().take();
         let had = self.completion.inner.borrow_mut().session.take().is_some();
         if had {
             self.completion.open.set(false);
@@ -973,6 +990,23 @@ impl Ed {
     /// Accepts hit `index` (the selected one with `None`): its text
     /// replaces its range, as one undo step.
     fn accept_completion(&self, index: Option<usize>) {
+        // External applications can pin a custom replacement range to the
+        // exact revision, caret and context that produced the answer.
+        let guard = self.completion.guard.borrow_mut().take();
+        if let Some((id, guard)) = guard
+            && (self
+                .completion
+                .inner
+                .borrow()
+                .session
+                .as_ref()
+                .map(|s| s.id)
+                != Some(id)
+                || !guard())
+        {
+            self.hide_completions();
+            return;
+        }
         let found = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();

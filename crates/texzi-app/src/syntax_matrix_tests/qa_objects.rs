@@ -8,6 +8,7 @@ use crate::{
 use serde_json::json;
 use std::{
     fs,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -69,6 +70,68 @@ fn equation(id: &str, gate: &ModeGate, source: &NativeView) {
     test_equation_action(gate, &json!({"close":true}));
 }
 
+fn fixture_dir() -> std::io::Result<std::path::PathBuf> {
+    static NEXT_ROUTE: AtomicU64 = AtomicU64::new(0);
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    reserve_dir(&std::env::temp_dir(), tick, &NEXT_ROUTE)
+}
+
+fn reserve_dir(
+    root: &std::path::Path,
+    tick: u128,
+    next: &AtomicU64,
+) -> std::io::Result<std::path::PathBuf> {
+    // Parallel routes can observe the same Windows clock tick. Never adopt a stale directory.
+    for attempt in 0..16 {
+        let seq = next.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join(format!(
+            "texzi-qa-object-{}-{tick}-{seq}",
+            std::process::id()
+        ));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn concurrent_routes_skip_a_preexisting_directory_at_the_same_tick() {
+    let root = fixture_dir().unwrap();
+    let seq = AtomicU64::new(0);
+    let old = reserve_dir(&root, 42, &AtomicU64::new(0)).unwrap();
+    let marker = old.join("preserve");
+    fs::write(&marker, b"existing").unwrap();
+    let start = std::sync::Barrier::new(4);
+    let paths = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    reserve_dir(&root, 42, &seq).unwrap()
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+    });
+    assert_eq!(paths.len(), 4);
+    assert!(!paths.contains(&old));
+    assert_eq!(fs::read(&marker).unwrap(), b"existing");
+    for dir in paths {
+        fs::remove_dir(dir).unwrap();
+    }
+    fs::remove_file(marker).unwrap();
+    fs::remove_dir(old).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
 fn exercise(id: &str, eol: &str, route: &str) {
     let catalog: Value = serde_json::from_str(CATALOG).unwrap();
     let rows: Vec<_> = catalog["syntax"]
@@ -86,15 +149,7 @@ fn exercise(id: &str, eol: &str, route: &str) {
     assert!(a < b);
     let (anchor, head) = if route == "reverse" { (b, a) } else { (a, b) };
     let original = raw.replace('\n', eol);
-    let dir = std::env::temp_dir().join(format!(
-        "texzi-qa-object-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
+    let dir = fixture_dir().unwrap();
     let file = dir.join("fixture.md");
     fs::write(&file, &original).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()

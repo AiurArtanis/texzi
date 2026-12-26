@@ -245,3 +245,83 @@ fn run_table(side: f32) -> u64 {
     );
     digest.finish()
 }
+
+// Dispatch to the mounted cells directly. This measures row-highlight work,
+// not wheel delivery, native hit testing or presentation.
+#[test]
+#[ignore = "opt-in large Markdown grid timings"]
+fn large_table_hover_tracks_the_current_row() {
+    use nsh_core::{
+        MouseEvent,
+        platform::{Idiom, InputModality},
+    };
+    let size = Size::new(px(960.), px(720.));
+    let mut core = Core::new(nsh_platform_windows::DWriteTextEngine::default(), size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        ..Default::default()
+    });
+    core.set_input_modality(InputModality::Pointer);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    core.set_task_runtime(rt.handle().clone());
+    core.mount_root(&Root::of::<Table500Fixture>());
+    let mut parents = HashMap::new();
+    let mut styles = HashMap::new();
+    let mut labels = HashMap::new();
+    settle_layout(&mut core, |item| match item {
+        MountItem::Insert { parent, child, .. } => {
+            parents.insert(child, parent);
+        }
+        MountItem::ViewStyle { id, style }
+            if style.borders.widths.right == px(1.) && style.borders.widths.bottom == px(1.) =>
+        {
+            styles.insert(id, style.background_color);
+        }
+        MountItem::Text { id, text, .. }
+            if matches!(text.text.as_str(), "00000" | "00250" | "00499") =>
+        {
+            labels.insert(text.text.to_string(), id);
+        }
+        _ => {}
+    });
+    let cells = ["00000", "00250", "00499"].map(|label| {
+        std::iter::successors(parents.get(&labels[label]).copied(), |id| {
+            parents.get(id).copied()
+        })
+        .find(|id| styles.contains_key(id) && core.measure(*id).unwrap().frame.size.width > px(40.))
+        .unwrap()
+    });
+    let initial = cells.map(|id| styles[&id]);
+    let mut first_hover = None;
+    for index in [0, 1, 2, 0, 1, 2, 0, 1, 2] {
+        let start = Instant::now();
+        assert!(core.component_event(
+            cells[index],
+            EventKind::MouseEnter,
+            &EventPayload::Mouse(MouseEvent::default())
+        ));
+        let dispatch = start.elapsed();
+        settle_layout(&mut core, |item| {
+            if let MountItem::ViewStyle { id, style } = item {
+                styles.insert(id, style.background_color);
+            }
+        });
+        eprintln!(
+            "GRID target={index} dispatch_us={} settled_us={}",
+            dispatch.as_micros(),
+            start.elapsed().as_micros()
+        );
+        let current = cells.map(|id| styles[&id]);
+        assert_ne!(initial[index], current[index]);
+        let mut expected = initial;
+        expected[index] = *first_hover.get_or_insert(current[index]);
+        assert_eq!(current, expected);
+    }
+    MOUNTED.with(|slot| slot.take());
+}

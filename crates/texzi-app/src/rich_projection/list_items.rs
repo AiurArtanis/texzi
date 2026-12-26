@@ -10,6 +10,8 @@ use nsh_base::rich_editor::{
 };
 use std::ops::Range;
 
+mod nested_lift;
+
 type Edit = (Range<usize>, String);
 const EMPTY_ITEM_IMPORT: &str = "\u{e000}";
 
@@ -104,6 +106,25 @@ pub(super) fn align_list_families(node: &mut mdast::Node, source: &str) {
 
     fn split(node: &mut mdast::Node, source: &str, nested: bool) {
         let inside_item = matches!(node, mdast::Node::ListItem(_));
+        // The NSH reader uses stock GFM for its second parse. Reuse the
+        // path-checked empty-item importer for a tight empty child too.
+        if nested
+            && let mdast::Node::List(list) = node
+            && let Some(mdast::Node::ListItem(first)) = list.children.first_mut()
+            && first.children.is_empty()
+            && let Some(pos) = &first.position
+            && let Some(head) = ItemHead::read(source, pos.start.offset, list.ordered, false)
+            && head.body.is_empty()
+            && head.prefix.end == head.marker.end + 1
+            && source.as_bytes().get(head.marker.end) == Some(&b' ')
+        {
+            first
+                .children
+                .push(mdast::Node::Paragraph(mdast::Paragraph {
+                    children: Vec::new(),
+                    position: None,
+                }));
+        }
         // A split at the end of an ordered item can leave its children
         // under a new marker with an empty first line. GFM describes only
         // the sublist, whereas the editor requires a paragraph before it.
@@ -1208,9 +1229,27 @@ pub(super) fn delete_items(
     let i = items
         .iter()
         .position(|it| it.rich.start + base == step.from && it.parent.is_none())?;
-    let j = items
-        .iter()
-        .position(|it| it.rich.start + base == step.to && it.parent.is_none())?;
+    let tail = step.to == b.end(1);
+    let j = if tail {
+        let last = items.last()?;
+        if i == 0
+            || i + 1 >= items.len()
+            || last.rich.end + base != step.to
+            || last.parent.is_some()
+            // The parser can include the terminating LF in the last
+            // item's span before a blank line. Never include a second
+            // content line, child or definition in that allowance.
+            || !matches!(p.source.get(last.head.body.end..last.span.end)?, "" | "\n")
+            || items[i..].iter().any(|it| it.paragraph.is_empty())
+        {
+            return None;
+        }
+        items.len() - 1
+    } else {
+        items
+            .iter()
+            .position(|it| it.rich.start + base == step.to && it.parent.is_none())?
+    };
     // Never consume a hidden reference definition, another block, or its trivia.
     for pair in items.get(i..=j)?.windows(2) {
         if pair[0].parent.is_some()
@@ -1224,7 +1263,23 @@ pub(super) fn delete_items(
             return None;
         }
     }
-    let range = items[i].span.start..items[j].span.start;
+    let range = if tail {
+        // Leave the survivor's EOL in place whenever the removed item
+        // owns a terminator. At EOF consume just the preceding LF instead.
+        let start = items[i].span.start;
+        let end = items[j].head.body.end;
+        if p.source.as_bytes().get(end) == Some(&b'\n') {
+            start..end + 1
+        } else if end == p.source.len()
+            && p.source.as_bytes().get(start.checked_sub(1)?) == Some(&b'\n')
+        {
+            start - 1..end
+        } else {
+            return None;
+        }
+    } else {
+        items[i].span.start..items[j].span.start
+    };
     let mut raw = p.source.clone();
     raw.replace_range(range.clone(), "");
     let projected = Projection::parse_live(next, raw).ok()?;
@@ -1276,8 +1331,8 @@ fn clear_nested_text(p: &Projection, next: &Node, step: &ReplaceStep) -> Option<
 }
 
 impl Projection {
-    /// NSH clones the old list start when lifting its first item. The new
-    /// first item already has an authored number, which need not be start+1.
+    /// NSH clones the old list start when lifting an item. The first item
+    /// of the remainder already has an authored number, even after a split.
     /// Align that one attribute before validating the original lift step.
     pub(crate) fn ordered_remainder(
         &self,
@@ -1290,10 +1345,7 @@ impl Projection {
             return None;
         };
         let step = step.as_any().downcast_ref::<ReplaceAroundStep>()?;
-        if step.insert != 0
-            || step.slice.open_start != 0
-            || step.slice.open_end != 1
-            || step.slice.content.child_count() != 1
+        if step.slice.open_end != 1
             || step.structure
             || input.docs.first()? != &self.doc
             || !old.selection().empty()
@@ -1303,16 +1355,33 @@ impl Projection {
             return None;
         }
         let caret = old.selection().resolved_from();
-        if caret.depth != 3 || caret.index(1) != 0 || caret.node(1).ty().name() != "orderedList" {
+        if caret.depth != 3 || caret.node(1).ty().name() != "orderedList" {
             return None;
         }
         let block = self.blocks.get(caret.index(0))?;
         let list = &block.node;
-        let first = list.first_child()?;
-        if list.child_count() < 2
-            || first.child_count() != 1
-            || !step.slice.content.child(0).same_markup(list)
-            || step.from != caret.before(1)
+        let index = caret.index(1);
+        let lifted = list.maybe_child(index)?;
+        // An interior item closes the preceding list before emitting its
+        // paragraph. Recognize only the exact two empty list wrappers.
+        let leading = usize::from(index != 0);
+        if index + 1 >= list.child_count()
+            || lifted.child_count() != 1
+            || (index != 0 && (caret.parent_offset != 0 || caret.parent().content().size() == 0))
+            || step.insert != leading
+            || step.slice.open_start != leading
+            || step.slice.content.child_count() != leading + 1
+            || !step
+                .slice
+                .content
+                .iter()
+                .all(|wrapper| wrapper.same_markup(list) && wrapper.child_count() == 0)
+            || step.from
+                != if index == 0 {
+                    caret.before(1)
+                } else {
+                    caret.before(2)
+                }
             || step.to != caret.after(2)
             || step.gap_from != caret.start(2)
             || step.gap_to != caret.end(2)
@@ -1320,8 +1389,11 @@ impl Projection {
             return None;
         }
         let items = item_sources(block, &self.source, LaterParagraphs::Allow)?;
-        let following = items.get(1)?;
-        if following.parent.is_some() || following.previous != Some(0) {
+        let current = items.iter().position(|item| {
+            item.parent.is_none() && item.rich.start == caret.before(2) - caret.before(1)
+        })?;
+        let following = items.get(current + 1)?;
+        if following.parent.is_some() || following.previous != Some(current) {
             return None;
         }
         let marker = self.source.get(following.head.marker.clone())?;
@@ -1329,9 +1401,10 @@ impl Projection {
         if list.attrs().get("start")?.as_u64()? == u64::from(number) {
             return None;
         }
-        let at = step.from + first.child(0).node_size();
+        let at = step.from + leading + lifted.child(0).node_size();
         let remainder = next.doc().node_at(at)?;
-        if !remainder.same_markup(list) || remainder.child_count() + 1 != list.child_count() {
+        if !remainder.same_markup(list) || remainder.child_count() + index + 1 != list.child_count()
+        {
             return None;
         }
         let mut normalize = next.tr();
@@ -1364,6 +1437,9 @@ pub(super) fn transaction_edits(
                 return Ok(Some(vec![edit]));
             }
             if let Some(edits) = hoist_branching_list(projection, next, tr) {
+                return Ok(Some(edits));
+            }
+            if let Some(edits) = nested_lift::middle_bullet(projection, next, tr) {
                 return Ok(Some(edits));
             }
         }
@@ -1517,9 +1593,8 @@ pub(super) fn transaction_edits(
                                 marker,
                             ));
                         }
-                        // An empty list item cannot interrupt its parent's paragraph.
-                        // Try a blank separator only when creating the first child
-                        // list of a plain item directly above the empty item.
+                        // Retain the stock GFM fallback for prefixes outside
+                        // the rich reader's tight child-marker grammar.
                         if moves_this_item
                             && existing.is_none()
                             && item.head.checked.is_none()
@@ -1550,6 +1625,18 @@ pub(super) fn transaction_edits(
             }
             if let Some(parent) = item.parent {
                 let parent = &items[parent];
+                // An empty first child generated as "1." rejoins the
+                // parent's sequence. Do not renumber authored content.
+                if item.paragraph.is_empty()
+                    && item.head.body.is_empty()
+                    && item.previous.is_none()
+                    && item.head.checked.is_none()
+                    && parent.head.checked.is_none()
+                    && matches!(&projection.source[item.head.marker.clone()], "1." | "1)")
+                    && let Some(next) = parent.head.continuation(&projection.source)
+                {
+                    candidates.push(vec![(item.head.prefix.clone(), next)]);
+                }
                 if let Some(amount) = item
                     .head
                     .indent
@@ -1756,9 +1843,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_nested_list_item_needs_a_separator_after_the_parent_paragraph() {
+    fn empty_nested_list_item_preserves_the_parent_line_and_existing_separators() {
         let manager = manager();
-        for (source, old, expected) in [
+        for (source, expected, loose) in [
             (
                 "- 甲  \n- \n\n尾",
                 "- 甲  \n  - \n\n尾",
@@ -1789,8 +1876,11 @@ mod tests {
             crate::rich_owner::list_indentation(&state, false, Some(&mut |tr| captured = Some(tr)))
                 .unwrap();
             let transaction = captured.unwrap();
-            let legacy = Projection::parse(manager.schema(), old.into()).unwrap();
-            assert_ne!(transaction.doc(), &legacy.doc);
+            for raw in [expected, loose] {
+                let reopened = Projection::parse(manager.schema(), raw.into()).unwrap();
+                assert_eq!(transaction.doc(), &reopened.doc, "{raw:?}");
+                assert_eq!(reopened.source, raw);
+            }
             let edits = super::transaction_edits(
                 &input,
                 transaction.doc(),

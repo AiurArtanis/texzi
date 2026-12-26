@@ -6,5 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+limu = { git = "https://github.com/firede/limu-rs", rev = "62dec0109df66aa43c5c6ff23c31d83bb3fa8166", default-features = false, features = ["flowchart", "sequence", "mindmap"] }
+roxmltree = "=0.21.2"
 markdown = "=1.0.0"
 ropey = { version = "=1.6.1", default-features = false }

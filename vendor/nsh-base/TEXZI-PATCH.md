@@ -6,6 +6,10 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 
 The Rust EditorApi and RichEditorApi expose only the mounted input NodeId for the Blitz handoff. The app tests both modes and sibling groups via spotlight_tests::blitz_origin.
 
+## Display-only heading numbers (#211)
+
+`rich_editor/view/parts.rs` accepts optional numbering by document position. In `view/render.rs` each number is a separate label next to the existing heading text box. The text box still reports its own frame for pointer, selection and caret geometry. Numbers never enter inline text, source mapping, clipboard or history. The workbench derives labels from the complete projection before folding.
+
 ## Source editor
 
 - Display rows already split by the source editor keep their natural single-line shape. An embedded mandatory line separator retains the line clamp. The viewport, scrolling, soft wrapping, input and document bytes are unchanged (#182).
@@ -256,3 +260,71 @@ when the current paragraph owns a projected number. It reuses the existing
 anchor, source marks and first-text placement, including container blocks.
 No new numbering, model changes, or editor writes. Exercise the mounted
 writing_modes spotlight tests with wrapping, quotes and disabled numbers.
+
+## Large unwrapped source files (#279)
+
+When an unfolded, unwrapped buffer exceeds the eager measurement limit and
+Ropey's line index agrees with the buffer, DisplayMap obtains line starts
+from the rope. Only widths already measured need remapping on line edits.
+Unicode line separators that Ropey treats differently, folds and wrapping
+use explicit rows. Count non-LF separators by UTF-8 chunk during full
+snapshot installation. Check the display tests and opt-in mounted
+large_source_mount_resize_and_edit with the same build before and after.
+
+## Markdown table hover
+
+Share the hovered table/row lookup between an editor's cell backgrounds.
+The memo belongs to the editor, so removing the first cell cannot detach
+its observers. It follows the hovered cell, document and selection like
+the grip overlay. No change to selection, geometry or pointer targeting.
+Check table_header_fill_tests and large_table_hover_tracks_the_current_row.
+
+## Horizontal document paint windows (#282)
+
+An unwrapped, long, plain source row can paint a bounded fragment when
+its script and its word boundaries permit it. The editor keeps the full
+rope, coordinates, accessible row name and scroll width. Fragments are
+positioned from the same cumulative advances used by hit testing and
+selection. An active IME composition, bidi text, grapheme extensions,
+tabs, syntax and decorated spans retain whole-row rendering. Check End,
+type, delete and Home using single_line_reaches_last_word_and_returns_home,
+and the overlap / hit tests in editor::display.
+
+## Source link completion guard (#210)
+
+EditorApi::present_guarded_completions pairs an application validity check
+with a completion request ID. Recheck it before accepting any custom range
+(mouse or keyboard). A stale response cannot replace a newer guard. The
+ordinary completion API, selection mapping and undo transaction are unchanged.
+Exercise the mounted reading_link_completion tests on changes to this path.
+
+## Per-view reading position (#208)
+
+EditorApi::observe_reading_top subscribes to the source viewport and
+startup scroll acknowledgement, and to displayed text changes below the
+top. RichEditorApi::observe_reading_top watches startup and scroll without
+looking up visible geometry at the top. Neither operation changes a
+selection or content.
+The app follows edits with the Store's receipt mapping.
+
+## Width feedback on ordinary source documents (#279)
+
+An initial layout is mandatory. When the viewport feedback effect runs
+again, preserve an existing explicit line table only if both states are
+unwrapped, the current rope is the identical snapshot, no setting has
+dirtied the layout, there are no folds and the row count agrees. Preserve
+the reflow anchor and existing notifications. The direct index used above
+20,000 lines keeps its original update path. Exercise both sides with
+source_width_feedback_around_eager_threshold and the offscreen tail test.
+
+For very long unbroken tokens the host may additionally provide
+EditorTextWindow. The same unwrapped single-span rules apply. Require the
+host's whole-row shape witness and an exact check of each paint fragment,
+including both overscan margins. A rejected check returns the original
+full row. The checker is scoped to one row and font. No data moves to the
+buffer, input sink, selection, accessibility name or save path.
+
+Revealing a source position or the primary caret only advances the text
+revision when the reveal actually unfolds a row. Keep scrolling, anchoring
+and selection handling as before. Check the source reveal and folded-row
+workbench tests after rebasing.

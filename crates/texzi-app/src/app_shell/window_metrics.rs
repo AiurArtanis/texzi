@@ -2,6 +2,44 @@ pub(crate) const MIN_CLIENT_WIDTH: f32 = 335.0;
 pub(crate) const MIN_CLIENT_HEIGHT: f32 = 240.0;
 pub(super) const DEFAULT_SIDEBAR_WIDTH: f32 = 232.0;
 
+// NSH already reports the per-monitor client in DIPs. Apply only the
+// user's factor, keeping the smallest supported workbench reachable.
+pub(super) fn ui_scale(prefs: &crate::settings::Settings) -> f32 {
+    let requested = prefs
+        .effective(crate::settings::UI_ZOOM, None)
+        .0
+        .as_u64()
+        .unwrap() as f32
+        / 100.0;
+    if requested == 1.0 {
+        return 1.0;
+    }
+    fit_scale(
+        requested,
+        responsive_client_width().unwrap_or(f32::INFINITY),
+        responsive_client_height().unwrap_or(f32::INFINITY),
+    )
+}
+
+fn fit_scale(requested: f32, width: f32, height: f32) -> f32 {
+    requested
+        .min(width / MIN_CLIENT_WIDTH)
+        .min(height / MIN_CLIENT_HEIGHT)
+        .max(1.0)
+}
+
+#[test]
+fn zoom_uses_dips_and_recovers_after_resizing() {
+    for dpi in [1.0, 1.25, 1.5] {
+        assert_eq!(
+            fit_scale(2.05, (960.0 * dpi) / dpi, (640.0 * dpi) / dpi),
+            2.05
+        );
+    }
+    assert_eq!(fit_scale(2.05, 335.0, 640.0), 1.0);
+    assert_eq!(fit_scale(2.05, 960.0, 360.0), 1.5);
+}
+
 const DRAWER_BELOW: f32 = 600.0;
 const FULL_SIDEBAR_AT: f32 = 760.0;
 const SIDEBAR_AT_BREAKPOINT: f32 = 196.0;

@@ -6,6 +6,54 @@ use nsh_core::{
 };
 
 #[component]
+fn ReloadedPeerFixture() -> impl IntoElement {
+    let s = Shell::new();
+    let path = PathBuf::from(r"D:\fixtures\beta.md");
+    let peer = s.add_with_mode(NativeView::fixture("beta"), Some(path.clone()), Some(false));
+    let alpha = s.add_with_mode(NativeView::fixture("alpha\n"), None, Some(false));
+    alpha
+        .source
+        .convert_line_endings(texzi_document::Eol::CrLf)
+        .unwrap();
+    let history = alpha.source.has_undo_redo().unwrap();
+    open_for(&s, alpha.clone());
+    let before = peer_buffer(&s, peer.id).unwrap();
+    // Model the same tab receiving a newly loaded Document, even while the
+    // previous instance is still held by a view that has not unmounted.
+    let next = s.make_document(
+        peer.id,
+        NativeView::fixture("beta\n外部更新"),
+        Some(path.clone()),
+        None,
+        false,
+    );
+    s.docs
+        .update(|docs| *docs.iter_mut().find(|d| d.id == peer.id).unwrap() = next);
+    assert!(before.stale(&s));
+    let current = peer_buffer(&s, peer.id).unwrap();
+    assert_eq!(&*current.raw, "beta\n外部更新");
+    assert!(!current.stale(&s));
+    assert_eq!(&*buffer(&s, &alpha, false).unwrap().raw, "alpha\r\n");
+    assert_eq!(history, alpha.source.has_undo_redo().unwrap());
+    assert!(alpha.source.is_dirty().unwrap());
+    s.docs.update(|docs| docs.retain(|d| d.id != peer.id));
+    let reopened = s.add_with_mode(NativeView::fixture("other"), Some(path), Some(false));
+    assert_ne!(peer.id, reopened.id);
+    assert!(matches!(
+        peer_buffer(&s, peer.id),
+        Err("compare.peerClosed")
+    ));
+    super::view(s)
+}
+
+#[test]
+fn stale_peer_uses_reloaded_tab_but_never_a_reopened_path() {
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.), px(600.)));
+    core.mount_root(&Root::new::<ReloadedPeerFixture>(|| ()));
+    core.run_component_tasks();
+}
+
+#[component]
 fn ComparisonFixture() -> impl IntoElement {
     let shell = Shell::new();
     let d = shell.add_with_mode(NativeView::fixture("左甲\n乙右"), None, Some(false));
@@ -62,7 +110,7 @@ fn ComparisonFixture() -> impl IntoElement {
     let diff = model::Diff::new([&left.raw, &sample.raw], false).unwrap();
     shell.compare.result.set(Some(Rc::new(ResultView {
         pair: [left, sample],
-        request: Request::Peer(Rc::downgrade(&peer)),
+        request: Request::Peer(peer.id),
         diff,
         visible: false,
     })));
@@ -122,7 +170,7 @@ fn NavigationFixture() -> impl IntoElement {
     let diff = model::Diff::new([&left.raw, &right.raw], false).unwrap();
     shell.compare.result.set(Some(Rc::new(ResultView {
         pair: [left, right],
-        request: Request::Peer(Rc::downgrade(&peer)),
+        request: Request::Peer(peer.id),
         diff,
         visible: false,
     })));

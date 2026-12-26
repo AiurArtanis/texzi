@@ -615,11 +615,10 @@ impl Buffer {
             let old_len = self.len();
             let old_count = self.line_count();
             self.rope = update.snapshot.rope.clone();
-            self.other_breaks = if ropey_counts_other_breaks() {
-                self.rope
-                    .chars()
-                    .filter(|c| matches!(c, '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'))
-                    .count()
+            self.other_breaks = if ropey_counts_other_breaks() && self.rope.len_lines() > 1 {
+                // Rope chunks end at UTF-8 boundaries. Avoid a rope cursor
+                // advance for every scalar in a complete external snapshot.
+                self.rope.chunks().map(count_other_breaks).sum()
             } else {
                 0
             };

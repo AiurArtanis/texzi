@@ -27,7 +27,12 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
         let Some(document) = document.upgrade() else {
             return;
         };
-        let Some(activation) = document.gate.take_wiki_activation() else {
+        let Some(activation) = document
+            .gate
+            .take_wiki_activation()
+            .map(Ok)
+            .or_else(|| document.gate.take_markdown_activation().map(Err))
+        else {
             return;
         };
         let Some(window) = shell.upgrade() else {
@@ -47,12 +52,19 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
                     latest.get() == generation
                         && shell.goto_line.focus_epoch() == focus_epoch
                         && active(&shell, &document, second)
-                        && document.gate.accepts_wiki_activation(&activation)
+                        && match &activation {
+                            Ok(a) => document.gate.accepts_wiki_activation(a),
+                            Err(a) => document.gate.accepts_wiki_activation(a),
+                        }
                 };
-                if current()
-                    && let Err(error) =
-                        open(&shell, &document, second, &activation.link, current).await
-                {
+                if !current() {
+                    return;
+                }
+                let result = match &activation {
+                    Ok(a) => open(&shell, &document, second, &a.link, current).await,
+                    Err(a) => open_markdown(&shell, &document, second, &a.link, current).await,
+                };
+                if let Err(error) = result {
                     shell.notice.set(error);
                 }
             });
@@ -96,10 +108,81 @@ async fn open(
             }
         })?;
 
+    navigate(shell, origin, second, destination, link.heading(), current).await
+}
+
+async fn open_markdown(
+    shell: &Rc<Shell>,
+    origin: &Rc<Document>,
+    second: bool,
+    href: &str,
+    current: impl Fn() -> bool,
+) -> Result<(), String> {
+    let unavailable = || crate::i18n::text("wiki.unsupportedWikiLinkTarget").to_owned();
+    if href.starts_with('#') {
+        let analysis = origin.source.markdown_analysis()?;
+        let revision = analysis.revision();
+        let slug = href.to_owned();
+        let byte = blocking(move || {
+            let (entries, _) = analysis.outline().ok()?;
+            super::link_completion::heading_byte(&entries, &slug)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(unavailable)?;
+        if !current() {
+            return Ok(());
+        }
+        HeadingDestination::At { revision, byte }.apply(origin)?;
+        return navigate(
+            shell,
+            origin,
+            second,
+            WikiDestination::Current,
+            None,
+            || true,
+        )
+        .await;
+    }
+    let path = origin.path.get().ok_or_else(unavailable)?;
+    let root = shell.root.get();
+    let target =
+        super::link_completion::resolve(&path, root.as_deref(), href).ok_or_else(unavailable)?;
+    if let Some(root) = root
+        && !shell
+            .settings
+            .folder_rules(&root)
+            .compile()
+            .is_some_and(|p| target.strip_prefix(root).is_ok_and(|r| !p.pruned(r)))
+    {
+        return Err(unavailable());
+    }
+    if !current() || origin.path.get().as_ref() != Some(&path) {
+        return Ok(());
+    }
+    navigate(
+        shell,
+        origin,
+        second,
+        WikiDestination::File(target),
+        None,
+        current,
+    )
+    .await
+}
+
+async fn navigate(
+    shell: &Rc<Shell>,
+    origin: &Rc<Document>,
+    second: bool,
+    destination: WikiDestination,
+    heading: Option<&str>,
+    current: impl Fn() -> bool,
+) -> Result<(), String> {
     let image = matches!(&destination, WikiDestination::ExternalImage(_));
     let target = match destination {
         WikiDestination::Current => {
-            let Some(destination) = resolve_heading(origin, link.heading(), current).await? else {
+            let Some(destination) = resolve_heading(origin, heading, current).await? else {
                 return Ok(());
             };
             destination.apply(origin)?;
@@ -142,9 +225,7 @@ async fn open(
             };
             // A sibling allocates two Store views. Never provision it for
             // unresolved headings or requests retired during the async read.
-            let Some(destination) =
-                resolve_heading(&listed, link.heading(), target_current).await?
-            else {
+            let Some(destination) = resolve_heading(&listed, heading, target_current).await? else {
                 return Ok(());
             };
             let target = if second {
@@ -198,7 +279,7 @@ async fn open(
     Ok(())
 }
 
-fn listed_at(shell: &Shell, path: &Path) -> Option<Rc<Document>> {
+pub(super) fn listed_at(shell: &Shell, path: &Path) -> Option<Rc<Document>> {
     shell.docs.with(|docs| {
         docs.iter()
             .find(|document| {
@@ -220,7 +301,7 @@ fn same_open_path(known: &Path, canonical: &Path) -> bool {
                 .is_ok_and(|resolved| resolved == canonical))
 }
 
-fn read_document(shell: &Shell, path: &Path) -> Result<Rc<Document>, String> {
+pub(super) fn read_document(shell: &Shell, path: &Path) -> Result<Rc<Document>, String> {
     let source = FileSource::open(path).map_err(|error| error.to_string())?;
     let prepared =
         PreparedFile::from_source(&source, LARGE_BYTES - 1, &AtomicBool::new(false), None)
@@ -488,7 +569,22 @@ mod tests {
             "heading jump lost the live unsaved edit",
         )?;
 
+        first.source.find_select(edited_revision, &[0..0])?;
+        open_markdown(&shell, &first, true, "#活跃-标题", || true).await?;
+        require(
+            first.source.snapshot()?.selections.ranges == [(start, start)],
+            "authored Markdown fragment must open the live, unsaved heading",
+        )?;
         let returned = shell.secondary_document_view(&left)?;
+        shell.split.set(Some(returned.clone()));
+        open_markdown(&shell, &returned, true, "文档%20空间/同%20名.md", || true).await?;
+        require(
+            shell.current().is_some_and(|d| d.id == existing.id)
+                && keeps_left()
+                && existing.source.is_dirty()?
+                && listed(&shell) == before,
+            "Markdown path must navigate to the existing edited file in the correct group",
+        )?;
         shell.split.set(Some(returned.clone()));
         open(&shell, &returned, true, &index.links()[1], || true).await?;
         let second = shell.current().ok_or("opened the other same-name file")?;

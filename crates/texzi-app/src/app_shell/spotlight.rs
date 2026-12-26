@@ -232,14 +232,13 @@ fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
     base.child(text(label.to_owned()))
 }
 
-pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
+pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoElement + use<> {
     let query = s.palette_query;
     let scope = s.quick_scope;
     let all_miss = s.quick_all_miss;
     let panel = s.panel;
     let command = s.quick_command;
     let composing = s.quick_composing;
-    let compact = s.compact_menu();
     let row_root = s.root;
     let files = quick_lists_files(mode);
     let spotlight = mode == "spotlight";
@@ -476,7 +475,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     command_shell.settings.app_shortcuts().apply(&mut registry);
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
-                        return palette_commands(&command_shell, &registry, &folded, false);
+                        let mut items=palette_commands(&command_shell, &registry, &folded, false);
+                        items.extend(query.with(|q|bookmarks::items(&command_shell,q)));
+                        return items;
                     }
                     let active = scope.get();
                     if !spotlight || active == QuickScope::Files {
@@ -504,6 +505,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     items.extend(commands.into_iter()
                         .filter(|item| active != QuickScope::All || !QUICK_ACTIONS.contains(&item.id.as_ref()))
                         .map(|item| item.group(crate::i18n::text("spotlight.commands"))));
+                    items.extend(query.with(|q|bookmarks::items(&command_shell,q)));
                     items.extend(settings.iter().cloned().map(|item| item.group(crate::i18n::text("spotlight.commands"))));
                     items
                 })
@@ -703,6 +705,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .on_select(move |id: &SharedString| {
                     if composing.get() || nested.active() {
                         return;
+                    }
+                    if let Some(action)=id.strip_prefix("reading:"){
+                        return bookmarks::run(&run,action);
                     }
                     let command = id.strip_prefix("action:").unwrap_or(id);
                     if spotlight && matches!(command, "texzi.edit.selectAll" | "texzi.selection.line")

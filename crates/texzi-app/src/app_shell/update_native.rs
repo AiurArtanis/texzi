@@ -487,7 +487,11 @@ fn preserve_locked_gui(root: &Path, identity: FileIdentity) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
-pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Prepared> {
+pub(super) fn prepare(
+    path: &Path,
+    offer: &Offer,
+    phase: impl Fn(super::updates::Phase),
+) -> io::Result<Prepared> {
     let installation = installation()
         .filter(Installation::can_install)
         .ok_or_else(invalid)?;
@@ -506,7 +510,9 @@ pub(super) fn prepare(path: &Path, offer: &Offer) -> io::Result<Prepared> {
     if !matches!(fs::symlink_metadata(&scratch),Err(e) if e.kind()==io::ErrorKind::NotFound) {
         return Err(invalid());
     }
+    phase(super::updates::Phase::Unpack);
     let staged = installation.stage(path).map_err(|_| invalid())?;
+    phase(super::updates::Phase::Stage);
     // Check NSH's actual extracted tree against the inventory read from
     // the verified archive, not a second inventory supplied by staging.
     if !plain(&scratch)?.is_dir() {

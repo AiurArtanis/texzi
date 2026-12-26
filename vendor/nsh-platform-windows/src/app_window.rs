@@ -173,6 +173,8 @@ pub(crate) struct AppWindow {
     opened: Cell<bool>,
     draft_focus_pending: Cell<Option<std::time::Instant>>,
     draft_focus_requested: Cell<bool>,
+    draft_show_stage: Cell<u8>,
+    draft_showing: Cell<bool>,
     draft_foreground_result: Cell<Option<bool>>,
     draft_first_focus: Cell<Option<[bool; 3]>>,
     draft_was_foreground: Cell<bool>,
@@ -739,6 +741,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         opened: Cell::new(false),
         draft_focus_pending: Cell::new(None),
         draft_focus_requested: Cell::new(false),
+        draft_show_stage: Cell::new(0),
+        draft_showing: Cell::new(false),
         draft_foreground_result: Cell::new(None),
         draft_first_focus: Cell::new(None),
         draft_was_foreground: Cell::new(false),
@@ -843,6 +847,76 @@ fn release_owner(window: &AppWindow) {
     }
 }
 
+// No HOT_KEYS or window registry borrow may cross synchronous WM_SETFOCUS.
+// Fixed first-show categories. Never read text or expose a HWND.
+pub(crate) fn draft_show_stage(surface: &Surface) -> Option<u8> {
+    let windows = surface.windows.try_borrow().ok()?;
+    let mut drafts = windows.iter().filter(|w| w.role == EditorWindow::Draft && !w.closed.get());
+    let first = drafts.next()?;
+    drafts.next().is_none().then(|| first.draft_show_stage.get())
+}
+
+fn ready_receiver(surface: &Rc<Surface>, window: &AppWindow) -> Result<(), u8> {
+    if window.role != EditorWindow::Draft || !window.opened.get() || window.closed.get()
+        || window.hidden.get() || crate::window::in_background() || crate::system::dialog_shown(surface)
+    {
+        return Err(3);
+    }
+    if !crate::window_state::top_level(window.hwnd)
+        || !crate::window::shell(window.hwnd).is_some_and(|s| s.attrs().focusable)
+    {
+        return Err(4);
+    }
+    if crate::keyboard::focused_in(surface, window.id).is_some() {
+        return Err(5);
+    }
+    // SAFETY: inspect the live UI thread's retained window only.
+    if unsafe { !IsWindowVisible(window.hwnd).as_bool() || IsIconic(window.hwnd).as_bool()
+        || !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(window.hwnd).as_bool() }
+    {
+        return Err(6);
+    }
+    let field = control_with_id(&window.view, "texzi.blitz.keyboard-input").ok_or(7u8)?;
+    if field.kind() != nsh_core::ViewKind::Input || !field.attached() || window_of(surface, &field) != window.id {
+        return Err(8);
+    }
+    Ok(())
+}
+
+pub(crate) fn recall_draft(surface: &Rc<Surface>, current: impl Fn() -> bool) -> bool {
+    let before = crate::window::foreground();
+    let window = {
+        let Ok(windows) = surface.windows.try_borrow() else {
+            return false;
+        };
+        let mut drafts = windows
+            .iter()
+            .filter(|w| w.role == EditorWindow::Draft && !w.closed.get());
+        let Some(w) = drafts.next().cloned() else {
+            return false;
+        };
+        if drafts.next().is_some() {
+            return false;
+        }
+        w
+    };
+    if before.0.is_null()
+        || before == window.hwnd
+        || ready_receiver(surface, &window).is_err()
+        || before != crate::window::foreground()
+        || !current()
+    {
+        return false;
+    }
+    command(
+        surface,
+        window.id,
+        None,
+        &DesktopCommand::Request(WindowRequest::Focus),
+    );
+    true
+}
+
 /// The first frame was drawn (or did not come in time): the window shows,
 /// in the mode it opens in.
 fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
@@ -864,7 +938,40 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
             .draft_focus_pending
             .set(Some(std::time::Instant::now()));
     }
+    let guard = (window.role == EditorWindow::Draft)
+        .then(|| crate::global_shortcut::first_draft_guard(surface))
+        .flatten();
+    // ShowWindow can synchronously call state_changed(WM_WINDOWPOSCHANGED).
+    // Do not publish visible until this opening's one request is decided.
+    // Do not retain the engine's permit across reentrant window messages.
+    let guard = guard.map(|check| std::sync::Arc::downgrade(&check));
+    window.draft_showing.set(guard.is_some());
     crate::window::show(window.hwnd);
+    let mut request = false;
+    if window.role == EditorWindow::Draft {
+        let stage = match guard {
+            None => 1,
+            Some(_) if crate::window::foreground() == window.hwnd => 2,
+            Some(valid) => match ready_receiver(surface, window) {
+                Err(reason) => reason,
+                Ok(()) if !valid.upgrade().is_some_and(|check| check()) => 9,
+                Ok(()) => {
+                    request = true;
+                    10
+                }
+            },
+        };
+        window.draft_show_stage.set(stage);
+    }
+    window.draft_showing.set(false);
+    if request {
+        command(
+            surface,
+            window.id,
+            None,
+            &DesktopCommand::Request(WindowRequest::Focus),
+        );
+    }
     focus_draft_input(surface, window);
     if let Some(trace) = &surface.performance {
         trace.display_begin(&window.view, window.hwnd);
@@ -1616,8 +1723,18 @@ fn report_unconfirmed_state(surface: &Surface, window: &AppWindow, observed: Win
     }
 }
 
+fn record_reported_state(
+    showing: bool,
+    last: &Cell<Option<WindowState>>,
+    state: WindowState,
+) -> bool {
+    // first_show reads the live state again after the decision. Do not
+    // populate the deduplication cache with a state we have not sent.
+    !showing && last.replace(Some(state)) != Some(state)
+}
+
 fn report_state(surface: &Surface, window: &AppWindow, state: WindowState) {
-    if window.state.replace(Some(state)) != Some(state) {
+    if record_reported_state(window.draft_showing.get(), &window.state, state) {
         report(surface, window.id, WindowEvent::State(Box::new(state)));
     }
 }
@@ -1927,6 +2044,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guarded_first_show_never_publishes_or_caches_the_reentrant_visible_state() {
+        let mut state = WindowState::default();
+        state.visible = false;
+        let last = Cell::new(Some(state));
+        state.visible = true;
+        // WM_WINDOWPOSCHANGED inside ShowWindow, before the one-shot claim.
+        assert!(!record_reported_state(true, &last, state));
+        assert!(!last.get().unwrap().visible);
+        // A denied OS request leaves exactly the same geometry and focus.
+        assert!(record_reported_state(false, &last, state));
+        assert!(!record_reported_state(false, &last, state));
+        state.focused = !state.focused;
+        assert!(record_reported_state(false, &last, state));
+    }
+
+    #[test]
     fn blitz_capture_resolves_only_the_unique_live_declared_main() {
         let main = (EditorWindow::declared("main"), true, (7, 71));
         let hidden = (EditorWindow::declared("main"), false, (9, 91));
@@ -2170,6 +2303,8 @@ mod tests {
             opened: Cell::new(false),
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
+            draft_show_stage: Cell::new(0),
+            draft_showing: Cell::new(false),
             draft_foreground_result: Cell::new(None),
             draft_first_focus: Cell::new(None),
             draft_was_foreground: Cell::new(false),
@@ -2236,6 +2371,8 @@ mod tests {
             opened: Cell::new(false),
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
+            draft_show_stage: Cell::new(0),
+            draft_showing: Cell::new(false),
             draft_foreground_result: Cell::new(None),
             draft_first_focus: Cell::new(None),
             draft_was_foreground: Cell::new(false),

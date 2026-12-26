@@ -25,9 +25,11 @@
 //! (`TextEngine::draws_colors_from_text`).
 
 mod cluster_fallback;
+mod long_ltr;
 #[cfg(test)]
 mod mixed_font_tests;
 mod source_ink;
+mod source_window;
 mod span_fallback;
 
 use std::{
@@ -800,6 +802,8 @@ struct Recorder {
     /// The attachments' inline objects (their pointers), in order.
     placeholders: Vec<usize>,
     out: RefCell<Recording>,
+    /// For join probes, retain only the three lines around the candidate.
+    band: Option<(f32, f32)>,
     /// While an ellipsis sign draws: the offset its glyphs stand for.
     sign: Cell<Option<u32>>,
 }
@@ -853,13 +857,27 @@ impl IDWriteTextRenderer_Impl for Recorder_Impl {
             let Some(run) = run.as_ref() else {
                 return Ok(());
             };
-            let Some(face) = (*run.fontFace).clone() else {
+            let Some(face) = (*run.fontFace).as_ref() else {
                 return Ok(());
             };
             let n = run.glyphCount as usize;
             if n == 0 {
                 return Ok(());
             }
+            if self
+                .band
+                .is_some_and(|(low, high)| !(low <= y && y <= high))
+            {
+                // A later run without a cluster map inherits this offset.
+                if let (None, Some(d)) = (self.sign.get(), description.as_ref())
+                    && !d.clusterMap.is_null()
+                {
+                    let mut out = self.out.borrow_mut();
+                    out.next = out.next.max(d.textPosition + d.stringLength);
+                }
+                return Ok(());
+            }
+            let face = face.clone();
             let glyphs = std::slice::from_raw_parts(run.glyphIndices, n).to_vec();
             let advances = if run.glyphAdvances.is_null() {
                 vec![0.0; n]
@@ -1134,6 +1152,8 @@ pub struct Prepared {
     /// Line metrics of the last configuration (a reused buffer).
     lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
     configured_width: Cell<Option<f32>>,
+    long_ltr: bool,
+    windowed: RefCell<Option<Box<long_ltr::Cache>>>,
     /// The base style's size (lines without runs).
     base_size: f32,
     /// The width of an ellipsis at the end of a paragraph (0: none).
@@ -1513,6 +1533,22 @@ impl DWriteTextEngine {
         // Prepared owns one native layout. Only configure mutates its size;
         // trimmed variants own separate layouts. Never reuse a failed call.
         if p.configured_width.get() != Some(requested) {
+            if p.long_ltr {
+                let mut current = p.windowed.borrow_mut();
+                *current = None;
+                if let Some(plan) = long_ltr::plan(self, p, requested) {
+                    *lines = plan.lines;
+                    *current = Some(Box::new(long_ltr::Cache {
+                        #[cfg(test)]
+                        joins: plan.joins,
+                        width: plan.width,
+                        recording: plan.recording,
+                        layout: None,
+                    }));
+                    p.configured_width.set(Some(requested));
+                    return lines.len();
+                }
+            }
             p.configured_width.set(None);
             // SAFETY: COM calls on the engine thread's layout.
             let (w, h) = unsafe {
@@ -1763,10 +1799,26 @@ impl DWriteTextEngine {
 
     /// Draws `layout` into a recorder.
     fn record(layout: &IDWriteTextLayout, placeholders: &[IDWriteInlineObject]) -> Recording {
+        Self::record_checked(layout, placeholders).0
+    }
+
+    fn record_checked(
+        layout: &IDWriteTextLayout,
+        placeholders: &[IDWriteInlineObject],
+    ) -> (Recording, bool) {
+        Self::record_band(layout, placeholders, None)
+    }
+
+    fn record_band(
+        layout: &IDWriteTextLayout,
+        placeholders: &[IDWriteInlineObject],
+        band: Option<(f32, f32)>,
+    ) -> (Recording, bool) {
         #[cfg(test)]
         RECORDINGS.with(|count| count.set(count.get() + 1));
         let _sample = nsh_base::synthetic_cost::enter(nsh_base::synthetic_cost::Phase::Record, 1);
         let recorder = windows_core::ComObject::new(Recorder {
+            band,
             placeholders: placeholders.iter().map(|p| p.as_raw() as usize).collect(),
             out: RefCell::default(),
             sign: Cell::new(None),
@@ -1775,8 +1827,9 @@ impl DWriteTextEngine {
         // SAFETY: a COM call on the engine thread's layout.
         if let Err(err) = unsafe { layout.Draw(None, &renderer, 0.0, 0.0) } {
             log::warn!("text: cannot record a layout: {err}");
+            return (recorder.out.take(), false);
         }
-        recorder.out.take()
+        (recorder.out.take(), true)
     }
 
     /// A layout of `p`'s text up to `end` (the end of the paragraph its
@@ -2088,6 +2141,8 @@ impl TextEngine for DWriteTextEngine {
             attributed: (cut || ellipsis && paragraphs).then(|| Box::new(t.clone())),
             lines: RefCell::default(),
             configured_width: Cell::new(None),
+            long_ltr: long_ltr::eligible(t, rtl, len as usize),
+            windowed: RefCell::default(),
             base_size: base_style.font_size.0,
             ellipsis_width,
         }
@@ -2112,7 +2167,9 @@ impl TextEngine for DWriteTextEngine {
             }
             lines.len()
         };
-        let mut width = if shown < total {
+        let mut width = if let Some(plan) = p.windowed.borrow().as_deref() {
+            plan.width
+        } else if shown < total {
             let extra = if Self::ends_paragraph(p, shown) {
                 p.ellipsis_width
             } else {
@@ -2157,6 +2214,11 @@ impl TextEngine for DWriteTextEngine {
         let Some(layout) = &p.layout else {
             return TextLayout(Arc::new(WinLayout::default()));
         };
+        if let Some(plan) = p.windowed.borrow().as_deref()
+            && let Some(layout) = &plan.layout
+        {
+            return layout.clone();
+        }
         let metrics: Vec<DWRITE_LINE_METRICS> = p.lines.borrow()[..shown].to_vec();
         let cut = if p.cut {
             metrics
@@ -2183,7 +2245,10 @@ impl TextEngine for DWriteTextEngine {
             ),
             None => (
                 layout,
-                Self::record(layout, &p.placeholders),
+                match p.windowed.borrow_mut().as_deref_mut() {
+                    Some(plan) => std::mem::take(&mut plan.recording),
+                    None => Self::record(layout, &p.placeholders),
+                },
                 None,
                 &p.text[..],
             ),
@@ -2366,7 +2431,11 @@ impl TextEngine for DWriteTextEngine {
         if out.lines.len() >= 256 {
             out.ink_radius = out.measure_ink_radius();
         }
-        TextLayout(Arc::new(out))
+        let result = TextLayout(Arc::new(out));
+        if let Some(plan) = p.windowed.borrow_mut().as_deref_mut() {
+            plan.layout = Some(result.clone());
+        }
+        result
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {

@@ -12,7 +12,7 @@ const OUTLINE_MAX_WIDTH: f32 = 340.0;
 const OUTLINE_DEFAULT_WIDTH: f32 = 234.0;
 const OUTLINE_MARGIN: f32 = 14.0;
 const OUTLINE_EDGE_GAP: f32 = 8.0;
-const OUTLINE_HEADER: f32 = 30.0;
+const OUTLINE_HEADER: f32 = 44.0;
 const RAIL_WIDTH: f32 = 40.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +68,7 @@ enum Side {
 pub(super) struct PaneState {
     width: Signal<f32>,
     height: Signal<f32>,
-    rich_reading_view: Signal<Option<nsh_core::NodeId>>,
+    pub(super) rich_reading_view: Signal<Option<nsh_core::NodeId>>,
     outline_width: Signal<f32>,
     outline_hovered: Signal<bool>,
     collapsed: Signal<bool>,
@@ -144,12 +144,17 @@ fn configured(shell: &Shell, doc: &Document) -> Option<(Side, Kind)> {
 }
 
 fn configured_accessory(shell: &Shell, doc: &Document) -> Option<(Side, Kind)> {
+    let kind = kind(doc)?;
+    if kind == Kind::Minimap && shell.preference(settings::MINIMAP_STYLE) == "off" {
+        return None;
+    }
     let side = match shell.preference(settings::MINIMAP).as_str() {
         Some("left") => Side::Left,
         Some("right") => Side::Right,
+        _ if kind == Kind::Minimap => Side::Right,
         _ => return None,
     };
-    Some((side, kind(doc)?))
+    Some((side, kind))
 }
 
 pub(super) fn minimap_visible(shell: &Shell, doc: &Document) -> bool {
@@ -194,12 +199,13 @@ pub(super) fn toggle(shell: &Rc<Shell>) {
     let pane = doc.auxiliary;
     if configured(shell, &doc).is_none() {
         let root = shell.root.get();
-        let (_, source) = shell.settings.effective(settings::MINIMAP, root.as_deref());
+        let (setting, value) = match kind {
+            Kind::Outline => (settings::MINIMAP, "right"),
+            Kind::Minimap => (settings::MINIMAP_STYLE, "lines"),
+        };
+        let (_, source) = shell.settings.effective(setting, root.as_deref());
         let scope = root.as_deref().filter(|_| source == "当前文件夹");
-        if !shell
-            .settings
-            .apply(settings::MINIMAP, scope, Some("right".into()))
-        {
+        if !shell.settings.apply(setting, scope, Some(value.into())) {
             return;
         }
         pane.collapsed.set(false);
@@ -292,8 +298,20 @@ pub(super) fn layout(
         })
     });
     let drawer_scope = scope.clone();
+    let previous_style = Cell::new(None);
     effect(move || {
         let shell = &drawer_scope.shell;
+        if kind(&drawer_scope.doc) == Some(Kind::Minimap) {
+            let style = shell.preference(settings::MINIMAP_STYLE);
+            let enabled = style != "off";
+            if previous_style
+                .replace(Some(style.clone()))
+                .is_some_and(|old| old != style)
+                && enabled
+            {
+                pane.collapsed.set(false);
+            }
+        }
         let usable = configured_accessory(shell, &drawer_scope.doc)
             .is_some_and(|(_, kind)| shell.zen_layout_is_transient() || pane.narrow(shell, kind));
         if !usable
@@ -458,6 +476,7 @@ fn minimap_surface(
         .child(minimap::render(
             scope.doc.source.clone(),
             pane.viewport,
+            move || scope.shell.preference(settings::MINIMAP_STYLE) == "blocks",
             move |line| {
                 scroll.scroll_code(line);
             },
@@ -631,6 +650,19 @@ fn outline_card(
     let drawer_focus = scope.clone();
     let pending_focus = Cell::new(narrow.get_untracked() && pane.drawer.get_untracked());
     let focus_epoch = scope.shell.goto_line.focus_epoch();
+    let prefs = scope.shell.clone();
+    let range = computed(move || {
+        settings::outline_range(&prefs.preference(settings::OUTLINE_RANGE)).unwrap_or((1, 5))
+    });
+    let depth = signal(None::<u8>);
+    effect(move || {
+        range.get();
+        depth.set(None);
+    });
+    let limits = computed(move || {
+        let (lo, hi) = range.get();
+        (lo, depth.get().unwrap_or(hi).clamp(lo, hi))
+    });
     view()
         .test_id("texzi.editor.accessory.surface")
         .role(AccessibilityRole::Group)
@@ -683,19 +715,42 @@ fn outline_card(
                 .border_b(shell_border)
                 .border_color(shell_divider)
                 .child(
+                    text(crate::i18n::text("outline.outline"))
+                        .max_w(relative(0.21))
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(font_size("meta"))),
+                )
+                .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .min_w(px(0.0))
-                        .gap(px(5.0))
-                        .child(shell_glyph(OUTLINE_ICON, 14.0))
-                        .child(
-                            text(crate::i18n::text("outline.outline"))
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Tail)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(font_size("meta"))),
-                        ),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .px(px(9.))
+                        .justify_center()
+                        .child(dynamic(move || {
+                            let (lo, hi) = range.get();
+                            let slider = (lo < hi).then(|| {
+                                nsh_base::slider()
+                                    .min(lo as f64)
+                                    .max(hi as f64)
+                                    .step(1.)
+                                    .value(move || {
+                                        Some(nsh_base::SliderValue::Single(limits.get().1 as f64))
+                                    })
+                                    .accessibility_label(Some(SharedString::from(
+                                        crate::i18n::text("outline.expandLevel"),
+                                    )))
+                                    .on_change(move |value: &nsh_base::SliderValue| {
+                                        depth.set(Some(value.end() as u8))
+                                    })
+                            });
+                            view().children(slider).child(settings_view::level_ticks(
+                                lo,
+                                hi,
+                                move || limits.get(),
+                            ))
+                        })),
                 )
                 .child(
                     icon_button(
@@ -720,6 +775,7 @@ fn outline_card(
         )
         .child(document_outline(
             scope,
+            limits,
             pane,
             outline,
             active_byte,
@@ -1007,6 +1063,7 @@ fn reveal_offset(top: f32, height: f32, y: f32, row: f32) -> Option<f32> {
 
 fn document_outline(
     scope: Scope,
+    limits: Memo<(u8, u8)>,
     pane: PaneState,
     outline: Signal<Outline>,
     active_byte: Memo<Option<usize>>,
@@ -1049,17 +1106,69 @@ fn document_outline(
             Outline::Ready(_, entries, _) if entries.is_empty() => {
                 description(crate::i18n::text("outline.noHeadingsToDisplay")).into_element()
             }
-            Outline::Ready(revision, entries, truncated) => outline_rows(
-                viewport,
-                scope.clone(),
-                revision,
-                entries,
-                active_byte,
-                branches.clone(),
-                truncated,
-            )
-            .into_element(),
+            Outline::Ready(revision, entries, truncated) => {
+                let rows = visible_levels(
+                    &entries,
+                    limits.get(),
+                    scope.shell.preference(settings::HEADING_NUMBERS) == true,
+                );
+                if rows.is_empty() {
+                    return description(crate::i18n::text("outline.noHeadingsToDisplay"))
+                        .into_element();
+                }
+                outline_rows(
+                    viewport,
+                    scope.clone(),
+                    revision,
+                    rows.into(),
+                    active_byte,
+                    branches.clone(),
+                    truncated,
+                )
+                .into_element()
+            }
         }))
+}
+
+// Number the complete tree before clipping the displayed range. Rebuild only the
+// view's parent indices. Source ranges and the immutable outline remain intact.
+fn visible_levels(entries: &[Entry], (lo, hi): (u8, u8), numbered: bool) -> Vec<Entry> {
+    let mut path = super::list_display::HeadingPath::default();
+    let mut rows: Vec<Entry> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for entry in entries {
+        let number = numbered.then(|| path.push(entry.level));
+        if entry.level < lo {
+            stack.clear();
+            continue;
+        }
+        if entry.level > hi {
+            continue;
+        }
+        let mut row = entry.clone();
+        if let Some(number) = number {
+            row.title = format!(
+                "{number}  {}",
+                if row.title.is_empty() {
+                    crate::i18n::text("outline.untitledHeading")
+                } else {
+                    &row.title
+                }
+            );
+        }
+        while stack.last().is_some_and(|&i| rows[i].level >= row.level) {
+            stack.pop();
+        }
+        row.parent = stack.last().copied();
+        row.depth = stack.len();
+        row.branch = false;
+        if let Some(i) = row.parent {
+            rows[i].branch = true;
+        }
+        stack.push(rows.len());
+        rows.push(row);
+    }
+    rows
 }
 
 fn outline_rows(
@@ -1124,8 +1233,13 @@ fn outline_rows(
         }
         let mut branches = branches.borrow_mut();
         branches.retain(|mark| {
-            mark.entry(&edit_tree, revision)
-                .is_some_and(|marked| marked != index)
+            // Changing the depth can temporarily hide a valid fold bookmark.
+            // Only erase entries resolved to this row, or invalidated by editing.
+            mark.source
+                .borrow()
+                .ranges(texzi_document::Revision(revision))
+                .is_ok()
+                && mark.entry(&edit_tree, revision) != Some(index)
         });
         if close {
             let entry = &edit_tree[index];
@@ -1286,7 +1400,7 @@ fn outline_row(
         .flex_shrink_0()
         .min_w(px(0.0))
         .items_start()
-        .pl(px(6.0 + entry.depth.min(4) as f32 * 10.0))
+        .pl(px(4.0 + entry.depth.min(6) as f32 * 8.0))
         .style_when(
             move || active.get() == Some(index),
             |v| v.bg(|| color("selected-bg")).rounded(px(6.0)),
@@ -1361,7 +1475,11 @@ fn outline_row(
                 })
                 .flex_1()
                 .min_w(px(0.0))
-                .py(px(3.0))
+                .py(px(match entry.level {
+                    1 | 2 => 4.,
+                    3 | 4 => 3.5,
+                    _ => 3.,
+                }))
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
@@ -1376,6 +1494,12 @@ fn outline_row(
                         "ink-2"
                     })
                 })
+                .child(
+                    text(level)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_shrink_0(),
+                )
                 .child(
                     text(title)
                         .flex_1()
@@ -1529,6 +1653,8 @@ mod tests {
         let code = shell.mount_split(&code, false).unwrap();
         let left = shell.clone();
         let right = shell.clone();
+        let map_settings = shell.settings.clone();
+        let block_settings = shell.settings.clone();
         let source = markdown.gate.clone();
         let map_view = code.reference;
         let outline_view = markdown.gate.clone();
@@ -1536,6 +1662,24 @@ mod tests {
             .size_full()
             .child(
                 view().h(px(25.0)).flex_row().children([
+                    nsh_base::button()
+                        .accessibility_label("测试关闭缩略图")
+                        .on_press(move |_: &()| {
+                            assert!(map_settings.apply(
+                                settings::MINIMAP_STYLE,
+                                None,
+                                Some("off".into())
+                            ));
+                        }),
+                    nsh_base::button()
+                        .accessibility_label("测试代码块")
+                        .on_press(move |_: &()| {
+                            assert!(block_settings.apply(
+                                settings::MINIMAP_STYLE,
+                                None,
+                                Some("blocks".into())
+                            ));
+                        }),
                     nsh_base::button()
                         .accessibility_label("测试开启辅助区")
                         .on_press(move |_: &()| toggle(&left)),
@@ -1572,6 +1716,12 @@ mod tests {
     #[component]
     fn OutlineLayoutFixture() -> impl IntoElement {
         let shell = Shell::new();
+        // This layout fixture explicitly exercises the sixth level.
+        assert!(shell.settings.apply(
+            settings::OUTLINE_RANGE,
+            None,
+            Some(serde_json::json!([1, 6]))
+        ));
         assert!(
             shell
                 .settings
@@ -2060,10 +2210,21 @@ mod tests {
         let mut mounted = Mounted::default();
         mounted.settle(&mut core);
         assert_eq!(mounted.count(GROUP), 2);
-        assert_eq!(mounted.count(SURFACE), 0, "old preferences default off");
+        assert_eq!(mounted.count(SURFACE), 1, "new code files default to lines");
+        assert!(mounted.labels.values().any(|name| name == "缩略图滚动位置"));
         assert_eq!(mounted.count(TRIGGER), 0);
         assert_eq!(mounted.count(RULER), 0);
 
+        let before = mounted.widths(&core, "texzi.editor.reading-column");
+        mounted.press(&mut core, "测试关闭缩略图");
+        assert_eq!(mounted.count(SURFACE), 0);
+        assert_eq!(mounted.count(TRIGGER), 0);
+        let off = mounted.widths(&core, "texzi.editor.reading-column");
+        assert!(off[1] > before[1], "off must release the code strip");
+        mounted.press(&mut core, "测试代码块");
+        assert_eq!(mounted.count(SURFACE), 1);
+        assert_eq!(mounted.widths(&core, "texzi.editor.reading-column"), before);
+        assert_eq!(mounted.count(RULER), 0);
         mounted.press(&mut core, "测试开启辅助区");
         let groups = mounted.left_edges(&core, GROUP);
         let panels = mounted.left_edges(&core, SURFACE);
@@ -2171,13 +2332,38 @@ mod tests {
         core.mount_root(&Root::new::<OutlineLayoutFixture>(|| ()));
         let mut mounted = Mounted::default();
         mounted.wait_for_label(&mut core, &format!("H6 {LONG_HEADING}"));
+        let thumb = mounted
+            .labels
+            .iter()
+            .find_map(|(&id, name)| (name == "展开至层级").then_some(id))
+            .expect("outline depth slider");
+        for (action, expanded) in [("decrement", false), ("increment", true)] {
+            assert!(core.component_event(
+                thumb,
+                EventKind::AccessibilityAction,
+                &EventPayload::Map(vec![("actionName", PayloadValue::Str(action.into()))])
+            ));
+            mounted.settle(&mut core);
+            assert_eq!(
+                mounted
+                    .labels
+                    .values()
+                    .any(|name| name == &format!("H6 {LONG_HEADING}")),
+                expanded
+            );
+            assert!(mounted.labels.values().any(|name| name == "H5 五"));
+        }
         let group = core.measure(mounted.anchor(GROUP)).unwrap();
         let panel = core.measure(mounted.anchor(SURFACE)).unwrap();
         let scroller = mounted.anchor(SCROLL);
         let scroll_height = core.measure(scroller).unwrap().frame.size.height.0;
         assert_eq!(panel.frame.size.width.0, 234.0);
         assert_eq!(panel.page.y.0 - group.page.y.0, 14.0);
-        assert!(panel.frame.size.height.0 < group.frame.size.height.0 - 28.0);
+        assert!(
+            panel.frame.size.height.0 < group.frame.size.height.0 - 28.0,
+            "{panel:?}, {group:?} content={:?}",
+            mounted.scrolls[&scroller]
+        );
         assert!((mounted.scrolls[&scroller].height.0 - scroll_height).abs() <= 1.0);
         let right = |rect: nsh_core::element::Measurement| rect.page.x.0 + rect.frame.size.width.0;
         assert!(mounted.long_titles.iter().any(|&id| {
@@ -2426,6 +2612,35 @@ mod tests {
         assert_eq!(selected(4, end + 3, 0., false), Some(0));
         assert_eq!(selected(4, end, 0., false), Some(1));
         assert_eq!(selected(4, 3, 0., false), Some(0));
+    }
+
+    #[test]
+    fn heading_window_reparents_and_preserves_numbering_and_source() {
+        let source =
+            "# A\n\n## B\n\n#### C\n\n### C\n\n#### D\n\n# E\n\n### F\n\n####### literal\n";
+        let (entries, _) = extract(source).unwrap();
+        let rows = visible_levels(&entries, (2, 4), true);
+        assert_eq!(
+            rows.iter()
+                .map(|e| (e.title.as_str(), e.parent, e.branch))
+                .collect::<Vec<_>>(),
+            [
+                ("1.1  B", None, true),
+                ("1.1.1  C", Some(0), false),
+                ("1.1.2  C", Some(0), true),
+                ("1.1.2.1  D", Some(2), false),
+                ("2.1  F", None, false)
+            ]
+        );
+        assert_eq!(rows[3].span, entries[4].span);
+        assert_eq!(entries[4].title, "D");
+        assert_eq!(visible_levels(&entries, (2, 3), false).len(), 3);
+        assert!(
+            visible_levels(&entries, (4, 4), true)
+                .iter()
+                .all(|e| e.parent.is_none())
+        );
+        assert!(visible_levels(&entries, (7, 7), true).is_empty());
     }
 
     #[test]

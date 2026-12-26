@@ -13,7 +13,8 @@ fn clear_selected_list_text_keeps_the_marker_and_can_continue_typing() {
         ("9) ", "9) "),
         ("- [ ] ", "- [ ] "),
         ("- [x] ", "- [x] "),
-        ("- CD\n  - ", "- CD\n\n  - "),
+        ("- CD\n  - ", "- CD\n  - "),
+        ("- CD\n\n  - ", "- CD\n\n  - "),
     ] {
         for (key, reverse, eol) in [("delete", false, "\n"), ("backspace", true, "\r\n")] {
             run_case(

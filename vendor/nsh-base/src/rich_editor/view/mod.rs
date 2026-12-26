@@ -359,6 +359,19 @@ pub fn clipboard_item_for_slice(
 }
 
 impl RichEditorApi {
+    /// Observe settled scroll and layout events without running a geometry
+    /// search for each intermediate block. At the top the only interested
+    /// observer is restoring a pending reading position.
+    pub fn observe_reading_top(&self, restoring: bool) -> Option<f32> {
+        self.rv.initial_y.get();
+        let top = self.rv.scroll_y.get().0;
+        if restoring || top > 0.5 {
+            self.rv.layout_rev.get();
+            self.rv.visible_viewport();
+        }
+        (!self.initial_scroll_pending()).then_some(top)
+    }
+
     /// Mounted input identity only, without accessing its text.
     pub fn input_node(&self) -> Option<nsh_core::NodeId> {
         self.rv.input.node()

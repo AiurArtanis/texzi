@@ -103,7 +103,11 @@ fn ReferenceWorkbench() -> impl IntoElement {
         .child(editor)
         .child(view().label("inspect definitions").on_press(move |_: &()| {
         let s = gate.session();
-        for (label, href, external) in [("label", "./old.md", false), ("remote", NETWORK, true)] {
+        for (label, href, external) in [
+            ("label", "./old.md", false),
+            ("blocked", "./old.txt", false),
+            ("remote", NETWORK, true),
+        ] {
             let state = s.state();
             let raw = source.snapshot().unwrap().rope.to_string();
             let p = Projection::parse(state.schema(), raw.clone()).unwrap();
@@ -121,12 +125,21 @@ fn ReferenceWorkbench() -> impl IntoElement {
                 controls.title.get()
             );
             controls.cancel();
-            assert_eq!(gate.current_link_hint().is_some(), external);
-            if external {
+            let markdown = href == "./old.md";
+            assert_eq!(gate.current_link_hint().is_some(), external || markdown);
+            if markdown {
+                gate.open_current_link().unwrap();
+                let request = gate
+                    .take_markdown_activation()
+                    .expect("internal navigation");
+                assert_eq!(request.link, href);
+                assert!(gate.accepts_wiki_activation(&request));
+            } else if external {
                 gate.open_current_link().unwrap(); // intercepted below, never sent to the OS
             } else {
                 assert!(gate.open_current_link().unwrap_err().contains("HTTP"));
             }
+            assert!(gate.take_markdown_activation().is_none());
             assert!(!source.is_dirty().unwrap());
         }
     }))
@@ -134,8 +147,9 @@ fn ReferenceWorkbench() -> impl IntoElement {
 
 #[test]
 fn reference_properties_use_the_definition_and_only_http_is_dispatched() {
-    let raw =
-        format!("{PREFIX}{REFERENCE}\n\n[remote][net]\n\n[net]: {NETWORK} \"Author Title\"{TAIL}");
+    let raw = format!(
+        "{PREFIX}{REFERENCE}\n\n[blocked][other] and [remote][net]\n\n[other]: ./old.txt \"Author Title\"\n[net]: {NETWORK} \"Author Title\"{TAIL}"
+    );
     let dir = std::env::temp_dir().join(format!("texzi-quiet-reference-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let file = dir.join("document.md");

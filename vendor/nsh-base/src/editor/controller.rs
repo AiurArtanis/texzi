@@ -459,13 +459,19 @@ impl Ed {
             }
         });
         let ed = self.clone();
+        // The first effect installs the external snapshot, even if it is
+        // unwrapped and the viewport has not reported its width yet.
+        let was_unwrapped = Cell::new(false);
         effect(move || {
             let wrap = ed.props.soft_wrap.get();
             let width = ed.text_width.get();
+            let feedback = was_unwrapped.replace(!wrap) && !wrap;
             let offset = ed.reflow_position(&mut ed.st.borrow_mut(), false, |st| {
                 let wrap_width = (wrap && width.0 > 0.0).then_some(width);
                 st.display.set_wrap_width(wrap_width);
-                st.display.rebuild(&st.buffer);
+                if !feedback || !st.display.has_fixed_rows_for(&st.buffer) {
+                    st.display.rebuild(&st.buffer);
+                }
             });
             ed.finish_reflow(offset);
         });

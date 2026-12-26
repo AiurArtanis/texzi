@@ -14,7 +14,8 @@ enum Request {
     Clipboard,
     FrozenClipboard(Arc<str>),
     Saved,
-    Peer(Weak<Document>),
+    // Reload replaces the view, but keeps the tab id. Reopening the same path does not.
+    Peer(u64),
     Files([PathBuf; 2]),
 }
 #[derive(Clone)]
@@ -274,21 +275,30 @@ async fn disk(s: &Shell, path: PathBuf, prefer_open: bool) -> Option<Snapshot> {
     })
 }
 
-async fn read(s: &Rc<Shell>, request: &Request, epoch: u64) -> Option<[Snapshot; 2]> {
+fn peer_buffer(s: &Shell, id: u64) -> Result<Snapshot, &'static str> {
+    let peer = s
+        .docs
+        .with(|docs| docs.iter().find(|d| d.id == id).cloned())
+        .ok_or("compare.peerClosed")?;
+    buffer(s, &peer, false).ok_or("compare.peerBusy")
+}
+
+async fn read(s: &Rc<Shell>, request: &Request, epoch: u64) -> Result<[Snapshot; 2], &'static str> {
+    const ERROR: &str = "compare.error";
     if let Request::Files([a, b]) = request {
-        let left = disk(s, a.clone(), true).await?;
+        let left = disk(s, a.clone(), true).await.ok_or(ERROR)?;
         if !live(s, epoch) {
-            return None;
+            return Err(ERROR);
         }
-        return Some([left, disk(s, b.clone(), true).await?]);
+        return Ok([left, disk(s, b.clone(), true).await.ok_or(ERROR)?]);
     }
-    let doc = s.compare.document()?;
-    let current = buffer(s, &doc, s.compare.selection.get())?;
+    let doc = s.compare.document().ok_or(ERROR)?;
+    let current = buffer(s, &doc, s.compare.selection.get()).ok_or(ERROR)?;
     let left = match request {
         Request::Clipboard => {
             let value = clipboard_string().await;
             if value.is_empty() {
-                return None;
+                return Err(ERROR);
             }
             Snapshot {
                 label: tr("compare.clip").into(),
@@ -301,11 +311,13 @@ async fn read(s: &Rc<Shell>, request: &Request, epoch: u64) -> Option<[Snapshot;
             raw: raw.clone(),
             origin: Origin::Clipboard,
         },
-        Request::Saved => disk(s, doc.path.get()?, false).await?,
-        Request::Peer(peer) => buffer(s, &peer.upgrade()?, false)?,
+        Request::Saved => disk(s, doc.path.get().ok_or(ERROR)?, false)
+            .await
+            .ok_or(ERROR)?,
+        Request::Peer(id) => peer_buffer(s, *id)?,
         Request::Files(_) => unreachable!(),
     };
-    Some([left, current])
+    Ok([left, current])
 }
 
 fn start(s: &Rc<Shell>, request: Request) {
@@ -328,17 +340,20 @@ fn start(s: &Rc<Shell>, request: Request) {
             if !live(&shell, epoch) {
                 return;
             }
-            if let Some(pair) = pair {
-                // Recompare refreshes documents, never the system clipboard.
-                let request = if matches!(request, Request::Clipboard) {
-                    Request::FrozenClipboard(pair[0].raw.clone())
-                } else {
-                    request
-                };
-                compute(&shell, epoch, request, distinguish(pair), false)
+            let pair = match pair {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    shell.compare.status.set(reason);
+                    return;
+                }
+            };
+            // Recompare refreshes documents, never the system clipboard.
+            let request = if matches!(request, Request::Clipboard) {
+                Request::FrozenClipboard(pair[0].raw.clone())
             } else {
-                shell.compare.status.set("compare.error")
-            }
+                request
+            };
+            compute(&shell, epoch, request, distinguish(pair), false)
         })
     });
 }

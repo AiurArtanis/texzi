@@ -1,7 +1,9 @@
 //! A Windows hot key binds to the source observed by the native dispatch.
 
 pub(super) mod migration;
+mod presentation;
 use super::{probe, trace};
+pub(super) use presentation::FirstClaim;
 use std::{
     future::Future,
     rc::Rc,
@@ -24,6 +26,83 @@ use tokio::sync::mpsc;
 
 use super::{Blitz, Feedback, Invocation, RETRY_SHORTCUT_INTERVAL, ShortcutRegistration, windows};
 
+// Every eligibility transition invalidates queued recalls, including an
+// edit followed by clear, or close and reopen of another empty draft.
+#[derive(Default)]
+pub(super) struct RecallEpoch(std::sync::atomic::AtomicU64);
+
+impl RecallEpoch {
+    pub(super) fn set(&self, ready: bool) {
+        // Single writer on the engine thread. Odd epochs are eligible.
+        if self.current().is_some() != ready {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn current(&self) -> Option<u64> {
+        let epoch = self.0.load(Ordering::Acquire);
+        (epoch & 1 != 0).then_some(epoch)
+    }
+}
+
+struct QueuedRecall {
+    epoch: u64,
+    opening: presentation::Opening,
+    source: windows::ShortcutSource,
+    timing: Option<(Instant, u32)>,
+}
+
+impl QueuedRecall {
+    // Called only via the platform task queue, after the engine commit.
+    // No UIA preflight, Invocation or writeback ticket is created here.
+    fn present(
+        self,
+        owner: Arc<NativeShortcutOwner>,
+        registration: NativeShortcutRegistration,
+        ready: Arc<RecallEpoch>,
+    ) -> Option<String> {
+        let current =
+            || owner.is_active() && ready.current() == Some(self.epoch) && self.source.is_current();
+        let claim = FirstClaim::default();
+        let requested = current()
+            && registration.recall_visible_draft(|| {
+                claim.prepare(self.opening, &self.source, Arc::downgrade(&owner), current)
+            });
+        self.timing.map(|(start, age)| {
+            let elapsed = start.elapsed().as_millis().min(9999);
+            let outcome = if requested {
+                focus_sample(registration)
+            } else {
+                String::new()
+            };
+            format!(
+                "/hot{}/a{age}/t{elapsed}{outcome}/p{}",
+                if requested { 2 } else { 1 },
+                claim.stage()
+            )
+        })
+    }
+}
+
+fn focus_sample(registration: NativeShortcutRegistration) -> String {
+    registration
+        .draft_focus_snapshot()
+        .map(|(requested, fg, input, result, _)| {
+            format!(
+                "/k{}{}{}/s{}",
+                u8::from(requested),
+                u8::from(fg),
+                u8::from(input),
+                match result {
+                    Some(true) => "1",
+                    Some(false) => "0",
+                    None => "-",
+                }
+            )
+        })
+        .unwrap_or_else(|| "/k-".into())
+}
+
 pub(super) fn install(
     blitz: Rc<Blitz>,
     keystroke: &str,
@@ -34,6 +113,7 @@ pub(super) fn install(
     let parsed = Shortcut::parse(keystroke, false).ok();
     let owner = Arc::new(NativeShortcutOwner::default());
     let open = blitz.draft_open.clone();
+    let ready = blitz.recall_ready.clone();
     let serial = blitz.binding.serial.clone();
     let revoke = Rc::downgrade(&blitz);
     cleanup({
@@ -61,11 +141,13 @@ pub(super) fn install(
                 let owner = owner.clone();
                 let shortcut = parsed;
                 let open = open.clone();
+                let ready = ready.clone();
                 let serial = serial.clone();
                 async move {
                     register(
                         owner,
                         open,
+                        ready,
                         serial,
                         shortcut.ok_or(NativeShortcutError::Unavailable)?,
                     )
@@ -77,12 +159,55 @@ pub(super) fn install(
         else {
             return;
         };
+        probe::warm_client();
         if untracked(|| blitz.feedback.try_get()).flatten() == Some(Feedback::ShortcutUnavailable) {
             let _ = blitz.feedback.try_set(None);
         }
         while let Some(mut notice) = queued.recv().await {
             if !active() {
                 return;
+            }
+            if let Capture::Queued(recall) = notice.source {
+                let epoch = recall.epoch;
+                if notice.registration != registration
+                    || !Arc::ptr_eq(&owner, &notice.owner)
+                    || blitz.window.borrow().is_none()
+                    || blitz.recall_ready.current() != Some(epoch)
+                    || !untracked(|| blitz.empty_internal_draft())
+                {
+                    continue;
+                }
+                let held = owner.clone();
+                let gate = blitz.recall_ready.clone();
+                let sample =
+                    run_on_main_thread(move || recall.present(held, registration, gate)).await;
+                if active()
+                    && blitz.recall_ready.current() == Some(epoch)
+                    && let Ok(Some(sample)) = sample
+                    && let Some(line) = blitz.active_report.get()
+                    && let Some(old) = untracked(|| line.try_get())
+                {
+                    let base = old.split("/hot").next().unwrap_or_default();
+                    let _ = line.try_set(format!("{base}{sample}"));
+                }
+                // A refusal, disappearance or queue error consumes this chord.
+                continue;
+            }
+            if let Capture::Recall { direct, ref sample } = notice.source {
+                if notice.registration == registration
+                    && Arc::ptr_eq(&owner, &notice.owner)
+                    && blitz.window.borrow().is_some()
+                    && let Some(line) = blitz.active_report.get()
+                    && let Some(old) = untracked(|| line.try_get())
+                {
+                    let base = old.split("/hot").next().unwrap_or_default();
+                    let _ = line.try_set(format!("{base}{sample}"));
+                }
+                // A diagnostic message from a completed direct call must
+                // never fall through to the engine's ordinary focus request.
+                if direct {
+                    continue;
+                }
             }
             let mut report = None;
             if blitz.window.borrow().is_none()
@@ -134,12 +259,17 @@ pub(super) fn install(
                 Capture::Bound(source) if !draft_open => Some(source.identity.clone()),
                 _ => None,
             };
+            let mut presentation = None;
+            let started = match &notice.source {
+                Capture::Bound(source) if report.is_some() => Some(source.started),
+                _ => None,
+            };
             let action = notice.consume(
                 &owner,
                 registration,
                 draft_open,
                 windows::foreground_is,
-                Source::confirm,
+                |source| source.confirm(&mut presentation),
             );
             if !active() {
                 return;
@@ -160,6 +290,35 @@ pub(super) fn install(
                 }
                 Some(Action::FocusDraft) => blitz.focus_window(),
                 Some(Action::Open(invocation)) => {
+                    if let (Some(line), Some(start)) = (&mut report, started) {
+                        let confirmed = u8::from(matches!(&invocation, Invocation::External(_)));
+                        let ms = start.elapsed().as_millis().min(9999);
+                        line.push_str(&format!("/b{confirmed}/h{ms}"));
+                    }
+                    if let (Some(source), Invocation::External(target), Some(presentation)) =
+                        (opening.clone(), &invocation, presentation)
+                        && !blitz.motion.folding.get_untracked()
+                        && !draft_open
+                    {
+                        let target = target.clone();
+                        let expires = presentation.until;
+                        let claimed = Arc::new(FirstClaim::default());
+                        let used = claimed.clone();
+                        let active = Arc::downgrade(&owner);
+                        let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                            let current = || {
+                                Instant::now() < expires
+                                    && source.is_current()
+                                    && target.has_focus()
+                                    && active.upgrade().is_some_and(|r| r.is_active())
+                                    && Instant::now() < expires
+                            };
+                            used.prepare(presentation, &source, active.clone(), current)
+                        });
+                        owner.arm_first_draft(&guard);
+                        blitz.first_focus.replace(Some(guard));
+                        blitz.first_claimed.replace(Some(claimed));
+                    }
                     blitz.opening_source.replace(opening);
                     blitz.opening_registration.set(Some(registration));
                     blitz.opening_report.replace(report);
@@ -221,6 +380,7 @@ where
 async fn register(
     owner: Arc<NativeShortcutOwner>,
     open: Arc<AtomicBool>,
+    ready: Arc<RecallEpoch>,
     serial: Arc<std::sync::atomic::AtomicU64>,
     shortcut: Shortcut,
 ) -> Result<
@@ -231,6 +391,8 @@ async fn register(
     NativeShortcutError,
 > {
     let (transmit, queued) = mpsc::channel(1);
+    let observe =
+        std::env::var_os("TEXZI_TRACE_BLITZ").as_deref() == Some(std::ffi::OsStr::new("1"));
     let result = run_on_main_thread(move || {
         register_native_shortcut(owner.clone(), &shortcut, move |registration| {
             // SAFETY: only the current WM_HOTKEY message timestamp is queried.
@@ -243,8 +405,75 @@ async fn register(
                 trace("hotkey", "expired");
                 return;
             }
+            let received = Instant::now();
+            let started = observe.then_some(received);
+            let mut eligible = false;
+            if open.load(Ordering::Acquire)
+                && let Some(epoch) = ready.current()
+            {
+                eligible = true;
+                let Ok(slot) = transmit.try_reserve() else {
+                    return;
+                };
+                if registration.foreground_input().is_none() {
+                    let until = received + (probe::BUDGET - Duration::from_millis(age.into()));
+                    let Some(window) = windows::foreground_window() else {
+                        return;
+                    };
+                    let opening = presentation::Opening::capture(registration, until);
+                    let Some(source) = windows::ShortcutSource::capture(window) else {
+                        return;
+                    };
+                    if source.is_current()
+                        && ready.current() == Some(epoch)
+                        && Instant::now() < until
+                    {
+                        slot.send(Notice {
+                            owner: owner.clone(),
+                            registration,
+                            source: Capture::Queued(Box::new(QueuedRecall {
+                                epoch,
+                                opening,
+                                source,
+                                timing: started.map(|time| (time, age)),
+                            })),
+                        });
+                    }
+                    return;
+                }
+                if registration.recall_visible_draft(|| {
+                    owner.is_active()
+                        && open.load(Ordering::Acquire)
+                        && ready.current() == Some(epoch)
+                }) {
+                    if let Some(start) = started {
+                        let elapsed = start.elapsed().as_millis().min(9999);
+                        let outcome = focus_sample(registration);
+                        slot.send(Notice {
+                            owner: owner.clone(),
+                            registration,
+                            source: Capture::Recall {
+                                direct: true,
+                                sample: format!("/hot2/a{age}/t{elapsed}{outcome}"),
+                            },
+                        });
+                    }
+                    return;
+                }
+                drop(slot);
+            }
             Notice::enqueue(&transmit, &owner, registration, || {
                 if open.load(Ordering::Acquire) {
+                    if let Some(start) = started {
+                        return Capture::Recall {
+                            direct: false,
+                            sample: format!(
+                                "/hot{}/a{age}/t{}",
+                                u8::from(eligible),
+                                start.elapsed().as_millis().min(9999)
+                            ),
+                        };
+                    }
                     // Consume as FocusDraft only. If closed in the meantime, discard it.
                     Capture::Changed
                 } else {
@@ -256,7 +485,7 @@ async fn register(
                             Instant::now() + budget,
                         )
                     } else {
-                        Source::capture(budget)
+                        Source::capture(budget, registration)
                     }
                 }
             });
@@ -268,6 +497,7 @@ async fn register(
 }
 
 struct Source {
+    presentation: presentation::Opening,
     preflight: Option<probe::Preflight>,
     foreground_grant: bool,
     grant_error: u8,
@@ -304,7 +534,7 @@ pub(super) fn declined(
 }
 
 impl Source {
-    fn capture(budget: Duration) -> Capture<Self> {
+    fn capture(budget: Duration, registration: NativeShortcutRegistration) -> Capture<Self> {
         let started = Instant::now();
         let Some(window) = windows::foreground_window() else {
             return Capture::CopyOnly {
@@ -312,6 +542,10 @@ impl Source {
                 display: None,
             };
         };
+        let presentation = presentation::Opening::capture(registration, started + budget);
+        if !windows::foreground_is(window) {
+            return Capture::Changed;
+        }
         // The draft does not exist yet. Preserve only this process's
         // WM_HOTKEY foreground entitlement across the UIA and mount hops.
         // Windows rejects an ineligible caller and revokes the grant on
@@ -355,6 +589,7 @@ impl Source {
         let display = display_for_window(window);
         if identity.is_current() {
             Capture::Bound(Self {
+                presentation,
                 preflight: Some(preflight),
                 foreground_grant,
                 grant_error,
@@ -370,12 +605,17 @@ impl Source {
         }
     }
 
-    fn confirm(self) -> Option<Invocation> {
+    fn confirm(self, first: &mut Option<presentation::Opening>) -> Option<Invocation> {
         if !self.identity.is_current() {
             return None;
         }
         let invocation = match self.target {
-            Some(target) if Instant::now() < self.until && target.has_focus() => {
+            Some(target)
+                if Instant::now() < self.until
+                    && target.has_focus()
+                    && let Some(admitted) = self.presentation.for_first_show(Instant::now()) =>
+            {
+                *first = Some(admitted);
                 Invocation::External(target)
             }
             rejected => declined(
@@ -390,6 +630,11 @@ impl Source {
 }
 
 enum Capture<S> {
+    Queued(Box<QueuedRecall>),
+    Recall {
+        direct: bool,
+        sample: String,
+    },
     Local(u64, Option<nsh_core::NodeId>, Instant),
     Bound(S),
     CopyOnly {
@@ -451,6 +696,12 @@ impl<I: Eq, S> Notice<I, S> {
         {
             return None;
         }
+        if matches!(
+            self.source,
+            Capture::Queued(_) | Capture::Recall { direct: true, .. }
+        ) {
+            return None;
+        }
         if draft_open {
             return Some(Action::FocusDraft);
         }
@@ -467,7 +718,7 @@ impl<I: Eq, S> Notice<I, S> {
                 }
                 Invocation::Unavailable(display)
             }
-            Capture::Changed => return None,
+            Capture::Changed | Capture::Queued(_) | Capture::Recall { .. } => return None,
         };
         owner.is_active().then_some(Action::Open(invocation))
     }
@@ -630,6 +881,20 @@ mod tests {
                 .is_none()
         );
 
+        for direct in [false, true] {
+            Notice::enqueue(&send, &owner, CHORD, || Capture::Recall {
+                direct,
+                sample: String::new(),
+            });
+            let action = receive.try_recv().unwrap().consume(
+                &owner,
+                CHORD,
+                true,
+                |_| unreachable!(),
+                |_| unreachable!(),
+            );
+            assert_eq!(matches!(action, Some(Action::FocusDraft)), !direct);
+        }
         Notice::enqueue(&send, &owner, CHORD, || Capture::Changed);
         assert!(
             receive
@@ -758,6 +1023,61 @@ mod tests {
             panic!("revoked owner reached capture")
         });
         assert!(receive.try_recv().is_err());
+    }
+
+    thread_local! {
+        static EXIT_RESULTS: std::cell::Cell<[Option<bool>;4]> = const {std::cell::Cell::new([None;4])};
+    }
+
+    #[component]
+    fn EmptySnapshot() -> impl IntoElement {
+        for (index, (complete, active_after, installed_after)) in [
+            (true, true, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            spawn(async move {
+                let start = now();
+                let ok = migration::wait_snapshot(
+                    complete.then_some((Vec::new(), false)),
+                    || now() == start || active_after,
+                    || installed_after,
+                    Instant::now(),
+                )
+                .await;
+                let mut results = EXIT_RESULTS.get();
+                results[index] = Some(ok);
+                EXIT_RESULTS.set(results);
+            });
+        }
+        view()
+    }
+
+    #[test]
+    fn normal_empty_snapshot_waits_once_and_keeps_clear_and_install_guards() {
+        EXIT_RESULTS.set([None; 4]);
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(800.), px(600.)));
+        core.mount_root(&Root::of::<EmptySnapshot>());
+        let mut pump = || {
+            for _ in 0..8 {
+                core.run_component_tasks();
+                core.run_frame(now());
+                core.commit();
+            }
+            EXIT_RESULTS.get()
+        };
+        let waiting = [None, None, None, Some(false)];
+        assert_eq!(pump(), waiting);
+        clock.advance_to(now() + RETRY_SHORTCUT_INTERVAL - Duration::from_millis(1));
+        assert_eq!(pump(), waiting);
+        clock.advance_to(now() + Duration::from_millis(1));
+        assert_eq!(pump(), [Some(true), Some(false), Some(false), Some(false)]);
     }
 
     type Publications = Rc<RefCell<Vec<Option<ShortcutRegistration>>>>;

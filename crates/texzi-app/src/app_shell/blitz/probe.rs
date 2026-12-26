@@ -589,6 +589,12 @@ struct Request {
 static BUSY: AtomicBool = AtomicBool::new(false);
 static SENDER: OnceLock<Option<SyncSender<Request>>> = OnceLock::new();
 
+// Initialize the COM client off the UI thread once a hotkey exists. The
+// worker sleeps without inspecting any element until a real invocation.
+pub(super) fn warm_client() {
+    let _ = SENDER.get_or_init(start);
+}
+
 fn start() -> Option<SyncSender<Request>> {
     let (send, receive) = sync_channel::<Request>(1);
     std::thread::Builder::new()

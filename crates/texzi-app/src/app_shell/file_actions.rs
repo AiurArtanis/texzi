@@ -299,11 +299,6 @@ pub(super) fn directory(s: Rc<Shell>, root: PathBuf, path: PathBuf, row: View) -
                         .p(px(5.0))
                         .child(item(&menu, &menu_hit, NewFile))
                         .child(item(&menu, &menu_hit, NewFolder))
-                        .child(collect::tree::command(
-                            menu.clone(),
-                            menu_hit.root.clone().expect("directory root"),
-                            menu_hit.path.clone().expect("directory path"),
-                        ))
                         .child(separator())
                         .child(operations(&menu, &menu_hit))
                 })),
@@ -433,7 +428,19 @@ fn report(s: &Rc<Shell>, action: Action, title: &str, message: &str) {
     }
 }
 
-fn explorer_path(entry: &Entry) -> Result<PathBuf, String> {
+fn explorer_path(s: &Shell, hit: &Hit, entry: &Entry) -> Result<PathBuf, String> {
+    // The disk entry is captured on command dispatch. If the original was
+    // moved and its name reused, that entry alone would authorize the wrong
+    // file. Check the tab's own live handle before asking Explorer.
+    if let Some(Target::Document(id) | Target::Secondary(id)) = hit.tab {
+        let locations = s.tracked_file_locations.borrow();
+        let location = locations.get(&id).ok_or_else(changed)?;
+        if !save_status::same_path(&location.path, &entry.path)
+            || !location.pinned.still_identifies(&entry.path)
+        {
+            return Err(changed());
+        }
+    }
     // The shell parses DOS/UNC names. Verify that stripping the verbatim
     // prefix did not normalize a special name to a different file.
     let shell_path = PathBuf::from(display_path(&entry.path));
@@ -627,6 +634,7 @@ impl FolderPins {
 }
 
 fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
+    super::bookmarks::moved(s, &old.path, target);
     // A newly opened tab has its own binding, even if it is a hard link
     // to the moved document. Only the original view set follows this move.
     s.recent
@@ -727,7 +735,7 @@ async fn execute(
             if entry.folder {
                 nsh_core::element::open_path(entry.path).await?
             } else {
-                nsh_core::element::reveal_path(explorer_path(&entry)?).await?
+                nsh_core::element::reveal_path(explorer_path(s, &hit, &entry)?).await?
             }
         }
         Rename | Paste => {
