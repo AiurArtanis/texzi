@@ -41,4 +41,4 @@ cargo build -p texzi-app --release --locked --target x86_64-pc-windows-msvc
 & .\target\x86_64-pc-windows-msvc\release\texzi-app.exe
 ```
 
-[贡献指南](CONTRIBUTING.md) · [Apache-2.0 许可证](LICENSE)
+[贡献指南](CONTRIBUTING.md) · [依赖清单与升级记录](dependencies/README.md) · [Apache-2.0 许可证](LICENSE)
