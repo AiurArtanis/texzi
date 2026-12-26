@@ -622,7 +622,8 @@ def fixture():
     prefs.write_text(json.dumps(dict(version=1, folders={}, appShortcuts={}, user={
         "updates.checkOnStartup":False, "blitz.globalShortcut":"",
         "appearance.theme":"light", "appearance.uiLanguage":"zh-CN",
-        "files.autoSave":"off", "workbench.layout":"modern"})),encoding="ascii")
+        "files.autoSave":"off", "workbench.layout":"modern",
+        **({"markdown.defaultView":"source"} if report["scene"]=="conflict" else {})})),encoding="ascii")
     tabs = [dict(id=i, path=list(map(ord,str(FIX/name))), draft=None, blank=None,
                  view=dict(rich=False, selection=[[[pos,pos]],0]))
             for i,name,pos in ((1,"alpha.md",6),(2,"beta.md",0))]
@@ -648,7 +649,7 @@ def crop(tag, rows, xy):
     # Encode only synthetic subregions. No path, file list or outer desktop.
     require(tag in ("name","collision","valid","second","recovered","saved","resaved",
                     "gone","dirty","stale1","stale2","refresh1","refresh2","reselect",
-                    "two","one","zero","first","other","repeat"))
+                    "two","one","zero","first","other","repeat","draft","retried"))
     x,y,u,v = xy
     require(0<=x<u<=len(rows[0])//3 and 0<=y<v<=len(rows))
     payload = b"".join(b"\0"+row[x*3:u*3] for row in rows[y:v])
@@ -815,9 +816,15 @@ def check_conflict(t):
             expected[created]=(FIX/created).read_bytes()
             require(inventory())
             t=send("insert-x",t,"type_text",text="X")
-            require(body(t,"X") and "●" in t["window_title"],"not-dirty")
+            t,pic=state(True)
+            crop("draft",pic,(297,76,615,185))
+            report["input"]=dict(visible=body(t,"X"),dirty="●" in t["window_title"],caret=pos(t,1,2))
+            require(report["input"]["dirty"],"not-dirty")
+            require(report["input"]["visible"] and report["input"]["caret"],"missing-edit")
         else:
             t=send("escape",t,"press_key",key="escape")
+            t,pic=state(True)
+            crop("retried",pic,(297,76,615,185))
             require(not has(t,"新建文件") and enabled(t) and body(t,"X") and "●" in t["window_title"])
         passed("cycle"+str(i))
     require(inventory())
