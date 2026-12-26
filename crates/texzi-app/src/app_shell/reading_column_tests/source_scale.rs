@@ -4,11 +4,21 @@ use nsh_platform_windows::DWriteTextEngine;
 
 const LINES: u32 = 500_000;
 thread_local! {
+    static NATIVE_ADVANCE: Cell<bool> = const { Cell::new(false) };
     static SAMPLE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 #[component]
 fn SourceScaleFixture() -> impl IntoElement {
+    if NATIVE_ADVANCE.take() {
+        provide_context(nsh_base::editor::EditorTextAdvance(|font, text| {
+            thread_local! {
+                static ENGINE: DWriteTextEngine = DWriteTextEngine::default();
+            }
+            ENGINE.with(|engine| nsh_core::canvas::measure_line(engine, font, text))
+        }));
+    }
+
     let shell = Shell::new();
     let doc = shell.add_with_mode(
         SAMPLE.with(|s| NativeView::fixture(&s.borrow())),
@@ -517,4 +527,153 @@ fn source_width_feedback_preserves_offscreen_longest_row() {
             assert_eq!(line, *original.get_or_insert_with(|| line.clone()));
         }
     }
+}
+
+// Use the same native advance provider as app::Window. No GUI or clipboard
+// required. Check both the logical editor and DirectWrite's mounted paint row.
+#[test]
+#[ignore = "opt-in source End and native hit testing, including unbroken rows"]
+fn native_source_end_hit_on_long_rows() {
+    use nsh_core::TextEngine;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    let mut misses = Vec::new();
+    for (name, mut raw) in [
+        (
+            "words",
+            (1..=20_000)
+                .map(|j| {
+                    format!("B{j:05} EDITOR279   0123456789 abcdefghijklmnopqrstuvwxyz   测试 end")
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        ("latin", "abcdefghijklmnopqrstuvwxyz".repeat(50_000)),
+        ("han", "行至水穷处坐看云起时".repeat(44_000)),
+    ] {
+        SAMPLE.with(|s| s.replace(raw.clone()));
+        NATIVE_ADVANCE.set(true);
+        let window = Size::new(px(960.), px(640.));
+        let mut core = Core::new(DWriteTextEngine::default(), window);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.set_task_runtime(rt.handle().clone());
+        let engine = DWriteTextEngine::default();
+        let mut latest = None;
+        let mut observe = |item| {
+            if let MountItem::Text {
+                id, text, layout, ..
+            } = item
+                && (text.text.contains("EDITOR279")
+                    || text.text.contains("abcdefgh")
+                    || text.text.contains("水穷处"))
+            {
+                latest = Some((id, text, layout));
+            }
+        };
+        let t = Instant::now();
+        core.mount_root(&Root::of::<SourceScaleFixture>());
+        settle_layout(&mut core, &mut observe);
+        let mounted = t.elapsed().as_micros();
+        SAMPLE.with(|s| s.take());
+        let (_shell, doc) = MOUNTED.with(|f| f.take().unwrap());
+        let mut leaf = latest.expect("initial row");
+        for step in 0..4 {
+            let file = doc.clone();
+            let t = Instant::now();
+            inspect(&mut core, move || {
+                let api = file.reference.api::<EditorApi>().unwrap();
+                match step {
+                    0 => api.run(EditorCommand::MoveLineEnd),
+                    1 => api.insert("X".into()),
+                    2 => api.run(EditorCommand::DeleteBackward),
+                    _ => api.run(EditorCommand::MoveLineStart),
+                }
+            });
+            settle_layout(&mut core, |item| {
+                if let MountItem::Text {
+                    id, text, layout, ..
+                } = item
+                    && (text.text.contains("EDITOR279")
+                        || text.text.contains("abcdefgh")
+                        || text.text.contains("水穷处"))
+                {
+                    leaf = (id, text, layout);
+                }
+            });
+            let elapsed = t.elapsed().as_micros();
+            if step == 1 {
+                raw.push('X');
+            }
+            if step == 2 {
+                assert_eq!(raw.pop(), Some('X'));
+            }
+            let units = if step == 3 {
+                0
+            } else {
+                raw.encode_utf16().count() as u32
+            };
+            let file = doc.clone();
+            let (snapshot, scroll, caret) = inspect(&mut core, move || {
+                let api = file.reference.api::<EditorApi>().unwrap();
+                assert_eq!(
+                    api.selections(),
+                    [EditorSelection::caret(EditorPosition::new(0, units))]
+                );
+                let caret = api
+                    .caret_bounds()
+                    .map(|b| b.page_bounds.origin.x.0 + b.page_bounds.size.width.0 / 2.);
+                (
+                    file.source.snapshot().unwrap(),
+                    api.scroll_offset().x.0,
+                    caret,
+                )
+            });
+            assert!(snapshot.rope == raw.as_str());
+            let (id, text, layout) = &leaf;
+            let page = core.measure(*id).unwrap().page;
+            let lines = engine.lines(layout);
+            assert_eq!(lines.len(), 1);
+            let line = &lines[0];
+            let right = page.x.0 + line.x.0 + line.width.0;
+            let probe = caret.unwrap_or(910.);
+            let hit = engine
+                .hit_test(
+                    layout,
+                    nsh_core::geometry::point(px(probe - page.x.0), line.y),
+                )
+                .offset;
+            let end_hit = engine
+                .hit_test(
+                    layout,
+                    nsh_core::geometry::point(px(right - page.x.0 - 1.), line.y),
+                )
+                .offset;
+            let n = text.text.encode_utf16().count() as u32;
+            eprintln!(
+                "SOURCE_NATIVE name={name} step={step} mount_us={mounted} elapsed_us={elapsed} units={units} paint_units={n} line_end={} x={right} scroll={scroll} caret={caret:?} hit={hit} end_hit={end_hit}",
+                line.end
+            );
+            if step != 3 {
+                assert!(raw.ends_with(text.text.as_str()));
+                if !(760.0..=960.0).contains(&right)
+                    || n != line.end
+                    || end_hit != n
+                    || (caret.is_some() && hit != n)
+                {
+                    misses.push((name, step));
+                }
+            } else {
+                assert!(raw.starts_with(text.text.as_str()));
+                assert_eq!(scroll, 0.);
+            }
+        }
+    }
+    assert!(misses.is_empty(), "last glyph not reachable at {misses:?}");
 }
