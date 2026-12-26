@@ -16,7 +16,7 @@ import re,struct
 P=c.c_void_p
 HEAD=os.environ["GITHUB_SHA"]
 SCENES=("native-system",)
-CPP="c15f366d5e21187498aaf1f2ef961abc691d3e0325f30d5350d7382dbba67906"
+CPP="89385b6d74699e0904094048e569ce9389a8f1d65ff08adffd73c9f113840031"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -671,7 +671,33 @@ def send_once(pair_at):
     sensor.phase="call"
     sensor.sample()
     require_only("source")
-    result=call("run_steps",audit="invoke",**args,foreground_fallback=False,steps=steps)
+    try:
+        result=call("run_steps",audit="invoke",**args,foreground_fallback=False,steps=steps)
+    except Rejected:
+        # On a structured one-step action failure only, the original call stays
+        # unconfirmed. Observe the fixture's own message order. Never act again.
+        step=report.get("step",{})
+        if (step.get("reply")=="structured" and step.get("executed")==1
+            and step.get("failed")=="first" and step.get("phase")=="action" and step.get("ok") is False):
+            sensor.mark("driver_return")
+            sensor.phase="after"
+            sensor.sample()
+            try:
+                direct_transition(sensor.log,main,True)
+                live(origin[1],origin[0])
+                eligible_window(main,pid,process)
+                watch_result()
+                report["post_read"]="completed"
+            except Exception:
+                report["post_read"]="stopped"
+                if "native" not in report:
+                    try:
+                        direct_transition(sensor.log,main,True)
+                        report["native"]=wait_for(final_marker,6)
+                    except Exception:
+                        pass
+            report["stage"]="invoke"
+        raise
     sensor.mark("driver_return")
     sensor.phase="after"
     sensor.sample()

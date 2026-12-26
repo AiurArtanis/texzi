@@ -173,7 +173,7 @@ LRESULT CALLBACK route(HWND h,UINT event,WPARAM key,LPARAM chord) {
         if(armed){
             if(!exact() || !solo() || WaitForSingleObject(peer,0)!=WAIT_TIMEOUT){
                 finish(L"NF invalid");
-            }else if(GetTickCount64()-pair.at>=5500){
+            }else if((sc && activation && focus) || GetTickCount64()-pair.at>=5500){
                 // Freeze receiver events before removing the association.
                 wchar_t marker[]=L"NF final 000-----";
                 marker[9]=wchar_t(L'0'+sc);
