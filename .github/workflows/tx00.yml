@@ -1,13 +1,13 @@
-name: Isolated direct focus candidate
+name: Isolated visible draft recall
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One isolated check for Blitz and one synthetic input
+        description: One existing empty independent draft and a blank foreground source
         required: true
         type: choice
-        options: [vscode-keys, pad, pad-empty, input, textarea, editable, local, vscode-selection, password, button]
-        default: vscode-keys
+        options: [recall]
+        default: recall
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && (inputs.scene == 'vscode-keys' || inputs.scene == 'pad' || inputs.scene == 'pad-empty' || inputs.scene == 'input' || inputs.scene == 'textarea' || inputs.scene == 'editable' || inputs.scene == 'local' || inputs.scene == 'vscode-selection' || inputs.scene == 'password' || inputs.scene == 'button') && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'recall' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
