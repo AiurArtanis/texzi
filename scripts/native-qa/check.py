@@ -283,8 +283,6 @@ def delivery(data, tool):
 def call(name, shot=None, audit=None, **args):
     require(name in ("get_guide", "check_permissions", "launch_app", "list_windows",
                      "get_window_state", "bring_to_front", "run_steps", "end_session"), "unknown-tool")
-    if "first" in report:
-        require(name in ("list_windows", "get_window_state", "run_steps", "end_session"), "no-relaunch")
     attempted = report.get("r8", {})
     if attempted.get("invoked") and (attempted.get("ack") is not True or report["scene"] in NEGATIVE):
         require(name in ("list_windows", "get_window_state", "end_session"), "read-only-after-invoke")
@@ -296,7 +294,7 @@ def call(name, shot=None, audit=None, **args):
         channels["origin_attempted"] = True
     if name == "run_steps":
         require(isinstance(audit, str) and audit in sent)
-        prefix_gate(audit)
+        plain69_rpc(audit, args)
     if "session" in schema[name]:
         args["session"] = "native-check"
     if name == "bring_to_front":
@@ -561,6 +559,7 @@ def require_only(*allowed):
 
 def act_once(tag, hwnd, tool, row=None, *, owner=None, **args):
     name = report["scene"]
+    require(name == "pad-empty" and tag in (*SETUP, "invoke"), "mode-observer-only")
     require(name in SCENES and tag not in sent, "duplicate-action")
     require(guard.read_bytes() == ORIGINAL.encode(), "origin-changed")
     if name in NEGATIVE:
@@ -587,7 +586,7 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None, **args):
                 "invalid-draft-stage")
     if tag == "confirm":
         require(report.get("can_insert") and "filled-focus" in report["checks"] and
-                all(report["actions"].get("letter-"+str(i)) == "ack" for i in range(len(DRAFT)))
+                all(report["actions"].get(t) == "ack" for t in TAGS69)
                 and tool == "hotkey", "not-filled")
     if tool == "click":
         require(row is not None and hwnd == main and not owner and not args
@@ -597,7 +596,7 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None, **args):
     if tag == "invoke":
         require(report.get("registered") and report.get("chord_visible") and
                 CHORD == "Ctrl+Alt+F9" and owner and tool == "hotkey"
-                and all(report.get("first", report)["actions"].get(t) == "ack" for t in SETUP))
+                and all(report["actions"].get(t) == "ack" for t in SETUP))
         key = {"vscode-keys": "before-verified", "vscode-selection": "known-selection",
                "local": "origin-focus", "editable": "right2-exact", "pad-empty": "empty-exact",
                "pad": "left2-exact", "input": "left2-exact", "textarea": "left2-exact",
@@ -635,7 +634,6 @@ def act_once(tag, hwnd, tool, row=None, *, owner=None, **args):
                                      "undo", "before-line", "insert-line", "undo-line", "select-one", "collapse")))
     require(json.loads(prefs.read_bytes())["user"]["blitz.globalShortcut"] == CHORD)
     who = pid if owner is None else owner[0]
-    guard_order(tag)
     sent.add(tag)
     report["actions"][tag] = "precheck"
     stage(tag)
@@ -1818,18 +1816,8 @@ def r8_finish(draft, hwnd, owner):
     require(guard.read_bytes() == ORIGINAL.encode())
 
 
-def prefix_gate(audit):
-    if not (audit.startswith("letter-") or audit == "confirm"):
-        return
-    prior = len(DRAFT) if audit == "confirm" else int(audit[7:])
-    require(report["r8"].get("ack") is True and report["r8"].get("read_complete") is True
-            and report["r8"].get("pointer_same_at_return") is True and report["r8"].get("pointer_same") is True)
-    exact = report.get("filled", {})
-    require(len(exact) == prior and (not prior or report.get("first_letter_verified") is True))
-    for i in range(prior):
-        row = exact[str(i+1)]
-        require(row.get("rows") == 1 and row.get("exact_button") is True and row.get("exact_label") is True
-                and report["actions"].get("letter-" + str(i)) == "ack", "missing-prefix")
+
+
 
 def obtain_draft(hwnd, owner):
     global direct_draft
@@ -2376,7 +2364,7 @@ def classic(owner, hwnd, focused):
 def fixed_value(leaf, goal, r):
     # Only a confirmed nonpassword, same-process synthetic field on this
     # fresh VM. Compare against a known short literal and free immediately.
-    require(goal in ("", ORIGINAL, EXPECTED, DRAFT) and not r["password"] and r["focus"])
+    require(goal == "" and not r["password"] and r["focus"])
     require(report["scene"] in ("pad", "pad-empty", "input", "textarea", "editable"))
     pat = query(leaf, 14, I(10002), c.cast(iid("a94cd8b1-0844-4cd6-9d2d-640537ab39e9"), P), optional=True)
     r["value_pattern"] = bool(pat)
@@ -2629,179 +2617,253 @@ def is_read_only(choice):
         require(c.windll.oleaut32.VariantClear(c.byref(raw)) == 0, "variant-clear")
 
 
-def history(rows,start,dest,required):
-    if not rows or len(rows)>64:return False
-    seq=[]
-    phases=[]
-    for phase,key,count in rows:
-        if phase not in ('pre','call','after') or key not in (start,'null',dest) or type(count)!=int or count<1:
-            return False
-        seq.append(key)
-        phases.append(('pre','call','after').index(phase))
-    if set(phases)!={0,1,2} or phases[0]!=0 or phases[-1]!=2 or seq[0]!=start:return False
-    # Two samplers can append out of phase at the call boundary. Preserve
-    # strict ownership order; only tolerate a one-read label lag on the same owner.
-    for i in range(1,len(seq)):
-        if phases[i]<phases[i-1] and not (phases[i]+1==phases[i-1] and rows[i][2]==1
-            and seq[i]==seq[i-1] and i+1<len(seq) and phases[i+1]==phases[i-1] and seq[i]==seq[i+1]):
-            return False
-    if dest in seq:
-        return all(k==dest for k in seq[seq.index(dest):])
-    return not required
+# Dormant include for the single isolated pad-empty arm; never a standalone CLI.
+# Each future change of a lock is a separate review. No runtime/env switch.
+PLAIN_PREFLIGHT_REVIEWED = True
+PLAIN_INPUT_REVIEWED = False
+PLAIN69 = ("",)
+TAGS69 = ("mode69",)
+NATIVE69 = ""
+local69 = {}
 
 
-ROUND_KEYS = ("invoke", "letter-0", "letter-1", "letter-2", "letter-3", "letter-4", "confirm", "undo")
-dispatch_log = []
+def plain69_eligibility():
+    require(PLAIN_PREFLIGHT_REVIEWED and report["scene"] == "pad-empty" and SCENES == ("pad-empty",))
+    require(not report["assisted"] and report["natural_focus"] and report["direct_ready"])
+    require(report["binding"] == "external" and "empty-focus" in report["checks"])
+    require(report.get("focused_topmost") is False and report["actions"].get("invoke") == "ack")
+    require(all(report["r8"].get(k) is True for k in ("invoked", "ack", "read_complete",
+            "pointer_same_at_return", "pointer_same", "draft_foreground_observed")))
+    require(guard.read_bytes() == ORIGINAL.encode() and json.loads(prefs.read_bytes())["user"]["blitz.globalShortcut"] == CHORD)
+    return True
 
 
-def guard_order(tag):
-    # This single lifetime budget is never reset, including between rounds.
-    allowed = SETUP + ROUND_KEYS + ROUND_KEYS
-    n = len(dispatch_log)
-    require(n < len(allowed) and tuple(dispatch_log) == allowed[:n] and tag == allowed[n],
-            "action-out-of-order")
-    second = n >= len(SETUP) + len(ROUND_KEYS)
-    require(report["scene"] == "pad-empty" and ("first" in report) == second
-            and DRAFT == ("world" if second else "nihao"), "round-mismatch")
-    if second:
-        require(report["first"].get("round_complete") and report.get("resumed_same_leaf"),
-                "first-incomplete")
-    dispatch_log.append(tag)
-
-
-def same_source(hwnd, owner, ticket):
-    live(process, pid)
-    classic(owner, hwnd, True)
-    require((main, pid, process, hwnd, owner) == ticket[:5] and pid_of(main) == pid,
-            "changed-process")
-    require(tuple(user.GetWindowThreadProcessId(P(h), None) for h in (main, hwnd, owner[2])) == ticket[5]
-            and all(ticket[5]), "changed-thread")
-    require(guard.read_bytes() == ORIGINAL.encode() and
-            json.loads(prefs.read_bytes())["user"]["blitz.globalShortcut"] == CHORD)
-    active(hwnd, *owner)
-
-
-def closed_surface(hwnd, owner, ticket, old_draft):
-    same_source(hwnd, owner, ticket)
-    require(not user.IsWindowVisible(P(old_draft)), "still-visible")
-    visible = call("list_windows", pid=pid, on_screen_only=True)
-    rows = visible if isinstance(visible, list) else visible["windows"]
-    require([int(r["window_id"]) for r in rows] == [main] and pid_of(main) == pid,
-            "other-surface")
-    same_source(hwnd, owner, ticket)
-
-
-def native_trace():
-    trace = report.get("probe", [])
-    require(trace and not report.get("unknown_probe") and
-            all(p.get("permit") is True and p.get("evidence") == "NativeEdit" and
-                not any(p.get(k) for k in ("entry111", "interrupted", "entry_stop")) for p in trace)
-            and len(trace[-1].get("keys", [])) == 4, "unexpected-probe")
-
-
-def round_guard(draft, hwnd, owner, label):
-    require(draft == direct_draft and window(("闪写",)) == draft)
+def plain69_own():
+    plain69_eligibility()
+    hwnd, owner, draft = local69["pair"]
+    require(draft == direct_draft and draft not in (hwnd, main) and owner[0] != pid)
+    require(local69["cursor"] is not None and local69["cursor"] == r6_cursor(), "pointer-changed")
     foreground(draft)
-    native_trace()
-    r6_anchor(hwnd, owner, label)
+    require(topmost(draft) is False and user.GetClipboardSequenceNumber() == local69["clipboard"])
+    r6_anchor(hwnd, owner, "before69")
+    foreground(draft)
+    if sensor is not None:
+        sensor.sample()
+        require_only(draft)
+    return draft
+
+
+def plain69_bstr(leaf, expected, row):
+    # UIA_HelpTextPropertyId only on OUR confirmed nonpassword synthetic Edit.
+    # No default-to-empty, coercion, prefix, normalization or trimming.
+    require(expected in PLAIN69 and c.sizeof(StatusArg) == 24)
+    raw = query(leaf, 11, I(30013), I(1), out=StatusArg)
+    try:
+        row["help_kind"] = {0:"empty", 8:"bstr", 13:"unknown"}.get(raw.vt,"other")
+        row["explicit_help"] = raw.vt == 8
+        require(row["explicit_help"], "plain-help-unavailable")
+        want = expected.encode("utf-16-le")
+        size = c.windll.oleaut32.SysStringLen(P(raw.value)) if raw.value else 0
+        row["exact"] = len(want) == size * 2 and (size == 0 or c.string_at(raw.value, size * 2) == want)
+        require(row["exact"], "plain-help-mismatch")
+    finally:
+        require(c.windll.oleaut32.VariantClear(c.byref(raw)) == 0, "variant-clear")
+
+
+def plain69_leaf(expected, row):
+    draft = plain69_own()
+    root = query(uia, 6, P(draft))
+    require(root and query(root, 20, out=I).value == pid)
+    if "root" in local69:
+        require(query(uia, 3, local69["root"], root, out=I).value, "draft-replaced")
+    else:
+        local69["root"] = root
+    # Scope the exact authored AutomationId to the pinned Draft only.
+    auto = c.windll.oleaut32
+    auto.SysAllocString.restype = P
+    s = P(auto.SysAllocString(c.c_wchar_p("texzi.blitz.keyboard-input")))
+    require(s and c.sizeof(StatusArg) == 24)
+    try:
+        cond = query(uia, 23, I(30011), StatusArg(8, (c.c_ushort * 3)(), s, None))
+    finally:
+        auto.SysFreeString(s)
+    require(cond)
+    matches = query(root, 6, I(4), cond)
+    count = query(matches, 3, out=I).value if matches else -1
+    row["id_count"] = "one" if count == 1 else "many" if count > 1 else "zero" if count == 0 else "error"
+    row["unique"] = count == 1
+    require(row["unique"], "plain-id-count")
+    leaf = query(matches, 4, I(0))
+    row["own_edit"] = bool(leaf and query(leaf, 20, out=I).value == pid and query(leaf, 21, out=I).value == 50004)
+    require(row["own_edit"], "plain-edit")
+    if "leaf" in local69:
+        require(query(uia, 3, local69["leaf"], leaf, out=I).value, "plain-replaced")
+    else:
+        local69["leaf"] = leaf
+    row["same_leaf"] = True
+    # Do not inspect Name/Value, any peer text or any non-Draft descendant.
+    for tag, prop, want in (("focus", 30008, True), ("enabled", 30010, True),
+                            ("nonpassword", 30019, False), ("onscreen", 30022, False)):
+        value = query(leaf, 11, I(prop), I(1), out=StatusArg)
+        try:
+            row[tag] = value.vt == 11 and ((value.value or 0) & 65535) == (65535 if want else 0)
+            require(row[tag], "plain-focus-or-identity")
+        finally:
+            require(c.windll.oleaut32.VariantClear(c.byref(value)) == 0, "variant-clear")
+    foreground(draft)
+    plain69_bstr(leaf, expected, row)
+    require(query(leaf, 26, out=I).value and query(leaf, 20, out=I).value == pid)
     foreground(draft)
 
 
-def two_calls(hwnd, owner):
-    global report, sent, direct_draft, DRAFT
-    require(report["scene"] == "pad-empty" and DRAFT == "nihao" and "first" not in report
-            and sent == set(SETUP) and tuple(dispatch_log) == SETUP and not active_sample)
-    ticket = (main, pid, process, hwnd, owner,
-              tuple(user.GetWindowThreadProcessId(P(h), None) for h in (main, hwnd, owner[2])))
-    same_source(hwnd, owner, ticket)
-    # Separate all per-entry evidence. Setup and launch are recorded only in first.
-    second = {k:report[k] for k in ("head", "passed", "candidate", "texzi.exe", "texzi-app.exe",
-              "scene", "observer", "mode", "probe_requested", "channels", "hotkey_contract", "levels",
-              "driver_agrees", "generation", "peer_image", "data_root", "registered", "chord_visible")}
-    first_leaf, first_draft = peer_scene(hwnd, owner)
-    closed_surface(hwnd, owner, ticket, first_draft)
-    require(tuple(dispatch_log) == SETUP + ROUND_KEYS and sent == set(dispatch_log)
-            and report["round_complete"] and sensor is None and direct_draft == first_draft)
-    report["closed_before_repeat"] = True
-    second.update(first=report, checks=[], delivery={}, actions={}, assisted=False)
-    report = second
-    stage("repeat-origin")
-    DRAFT, direct_draft, sent = "world", None, set()
-    active_sample.clear()
-    empty_views.clear()
-    closed_surface(hwnd, owner, ticket, first_draft)
-    leaf, last_draft = peer_scene(hwnd, owner, first_leaf)
-    closed_surface(hwnd, owner, ticket, last_draft)
-    require(query(uia, 3, leaf, first_leaf, out=I).value and sensor is None and
-            query(uia, 3, query(uia, 8), first_leaf, out=I).value, "final-leaf")
-    same_source(hwnd, owner, ticket)
-    require(tuple(dispatch_log) == SETUP + ROUND_KEYS + ROUND_KEYS and sent == set(ROUND_KEYS))
-    report["repeat"] = dict(same_process_and_windows=True, same_final_leaf=True, single_setup=True,
-                            distinct_payloads=True, ordered_dispatch=True, closed=True)
+def plain69_state(index, row):
+    draft = plain69_own()
+    tree = state(draft, [] if index == -1 else None)
+    require(tree["window_title"] == "闪写" and binding(strings(tree)) == "external")
+    trace = current_probe(tree)
+    require(trace.get("permit") is True and not trace.get("interrupted") and not trace.get("entry111"))
+    plain = one(tree, ("Button",), ("纯文本",))
+    rich = one(tree, ("Button",), ("富文本",))
+    require(not plain.get("offscreen") and not rich.get("offscreen"))
+    require(all(sum(r.get("label") == label and r.get("role") == "Button" for r in tree["elements"]) == 1
+                for label in ("纯文本", "富文本")))
+    if index == -1:
+        body(tree, "empty")
+        require(plain.get("selected") is not True and "invoke" in plain.get("actions", []))
+        require(sum(r.get("element_token") == plain["element_token"] for r in tree["elements"]) == 1)
+        return plain["element_token"]
+    require(index in range(len(PLAIN69)))
+    row["plain"] = plain.get("selected") is True and rich.get("selected") is not True
+    require(row["plain"], "not-plain")
+    callbacks = [r for r in tree["elements"] if r.get("label") == "回填" and r["role"] == "Button"]
+    require(len(callbacks) == 1 and not callbacks[0].get("offscreen"))
+    row["button_matches"] = callbacks[0].get("enabled") is (index != 0)
+    require(row["button_matches"] and (index == 0 or "invoke" in callbacks[0].get("actions", [])))
+    plain69_leaf(PLAIN69[index], row)
+    return tree["ui_tree_revision"]
 
 
-def peer_scene(hwnd, owner, previous=None):
-    kind = report["scene"]
-    reject = kind in ("password", "button")
-    static = kind == "editable"
-    a = peer_read(hwnd, owner, "static" if static else "empty", ORIGINAL if static else "", "")
-    require(kind == "pad-empty" and report["frames"]["empty"]["role"] == 50004)
-    if previous is not None:
-        require(query(uia, 3, previous, a, out=I).value and
-                query(uia, 3, query(uia, 8), previous, out=I).value, "different-editor")
-        classic(owner, hwnd, True)
-        report["resumed_same_leaf"] = True
-    baseline, prefix = "", ""
-    if kind == "editable":
-        baseline, prefix = ORIGINAL, "左🧭"
-        for tag, left in (("right1", "左"), ("right2", prefix)):
-            act_once(tag, hwnd, "press_key", owner=owner, key="right")
-            peer_read(hwnd, owner, tag, ORIGINAL, left, a)
-    elif kind != "pad-empty" and not reject:
-        act_once("seed", hwnd, "type_text", owner=owner, text=ORIGINAL, literal=True, delay_ms=35)
-        baseline, prefix = ORIGINAL, "左🧭"
-        peer_read(hwnd, owner, "end", ORIGINAL, ORIGINAL, a)
-        for tag, left in (("left1", "左🧭右"), ("left2", prefix)):
-            act_once(tag, hwnd, "press_key", owner=owner, key="left")
-            peer_read(hwnd, owner, tag, ORIGINAL, left, a)
-    require(guard.read_bytes() == ORIGINAL.encode())
-    if not reject:
-        active_sample[:] = [a, baseline, prefix]
-    draft = obtain_draft(hwnd, owner)
-    stage("binding")
-    if reject:
-        require(report["binding"] in ("expired", "unbound", "host-only", "copy-only", "no-adapter"), "sensitive-bound")
-        passed("negative-no-text-sent")
+def plain69_rect(tree, shift):
+    # The original 846e1593 plain-mode optical witness. Never a click target.
+    panes = [r["screenshot_frame"] for r in tree["elements"] if r["role"] == "Pane"]
+    require(len(panes) == 2, "plain-panes")
+    outer, inner = sorted(panes, key=lambda f: -f["w"])
+    require(inner["x"] > outer["x"] and inner["y"] == outer["y"]
+            and inner["h"] == outer["h"] and inner["w"] > outer["w"] / 2)
+    bodies = [r["screenshot_frame"] for r in tree["elements"] if r["role"] == "Button"
+              and not r.get("label") and r.get("screenshot_frame", {}).get("w", 0) > inner["w"] / 2]
+    require(len(bodies) == 2 and bodies[0] == bodies[1], "plain-peers")
+    rect = bodies[0].copy()
+    require(rect["y"] == inner["y"] and rect["h"] == inner["h"]
+            and rect["x"] >= inner["x"] and rect["x"] + rect["w"] == inner["x"] + inner["w"])
+    # Same validation band as blink.ps1, offset by 2 x 24 DIP on line 3.
+    rect["y"] += shift
+    rect["h"] -= shift
+    require(rect["h"] >= 48 and rect["w"] >= 300)
+    return rect
+
+
+def plain69_witness(index):
+    require(index == 0)
+    draft = plain69_own()
+    kind = "filled" if index else "empty"
+    stage("plain-" + kind + "-caret")
+    log = dict(kind="plain-" + kind, samples=0, revisions=0, frame_changes=0)
+    report["caret_audit"].append(log)
+    images = []
+    dpi = user.GetDpiForWindow(P(draft))
+    require(96 <= dpi <= 240)
+    shift = int(48 * dpi / 96) if index else 0
+    for n in range(10):
+        plain69_own()
+        tree = state(draft, images)
+        require(tree["window_title"] == "闪写" and binding(strings(tree)) == "external")
+        require(one(tree, ("Button",), ("纯文本",)).get("selected") is True)
+        rect = plain69_rect(tree, shift)
+        if n == 0:
+            revision, bounds = tree["ui_tree_revision"], rect
+        require(revision == tree["ui_tree_revision"] and bounds == rect, "plain-unsteady")
+        log["samples"] += 1
+        time.sleep(.155)
+    ps = Path(os.environ["ProgramFiles"]) / "PowerShell/7/pwsh.exe"
+    check = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-File", Path(__file__).with_name("blink.ps1")],
+                           input=json.dumps(dict(rect=bounds, frames=images, kind=kind)).encode("ascii"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    log["observed_blink"] = check.returncode == 0
+    require(log["observed_blink"] and revision == plain69_state(index, {}), "plain-blink")
+    passed("plain-" + kind + "-focus")
+
+
+
+def plain69_rpc(tag, args):
+    require(report["scene"] == "pad-empty" and not PLAIN_INPUT_REVIEWED)
+    if tag in SETUP or tag == "invoke":
+        require(not local69.get("pair") and "mode69" not in sent)
         return
-    require(report["binding"] == "external" and not report["assisted"] and
-            history(report["switch"]["invoke"], "source", "draft", True), "invalid-entry")
-    witness(draft, "empty")
-    live(owner[1], owner[0])
-    foreground(draft)
-    round_guard(draft, hwnd, owner, "before_letter")
-    draft_keys(draft)
-    stage("insert-eligibility")
-    require(report["binding"] == "external" and report["can_insert"], "draft-only")
-    round_guard(draft, hwnd, owner, "before_submit")
-    require(guard.read_bytes() == ORIGINAL.encode())
-    live(owner[1], owner[0])
-    confirm_once(hwnd, owner, draft)
-    require(report.get("dismissed") and not user.IsWindowVisible(P(draft))
-            and report["after_confirm"]["original_active"] and
-            history(report["switch"]["confirm"], "draft", "source", True), "uncertain-return")
-    peer_read(hwnd, owner, "insert", EXPECTED if prefix else DRAFT, prefix + DRAFT, a)
-    require(report["frames"]["insert"]["exact_value"] and not user.IsWindowVisible(P(draft)))
-    act_once("undo", hwnd, "hotkey", owner=owner, keys=["ctrl", "z"])
-    peer_read(hwnd, owner, "undo", baseline, prefix, a)
-    outcome(draft)
-    require(guard.read_bytes() == ORIGINAL.encode() and report["dismissed"])
-    require(report["draft_result"] == {"visible": False} and not report["assisted"]
-            and report["natural_focus"] and report["direct_ready"] and report["first_letter_verified"])
-    require(all(report["actions"].get(k) == "ack" for k in ROUND_KEYS))
-    native_trace()
-    report["round_complete"] = True
-    passed("single-insert-and-undo")
-    return a, draft
+    require(tag == "mode69" and sent == set(SETUP) | {"invoke", "mode69"})
+    require(report["actions"][tag] == "pending" and sensor.label == "multiline")
+    target = plain69_own()
+    token = local69.pop("token")
+    params = dict(pid=pid, window_id=target, delivery_mode="background")
+    require(args == dict(**params, foreground_fallback=False, observe={"include_screenshot": False},
+                        steps=[dict(tool="click", args=dict(**params, element_token=token))]), "only-mode-invoke")
+
+
+def plain69_mode():
+    draft = plain69_own()
+    require(sent == set(SETUP) | {"invoke"} and all(report["actions"].get(k) == "ack" for k in sent))
+    require({"pid", "window_id", "delivery_mode", "element_token"} <= schema["click"].keys())
+    require("background" in schema["click"]["delivery_mode"].get("enum", []))
+    stage("mode69-preflight")
+    token = plain69_state(-1, {})
+    local69["token"] = token
+    row = report["multiline"]["mode69"] = {"unique_button": True}
+    params = dict(pid=pid, window_id=draft, delivery_mode="background")
+    sent.add("mode69")
+    report["actions"]["mode69"] = "pending"
+    stage("mode69-dispatch")
+    result = call("run_steps", audit="mode69", **params, foreground_fallback=False,
+                  steps=[dict(tool="click", args=dict(**params, element_token=token))],
+                  observe={"include_screenshot": False})
+    rc = delivery(result, "click")
+    rc["requested"] = "background"
+    report["delivery"]["mode69"] = rc
+    require(result.get("ok") is True and result.get("executed") == 1 and rc["reported"] == "uia-invoke", "mode-invoke")
+    report["actions"]["mode69"] = "ack"
+    plain69_own()
+    passed("mode69")
+    time.sleep(.35)
+    stage("mode69-empty-proof")
+    revision = plain69_state(0, row)
+    time.sleep(.15)
+    row["stable"] = revision == plain69_state(0, {})
+    require(row["stable"], "plain-revision")
+    passed("mode69-verified")
+
+
+def peer_scene(hwnd, owner):
+    require(PLAIN_PREFLIGHT_REVIEWED and not PLAIN_INPUT_REVIEWED and report["scene"] == "pad-empty")
+    require(sent == set(SETUP) and not local69)
+    a = peer_read(hwnd, owner, "empty", "", "")
+    active_sample[:] = [a, "", ""]
+    report["multiline"] = {}
+    report["purpose"] = "plain-empty-observation"
+    local69["clipboard"] = user.GetClipboardSequenceNumber()
+    local69["cursor"] = r6_cursor()
+    draft = obtain_draft(hwnd, owner)
+    local69["pair"] = hwnd, owner, draft
+    with Switch(hwnd, "multiline") as monitor:
+        monitor.draft = draft
+        witness(draft, "empty")
+        plain69_mode()
+        plain69_witness(0)
+        plain69_own()
+    require(monitor.log and all(v == draft for _, v in monitor.log), "plain-foreground")
+    require(plain69_own() == draft)
+    report["unchanged"] = True
+    passed("plain-empty-exact")
+
+
 
 def editable_state(tree):
     marks = [r["label"] for r in tree["elements"] if r.get("label") in
@@ -2891,7 +2953,7 @@ def peer_launch(work, level, account):
         active(hwnd, who, handle, focus)
         start_metadata()
         try:
-            two_calls(hwnd, (who, handle, focus))
+            peer_scene(hwnd, (who, handle, focus))
         finally:
             release_metadata()
     finally:
@@ -3271,20 +3333,16 @@ def observe():
             driver.stdin.close()
             require(driver.wait(timeout=8) == 0, "controller-exit")
             report["channels"]["main_closed"] = True
-    if scene in NEGATIVE:
-        proof = "actual-selection-veto" if scene == "vscode-selection" else "negative-no-text-sent"
-        require(proof in report["checks"] and not report["assisted"] and "invoke" in sent
-                and "confirm" not in sent and not any(t.startswith("letter-") for t in sent))
-    else:
-        require(report["dismissed"] and "confirm" in sent and "undo" in sent)
-        require(report["natural_focus"] and report["direct_ready"] and report["first_letter_verified"]
-                and not report["assisted"] and "single-insert-and-undo" in report["checks"])
+    require(scene == "pad-empty" and report["purpose"] == "plain-empty-observation")
+    require(sent == set(SETUP) | {"invoke", "mode69"} and not PLAIN_INPUT_REVIEWED)
+    require(list(report["actions"]) == [*SETUP, "invoke", "mode69"])
+    require(all(report["actions"][k] == "ack" for k in sent))
+    require(report["unchanged"] and not report["assisted"] and not report["first_letter_verified"])
+    require("plain-empty-exact" in report["checks"] and report["natural_focus"] and report["direct_ready"])
     require(report.get("probe") and not report.get("unknown_probe") and not report["channels"]["panel"])
     require(all(report["r8"].get(k) is True for k in ("invoked", "ack", "pointer_same_at_return",
                 "pointer_same", "read_complete")))
     require(scene in NEGATIVE or report["r8"].get("draft_foreground_observed") is True)
-    require(report["round_complete"] and report["first"]["round_complete"] and
-            all(report["repeat"].values()), "repeat-incomplete")
     report["passed"] = True
     stage("complete")
 

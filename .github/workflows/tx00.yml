@@ -1,9 +1,9 @@
-name: Isolated two direct pad entries R8
+name: Isolated plain mode admission
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: Two direct entries in one blank synthetic Notepad session
+        description: One isolated check for Blitz and one synthetic input
         required: true
         type: choice
         options: [pad-empty]
