@@ -413,7 +413,12 @@ mod tests {
         input["settings"][BODY_FONT] = json!("Absent Family");
         input[KEYS]["future"] = json!([]);
         input[KEYS][MODE] = json!(["ctrl+w"]);
-        let p = plan(&data, &input, false, |_| false).unwrap();
+        let p = plan(&data, &input, false, |family| family != "Absent Family").unwrap();
+        let none_installed = plan(&data, &input, false, |_| false).unwrap();
+        assert_eq!(
+            none_installed.missing,
+            ["Absent Family", "Cascadia Mono", "Consolas"]
+        );
         assert_eq!(p.skipped.len(), 3);
         assert_eq!(p.missing, ["Absent Family"]);
         assert!(!p.conflict.is_empty());
