@@ -200,20 +200,24 @@ pub(super) fn text_step(
     }
     let starts = candidates(p, step.from);
     let ends = candidates(p, step.to);
-    let needs_heading_spelling = !text.is_empty()
+    // A final space may need a temporary entity until the next key makes
+    // it internal. Only the accepted spelling creates a witness.
+    let needs_edge_spelling = !text.is_empty()
         && (text.contains([' ', '\t']) || !p.generated_spaces.is_empty())
         && (0..step.slice.content.child_count())
             .all(|i| step.slice.content.child(i).marks().is_empty());
-    let heading = needs_heading_spelling
+    let edges = needs_edge_spelling
         .then(|| {
             let a = p.doc.resolve(step.from).ok()?;
             let z = p.doc.resolve(step.to).ok()?;
-            (a.parent().ty().name() == "heading" && a.same_parent(&z)).then(|| {
-                (
-                    a.parent_offset == 0,
-                    z.parent_offset == z.parent().content().size(),
-                )
-            })
+            (matches!(a.parent().ty().name(), "heading" | "paragraph") && a.same_parent(&z)).then(
+                || {
+                    (
+                        a.parent_offset == 0,
+                        z.parent_offset == z.parent().content().size(),
+                    )
+                },
+            )
         })
         .flatten();
     // A later keystroke cannot safely go back and escape an opener that
@@ -277,7 +281,7 @@ pub(super) fn text_step(
     });
     for spelling in protected
         .into_iter()
-        .chain(text_spellings(&text, heading).filter(|s| !protect || s.text == text))
+        .chain(text_spellings(&text, edges).filter(|s| !protect || s.text == text))
         .chain(literal_tick)
     {
         let inserted = spelling.text;
@@ -287,7 +291,7 @@ pub(super) fn text_step(
                 if a > z || (step.from == step.to && a != z) {
                     continue;
                 }
-                let (left, right) = heading
+                let (left, right) = edges
                     .map(|_| p.generated_spaces.adjacent(a..z))
                     .unwrap_or_default();
                 // Try literalizing both witnessed edges first. An edge that
