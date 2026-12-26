@@ -323,3 +323,8 @@ host's whole-row shape witness and an exact check of each paint fragment,
 including both overscan margins. A rejected check returns the original
 full row. The checker is scoped to one row and font. No data moves to the
 buffer, input sink, selection, accessibility name or save path.
+
+Revealing a source position or the primary caret only advances the text
+revision when the reveal actually unfolds a row. Keep scrolling, anchoring
+and selection handling as before. Check the source reveal and folded-row
+workbench tests after rebasing.

@@ -698,13 +698,17 @@ impl Ed {
     }
 
     pub(crate) fn reveal_position(&self, position: EditorPosition, center: bool) {
-        let (point, lh) = {
+        let (point, lh, unfolded) = {
             let mut st = self.st.borrow_mut();
             let offset = st.offset_of(position);
-            st.reveal(offset);
-            (st.caret_point(offset), st.line_height())
+            let unfolded = st.reveal(offset);
+            (st.caret_point(offset), st.line_height(), unfolded)
         };
-        self.bump_text();
+        // As for a normal caret move, only opening a fold changes rows.
+        // The scroll signals below already move the painted viewport.
+        if unfolded {
+            self.bump_text();
+        }
         self.scroll_into_view(point, lh);
         if center {
             self.center_vertically(point, lh);
@@ -763,13 +767,15 @@ impl Ed {
     }
 
     pub(crate) fn reveal_primary_caret(&self, viewport_top: Option<f32>) {
-        let (point, line_height) = {
+        let (point, line_height, unfolded) = {
             let mut state = self.st.borrow_mut();
             let head = state.primary_head();
-            state.reveal(head);
-            (state.primary_caret_point(), state.line_height())
+            let unfolded = state.reveal(head);
+            (state.primary_caret_point(), state.line_height(), unfolded)
         };
-        self.bump_text();
+        if unfolded {
+            self.bump_text();
+        }
         self.scroll_into_view(point, line_height);
         if let Some(offset) = viewport_top {
             let room = (self.viewport.get_untracked().height - line_height)
