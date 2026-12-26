@@ -53,27 +53,34 @@ struct Key {
     dark: bool,
 }
 impl Context {
-    fn key(&self, pos: usize) -> Option<Key> {
+    fn enabled(&self) -> Option<(u64, bool)> {
         let shell = self.shell.upgrade()?;
         let doc = self.doc.upgrade()?;
         if !doc.gate.rich_mode.get() || shell.preference(settings::MERMAID_PREVIEW) == false {
             return None;
         }
-        let view = doc.gate.selection_view();
-        view.track();
-        let revision = view.body_snapshot()?.revision.0;
-        doc.gate.with_visible_projection(revision, |p| {
-            let at = p.doc.resolve(pos).ok()?;
-            let b = p.blocks.get(at.index(0))?;
-            if at.depth != 0 || b.opaque || b.node.ty().name() != "codeBlock" {
-                return None;
-            }
-            Some(Key {
-                revision,
-                range: b.source.clone(),
-                dark: dark(),
-            })
-        })?
+        Some((
+            doc.gate.selection_view().body_snapshot()?.revision.0,
+            dark(),
+        ))
+    }
+    fn key(&self, pos: usize) -> Option<Key> {
+        let (revision, dark) = self.enabled()?;
+        self.doc
+            .upgrade()?
+            .gate
+            .with_visible_projection(revision, |p| {
+                let at = p.doc.resolve(pos).ok()?;
+                let b = p.blocks.get(at.index(0))?;
+                if at.depth != 0 || b.opaque || b.node.ty().name() != "codeBlock" {
+                    return None;
+                }
+                Some(Key {
+                    revision,
+                    range: b.source.clone(),
+                    dark,
+                })
+            })?
     }
     fn with_source<T>(&self, key: &Key, read: impl FnOnce(&str) -> T) -> Option<T> {
         let doc = self.doc.upgrade()?;
@@ -105,9 +112,8 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
     let context = use_context::<Context>()?;
     let get = cx.get_pos();
     let node = cx.node();
-    let key = computed({
+    let version = computed({
         let c = context.clone();
-        let get = get.clone();
         move || {
             let n = node.get();
             let lang = n.attrs().get("language")?.as_str()?;
@@ -118,9 +124,32 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
             {
                 return None;
             }
-            c.key(get()?)
+            c.enabled()
         }
     });
+    // Store and projection publish before NSH updates the position tree.
+    // get_pos isn't reactive by itself. Read it only after this render's
+    // reconciliations and publish into the same batch, before presentation.
+    let key = signal(None);
+    {
+        let context = context.clone();
+        let pos = get.clone();
+        effect(move || {
+            let target = version.get();
+            let c = context.clone();
+            let pos = pos.clone();
+            nsh_core::element::after_render(move || {
+                if key.try_get().is_none() {
+                    return;
+                }
+                let next = target.and_then(|v| {
+                    let k = c.key(pos()?)?;
+                    ((k.revision, k.dark) == v).then_some(k)
+                });
+                let _ = key.try_set(next);
+            });
+        });
+    }
     // Keep a completed surface (including pan and zoom) when an edit only
     // changes its coordinates. Equality compares all authored fence bytes,
     // never a hash. The current revision and position remain independently
@@ -129,10 +158,12 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
         let c = context.clone();
         move || {
             let k = key.get()?;
-            c.with_source(&k, |bytes| {
-                let fence = (bytes.len() <= texzi_markdown::mermaid::MAX_FENCE_BYTES)
-                    .then(|| Rc::<str>::from(bytes));
-                (k.dark, fence)
+            untracked(|| {
+                c.with_source(&k, |bytes| {
+                    let fence = (bytes.len() <= texzi_markdown::mermaid::MAX_FENCE_BYTES)
+                        .then(|| Rc::<str>::from(bytes));
+                    (k.dark, fence)
+                })
             })
         }
     });
