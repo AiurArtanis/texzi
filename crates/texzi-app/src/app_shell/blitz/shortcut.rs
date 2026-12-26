@@ -283,10 +283,7 @@ pub(super) fn install(
                 }
             }
             let draft_open = blitz.window.borrow().is_some();
-            let anchor = match &notice.source {
-                Capture::Bound(source) if !draft_open => super::placement::sample(&source.identity),
-                _ => None,
-            };
+            let mut anchor = None;
             // Keep the pinned foreground only for a one-shot opening request.
             // This is independent of adapter eligibility and never issues a permit.
             let opening = match &notice.source {
@@ -303,7 +300,7 @@ pub(super) fn install(
                 registration,
                 draft_open,
                 windows::foreground_is,
-                |source| source.confirm(&mut presentation),
+                |source| source.confirm(&mut presentation, &mut anchor),
             );
             if !active() {
                 return;
@@ -640,7 +637,11 @@ impl Source {
         }
     }
 
-    fn confirm(self, first: &mut Option<presentation::Opening>) -> Option<Invocation> {
+    fn confirm(
+        self,
+        first: &mut Option<presentation::Opening>,
+        anchor: &mut Option<super::placement::Anchor>,
+    ) -> Option<Invocation> {
         if !self.identity.is_current() {
             return None;
         }
@@ -660,6 +661,9 @@ impl Source {
                 self.identity.known_host(),
             ),
         };
+        // Window geometry is for placement only. Sample after the timed
+        // admission decision, still inside the original focus checks.
+        *anchor = super::placement::sample(&self.identity);
         self.identity.is_current().then_some(invocation)
     }
 }

@@ -372,6 +372,12 @@ mod tests {
         };
         assert!(opening.for_first_show(at(120)).is_none());
         assert!(opening.for_first_show(at(160)).is_none());
+        // A 119 ms admission followed by window placement across the
+        // boundary keeps the original input stamp and first-show cutoff.
+        let admitted = opening.for_first_show(at(119)).unwrap();
+        assert_eq!(admitted.initial, opening.initial);
+        assert_eq!(admitted.worker_deadline(at(121)), at(141));
+        assert_eq!(admitted.worker_deadline(at(1618)), at(1619));
         let cold = opening.for_first_show(at(20)).unwrap();
         assert_eq!(cold.initial, Some(HELD));
         for visible in [120, 160] {
