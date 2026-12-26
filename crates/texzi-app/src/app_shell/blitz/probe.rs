@@ -1,6 +1,7 @@
 //! Bounded COM apartment. A one-shot provider dispatch requires an explicit
 //! Submit request and the original leaf and caret. Never read an input’s Name or Value.
 mod console;
+mod extent;
 mod status;
 use super::windows::{ObservedDelta, ShortcutSource, Target};
 use std::{
@@ -237,6 +238,7 @@ struct Witness {
     leaf: IUIAutomationElement,
     pattern: Option<IUIAutomationTextPattern>,
     caret: Option<Caret>,
+    extent: Option<extent::Extent>,
     position: Option<[i32; 4]>,
 }
 
@@ -355,19 +357,28 @@ impl Caret {
                 })
     }
 
-    fn delta(&self, pattern: &IUIAutomationTextPattern) -> Option<(Self, IUIAutomationTextRange)> {
+    fn delta(
+        &self,
+        pattern: &IUIAutomationTextPattern,
+        tracking: Option<extent::Extent>,
+        expected: &str,
+    ) -> Option<(Self, IUIAutomationTextRange, Option<extent::Extent>)> {
         let after = Self::read(pattern)?;
         let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
         // SAFETY: bound a private clone by the original and returned caret.
         // Never select, move the actual caret or retrieve surrounding text.
         unsafe {
-            if self
+            match self
                 .range
                 .CompareEndpoints(start, &after.range, start)
                 .ok()?
-                >= 0
             {
-                return None;
+                0 => {
+                    let span = tracking?.span(self, &after, pattern, expected)?;
+                    return Some((after, span, tracking));
+                }
+                n if n > 0 => return None,
+                _ => {}
             }
             let span = self.range.Clone().ok()?;
             span.MoveEndpointByRange(end, &after.range, start).ok()?;
@@ -376,7 +387,7 @@ impl Caret {
             {
                 return None;
             }
-            Some((after, span))
+            Some((after, span, None))
         }
     }
 }
@@ -517,7 +528,10 @@ impl Witness {
                 }
         };
         while current() {
-            if let Some((after, span)) = caret.delta(pattern) {
+            if let Some((after, span, tracked)) = caret.delta(pattern, self.extent, expected) {
+                if !current() {
+                    return None;
+                }
                 let exact = if let Some(before) = self.host.2
                     && let Some(units) = console::plain_units(expected)
                 {
@@ -556,6 +570,14 @@ impl Witness {
                         )?;
                         if !console::same_line(Some(before), Some(cell)) || !after.matches(pattern)
                         {
+                            return None;
+                        }
+                    }
+                    if let Some(before) = tracked {
+                        let final_point = Caret::read(pattern)?;
+                        before
+                            .advance(extent::Extent::measure(&final_point, pattern)?, expected)?;
+                        if !after.matches(pattern) {
                             return None;
                         }
                     }
@@ -737,6 +759,7 @@ fn start() -> Option<SyncSender<Request>> {
                                         },
                                         leaf,
                                         caret: None,
+                                        extent: None,
                                         position: None,
                                         status: None,
                                     });
@@ -773,6 +796,7 @@ fn start() -> Option<SyncSender<Request>> {
                                         leaf,
                                         position: physical_caret(&req.identity),
                                         caret: Caret::read(&pattern),
+                                        extent: None,
                                         pattern: Some(pattern),
                                     },
                                     |w| current() && w.caret.is_some(),
@@ -807,8 +831,8 @@ fn start() -> Option<SyncSender<Request>> {
                                 }
                             }
                         }
-                        Check::Submit(t, _, _, attempt) => {
-                            if let (Some(w), Some(batch)) = (&witness, prepared)
+                        Check::Submit(t, _, text, attempt) => {
+                            if let (Some(w), Some(batch)) = (&mut witness, prepared)
                                 && w.same(c, &t.token, &leaf, &host)
                                 && w.host.2 == host.2
                                 && match (&w.status, &status) {
@@ -818,6 +842,23 @@ fn start() -> Option<SyncSender<Request>> {
                                 }
                                 && current()
                             {
+                                if evidence == Evidence::CaretEdit {
+                                    t.stage(61);
+                                }
+                                // Optional receipt metadata only. Capture before the existing
+                                // final position, selection, focus, deadline and one-shot gates.
+                                if evidence == Evidence::CaretEdit
+                                    && host.3 == UIA_EditControlTypeId
+                                    && host.2.is_none()
+                                    && w.status.is_none()
+                                    && host.0 == req.identity.original_window().0
+                                    && req.identity.focused_handle() == Some(host.0)
+                                    && text.len() <= super::windows::MAX_RECEIPT_BYTES
+                                {
+                                    w.extent = w.caret.as_ref().zip(w.pattern.as_ref()).and_then(
+                                        |(point, pattern)| extent::Extent::measure(point, pattern),
+                                    );
+                                }
                                 // SAFETY: compare only element identity immediately before dispatch.
                                 let focused = || unsafe {
                                     c.GetFocusedElement()
@@ -830,10 +871,16 @@ fn start() -> Option<SyncSender<Request>> {
                                     w.position,
                                     || physical_caret(&req.identity),
                                 ) {
+                                    if evidence == Evidence::CaretEdit {
+                                        t.stage(62);
+                                    }
                                     super::trace("submit", "physical_caret_changed");
                                 } else if !w.caret.as_ref().is_some_and(|point| {
                                     w.pattern.as_ref().is_some_and(|p| point.matches(p))
                                 }) {
+                                    if evidence == Evidence::CaretEdit {
+                                        t.stage(63);
+                                    }
                                     super::trace("submit", "selection_changed");
                                 } else if batch.dispatch(attempt, req.until, || {
                                     current() && focused() && current()
@@ -843,8 +890,13 @@ fn start() -> Option<SyncSender<Request>> {
                                         w.status.as_ref().map(|s| s.zero_area),
                                         status.as_ref().map(|s| s.zero_area),
                                     );
+                                } else if evidence == Evidence::CaretEdit {
+                                    t.stage(64);
                                 }
                             } else {
+                                if evidence == Evidence::CaretEdit {
+                                    t.stage(65);
+                                }
                                 super::trace("submit", "leaf_changed");
                             }
                         }
@@ -865,6 +917,9 @@ fn start() -> Option<SyncSender<Request>> {
                                 // The Windows message carried CRLF. RichEdit's Text range
                                 // exposes a single CR per paragraph, even in an empty field.
                                 let expected = receipt_needle(text, t.rich_receipt());
+                                if evidence == Evidence::CaretEdit {
+                                    t.stage(if original.extent.is_some() { 67 } else { 66 });
+                                }
                                 if delta
                                     && original
                                         .confirms(c, &expected, &req.identity, || {
@@ -953,7 +1008,7 @@ pub(super) async fn preflight(
 ) -> (Evidence, Option<Target>, Option<String>) {
     let Preflight { pending, phase } = preflight;
     let (evidence, mut target) = finish(pending, until).await;
-    if evidence == Evidence::VirtualEdit
+    if matches!(evidence, Evidence::VirtualEdit | Evidence::CaretEdit)
         && let Some(t) = &mut target
     {
         t.receipt_stage = phase.clone();
@@ -964,6 +1019,12 @@ pub(super) async fn preflight(
         let permit = u8::from(target.is_some());
         format!("B2/{step}/{evidence:?}/{permit}/{ms}")
     });
+    if evidence == Evidence::CaretEdit
+        && let Some(t) = &target
+    {
+        // Report only categorical failures in the existing opt-in synthetic trace.
+        t.stage(60);
+    }
     (evidence, target, report)
 }
 pub(super) async fn recheck(
@@ -992,6 +1053,11 @@ pub(super) async fn submit(
         until,
     )
     .await;
+    if result == Evidence::Timeout
+        && let Some(stage) = &target.receipt_stage
+    {
+        stage.fetch_or(128, Ordering::Relaxed);
+    }
     let delta = match result {
         Evidence::SubmittedProxy => ObservedDelta::Proxy(text),
         Evidence::Submitted => ObservedDelta::Text(text),
