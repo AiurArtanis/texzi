@@ -405,3 +405,6 @@ draft. After first paint and nonactivating show, check the attached input
 and original foreground before one ordinary focus request. An already
 visible empty internal draft can consume the hotkey on the native stack.
 Neither route grants writeback, retries activation or changes other windows.
+Only the existing opt-in diagnostic reads the draft first-show stage.
+It distinguishes a missing guard, input readiness, a declined guard and
+the OS request without reading text or returning window identities.

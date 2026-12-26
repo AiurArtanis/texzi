@@ -173,6 +173,7 @@ pub(crate) struct AppWindow {
     opened: Cell<bool>,
     draft_focus_pending: Cell<Option<std::time::Instant>>,
     draft_focus_requested: Cell<bool>,
+    draft_show_stage: Cell<u8>,
     draft_foreground_result: Cell<Option<bool>>,
     draft_first_focus: Cell<Option<[bool; 3]>>,
     draft_was_foreground: Cell<bool>,
@@ -739,6 +740,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         opened: Cell::new(false),
         draft_focus_pending: Cell::new(None),
         draft_focus_requested: Cell::new(false),
+        draft_show_stage: Cell::new(0),
         draft_foreground_result: Cell::new(None),
         draft_first_focus: Cell::new(None),
         draft_was_foreground: Cell::new(false),
@@ -844,21 +846,39 @@ fn release_owner(window: &AppWindow) {
 }
 
 // No HOT_KEYS or window registry borrow may cross synchronous WM_SETFOCUS.
-fn ready_receiver(surface: &Rc<Surface>, window: &AppWindow) -> bool {
-    if window.role!=EditorWindow::Draft || !window.opened.get() || window.closed.get()
+// Fixed first-show categories. Never read text or expose a HWND.
+pub(crate) fn draft_show_stage(surface: &Surface) -> Option<u8> {
+    let windows = surface.windows.try_borrow().ok()?;
+    let mut drafts = windows.iter().filter(|w| w.role == EditorWindow::Draft && !w.closed.get());
+    let first = drafts.next()?;
+    drafts.next().is_none().then(|| first.draft_show_stage.get())
+}
+
+fn ready_receiver(surface: &Rc<Surface>, window: &AppWindow) -> Result<(), u8> {
+    if window.role != EditorWindow::Draft || !window.opened.get() || window.closed.get()
         || window.hidden.get() || crate::window::in_background() || crate::system::dialog_shown(surface)
-        || !crate::window_state::top_level(window.hwnd)
-        || !crate::window::shell(window.hwnd).is_some_and(|s|s.attrs().focusable)
-        || crate::keyboard::focused_in(surface,window.id).is_some()
-        // SAFETY: inspect the live UI thread's retained window only.
-        || unsafe { !IsWindowVisible(window.hwnd).as_bool() || IsIconic(window.hwnd).as_bool()
-            || !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(window.hwnd).as_bool() }
     {
-        return false;
+        return Err(3);
     }
-    control_with_id(&window.view, "texzi.blitz.keyboard-input").is_some_and(|v| {
-        v.kind() == nsh_core::ViewKind::Input && v.attached() && window_of(surface, &v) == window.id
-    })
+    if !crate::window_state::top_level(window.hwnd)
+        || !crate::window::shell(window.hwnd).is_some_and(|s| s.attrs().focusable)
+    {
+        return Err(4);
+    }
+    if crate::keyboard::focused_in(surface, window.id).is_some() {
+        return Err(5);
+    }
+    // SAFETY: inspect the live UI thread's retained window only.
+    if unsafe { !IsWindowVisible(window.hwnd).as_bool() || IsIconic(window.hwnd).as_bool()
+        || !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(window.hwnd).as_bool() }
+    {
+        return Err(6);
+    }
+    let field = control_with_id(&window.view, "texzi.blitz.keyboard-input").ok_or(7u8)?;
+    if field.kind() != nsh_core::ViewKind::Input || !field.attached() || window_of(surface, &field) != window.id {
+        return Err(8);
+    }
+    Ok(())
 }
 
 pub(crate) fn recall_draft(surface: &Rc<Surface>, current: impl Fn() -> bool) -> bool {
@@ -880,7 +900,7 @@ pub(crate) fn recall_draft(surface: &Rc<Surface>, current: impl Fn() -> bool) ->
     };
     if before.0.is_null()
         || before == window.hwnd
-        || !ready_receiver(surface, &window)
+        || ready_receiver(surface, &window).is_err()
         || before != crate::window::foreground()
         || !current()
     {
@@ -920,17 +940,24 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
         .then(|| crate::global_shortcut::first_draft_guard(surface))
         .flatten();
     crate::window::show(window.hwnd);
-    if let Some(valid) = guard
-        && crate::window::foreground() != window.hwnd
-        && ready_receiver(surface, window)
-        && valid()
-    {
-        command(
-            surface,
-            window.id,
-            None,
-            &DesktopCommand::Request(WindowRequest::Focus),
-        );
+    if window.role == EditorWindow::Draft {
+        match guard {
+            None => window.draft_show_stage.set(1),
+            Some(_) if crate::window::foreground() == window.hwnd => window.draft_show_stage.set(2),
+            Some(valid) => match ready_receiver(surface, window) {
+                Err(reason) => window.draft_show_stage.set(reason),
+                Ok(()) if !valid() => window.draft_show_stage.set(9),
+                Ok(()) => {
+                    window.draft_show_stage.set(10);
+                    command(
+                        surface,
+                        window.id,
+                        None,
+                        &DesktopCommand::Request(WindowRequest::Focus),
+                    );
+                }
+            },
+        }
     }
     focus_draft_input(surface, window);
     if let Some(trace) = &surface.performance {
@@ -2237,6 +2264,7 @@ mod tests {
             opened: Cell::new(false),
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
+        draft_show_stage: Cell::new(0),
             draft_foreground_result: Cell::new(None),
             draft_first_focus: Cell::new(None),
             draft_was_foreground: Cell::new(false),
@@ -2303,6 +2331,7 @@ mod tests {
             opened: Cell::new(false),
             draft_focus_pending: Cell::new(None),
             draft_focus_requested: Cell::new(false),
+        draft_show_stage: Cell::new(0),
             draft_foreground_result: Cell::new(None),
             draft_first_focus: Cell::new(None),
             draft_was_foreground: Cell::new(false),

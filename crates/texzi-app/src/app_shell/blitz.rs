@@ -1574,10 +1574,14 @@ impl Blitz {
                     }) {
                         return;
                     }
-                    let sample = run_on_main_thread(move || registration.draft_focus_snapshot())
-                        .await
-                        .ok()
-                        .flatten();
+                    let (sample, show) = run_on_main_thread(move || {
+                        (
+                            registration.draft_focus_snapshot(),
+                            registration.draft_show_stage(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
                     if owner.upgrade().is_none_or(|b| {
                         b.generation.get() != generation || b.window.borrow().is_none()
                     }) {
@@ -1604,7 +1608,7 @@ impl Blitz {
                         })
                         .unwrap_or_else(|| "-".into());
                     if let Some(line) = untracked(|| report.try_get()) {
-                        let _ = report.try_set(format!("{line}/k{bits}"));
+                        let _ = report.try_set(format!("{line}/k{bits}/j{}", show.unwrap_or(99)));
                     }
                 }
             });

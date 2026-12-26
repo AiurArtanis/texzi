@@ -138,6 +138,10 @@ pub(super) fn install(
                 Capture::Bound(source) if !draft_open => Some(source.identity.clone()),
                 _ => None,
             };
+            let started = match &notice.source {
+                Capture::Bound(source) if report.is_some() => Some(source.started),
+                _ => None,
+            };
             let action = notice.consume(
                 &owner,
                 registration,
@@ -164,6 +168,11 @@ pub(super) fn install(
                 }
                 Some(Action::FocusDraft) => blitz.focus_window(),
                 Some(Action::Open(invocation)) => {
+                    if let (Some(line), Some(start)) = (&mut report, started) {
+                        let confirmed = u8::from(matches!(&invocation, Invocation::External(_)));
+                        let ms = start.elapsed().as_millis().min(9999);
+                        line.push_str(&format!("/b{confirmed}/h{ms}"));
+                    }
                     if let (Some(source), Invocation::External(target)) =
                         (opening.clone(), &invocation)
                         && !blitz.motion.folding.get_untracked()

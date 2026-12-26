@@ -151,6 +151,11 @@ impl NativeShortcutRegistration {
         let surface = self.draft_surface()?;
         crate::app_window::draft_entry::arm(&surface, previous, until, Box::new(original), trace)
     }
+    /// UI thread only. Metadata for the existing opt-in draft diagnostics.
+    pub fn draft_show_stage(self) -> Option<u8> {
+        crate::app_window::draft_show_stage(self.draft_surface()?.as_ref())
+    }
+
     /// UI thread only. Returns (explicit focus reached platform, foreground,
     /// draft input active, OS activation result) for the sole visible draft.
     pub fn draft_focus_snapshot(
