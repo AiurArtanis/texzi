@@ -1,77 +1,46 @@
-name: TX-00 Windows Release candidate
+name: Isolated VS Code direct focus baseline
 on:
-  push:
-    branches: ['cindy/**']
   workflow_dispatch:
     inputs:
-      oracle_only:
-        description: 'Build only the reviewed fixed 5a14645 independent oracle'
-        type: boolean
-        default: false
+      scene:
+        description: One isolated check for Blitz and one synthetic input
+        required: true
+        type: choice
+        options: [vscode-keys]
+        default: vscode-keys
+
 permissions:
   contents: read
+
 jobs:
-  logging-contract:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.oracle_only }}
-    runs-on: windows-2022
+  native:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'vscode-keys' && github.run_attempt == '1'
+    runs-on: windows-2025
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify stdout stderr and failure propagation
+          set-safe-directory: false
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/native-qa
+      - name: Check interactive session and verify sealed inputs
         shell: pwsh
-        run: ./scripts/test-native-logging.ps1
-      - name: Preserve injected failure evidence
+        env:
+          RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
+          SCENE: ${{ inputs.scene }}
+        run: python -I -B scripts/native-qa/check.py prepare
+      - name: Observe one synthetic scene via Cua stdio
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
+          SCENE: ${{ inputs.scene }}
+        run: python -I -B scripts/native-qa/check.py observe
+      - name: Keep only the allowlisted receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tx00-logging-contract-${{ github.run_id }}
-          path: logging-test-evidence/*
+          name: native-${{ inputs.scene }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tx-native/result.json
           if-no-files-found: error
-  release:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.oracle_only }}
-    needs: logging-contract
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Build locked private test candidate
-        shell: pwsh
-        run: ./scripts/build-candidate.ps1
-      - name: Upload complete candidate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: texzi-tx00-${{ github.sha }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
-      - name: Preserve failure evidence
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: tx00-failure-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build-evidence/*
-          if-no-files-found: error
-  steamy-oracle-5a14645:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.oracle_only }}
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Build and execute reviewed oracle against isolated fixed product
-        shell: pwsh
-        run: ./scripts/build-fixed-oracle.ps1
-      - name: Preserve oracle executable and all outcomes
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: steamy-oracle-5a14645-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: oracle-artifact/*
-          if-no-files-found: error
-          retention-days: 14
+          retention-days: 3
