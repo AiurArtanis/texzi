@@ -1,20 +1,20 @@
-name: Isolated Win32 system hotkey baseline
+name: Isolated Win32 dual event baseline
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One native collector and one blank source. No Texzi.
+        description: Two local synthetic Win32 hosts. No Texzi.
         required: true
         type: choice
-        options: [native-system]
-        default: native-system
+        options: [native-both]
+        default: native-both
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'native-system' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'native-both' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:

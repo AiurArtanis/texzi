@@ -15,8 +15,8 @@ import zipfile
 import re,struct
 P=c.c_void_p
 HEAD=os.environ["GITHUB_SHA"]
-SCENES=("native-system",)
-CPP="89385b6d74699e0904094048e569ce9389a8f1d65ff08adffd73c9f113840031"
+SCENES=("native-both",)
+CPP="d0a1a9121bebe0d90e6bffed0d9dcb0ed02522ebd841fc5119c1f921a37ac2e1"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 REPO = "AiurArtanis/texzi"
@@ -143,7 +143,7 @@ def build_native():
     cmd = [tools/"cl.exe","/nologo","/EHsc","/MT","/O2","/std:c++17","/utf-8","/X",
            *("/I"+str(d) for d in includes),src,"/Fe:receiver.exe",
            "/link","/SUBSYSTEM:WINDOWS","/MACHINE:X64",*("/LIBPATH:"+str(d) for d in libs),
-           "user32.lib","advapi32.lib","kernel32.lib","gdi32.lib"]
+           "user32.lib","advapi32.lib","kernel32.lib","gdi32.lib","comctl32.lib"]
     require(all(f.is_dir() and f.resolve()==f for f in [tools,*includes,*libs]),"kit-layout")
     require((tools/"cl.exe").is_file(),"compiler")
     build=subprocess.run(cmd, stdout=subprocess.PIPE, **{**opt,"check":False,"stderr":subprocess.STDOUT})
@@ -476,7 +476,7 @@ def classic(owner, hwnd, focused):
         thread = user.GetWindowThreadProcessId(item, c.byref(actual))
         require(thread and actual.value == who and same_desktop(thread)
                 and user.IsWindowVisible(item) and user.IsWindowEnabled(item))
-    require(class_name(hwnd) == "Notepad" and user.GetDlgItem(w, 15) == edit
+    require(class_name(hwnd) == "TXHostedSource" and user.GetDlgItem(w, 15) == edit
             and class_name(edit) == "Edit" and user.GetParent(e) == hwnd
             and user.GetDlgCtrlID(e) == 15 and user.IsWindowUnicode(e))
     style = user.GetWindowLongW(e, -16)
@@ -590,8 +590,8 @@ def own_start(image, kind, account, handles):
     stage(kind+"-launch")
     require(image.is_absolute() and image.is_file() and image.resolve(strict=True)==image)
     digest=sha(image.read_bytes())
-    if kind=="receiver":require(digest==report["fixture"]["image"])
-    else:report["source_image"]=digest
+    require(image.name==kind+".exe" and digest==report["fixture"]["image"])
+    if kind=="source":report["source_image"]=digest
     started=stamp()
     launch=call("launch_app",path=str(image),additional_arguments=[],start_minimized=False)
     process_id=launch["pid"]
@@ -608,7 +608,7 @@ def own_start(image, kind, account, handles):
     if kind=="receiver":
         require(title=="NF waiting" and class_name(w)=="TXHostedNativeBaseline","receiver-not-ready")
     else:
-        require("Untitled - Notepad" in title and class_name(w)=="Notepad","source-fixture")
+        require(title=="NF waiting" and class_name(w)=="TXHostedSource","source-fixture")
     passed(kind+"-identity")
     return process_id,h,w
 
@@ -623,7 +623,8 @@ def verify_origin():
     who,h,edit=origin
     classic(origin,src,True)
     _,title=only_window(who,h,src)
-    require("Untitled - Notepad" in title,"not-empty")
+    require(title==("NF final" if report.get("association_cleared") else
+                    "NF ready" if report.get("source_bound") else "NF waiting"),"source-state")
     tree=call("get_window_state",pid=who,window_id=src,tree_format="elements",
               include_screenshot=False,max_elements=1000,timeout_ms=4000)
     require(int(tree["window_id"])==src and tree["pid"]==who and not tree.get("truncated")
@@ -640,7 +641,14 @@ def verify_origin():
 def receiver_label():
     h,title=only_window(pid,process,main)
     require(class_name(h)=="TXHostedNativeBaseline")
-    require(re.fullmatch(r"NF (waiting|ready|conflict|rejected|mismatch|invalid|unbound|final [0-3]{3}[12-][01-]{4})",title),"unknown-state")
+    require(re.fullmatch(r"NF (waiting|ready|conflict|rejected|mismatch|invalid|unbound|final|no-marker)",title),"unknown-state")
+    return title[3:]
+
+
+def source_label():
+    who,h,_=origin
+    w,title=only_window(who,h,src)
+    require(class_name(w)=="TXHostedSource" and title in ("NF waiting","NF ready","NF final"),"source-state")
     return title[3:]
 
 
@@ -664,13 +672,14 @@ def send_once(pair_at):
     args=dict(pid=origin[0],window_id=src,delivery_mode="foreground")
     steps=[dict(tool="hotkey",args=dict(**args,keys=["ctrl","alt","f9"]))]
     eligible_window(main,pid,process)
-    require(armed())
+    require(armed() and source_label()=="ready")
     classic(origin,src,True)
     require(0<=kernel.GetTickCount64()-pair_at<2000,"association-age")
     sensor.start=time.monotonic()
     sensor.phase="call"
     sensor.sample()
     require_only("source")
+    sensor.boundary=qpc()
     try:
         result=call("run_steps",audit="invoke",**args,foreground_fallback=False,steps=steps)
     except Rejected:
@@ -707,33 +716,63 @@ def send_once(pair_at):
     passed("single-hotkey")
 
 
-def decode(bits):
-    require(re.fullmatch(r"[0-3]{3}[12-][01-]{4}",bits),"marker-format")
-    ranks=[(int(v),event) for v,event in zip(bits,("SC_HOTKEY","WM_ACTIVATE","WM_SETFOCUS")) if v!="0"]
-    ranks.sort()
-    require([v for v,_ in ranks]==list(range(1,len(ranks)+1)),"marker-order")
-    require((bits[1]=="0")==(bits[3]=="-"),"marker-active")
-    out=dict(order=[name for _,name in ranks],activation={"1":"active","2":"click","-":"not-observed"}[bits[3]])
-    if bits[0]=="0":
-        require(bits[4:]=="----","marker-absent")
-        out["sc"]="not-observed"
-    else:
-        require("-" not in bits[4:6] and (bits[6]!="-" or bits[7]=="-"),"marker-present")
-        out.update(sc="observed",target_self=bits[4]=="1",source_front=bits[5]=="1",
-                   edit_focus={"-":"unknown","1":"same","0":"different"}[bits[6]],
-                   caret_geometry={"-":"unknown","1":"same","0":"different"}[bits[7]])
-    return out
+EVENTS=('source.root.SC_HOTKEY', 'source.edit.SC_HOTKEY', 'source.root.WM_KILLFOCUS', 'source.edit.WM_KILLFOCUS', 'receiver.SC_HOTKEY', 'receiver.WM_ACTIVATEAPP', 'receiver.WM_WINDOWPOSCHANGING', 'receiver.WM_NCACTIVATE', 'receiver.WM_ACTIVATE', 'receiver.WM_SETFOCUS')
+
+def qpc():
+    stamp=c.c_longlong()
+    require(kernel.QueryPerformanceCounter(c.byref(stamp)) and stamp.value>0,"clock")
+    return stamp.value
+
+
+def decode(raw,offset,boundary,now):
+    require(len(raw)==160 and offset in (0,4) and now>boundary>0,"marker-length")
+    facts={}
+    for i,(stamp,fg,active,focus,caret,point,relation,kind,reserved) in enumerate(struct.iter_unpack("<q8B",raw)):
+        if not stamp:
+            require(not any((fg,active,focus,caret,point,relation,kind,reserved)),"missing-slot")
+            continue
+        require((i<4)==(offset==0) and 0<stamp<=now and fg<=3 and not reserved,"slot")
+        require((active==focus==caret==0 or all(v in (1,2) for v in (active,focus,caret))) and
+                point<=2 and (not point or caret==1),"geometry")
+        require(relation in ((1,2) if i in (0,1,4,5,8) else (0,)) and
+                kind in ((1,2) if i==8 else (0,)),"link")
+        tri=("unknown","same","different")
+        row=dict(front=("null","source","receiver","other")[fg],source_active=tri[active],
+                 edit_focus=tri[focus],edit_caret=tri[caret],caret_geometry=tri[point],
+                 phase="pre" if stamp<=boundary else "after-call-start")
+        if i in (0,1,4):row["target_receiver"]=relation==1
+        if i==5:row["previous_source_thread"]=relation==1
+        if i==8:row.update(previous_source_window=relation==1,activation="active" if kind==1 else "click")
+        facts[EVENTS[i]]=(stamp,row)
+    return facts
+
+
+def event_file(exe):
+    file=exe.with_suffix(".exe.pair.events")
+    require(file.is_file() and file.resolve(strict=True)==file and
+            not (file.lstat().st_file_attributes&0x400) and file.stat().st_size==160,"missing-marker")
+    return file.read_bytes()
 
 
 def final_marker():
-    live(origin[1],origin[0])
-    label=receiver_label()
+    classic(origin,src,False)
+    state=receiver_label()
+    a=source_label()
     sensor.sample()
     direct_transition(sensor.log,main)
-    if label=="ready":return False
-    require(label.startswith("final "),"association-lost")
+    require(state in ("ready","final") and a in ("ready","final"),"marker-state")
+    if (state,a)!=("final","final"):return False
     report["association_cleared"]=True
-    return decode(label[6:])
+    now=qpc()
+    facts=decode(event_file(source),0,sensor.boundary,now)
+    facts.update(decode(event_file(receiver),4,sensor.boundary,now))
+    order=sorted(set(t for t,_ in facts.values()))
+    # Equal ticks are a tie. Neighboring ticks on different cores can be
+    # ambiguous as well. No absolute counters or raw slots leave this VM.
+    items={k:dict(facts[k][1],rank=order.index(facts[k][0])+1) for k in EVENTS if k in facts}
+    sc={k:("observed" if k in items else "not-observed") for k in EVENTS if k.endswith("SC_HOTKEY")}
+    return dict(events=items,sc=sc,dual=True,
+                adjacent_ticks=any(b-a<=1 for a,b in zip(order,order[1:])))
 
 
 def watch_result():
@@ -769,20 +808,24 @@ def watch_result():
         report["unchanged_source"]=True
     stage("observation")
     require(report["natural_focus"],"no-receiver-focus")
-    require(native.get("target_self",True) and native["activation"]=="active"
-            and "WM_SETFOCUS" in native["order"],"receiver-events")
+    facts=native["events"]
+    require(facts.get(EVENTS[8],{}).get("activation")=="active" and EVENTS[9] in facts and
+            all(facts.get(EVENTS[i],{}).get("phase")=="after-call-start" for i in (3,8,9)) and
+            all(v.get("target_receiver",True) and v["front"]!="other" for v in facts.values()),"receiver-events")
     active(main,pid,process,main)
     direct_transition(sensor.log,main,True)
 
 def run_pair(work, system, account, runner, controller, caps):
-    global origin,src,main,pid,process,receiver
+    global origin,src,main,pid,process,receiver,source
     receiver=work/"receiver.exe"
-    with receiver.open("xb") as f:f.write((ROOT/"receiver.exe").read_bytes())
-    require(sha(receiver.read_bytes())==report["fixture"]["image"])
+    source=work/"source.exe"
+    for image in (receiver,source):
+        with image.open("xb") as f:f.write((ROOT/"receiver.exe").read_bytes())
+        require(sha(image.read_bytes())==report["fixture"]["image"])
     handles=[]
     main=0
     try:
-        who,h,src=own_start(system/"notepad.exe","source",account,handles)
+        who,h,src=own_start(source,"source",account,handles)
         eligible(runner,controller,8192,caps)
         edit=user.GetDlgItem(P(src),15)
         require(edit)
@@ -818,17 +861,24 @@ def run_pair(work, system, account, runner, controller, caps):
             # contains no text, never leaves the VM and is never uploaded.
             pair_at=kernel.GetTickCount64()
             data=struct.pack("<8Q",pid,born(process),main,who,born(h),src,edit,pair_at)
-            pair=receiver.with_suffix(".exe.pair")
-            pending=receiver.with_suffix(".exe.pending")
-            with pending.open("xb") as f:f.write(data)
-            pending.rename(pair)
+            for image in (source,receiver):
+                pair=image.with_suffix(".exe.pair")
+                pending=image.with_suffix(".exe.pending")
+                with pending.open("xb") as f:f.write(data)
+                pending.rename(pair)
+                if image==source:
+                    wait_for(lambda:source_label()=="ready",1.2)
+                    report["source_bound"]=True
+                    require_only("source")
+                    classic(origin,src,True)
+                    require(0<=kernel.GetTickCount64()-pair_at<1200,"bind-late")
             wait_for(armed,2.5)
             require_only("source")
             passed("registered")
             send_once(pair_at)
             watch_result()
         direct_transition(tap.log,main,True)
-        passed("native-system")
+        passed("native-both")
     finally:
         for handle in handles:kernel.CloseHandle(P(handle))
 
@@ -842,7 +892,7 @@ def observe():
     require(scene in SCENES and report["head"] == HEAD)
     report.update(assisted=False, natural_focus=False)
     report["observer"] = "warm-tree"
-    report["mode"] = "native-system"
+    report["mode"] = "native-both"
     report["actions"] = {}
     report["delivery"] = {}
     report["scene"] = scene
