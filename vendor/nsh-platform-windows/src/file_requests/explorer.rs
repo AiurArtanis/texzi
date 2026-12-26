@@ -18,9 +18,10 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
             Shell::{
-                Common::ITEMIDLIST, IFolderView2, ILFindLastID, ILIsParent, IPersistFolder2,
-                IShellBrowser, IShellView, IShellWindows, IWebBrowserApp, SID_STopLevelBrowser,
-                SVGIO_SELECTION, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, ShellWindows,
+                Common::ITEMIDLIST, IFolderView2, ILCombine, ILIsEqual, ILIsParent,
+                IPersistFolder2, IShellBrowser, IShellView, IShellWindows, IWebBrowserApp,
+                SID_STopLevelBrowser, SVGIO_ALLVIEW, SVGIO_SELECTION, SVSI_ENSUREVISIBLE,
+                SVSI_FOCUSED, SVSI_SELECT, ShellWindows,
             },
             WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, IsWindowVisible},
         },
@@ -98,10 +99,6 @@ impl<'a> Guard<'a> {
             else {
                 return Ok(());
             };
-            let child = ILFindLastID(item);
-            if child.is_null() {
-                return Err(E_ABORT.into());
-            }
             let mut destination = None;
             let mut ready = None;
             while live() {
@@ -120,13 +117,29 @@ impl<'a> Guard<'a> {
                     std::thread::sleep(Duration::from_millis(40));
                     continue;
                 };
-                let Some(folder) = matching_folder(&view, foreground, item) else {
+                let Some((folder, parent)) = matching_folder(&view, foreground, item) else {
                     break;
                 };
                 if !matches!(folder.ItemCount(SVGIO_SELECTION), Ok(0)) {
                     break;
                 }
-                if folder.GetItemPosition(child).is_ok() {
+                // A details view may return E_FAIL for layout coordinates even
+                // when the item is present. Use this view's own child PIDL.
+                let Ok(count) = folder.ItemCount(SVGIO_ALLVIEW) else {
+                    break;
+                };
+                let Ok(listed) = listed_child(parent.0, item, count, |index| {
+                    if !live() || GetForegroundWindow() != foreground {
+                        return Err(E_ABORT.into());
+                    }
+                    Ok(ShellList(folder.Item(index)?))
+                }) else {
+                    break;
+                };
+                if let Some(child) = listed {
+                    if folder.ItemCount(SVGIO_ALLVIEW).ok() != Some(count) {
+                        break;
+                    }
                     let hwnd = view.GetWindow()?;
                     if let Some(previous) = ready {
                         if previous != hwnd {
@@ -142,7 +155,7 @@ impl<'a> Guard<'a> {
                         {
                             // Never deselect another item or switch windows.
                             return view.SelectItem(
-                                child,
+                                child.0,
                                 (SVSI_SELECT.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32,
                             );
                         }
@@ -157,6 +170,36 @@ impl<'a> Guard<'a> {
         }
         Ok(())
     }
+}
+
+/// The caller keeps both absolute PIDLs alive and supplies immediate
+/// children of this same folder. Do not compare names or select by index.
+unsafe fn listed_child(
+    parent: *const ITEMIDLIST,
+    target: *const ITEMIDLIST,
+    count: i32,
+    mut get: impl FnMut(i32) -> Result<ShellList>,
+) -> Result<Option<ShellList>> {
+    let mut found = None;
+    for index in 0..count {
+        let child = get(index)?;
+        if child.0.is_null() {
+            return Err(E_ABORT.into());
+        }
+        // SAFETY: the current folder and its child live through the combine.
+        let full = ShellList(unsafe { ILCombine(Some(parent), Some(child.0)) });
+        if full.0.is_null() {
+            return Err(E_ABORT.into());
+        }
+        // SAFETY: compare two absolute, live Shell identifiers.
+        if unsafe { ILIsEqual(full.0, target) }.as_bool() {
+            if found.is_some() {
+                return Err(E_ABORT.into());
+            }
+            found = Some(child);
+        }
+    }
+    Ok(found)
 }
 
 // Read only the top-level handle of unrelated entries. A background tab in
@@ -189,7 +232,7 @@ unsafe fn matching_folder(
     view: &IShellView,
     foreground: HWND,
     item: *const ITEMIDLIST,
-) -> Option<IFolderView2> {
+) -> Option<(IFolderView2, ShellList)> {
     unsafe {
         let hwnd = view.GetWindow().ok()?;
         if GetAncestor(hwnd, GA_ROOT) != foreground || !IsWindowVisible(hwnd).as_bool() {
@@ -198,13 +241,73 @@ unsafe fn matching_folder(
         let folder = view.cast::<IFolderView2>().ok()?;
         let current: IPersistFolder2 = folder.GetFolder().ok()?;
         let parent = ShellList(current.GetCurFolder().ok()?);
-        (!parent.0.is_null() && ILIsParent(parent.0, item, true).as_bool()).then_some(folder)
+        (!parent.0.is_null() && ILIsParent(parent.0, item, true).as_bool())
+            .then_some((folder, parent))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_view_uses_the_unique_listed_child_without_layout_coordinates() {
+        use super::super::{with_com, with_reveal_selection};
+        use windows::Win32::{
+            Foundation::E_FAIL,
+            UI::Shell::{ILClone, ILFindLastID},
+        };
+        std::thread::spawn(|| {
+            with_com(|| {
+                let dir = std::env::temp_dir().join(format!(
+                    "texzi-view-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir(&dir).unwrap();
+                let path = dir.join("同名, 文件.md");
+                let neighbor = dir.join("同名, 文件.md.bak");
+                std::fs::write(&path, b"a").unwrap();
+                std::fs::write(&neighbor, b"b").unwrap();
+                with_reveal_selection(&dir, |parent, _, _| {
+                    with_reveal_selection(&path, |target, _, _| {
+                        with_reveal_selection(&neighbor, |other, _, _| {
+                            // SAFETY: each parse callback retains its PIDL. Each row owns a fresh clone.
+                            unsafe {
+                                let list = |rows: &[*const ITEMIDLIST]| {
+                                    listed_child(parent, target, rows.len() as i32, |i| {
+                                        Ok(ShellList(ILClone(ILFindLastID(rows[i as usize]))))
+                                    })
+                                };
+                                assert!(list(&[other, target])?.is_some());
+                                assert!(list(&[other])?.is_none());
+                                assert!(list(&[])?.is_none());
+                                assert!(list(&[target, target]).is_err());
+                                let result = listed_child(parent, target, 2, |i| {
+                                    if i == 1 {
+                                        return Err(E_FAIL.into());
+                                    }
+                                    Ok(ShellList(ILClone(ILFindLastID(target))))
+                                });
+                                assert_eq!(result.err().unwrap().code(), E_FAIL);
+                            }
+                            Ok(())
+                        })
+                    })
+                })
+                .unwrap();
+                std::fs::remove_file(path).unwrap();
+                std::fs::remove_file(neighbor).unwrap();
+                std::fs::remove_dir(dir).unwrap();
+            })
+            .unwrap()
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn explorer_selection_uses_a_bounded_view_interval_after_shell_dispatch() {

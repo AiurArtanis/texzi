@@ -477,3 +477,8 @@ For #297 the synthetic wheel recorder retains an advancing Present across
 one fractional remainder only until the next observation. An immediate
 exact endpoint on the same bound layer can finish that frame at its
 original timestamp. No repaint, timeout or extra frame counts as motion.
+
+For #252 verify membership using the active view's enumerated child PIDLs.
+Details layouts need not expose coordinates. Require a unique matching
+absolute PIDL in both snapshots, retain the original file and folder pins,
+and select the fresh child once under the existing foreground/input guards.
