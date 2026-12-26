@@ -1,4 +1,4 @@
-// Disposable Windows hosted fixture only. One gated zero-delta trial in the receiver only.
+// Disposable Windows hosted fixture only. Guard-only control. No input from the receiver.
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
@@ -133,9 +133,7 @@ DWORD WINAPI panel(void*) {
     // The receiver thread alone may check valid() and activate. On this worker
     // independently revalidate all handles and the real input thread.
     if(!timely() || !released() || !exact(tid,false) || !timely())return 2;
-    INPUT event{};
-    event.type=INPUT_MOUSE;
-    return SendInput(1,&event,sizeof event)==1?1:0;
+    return 1;
 }
 
 
