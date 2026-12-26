@@ -1,13 +1,13 @@
-name: Isolated first focus observation
+name: Isolated viewer pointer check R8
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One isolated check for Blitz and one synthetic input
+        description: One isolated PNG viewer wheel drag fit fullscreen and Esc
         required: true
         type: choice
-        options: [vscode-keys, pad, pad-empty, input, vscode-selection, password, button]
-        default: pad-empty
+        options: [png-gesture]
+        default: png-gesture
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && (inputs.scene == 'vscode-keys' || inputs.scene == 'pad' || inputs.scene == 'pad-empty' || inputs.scene == 'input' || inputs.scene == 'vscode-selection' || inputs.scene == 'password' || inputs.scene == 'button') && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'png-gesture' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
