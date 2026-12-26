@@ -9,12 +9,9 @@ const TAIL: &str = "\n\n尾 __Keep__ &amp;";
 
 fn list(eol: &str, marker: &str, list_type: &str, id: &str, second: &str) {
     let next_marker = if marker == "1. " { "2. " } else { marker };
-    // Golden for an empty child: unlike a child with text, the empty marker
-    // cannot interrupt the parent's paragraph.
-    let separator = if second.is_empty() { "\n\n" } else { "\n" };
     let indentation = " ".repeat(marker.len());
     let after_enter = format!("{marker}甲\n{next_marker}{second}{TAIL}");
-    let after_tab = format!("{marker}甲{separator}{indentation}{marker}{second}{TAIL}");
+    let after_tab = format!("{marker}甲\n{indentation}{marker}{second}{TAIL}");
     run_case(
         &json!({
             "id": id, "source": format!("{marker}甲|{second}{TAIL}"), "bom": true,

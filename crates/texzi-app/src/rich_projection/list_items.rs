@@ -104,6 +104,25 @@ pub(super) fn align_list_families(node: &mut mdast::Node, source: &str) {
 
     fn split(node: &mut mdast::Node, source: &str, nested: bool) {
         let inside_item = matches!(node, mdast::Node::ListItem(_));
+        // The NSH reader uses stock GFM for its second parse. Reuse the
+        // path-checked empty-item importer for a tight empty child too.
+        if nested
+            && let mdast::Node::List(list) = node
+            && let Some(mdast::Node::ListItem(first)) = list.children.first_mut()
+            && first.children.is_empty()
+            && let Some(pos) = &first.position
+            && let Some(head) = ItemHead::read(source, pos.start.offset, list.ordered, false)
+            && head.body.is_empty()
+            && head.prefix.end == head.marker.end + 1
+            && source.as_bytes().get(head.marker.end) == Some(&b' ')
+        {
+            first
+                .children
+                .push(mdast::Node::Paragraph(mdast::Paragraph {
+                    children: Vec::new(),
+                    position: None,
+                }));
+        }
         // A split at the end of an ordered item can leave its children
         // under a new marker with an empty first line. GFM describes only
         // the sublist, whereas the editor requires a paragraph before it.
@@ -1517,9 +1536,8 @@ pub(super) fn transaction_edits(
                                 marker,
                             ));
                         }
-                        // An empty list item cannot interrupt its parent's paragraph.
-                        // Try a blank separator only when creating the first child
-                        // list of a plain item directly above the empty item.
+                        // Retain the stock GFM fallback for prefixes outside
+                        // the rich reader's tight child-marker grammar.
                         if moves_this_item
                             && existing.is_none()
                             && item.head.checked.is_none()
@@ -1550,6 +1568,18 @@ pub(super) fn transaction_edits(
             }
             if let Some(parent) = item.parent {
                 let parent = &items[parent];
+                // An empty first child generated as "1." rejoins the
+                // parent's sequence. Do not renumber authored content.
+                if item.paragraph.is_empty()
+                    && item.head.body.is_empty()
+                    && item.previous.is_none()
+                    && item.head.checked.is_none()
+                    && parent.head.checked.is_none()
+                    && matches!(&projection.source[item.head.marker.clone()], "1." | "1)")
+                    && let Some(next) = parent.head.continuation(&projection.source)
+                {
+                    candidates.push(vec![(item.head.prefix.clone(), next)]);
+                }
                 if let Some(amount) = item
                     .head
                     .indent
@@ -1756,9 +1786,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_nested_list_item_needs_a_separator_after_the_parent_paragraph() {
+    fn empty_nested_list_item_preserves_the_parent_line_and_existing_separators() {
         let manager = manager();
-        for (source, old, expected) in [
+        for (source, expected, loose) in [
             (
                 "- 甲  \n- \n\n尾",
                 "- 甲  \n  - \n\n尾",
@@ -1789,8 +1819,11 @@ mod tests {
             crate::rich_owner::list_indentation(&state, false, Some(&mut |tr| captured = Some(tr)))
                 .unwrap();
             let transaction = captured.unwrap();
-            let legacy = Projection::parse(manager.schema(), old.into()).unwrap();
-            assert_ne!(transaction.doc(), &legacy.doc);
+            for raw in [expected, loose] {
+                let reopened = Projection::parse(manager.schema(), raw.into()).unwrap();
+                assert_eq!(transaction.doc(), &reopened.doc, "{raw:?}");
+                assert_eq!(reopened.source, raw);
+            }
             let edits = super::transaction_edits(
                 &input,
                 transaction.doc(),

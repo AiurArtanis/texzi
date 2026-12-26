@@ -277,7 +277,23 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
     let blank = tokenizer.tokenize_state.size == 1;
     tokenizer.tokenize_state.size = 0;
 
-    if blank && tokenizer.interrupt {
+    // A rich Enter + Tab can create exactly one empty nested marker.
+    // Preserve its source coordinates rather than synthesizing a separator.
+    // A bare dash, longer whitespace, and other containers stay on GFM.
+    let child = blank
+        && tokenizer.interrupt
+        && tokenizer.parse_state.options.empty_child_marker
+        && tokenizer.tokenize_state.document_continued > 0
+        && tokenizer.tokenize_state.document_container_stack
+            [..tokenizer.tokenize_state.document_continued]
+            .iter()
+            .all(|parent| parent.kind == crate::tokenizer::Container::ListItem)
+        && tokenizer.current == Some(b' ')
+        && matches!(
+            tokenizer.parse_state.bytes.get(tokenizer.point.index + 1),
+            None | Some(b'\n' | b'\r')
+        );
+    if blank && tokenizer.interrupt && !child {
         State::Nok
     } else {
         let start = skip::to_back(

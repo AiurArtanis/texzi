@@ -214,6 +214,7 @@ fn message(e: impl std::fmt::Display) -> String {
 }
 fn parse_options() -> ParseOptions {
     let mut options = ParseOptions::gfm();
+    options.empty_child_marker = true;
     options.constructs.math_flow = true;
     options.constructs.math_text = true;
     options
@@ -224,7 +225,9 @@ fn import_format() -> MarkdownFormat {
 }
 
 fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Message> {
-    import_format().parse_mdast(input, &ParseOptions::gfm())
+    let mut options = ParseOptions::gfm();
+    options.empty_child_marker = true;
+    import_format().parse_mdast(input, &options)
 }
 
 fn paragraph_mark_edges(raw: &str, range: Range<usize>) -> Option<(String, String)> {

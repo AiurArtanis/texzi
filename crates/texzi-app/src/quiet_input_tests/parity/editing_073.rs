@@ -82,3 +82,39 @@ fn code_delimiters_and_command_trigger_keep_separate_ownership() {
     steps.extend(keys("code` 后文"));
     check("dismiss", "前文|", steps, "前文 `code` 后文", true);
 }
+
+#[test]
+fn indentation_and_lift_use_the_same_physical_line() {
+    for (parent, next, child) in [
+        ("1. 甲\n2. 乙", "3. ", "   1. "),
+        ("- 甲\n- 乙", "- ", "  - "),
+        ("8) 甲\n9) 乙", "10) ", "   1) "),
+    ] {
+        let line = |prefix: &str| format!("{parent}\n{prefix}{TAIL}");
+        for lift in [false, true] {
+            let mut steps = vec![
+                json!({"key":"enter","raw":line(next),"save":true,"ownUndo":true}),
+                json!({"key":"tab","raw":line(child),"save":true,"ownUndo":true}),
+            ];
+            if lift {
+                steps.push(json!({"key":"shift+tab","raw":line(next),"save":true,"ownUndo":true}));
+            }
+            steps.push(json!({"text":"丙"}));
+            let prefix = if lift { next } else { child };
+            check(
+                "tight",
+                &format!("{parent}|"),
+                steps,
+                &format!("{parent}\n{prefix}丙"),
+                false,
+            );
+        }
+    }
+    check(
+        "loose",
+        "- 甲\n\n- 乙|",
+        vec![json!({"key":"tab","ownUndo":true})],
+        "- 甲\n\n  - 乙",
+        false,
+    );
+}

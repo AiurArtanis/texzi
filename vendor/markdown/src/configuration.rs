@@ -1042,6 +1042,9 @@ impl CompileOptions {
     serde(default, rename_all = "camelCase")
 )]
 pub struct ParseOptions {
+    /// Texzi rich editing allows a space-terminated empty child marker
+    /// directly below a parent list item. Off for CommonMark and GFM.
+    pub empty_child_marker: bool,
     // Note: when adding fields, don’t forget to add them to `fmt::Debug` below.
     /// Which constructs to enable and disable.
     ///
@@ -1232,6 +1235,7 @@ pub struct ParseOptions {
 impl fmt::Debug for ParseOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParseOptions")
+            .field("empty_child_marker", &self.empty_child_marker)
             .field("constructs", &self.constructs)
             .field(
                 "gfm_strikethrough_single_tilde",
@@ -1255,6 +1259,7 @@ impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             constructs: Constructs::default(),
+            empty_child_marker: false,
             gfm_strikethrough_single_tilde: true,
             math_text_single_dollar: true,
             mdx_expression_parse: None,
