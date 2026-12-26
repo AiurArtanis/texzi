@@ -739,10 +739,93 @@ def cursor():
     require(user.GetCursorPos(c.byref(v)),"pointer-read")
     return (v.x,v.y)
 
-def own_point(point):
-    # Only compare the hit HWND with our already-owned surface. No foreign window lookup.
-    require(user.WindowFromPoint(wt.POINT(*point))==main,"occluded")
+# Cua Driver 0.73.7 fb3fb6b9. Keep all physical rectangles in RAM.
+# win32/windows.rs 446-465 and capture.rs 78-95,214-239 describe distinct
+# metadata and capture rectangles. Never infer either from an inset guess.
+def dimensions(box):
+    l,t,r,b=box
+    return (r-l,b-t)
+
+def enclosed(outer,inner):
+    return outer[0]<=inner[0]<inner[2]<=outer[2] and outer[1]<=inner[1]<inner[3]<=outer[3]
+
+def bitmap(layout):
+    outer,dwm,client=layout
+    l,t,r,b=dwm
+    pixels=l+1,t+1,r-1,b-1
+    require(enclosed(outer,pixels),"dwm-crop-invalid")
+    require(enclosed(outer,client),"client-outside")
+    return pixels
+
+def native_layout():
     stable_native()
+    hwnd=P(main)
+    def bounds(r):
+        return r.left,r.top,r.right,r.bottom
+    raw,dwm,client=wt.RECT(),wt.RECT(),wt.RECT()
+    require(user.GetWindowRect(hwnd,c.byref(raw)),"window-bounds")
+    # DWMWA_EXTENDED_FRAME_BOUNDS, physical pixels. No DPI/system change.
+    require(c.windll.dwmapi.DwmGetWindowAttribute(hwnd,9,c.byref(dwm),c.sizeof(dwm))==0,"dwm-unknown")
+    require(user.GetClientRect(hwnd,c.byref(client)) and not client.left and not client.top,
+            "client-unknown")
+    a=wt.POINT(0,0)
+    b=wt.POINT(client.right,client.bottom)
+    require(user.ClientToScreen(hwnd,c.byref(a)) and user.ClientToScreen(hwnd,c.byref(b))
+            and (b.x-a.x,b.y-a.y)==(client.right,client.bottom),"client-map")
+    require(user.GetDpiForWindow(hwnd)==report["dpi"],"scale-changed")
+    stable_native()
+    return bounds(raw),bounds(dwm),(a.x,a.y,b.x,b.y)
+
+def mapping_probe(t,layout):
+    raw,dwm,client=layout
+    q=t["window_bounds"]
+    metadata=q["x"],q["y"],q["x"]+q["width"],q["y"]+q["height"]
+    d=dict(outer_match=metadata==raw,client_match=metadata==client,dwm_match=metadata==dwm)
+    report["mapping"]=d
+    require(d["dwm_match"],"dwm-metadata")
+    pixels=bitmap(layout)
+    d["crop"]=True
+    require(t.get("frame_scale",1)==1 and dimensions(pixels)==(t["screenshot_width"],t["screenshot_height"]),
+            "crop-size")
+    d["size"]=True
+    count=0
+    for e in t["elements"]:
+        f,p=e.get("frame"),e.get("screenshot_frame")
+        if f is None and p is None:
+            continue
+        require(f and p and (f["w"],f["h"])==(p["w"],p["h"]) and
+                (f["x"]-p["x"],f["y"]-p["y"])==pixels[:2],"crop-origin")
+        if f["w"]>10 and f["h"]>10 and e.get("enabled") and not e.get("offscreen"):
+            count+=1
+    require(count>=3,"few-frame-pairs")
+    d["origin"]=True
+
+def validate_layout(t,before,after):
+    global frozen_layout
+    require(before==after,"layout-race")
+    mapping_probe(t,before)
+    if "frozen_layout" not in globals():
+        frozen_layout=before
+    require(before==frozen_layout,"layout-changed")
+    report["mapping"]["stable"]=True
+
+def physical_point(layout,point,local):
+    x,y=point
+    pixels=bitmap(layout)
+    require((pixels[0]+local[0],pixels[1]+local[1])==(x,y),"pixel-mismatch")
+    require(all(inside[0]<=x<inside[2] and inside[1]<=y<inside[3]
+                for inside in (*layout,pixels)),"outside-client")
+    return x-layout[2][0],y-layout[2][1]
+
+def own_point(point,local):
+    require(native_layout()==frozen_layout,"layout-hit")
+    expected=physical_point(frozen_layout,point,local)
+    p=wt.POINT(*point)
+    require(user.ScreenToClient(P(main),c.byref(p)) and (p.x,p.y)==expected
+            and user.ClientToScreen(P(main),c.byref(p)) and (p.x,p.y)==point,"point-roundtrip")
+    require(user.WindowFromPoint(p)==main,"occluded")
+    stable_native()
+
 
 def single():
     live(process,pid)
@@ -751,14 +834,12 @@ def single():
 def view():
     stable_native()
     require(single(),"other-window")
+    before=native_layout()
     t=call("get_window_state",pid=pid,window_id=main,tree_format="elements",
            max_elements=1500,include_screenshot=True,max_image_dimension=0,timeout_ms=4000)
     verify_snapshot(t)
     stable_native()
-    rect=wt.RECT()
-    require(user.GetWindowRect(P(main),c.byref(rect)),"window-bounds")
-    require(t["window_bounds"]==dict(x=rect.left,y=rect.top,width=rect.right-rect.left,
-                                    height=rect.bottom-rect.top),"bounds-changed")
+    validate_layout(t,before,native_layout())
     return t
 
 def token(t,n,action):
@@ -892,7 +973,7 @@ def pair():
     first=geometry(a,cal)
     second=geometry(b,cal)
     require(first==second,"unstable")
-    own_point(first[0][3])
+    own_point(first[0][3],first[0][2])
     return b,second
 
 def drive():
@@ -918,13 +999,13 @@ def drive():
             delivery_mode="foreground",foreground_fallback=False,steps=[dict(tool="scroll",args=args)],
             observe=dict(tree_format="elements",max_elements=1500,include_screenshot=True,max_image_dimension=0)))
         require(single(),"other-window")
-        own_point(last[0][3])
+        own_point(last[0][3],last[0][2])
         before=cursor()
         if index and qpc()-start>=7.65*hz:
             break
         report.update(inflight=True,pointer_restored=None)
         stage("scroll")
-        own_point(last[0][3])
+        own_point(last[0][3],last[0][2])
         require(before==cursor(),"pointer-change")
         begin=qpc()
         require(begin-start<7.85*hz,"late-send")
@@ -934,7 +1015,7 @@ def drive():
         calls.append([begin,finish])
         pointer_returned(before,cursor())
         require(report["pointer_restored"],"pointer-change")
-        own_point(last[0][3])
+        own_point(last[0][3],last[0][2])
         msg=ack(ans,"scroll","Scrolled down via SendInput wheel (3 tick(s))")
         hit=re.search(r"at screen \((-?\d+),\s*(-?\d+)\)",msg)
         require("(delivery_mode:foreground)" in msg and hit and tuple(map(int,hit.groups()))==last[0][3],
@@ -945,6 +1026,8 @@ def drive():
                 and now["capture_id"]!=t["capture_id"] and now["snapshot_id"]!=t["snapshot_id"]
                 and geometry(now,cal)[0]==initial[0],"wheel-return")
         check_png(ans,now)
+        validate_layout(now,frozen_layout,native_layout())
+        report["point_verified"]=len(calls)
         report["inflight"]=False
         report["delivered"]+=1
         # No further action when the application has not acknowledged the call.
