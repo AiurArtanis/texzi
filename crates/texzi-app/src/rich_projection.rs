@@ -60,6 +60,7 @@ mod table_inline;
 pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
+mod tags;
 mod terminal_break;
 pub(crate) use terminal_break::PendingBreak;
 mod text_breaks;

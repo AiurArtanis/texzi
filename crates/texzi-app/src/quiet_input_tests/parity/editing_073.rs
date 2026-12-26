@@ -113,6 +113,18 @@ fn code_delimiters_and_command_trigger_keep_separate_ownership() {
 }
 
 #[test]
+fn typed_tags_preserve_authored_escapes_and_heading_shortcuts() {
+    for (start, text, expected) in [
+        ("|", "#项目/子项", "#项目/子项"),
+        ("QA|", " #项目", "QA #项目"),
+        ("\\#|", "项目", "\\#项目"),
+        ("|", "# 标题", "# 标题"),
+    ] {
+        check("typed-tag", start, keys(text), expected, false);
+    }
+}
+
+#[test]
 fn indentation_and_lift_use_the_same_physical_line() {
     for (parent, next, child) in [
         ("1. 甲\n2. 乙", "3. ", "   1. "),
