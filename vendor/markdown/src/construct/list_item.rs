@@ -267,6 +267,38 @@ pub fn prefix_other(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+// An empty child created by indenting the last sibling must end its
+// parent. Another line at the parent's content column may itself be a
+// child (e.g. Enter at the start of an existing ordered sublist). Keep
+// the stock separation rule in that case. Tabs are ambiguous here.
+fn terminal_child(tokenizer: &Tokenizer) -> bool {
+    let parents = &tokenizer.tokenize_state.document_container_stack
+        [..tokenizer.tokenize_state.document_continued];
+    if parents.is_empty()
+        || parents
+            .iter()
+            .any(|p| p.kind != crate::tokenizer::Container::ListItem)
+    {
+        return false;
+    }
+    let after = match tokenizer.parse_state.bytes.get(tokenizer.point.index..) {
+        Some([b' ', rest @ ..]) => rest,
+        _ => return false,
+    };
+    let next = match after {
+        [] => return true,
+        [b'\r', b'\n', rest @ ..] | [b'\r' | b'\n', rest @ ..] => rest,
+        _ => return false,
+    };
+    let column = parents.iter().map(|p| p.size).sum::<usize>();
+    let indent = next.iter().take_while(|&&b| b == b' ').count();
+    match next.get(indent) {
+        None | Some(b'\r' | b'\n') => true,
+        Some(b'\t') => false,
+        _ => indent < column,
+    }
+}
+
 /// After list item prefix.
 ///
 /// ```markdown
@@ -283,16 +315,8 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
     let child = blank
         && tokenizer.interrupt
         && tokenizer.parse_state.options.empty_child_marker
-        && tokenizer.tokenize_state.document_continued > 0
-        && tokenizer.tokenize_state.document_container_stack
-            [..tokenizer.tokenize_state.document_continued]
-            .iter()
-            .all(|parent| parent.kind == crate::tokenizer::Container::ListItem)
         && tokenizer.current == Some(b' ')
-        && matches!(
-            tokenizer.parse_state.bytes.get(tokenizer.point.index + 1),
-            None | Some(b'\n' | b'\r')
-        );
+        && terminal_child(tokenizer);
     if blank && tokenizer.interrupt && !child {
         State::Nok
     } else {

@@ -152,6 +152,17 @@ fn indentation_and_lift_use_the_same_physical_line() {
         }
     }
     check(
+        "dedented-next",
+        "1. 甲\n2. 乙|\n3. 邻 __keep__",
+        vec![
+            json!({"key":"enter","ownUndo":true}),
+            json!({"key":"tab","raw":format!("1. 甲\n2. 乙\n   1. \n3. 邻 __keep__{TAIL}"),"ownUndo":true}),
+            json!({"text":"丙"}),
+        ],
+        "1. 甲\n2. 乙\n   1. 丙\n3. 邻 __keep__",
+        false,
+    );
+    check(
         "loose",
         "- 甲\n\n- 乙|",
         vec![json!({"key":"tab","ownUndo":true})],
