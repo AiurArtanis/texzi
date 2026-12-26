@@ -7,6 +7,7 @@ use std::{borrow::Cow, ops::Range};
 #[cfg(test)]
 thread_local! {
     static TABLE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static APPEND_DIFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_table_input(raw: &str) -> Option<mdast::Node> {
@@ -417,12 +418,17 @@ pub(super) fn append_edit(
         || step.slice.open_start != 0
         || step.slice.open_end != 0
         || step.slice.content.child_count() != 1
+        // Only the appended row itself can equal the slice checked below.
+        // Ordinary typing must not diff every top-level block to find that out.
+        || step.slice.content.child(0).ty().name() != "tableRow"
         || projection.doc.child_count() != next.child_count()
         || projection.blocks.len() != next.child_count()
         || !projection.doc.same_markup(next)
     {
         return Ok(None);
     }
+    #[cfg(test)]
+    APPEND_DIFFS.set(APPEND_DIFFS.get() + 1);
     let changed: Vec<_> = projection
         .blocks
         .iter()
@@ -527,7 +533,9 @@ mod tests {
         check(&p);
         assert_eq!(TABLE_PARSES.get(), 1);
 
+        APPEND_DIFFS.set(0);
         let (edits, moved) = insert(&p, p.rich_position(2).unwrap(), "more");
+        assert_eq!(APPEND_DIFFS.get(), 0, "typing before a table");
         assert_eq!(edits, [(2..2, "more".to_owned())]);
         assert_eq!(moved.source, raw.replacen("Lead", "Lemoread", 1));
         let (rich, tail) = check(&moved);
@@ -541,6 +549,7 @@ mod tests {
         assert_eq!(check(&full), (rich, tail));
         assert_eq!(TABLE_PARSES.get(), 2, "a fresh block parses independently");
         let (edits, filled) = insert(&moved, rich, "Note");
+        assert_eq!(APPEND_DIFFS.get(), 0, "typing inside a table");
         assert_eq!(edits, [(tail..tail, "  | Note |".to_owned())]);
         assert_eq!(
             filled.source,
