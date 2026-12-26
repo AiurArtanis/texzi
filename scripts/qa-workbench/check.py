@@ -14,7 +14,7 @@ import zipfile
 
 HEAD = "c3417302a2cc786e96ef8edaa5020d0b19fd53bc"
 TREE = "ad580569feed3b46ba1c14f92116a85d21ca613a"
-SCENES = ("conflict", "compare", "receipt", "locate", "moderate", "compact", "marks", "links", "groups")
+SCENES = ("conflict", "compare", "receipt", "locate", "moderate", "compact", "marks", "links", "groups", "settings", "outline", "reflow")
 api = "https://api.github.com/repos/AiurArtanis/texzi"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
@@ -613,12 +613,18 @@ def fixture():
     scene=report["scene"]
     options={"markdown.defaultView":"source"} if scene in ("conflict","marks","links") else {}
     caret=6
+    if scene=="reflow":
+        peer="".join("章节%02d "%i+"春夏秋冬，四季有序。" * 6+"\n\n" for i in range(1,36))
+    if scene=="settings":
+        options.update({"editor.tabDisplayWidth":2,"editor.lineNumbers":False})
     if scene=="links":
         original="# 中文标题\n\n[链接]()\n"
         caret=len(original.split(")")[0].encode())
     if scene in views:
-        options.update({"markdown.richListSpacing":scene, "markdown.headingNumbers":True,
+        options.update({"markdown.richListSpacing":("moderate" if scene=="outline" else scene), "markdown.headingNumbers":True,
                         "markdown.outlineRange":[2,4],"markdown.fitTables":True})
+        if scene=="outline":
+            options.update({"editor.minimap":"right","editor.minimapStyle":"blocks"})
         peer=article
         expected["check.sql"]=sql.encode()
         expected["list.md"]=wrapped.encode()
@@ -637,7 +643,7 @@ def fixture():
         "files.autoSave":"off", "workbench.layout":"modern",
         **options})),encoding="ascii")
     tabs = [dict(id=i, path=list(map(ord,str(FIX/name))), draft=None, blank=None,
-                 view=dict(rich=(scene in views and i==2), selection=[[[pos,pos]],0]))
+                 view=dict(rich=((scene in views or scene=="reflow") and i==2), selection=[[[pos,pos]],0]))
             for i,name,pos in ((1,"alpha.md",caret),(2,"beta.md",0))]
     if scene in views:
         for i,name in ((3,"check.sql"),(4,"list.md")):
@@ -666,7 +672,8 @@ def crop(tag, rows, xy):
     require(tag in ("name","collision","valid","second","recovered","saved","resaved",
                     "gone","dirty","stale1","stale2","refresh1","refresh2","reselect",
                     "two","one","zero","first","other","repeat","draft","retried","returned","suggest0","suggest1",
-                    "after0","after1","groups","active","peer","read","expanded","code","list"))
+                    "after0","after1","groups","active","peer","read","expanded","code","list","base","pg1",
+                    "pg2","wide","narrow","linequery","lines-on","lines-off"))
     x,y,u,v = xy
     require(0<=x<u<=len(rows[0])//3 and 0<=y<v<=len(rows))
     payload = b"".join(b"\0"+row[x*3:u*3] for row in rows[y:v])
@@ -738,13 +745,13 @@ def send(tag,t,method,**args):
     mode="background" if method in ("click","set_value") else "foreground"
     require(tag not in report["actions"] and method in TOOLS and len(report["actions"])<42)
     if method=="press_key":
-        require(args["key"] in ("enter","escape","home","end","up","down"))
+        require(args["key"] in ("pagedown","right","enter","escape","home","end","up","down"))
     if method=="hotkey":
         require(args["keys"] in (["ctrl","s"],["ctrl","z"],["ctrl","end"],["ctrl","w"]))
     if method=="type_text":
         require(args["text"] in ("L","R","X","Y","#"))
     if method=="set_value":
-        require(args["value"] in ("同名.md","draft.md","主动比较文稿","书签 +校订","书签"))
+        require(args["value"] in ("同名.md","draft.md","主动比较文稿","书签 +校订","书签","editor.lineNumbers"))
     require(set(args)<=schema[method].keys())
     if "ui_tree_revision" in schema[method]:
         args["ui_tree_revision"]=t["ui_tree_revision"]
@@ -765,10 +772,24 @@ def send(tag,t,method,**args):
 def click(tag,t,label):
     allowed={"A","下层",plus,"知道了","命令面板（Spotlight）","主动比较文稿","另一标签",
              "beta.md","重新比较","关闭比较","beta.md（已保存）","alpha.md（已保存）"}
-    require(label in allowed or label in special or label=="list.md（已保存）")
+    require(label in ("展开侧边栏","文件夹") or label in allowed or label in special or label=="list.md（已保存）")
     rr=[x for x in t["elements"] if x.get("label")==label and x.get("enabled")
         and "invoke" in x.get("actions",[]) and not x.get("offscreen") and
         (label!="beta.md" or x["screenshot_frame"]["w"]>450)]
+    if label=="beta.md（未保存）":
+        report["dirty-tabs"]=len(rr)
+        if len(rr)==2:
+            rr=sorted(rr,key=lambda x:x["screenshot_frame"]["x"])
+            a,b=(r["screenshot_frame"] for r in rr)
+            require(a["x"]+a["w"]<=b["x"] and a["y"]==b["y"])
+            rr=[rr[0]]
+        if not rr:
+            # Exact already-open workspace file in the synthetic root.
+            require((FIX/"beta.md").read_bytes()==peer.encode() and inventory())
+            rr=[x for x in t["elements"] if x.get("label")=="beta.md" and x.get("enabled")
+                and "invoke" in x.get("actions",[]) and not x.get("offscreen")
+                and x["screenshot_frame"]["x"]<260]
+            report["dirty-sidebar"]=len(rr)
     require(len(rr)==1,"invoke-target")
     return send(tag,t,"click",element_token=rr[0]["element_token"])
 
@@ -977,7 +998,7 @@ def check_receipt(t):
     passed("content")
 
 
-views=("moderate","compact")
+views=("moderate","compact","outline")
 sql="--历史\n-- 历史记录，中文斜体 ABC\nSELECT 1;\nSELECT 2; --ABC历史\n--中文ABC历史\n"
 article=("# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n##### 五级\n\n###### 六级\n\n"
          "####### 普通文本\n\n历史记录 ABC *历史记录 ABC*\n")
@@ -995,7 +1016,7 @@ def area(tag,kind="page"):
     time.sleep(.35)
     t,pic=state(True)
     w,h=len(pic[0])//3,len(pic)
-    box={"page":(292,74,w-3,h-27),"clock":(0,h-24,215,h),"short":(294,77,w-5,270),
+    box={"panel":(w//2-270,65,w//2+270,310),"page":(292,74,w-3,h-27),"clock":(0,h-24,215,h),"short":(294,77,w-5,270),
          "wide":(6,74,w-3,h-27),"rail":(w-55,78,w-3,h-30)}[kind]
     crop(tag,pic,box)
     return t
@@ -1022,6 +1043,7 @@ def check_views(t):
     report["levels"]=has(t,"展开至层级")
     require(inventory() and "beta.md" in t["window_title"] and "●" not in t["window_title"])
     passed("view-samples")
+    if report["scene"]=="outline":return
     t=click("list",t,"list.md（已保存）")
     require("list.md" in t["window_title"] and "●" not in t["window_title"])
     area("list")
@@ -1113,6 +1135,73 @@ def check_groups(t):
 
 
 
+def check_reflow(t):
+    t=click("to-long",t,"beta.md（已保存）")
+    require("beta.md" in t["window_title"] and has(t,"富文本模式","收起侧边栏"))
+    def inspect(tag,kind):
+        t=area(tag,kind)
+        require("beta.md" in t["window_title"] and "●" not in t["window_title"] and inventory())
+        nums=[]
+        for node in t["elements"]:
+            s=node.get("label","")
+            if node["role"]=="Button" and re.fullmatch("[0-9]{1,3}",s) and not node.get("offscreen"):
+                y=node.get("screenshot_frame",{}).get("y",-1)
+                if y>=106:
+                    nums.append((y,int(s)))
+        report.setdefault("lines",{})[tag]=sorted(nums)[:3]
+        return t
+    t=inspect("base","page")
+    for i in (1,2):
+        require(has(t,"富文本模式") and "beta.md" in t["window_title"])
+        t=send("pg"+str(i),t,"press_key",key="pagedown")
+        t=inspect("pg"+str(i),"page")
+    t=click("collapse",t,"收起侧边栏")
+    require(has(t,"展开侧边栏"))
+    time.sleep(.7)
+    t=inspect("wide","wide")
+    t=click("restore",t,"展开侧边栏")
+    require(has(t,"收起侧边栏"))
+    time.sleep(.7)
+    inspect("narrow","page")
+    passed("changed-width-observations")
+
+
+def check_settings(t):
+    key="editor.lineNumbers"
+    def value():
+        return json.loads(prefs.read_bytes())["user"].get(key)
+    def field(t):
+        return one(t,("Edit",),(command,)).get("value")==key
+    require(value() is False and pos(t,3,1))
+    t=click("open-query",t,command)
+    t=edit("query-lines",t,command,key)
+    t=area("linequery","panel")
+    require(field(t) and any("显示行号" in s for s in strings(t)),"line-item")
+    t=send("next-item",t,"press_key",key="down")
+    require(field(t))
+    report["toggles"]=[]
+    for tag,want in (("on",True),("off",False)):
+        t=send("right-"+tag,t,"press_key",key="right")
+        t=area("lines-"+tag,"panel")
+        report["toggles"].append(dict(expected=want,matched=value() is want,field=field(t)))
+        require(value() is want and field(t) and inventory(),"toggle")
+    t=send("escape-panel",t,"press_key",key="escape")
+    require(writable(t,original) and pos(t,3,1))
+    passed("settings-roundtrip")
+    t=click("settings-tab",t,"设置")
+    require(has(t,"文件夹"))
+    report["folder"]=dict(invokable=any(r.get("label")=="文件夹" and "invoke" in r.get("actions",[])
+                                     for r in t["elements"]))
+    if report["folder"]["invokable"]:
+        t=click("folder",t,"文件夹")
+        t=state()
+        report["folder"].update(roots=sum("workspace" in s for s in strings(t)),
+             exclusions=any("排除" in s for s in strings(t)),limit=any("扫描上限" in s for s in strings(t)))
+        require(inventory())
+        passed("folder-settings-observed")
+
+
+
 def exercise(launch_returned):
     global owner_thread
     owner_thread=user.GetWindowThreadProcessId(P(main),None)
@@ -1125,13 +1214,14 @@ def exercise(launch_returned):
         report["assisted"]=True
         stage("main-focus-request")
         check_activation(call("bring_to_front",pid=pid,window_id=main),main)
-    time.sleep(.4)
+    time.sleep(.75)
     focus()
     t=state()
     require(writable(t,original))
     passed("owned-focus")
     {"conflict":check_conflict, "compare":check_compare, "receipt":check_receipt,
      "moderate":check_views,"compact":check_views,"marks":check_marks,
+     "settings":check_settings,"reflow":check_reflow,"outline":check_views,
      "links":check_links,"groups":check_groups}[report["scene"]](t)
     require(inventory())
     focus()
