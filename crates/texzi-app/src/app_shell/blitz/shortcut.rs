@@ -34,6 +34,7 @@ pub(super) fn install(
     let parsed = Shortcut::parse(keystroke, false).ok();
     let owner = Arc::new(NativeShortcutOwner::default());
     let open = blitz.draft_open.clone();
+    let ready = blitz.recall_ready.clone();
     let serial = blitz.binding.serial.clone();
     let revoke = Rc::downgrade(&blitz);
     cleanup({
@@ -61,11 +62,13 @@ pub(super) fn install(
                 let owner = owner.clone();
                 let shortcut = parsed;
                 let open = open.clone();
+                let ready = ready.clone();
                 let serial = serial.clone();
                 async move {
                     register(
                         owner,
                         open,
+                        ready,
                         serial,
                         shortcut.ok_or(NativeShortcutError::Unavailable)?,
                     )
@@ -161,6 +164,28 @@ pub(super) fn install(
                 }
                 Some(Action::FocusDraft) => blitz.focus_window(),
                 Some(Action::Open(invocation)) => {
+                    if let (Some(source), Invocation::External(target)) =
+                        (opening.clone(), &invocation)
+                        && !blitz.motion.folding.get_untracked()
+                        && !draft_open
+                    {
+                        let target = target.clone();
+                        let expires = Instant::now() + super::FIRST_PRESENT_LIMIT;
+                        let claimed = Arc::new(AtomicBool::new(false));
+                        let used = claimed.clone();
+                        let active = Arc::downgrade(&owner);
+                        let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                            Instant::now() < expires
+                                && source.is_current()
+                                && target.has_focus()
+                                && active.upgrade().is_some_and(|r| r.is_active())
+                                && Instant::now() < expires
+                                && !used.swap(true, Ordering::AcqRel)
+                        });
+                        owner.arm_first_draft(&guard);
+                        blitz.first_focus.replace(Some(guard));
+                        blitz.first_claimed.replace(Some(claimed));
+                    }
                     blitz.opening_source.replace(opening);
                     blitz.opening_registration.set(Some(registration));
                     blitz.opening_report.replace(report);
@@ -222,6 +247,7 @@ where
 async fn register(
     owner: Arc<NativeShortcutOwner>,
     open: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     serial: Arc<std::sync::atomic::AtomicU64>,
     shortcut: Shortcut,
 ) -> Result<
@@ -243,6 +269,19 @@ async fn register(
             if age >= probe::BUDGET.as_millis() as u32 {
                 trace("hotkey", "expired");
                 return;
+            }
+            if open.load(Ordering::Acquire) && ready.load(Ordering::Acquire) {
+                let Ok(slot) = transmit.try_reserve() else {
+                    return;
+                };
+                if registration.recall_visible_draft(|| {
+                    owner.is_active()
+                        && open.load(Ordering::Acquire)
+                        && ready.load(Ordering::Acquire)
+                }) {
+                    return;
+                }
+                drop(slot);
             }
             Notice::enqueue(&transmit, &owner, registration, || {
                 if open.load(Ordering::Acquire) {

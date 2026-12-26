@@ -321,13 +321,19 @@ pub(super) struct Blitz {
     generation: Cell<u64>,
     #[cfg(windows)]
     draft_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    recall_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    first_focus: RefCell<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
+    #[cfg(windows)]
+    first_claimed: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     editor_generation: Signal<u64>,
     registration: Signal<Option<ShortcutRegistration>>,
     opened_once: Cell<bool>,
     #[cfg(windows)]
     completed: Cell<Option<(u64, bool)>>,
     #[cfg(windows)]
-    previous_unconfirmed: Signal<bool>,
+    previous_unconfirmed: Signal<Vec<String>>,
     native_title: Cell<&'static str>,
     #[cfg(windows)]
     opening_source: RefCell<Option<windows::ShortcutSource>>,
@@ -411,13 +417,19 @@ impl Blitz {
             generation: Cell::default(),
             #[cfg(windows)]
             draft_open: Default::default(),
+            #[cfg(windows)]
+            recall_ready: Default::default(),
+            #[cfg(windows)]
+            first_focus: Default::default(),
+            #[cfg(windows)]
+            first_claimed: Default::default(),
             editor_generation: signal(0),
             registration: signal(None),
             opened_once: Cell::new(false),
             #[cfg(windows)]
             completed: Cell::new(None),
             #[cfg(windows)]
-            previous_unconfirmed: signal(false),
+            previous_unconfirmed: signal(Vec::new()),
             native_title: Cell::new(""),
             #[cfg(windows)]
             opening_source: RefCell::default(),
@@ -598,7 +610,6 @@ impl Blitz {
     // crosses this boundary. Keep the previous state in the original Store.
     #[cfg(windows)]
     fn start_next(&self, bound: bool) {
-        self.previous_unconfirmed.set(false);
         let Some((revision, uncertain)) = self.completed.take() else {
             return;
         };
@@ -608,15 +619,78 @@ impl Blitz {
         {
             return;
         }
-        self.clear();
-        if uncertain
-            && self
-                .source
-                .snapshot()
-                .is_ok_and(|s| s.rope.len_bytes() == 0)
-        {
-            self.previous_unconfirmed.set(true);
+        if uncertain {
+            // Separate from Undo: never evict an unresolved handoff to admit
+            // another one. At capacity keep the latest locked draft visible.
+            let Ok(text) = self.draft() else { return };
+            if !self.previous_unconfirmed.with(|items| {
+                items.len() < 32
+                    && items
+                        .iter()
+                        .map(String::len)
+                        .sum::<usize>()
+                        .saturating_add(text.len())
+                        <= 1024 * 1024
+            }) {
+                return;
+            }
+            self.previous_unconfirmed.update(|items| items.push(text));
         }
+        self.clear();
+    }
+
+    #[cfg(windows)]
+    fn recover_previous(&self) {
+        if self.has_draft()
+            || self.gate.busy()
+            || self.sending.get_untracked()
+            || self.motion.folding.get_untracked()
+            || self.auto_pending.get_untracked()
+            || self.switch_pending.get_untracked()
+        {
+            return;
+        }
+        let Some(text) = self
+            .previous_unconfirmed
+            .with(|items| items.last().cloned())
+        else {
+            return;
+        };
+        self.gate.to_source();
+        if self.gate.rich_mode.get_untracked() {
+            return;
+        }
+        let Ok(snapshot) = self.source.snapshot() else {
+            return;
+        };
+        if snapshot.rope.len_bytes() != 0 {
+            return;
+        }
+        let end = text.len();
+        if let Err(error) = self.source.edit_scoped(
+            snapshot.revision,
+            snapshot.view_epoch,
+            vec![(0..0, text)],
+            ExternalSelections {
+                ranges: vec![(end, end)],
+                primary: 0,
+            },
+            texzi_document::InputKind::Structural,
+        ) {
+            self.gate.status.set(error);
+            return;
+        }
+        self.unconfirmed_drafts.update(|d| {
+            d.retained = true;
+            if let Some(body) = self.source.body_snapshot() {
+                d.placed.insert(body.token);
+            }
+        });
+        self.source.notify();
+        self.previous_unconfirmed.update(|items| {
+            items.pop();
+        });
+        self.warning.set(Some(DraftWarning::Unknown));
     }
 
     fn open_at(self: &Rc<Self>, invocation: Invocation, anchor: Option<placement::Anchor>) {
@@ -627,8 +701,6 @@ impl Blitz {
             self.focus_window();
             return;
         }
-        #[cfg(windows)]
-        self.start_next(invocation.can_write_back());
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         if !self.opened_once.replace(true) {
@@ -697,6 +769,11 @@ impl Blitz {
         title.height = Some(px(36.0));
         attributes.title_bar = Some(title);
         attributes.min_size = Some(Some(size(px(360.0), px(214.0))));
+        #[cfg(windows)]
+        if self.first_focus.borrow().is_some() {
+            // A single guarded native request follows the first painted frame.
+            attributes.activate = Some(false);
+        }
         attributes.close_on_press = Some(false);
         attributes.close_on_escape = Some(false);
         attributes.maximizable = Some(false);
@@ -774,6 +851,8 @@ impl Blitz {
     fn closed(&self) {
         #[cfg(windows)]
         {
+            self.recall_ready
+                .store(false, std::sync::atomic::Ordering::Release);
             self.opening_source.take();
             self.draft_open
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -833,6 +912,10 @@ impl Blitz {
     }
 
     pub(super) fn blocks_restart(&self) -> bool {
+        #[cfg(windows)]
+        if self.previous_unconfirmed.with(|items| !items.is_empty()) {
+            return true;
+        }
         self.source.track();
         self.invocation.with(Option::is_some)
             || self.sending.get()
@@ -960,7 +1043,11 @@ impl Blitz {
                     "blitz.promptWarning"
                 }
                 #[cfg(windows)]
-                _ if self.previous_unconfirmed.get() && !self.has_draft() => "blitz.undoPrevious",
+                _ if self.previous_unconfirmed.with(|items| !items.is_empty())
+                    && !self.has_draft() =>
+                {
+                    "blitz.undoPrevious"
+                }
                 _ if self.show_insert() => "blitz.ctrlShiftCCopyCtrlEnterInsert",
                 _ => self.invocation.with(|mode| match mode {
                     Some(Invocation::NoAdapter(..)) => "blitz.noAdapter",
@@ -1282,6 +1369,8 @@ impl Blitz {
 
     #[cfg(windows)]
     fn revoke(&self) {
+        self.first_focus.take();
+        self.first_claimed.take();
         let armed = self.ticket.take().is_some();
         if let Some(entry) = self.pending_entry.take() {
             entry.cancel();
@@ -1417,6 +1506,8 @@ impl Blitz {
     }
 
     fn view(self: Rc<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        self.start_next(self.ticket.borrow().is_some());
         self.bind_shortcuts();
         #[cfg(windows)]
         {
@@ -1442,6 +1533,26 @@ impl Blitz {
         self.active_report.set(report);
         #[cfg(windows)]
         let registration = self.opening_registration.take();
+        #[cfg(windows)]
+        {
+            let b = self.clone();
+            let generation = b.generation.get();
+            effect(move || {
+                let ready = matches!(b.invocation.get(), Some(Invocation::Internal))
+                    && !b.sending.get()
+                    && !b.motion.folding()
+                    && !b.show_safety.get()
+                    && !b.switch_pending.get()
+                    && !b.auto_pending.get()
+                    && !b.has_draft()
+                    && !b.gate.busy()
+                    && b.ticket.borrow().is_none();
+                if b.generation.get() == generation {
+                    b.recall_ready
+                        .store(ready, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
         #[cfg(windows)]
         let switch_source = registration
             .zip(self.opening_source.borrow().clone())
@@ -1508,6 +1619,7 @@ impl Blitz {
             let generation = self.generation.get();
             let requested = nsh_core::time::now();
             let deadline = requested + FIRST_PRESENT_LIMIT;
+            let first = self.first_claimed.borrow().clone();
             // Native first_show drains and paints before the first visible
             // report. While waiting, never reacquire a departed source.
             let early = Rc::new(Cell::new(false));
@@ -1563,6 +1675,16 @@ impl Blitz {
                     "stale"
                 } else if nsh_core::time::now() >= deadline {
                     "late"
+                } else if let Some(claimed) = &first {
+                    // An attempted OS request consumes this opening even if
+                    // denied. Never issue a second request from the engine.
+                    blitz.first_focus.take();
+                    blitz.first_claimed.take();
+                    if claimed.load(std::sync::atomic::Ordering::Acquire) {
+                        "request"
+                    } else {
+                        "guard"
+                    }
                 } else if early.get() || !source.is_current() {
                     "changed"
                 } else if !match blitz.invocation.get_untracked() {
@@ -2083,6 +2205,34 @@ impl Blitz {
         let prompt = self.clone();
         let confirming = computed(move || insert.get() && prompt.needs_prompt_confirmation());
         let confirm = self.clone();
+        #[cfg(windows)]
+        let recover = {
+            let visible = self.clone();
+            let load = self.clone();
+            when(
+                move || {
+                    visible.previous_unconfirmed.with(|items| !items.is_empty())
+                        && !visible.has_draft()
+                        && !visible.gate.busy()
+                        && !visible.sending.get()
+                        && !visible.motion.folding()
+                        && !visible.switch_pending.get()
+                        && !visible.auto_pending.get()
+                },
+                move || {
+                    let load = load.clone();
+                    action_button(
+                        "texzi.blitz.recover",
+                        crate::i18n::text("blitz.recover"),
+                        || false,
+                        || false,
+                        move || load.recover_previous(),
+                    )
+                },
+            )
+        };
+        #[cfg(not(windows))]
+        let recover = ();
         view()
             .test_id("texzi.blitz.actions")
             .h(px(38.))
@@ -2115,6 +2265,7 @@ impl Blitz {
                         nsh_base::tooltip().child(text(move || message.get()).max_w(px(300.))),
                     ),
             )
+            .child(recover)
             .child(action_button(
                 "texzi.blitz.copy",
                 crate::i18n::text("blitz.copy"),
@@ -3310,6 +3461,7 @@ mod tests {
                                         | "富文本"
                                         | "纯文本"
                                         | "清空"
+                                        | "找回上稿"
                                         | "复制"
                                         | "回填"
                                         | "已确认普通提示符"
@@ -4303,6 +4455,59 @@ mod tests {
                     assert!(next.insertions.borrow().is_empty());
                 }
             }
+        }
+
+        #[test]
+        fn placement_survives_history_churn_and_recovery_cannot_send_it() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let first = probe(Err(InsertError::PlacementObserved), true);
+            let mut m = MountedWriteback::new(Some(first.clone()));
+            assert!(m.ctrl_enter(m.window.unwrap()));
+            for delay in [1, 250] {
+                clock.advance_to(now() + Duration::from_millis(delay));
+                m.pump();
+            }
+            let next = probe(Ok(()), true);
+            let window = m.open(Some(next.clone()));
+            m.press("纯文本");
+            let b = m.blitz.clone();
+            inspect(&mut m.core, move || {
+                for _ in 0..2048 {
+                    let s = b.source.snapshot().unwrap();
+                    let end = s.rope.len_bytes();
+                    b.source
+                        .edit_scoped(
+                            s.revision,
+                            s.view_epoch,
+                            vec![(
+                                0..end,
+                                if end == 0 {
+                                    "新".into()
+                                } else {
+                                    String::new()
+                                },
+                            )],
+                            ExternalSelections {
+                                ranges: vec![(0, 0)],
+                                primary: 0,
+                            },
+                            texzi_document::InputKind::Structural,
+                        )
+                        .unwrap();
+                }
+                b.source.notify();
+                assert!(b.blocks_restart());
+            });
+            m.pump();
+            m.press("找回上稿");
+            assert_eq!(
+                m.draft_and_warning(),
+                (DRAFT.to_owned(), Some(DraftWarning::Unknown))
+            );
+            m.ctrl_enter(window);
+            m.pump();
+            assert!(next.insertions.borrow().is_empty());
         }
 
         #[test]

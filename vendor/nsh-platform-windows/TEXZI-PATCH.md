@@ -397,3 +397,11 @@ draft. A positive popup result still vetoes a lift. For the existing
 opt-in Blitz diagnostics only, report the first level
 request outcome and first withdrawal reason as bounded categories. No
 window identifiers, popup details, coordinates or text are recorded.
+
+## Texzi v0.7.3 - Blitz first focus (#164)
+
+The native registration retains a weak, single-use guard for the bound
+draft. After first paint and nonactivating show, check the attached input
+and original foreground before one ordinary focus request. An already
+visible empty internal draft can consume the hotkey on the native stack.
+Neither route grants writeback, retries activation or changes other windows.
