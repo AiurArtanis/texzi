@@ -2317,6 +2317,87 @@ mod tests {
                     Some(expected)
                 );
             }
+            use nsh_core::{
+                PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint, keymap::Keystroke,
+            };
+            for (label, step, key, moved) in [
+                ("大纲起始层级", -1., "right", (1, 4)),
+                ("大纲末尾层级", 1., "left", (2, 5)),
+            ] {
+                let thumb = labels[label];
+                let rail = core.measure(parents[&thumb]).unwrap();
+                let origin = core.measure(thumb).unwrap().page;
+                let width = rail.frame.size.width.0;
+                for (phase, timestamp) in [
+                    (TouchPhase::Start, 0.),
+                    (TouchPhase::Move, 16.),
+                    (TouchPhase::End, 32.),
+                ] {
+                    let mut page = origin;
+                    if phase != TouchPhase::Start {
+                        page.x = px(page.x.0 + step * width / 6.);
+                    }
+                    core.component_event(
+                        ROOT_ID,
+                        EventKind::Touch,
+                        &EventPayload::Touch(Box::new(TouchEvent {
+                            phase,
+                            timestamp,
+                            points: vec![TouchPoint {
+                                id: 1,
+                                target: thumb,
+                                path: vec![thumb],
+                                page,
+                                location: page,
+                                changed: true,
+                                pointer_type: PointerType::Mouse,
+                                pressure: 0.5,
+                                tilt_x: 0.,
+                                tilt_y: 0.,
+                            }],
+                            modifiers: Default::default(),
+                            activated: None,
+                        })),
+                    );
+                    settle_layout(&mut core, |_| {});
+                }
+                let read = prefs.clone();
+                assert_eq!(
+                    inspect(&mut core, move || settings::outline_range(
+                        &read.effective(settings::OUTLINE_RANGE, None).0
+                    )),
+                    Some(moved),
+                    "{label} drag"
+                );
+                assert!(core.component_event(thumb, EventKind::Focus, &EventPayload::None));
+                let mut keys = None;
+                settle_layout(&mut core, |item| {
+                    if let MountItem::Keymap(map) = item {
+                        keys = Some(map)
+                    }
+                });
+                let binding = keys
+                    .unwrap()
+                    .find(Keystroke::parse_with(key, false).unwrap(), false, false)
+                    .fired()
+                    .unwrap();
+                assert!(core.component_event(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    &EventPayload::Value(PayloadValue::Number(binding as f64))
+                ));
+                settle_layout(&mut core, |_| {});
+                let read = prefs.clone();
+                assert_eq!(
+                    inspect(&mut core, move || settings::outline_range(
+                        &read.effective(settings::OUTLINE_RANGE, None).0
+                    )),
+                    Some((2, 4)),
+                    "{label} key"
+                );
+                assert!(core.component_event(thumb, EventKind::Blur, &EventPayload::None));
+                settle_layout(&mut core, |_| {});
+            }
         }
     }
 
