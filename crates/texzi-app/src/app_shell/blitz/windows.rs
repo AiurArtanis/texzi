@@ -41,7 +41,7 @@ use windows_sys::Win32::{
 };
 
 const TIMEOUT_MS: u32 = 180;
-// A standard Edit can synchronously notify its owner after inserting but
+// A native Edit can synchronously notify its owner after inserting but
 // before returning. Bound this single worker call independently of admission.
 const EDIT_REPLY_MS: u32 = 600;
 const SHORTCUT_READ_BUDGET: Duration = Duration::from_millis(60);
@@ -286,6 +286,20 @@ impl ShortcutSource {
         })
     }
 
+    // Only the witnessed, visible Unicode RichEdit50W child is eligible.
+    // A renderer proxy or a D2D implementation needs its own evidence.
+    pub(super) fn rich_field(&self) -> bool {
+        let root = self.focus.root;
+        let Some(field) = self.focus.focus else {
+            return false;
+        };
+        field != root
+            && self.focus.caret == Some(field)
+            && verify_window(root.hwnd as HWND, field.hwnd as HWND, root.thread, root.pid)
+                == Some(EditKind::Rich)
+            && rich50(field.hwnd as HWND)
+    }
+
     pub(super) fn target(&self, until: Instant) -> Option<Target> {
         Target::capture(self, until.min(Instant::now() + SHORTCUT_READ_BUDGET))
     }
@@ -440,6 +454,37 @@ fn receipt_text(text: &str) -> Option<String> {
     }
     let bytes = text.len() + text.bytes().filter(|&b| b == b'\n').count();
     (bytes <= MAX_RECEIPT_BYTES).then(|| text.replace('\n', "\r\n"))
+}
+
+#[test]
+fn rich_paragraph_receipts_split_native_lengths_from_logical_carets() {
+    let text = "## 标题\n\n  - 列表";
+    for (caret, length) in [(0, 0), (3, 5), (6, 9)] {
+        let before = EditFacts {
+            caret,
+            length,
+            capacity: 100,
+            multiline: true,
+        };
+        let mut payload = replacement(text, before).unwrap();
+        assert_eq!(payload.pop(), Some(0));
+        assert_eq!(payload.len(), 15);
+        let point = (caret + 13, caret + 13);
+        assert!(EditKind::Rich.confirms(before, &payload, point, length + 15));
+        assert!(!EditKind::Rich.confirms(before, &payload, point, length + 14));
+        assert!(!EditKind::Rich.confirms(before, &payload, (caret + 15, caret + 15), length + 15));
+        assert!(!EditKind::Standard.confirms(before, &payload, point, length + 15));
+        assert!(
+            replacement(
+                text,
+                EditFacts {
+                    capacity: length + 14,
+                    ..before
+                }
+            )
+            .is_none()
+        );
+    }
 }
 
 #[test]
@@ -655,10 +700,16 @@ impl Target {
         if integrity_of(&process)? != integrity {
             return None;
         }
-        if edit == window || kind != EditKind::Standard || !source.ordinary_peer() {
+        if edit == window
+            || (kind == EditKind::Rich && !source.rich_field())
+            || !source.ordinary_peer()
+        {
             return None;
         }
-        let anchor = insertion_point(edit, deadline)?;
+        let anchor = native_point(edit, kind, deadline)?;
+        if kind == EditKind::Rich && !anchor.facts.multiline {
+            return None;
+        }
         Some(Self {
             token: Arc::new(()),
             receipt_stage: None,
@@ -802,8 +853,12 @@ impl Target {
         }
     }
 
-    pub(super) fn standard_delta(&self, expected: &str, deadline: Instant) -> bool {
-        let Some((EditKind::Standard, anchor)) = &self.native else {
+    pub(super) fn rich_receipt(&self) -> bool {
+        matches!(self.native, Some((EditKind::Rich, _)))
+    }
+
+    pub(super) fn native_delta(&self, expected: &str, deadline: Instant) -> bool {
+        let Some((kind, anchor)) = &self.native else {
             return false;
         };
         let edit = self.edit as HWND;
@@ -812,11 +867,15 @@ impl Target {
         };
         self.has_focus()
             && edit_facts_with(edit, query).is_some_and(|after| {
-                let units = expected.encode_utf16().count();
+                let units: Vec<_> = expected.encode_utf16().collect();
                 after.capacity == anchor.facts.capacity
                     && after.multiline == anchor.facts.multiline
-                    && after.caret.checked_sub(anchor.facts.caret) == Some(units)
-                    && after.length.checked_sub(anchor.facts.length) == Some(units)
+                    && kind.confirms(
+                        anchor.facts,
+                        &units,
+                        (after.caret, after.caret),
+                        after.length,
+                    )
             })
             && self.has_focus()
             && Instant::now() < deadline
@@ -860,7 +919,7 @@ impl Target {
         let payload = replacement(text, anchor.facts).ok_or(not_sent)?;
         let deadline = until.min(Instant::now() + Duration::from_millis(TIMEOUT_MS.into()));
         anchor.dispatch(
-            insertion_point(edit, deadline),
+            native_point(edit, *kind, deadline),
             || {
                 self.has_focus()
                     && super::delivery::released()
@@ -871,11 +930,13 @@ impl Target {
             // terminated Unicode buffer to the identified Edit process. The
             // buffer stays live for the entire synchronous bounded dispatch.
             || {
-                let timeout = match kind {
-                    EditKind::Standard => EDIT_REPLY_MS,
-                    EditKind::Rich => TIMEOUT_MS,
-                };
-                message_with_timeout(edit, EM_REPLACESEL, 1, payload.as_ptr() as isize, timeout)
+                message_with_timeout(
+                    edit,
+                    EM_REPLACESEL,
+                    1,
+                    payload.as_ptr() as isize,
+                    EDIT_REPLY_MS,
+                )
             },
         )?;
         let caret = selection(edit).ok_or(InsertError::Unconfirmed)?;
@@ -936,6 +997,13 @@ impl Target {
             return TargetFocus::Changed;
         }
         if let Some((kind, _)) = &self.native {
+            if *kind == EditKind::Rich && focus.hwndCaret.is_null() && focus.hwndFocus == edit {
+                return if origin.is_some() {
+                    TargetFocus::Waiting
+                } else {
+                    TargetFocus::Changed
+                };
+            }
             return classify_edit_focus(*kind, window, edit, &focus, origin.is_some());
         }
         if focus.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0 {
@@ -972,7 +1040,7 @@ impl Target {
             });
         };
         process_alive(&self.process)
-            && *kind == EditKind::Standard
+            && (*kind == EditKind::Standard || rich50(self.edit as HWND))
             && integrity_of(&self.process) == Some(self.integrity)
             && verify_window(
                 self.window as HWND,
@@ -1224,6 +1292,14 @@ fn gui_thread(thread: u32) -> Option<GUITHREADINFO> {
     (unsafe { GetGUIThreadInfo(thread, &mut info) } != 0).then_some(info)
 }
 
+fn rich50(edit: HWND) -> bool {
+    let mut class = [0u16; 32];
+    // SAFETY: read only the class of the pinned field.
+    let count = unsafe { GetClassNameW(edit, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16(&class[..count as usize])
+        .is_ok_and(|s| s.eq_ignore_ascii_case("RichEdit50W"))
+}
+
 fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<EditKind> {
     if thread_process(edit) != Some((thread, pid)) || thread_process(window) != Some((thread, pid))
     {
@@ -1267,6 +1343,27 @@ impl InsertionPoint {
         }
         write().map(|_| ()).ok_or(InsertError::Unconfirmed)
     }
+}
+
+fn native_point(edit: HWND, kind: EditKind, deadline: Instant) -> Option<InsertionPoint> {
+    if kind == EditKind::Rich {
+        // richedit.h: EM_GETTEXTMODE takes no pointers. Only the verified
+        // 50W class may receive this control-specific, scalar query.
+        const EM_GETTEXTMODE: u32 = 0x0400 + 90;
+        const TM_PLAINTEXT: usize = 1;
+        const TM_RICHTEXT: usize = 2;
+        let mode = message_with_timeout(
+            edit,
+            EM_GETTEXTMODE,
+            0,
+            0,
+            message_budget(deadline, Instant::now())?,
+        )?;
+        if mode & (TM_PLAINTEXT | TM_RICHTEXT) != TM_PLAINTEXT {
+            return None;
+        }
+    }
+    insertion_point(edit, deadline)
 }
 
 fn insertion_point(edit: HWND, deadline: Instant) -> Option<InsertionPoint> {
@@ -1439,8 +1536,8 @@ fn message_with_timeout(
     timeout: u32,
 ) -> Option<usize> {
     let mut answer = 0;
-    // SAFETY: Callers supply the argument forms for supported system-range
-    // messages and keep any referenced buffers valid during the call.
+    // SAFETY: Only system-range messages carry buffers. They remain live
+    // throughout the call. The 50W mode query passes two zero scalars.
     let sent = unsafe {
         SendMessageTimeoutW(
             edit,
@@ -1647,6 +1744,19 @@ mod tests {
         let n = unsafe { GetClassNameW(edit, name.as_mut_ptr(), name.len() as i32) };
         assert_eq!(EditKind::from_class(&name[..n as usize]), Some(kind));
         assert_eq!(unsafe { IsWindowVisible(edit) }, 0);
+
+        if kind == EditKind::Rich {
+            // Empty, private control. Exercise both native modes and restore
+            // the fixture's original rich mode before the legacy round trip.
+            const EM_SETTEXTMODE: u32 = 0x0400 + 89;
+            let point = || native_point(edit, kind, Instant::now() + SHORTCUT_READ_BUDGET);
+            assert!(rich50(edit));
+            assert!(point().is_none());
+            assert_eq!(message(edit, EM_SETTEXTMODE, 1, 0), Some(0));
+            assert_eq!(point().unwrap().facts.caret, 0);
+            assert_eq!(message(edit, EM_SETTEXTMODE, 2, 0), Some(0));
+            assert!(point().is_none());
+        }
 
         let capture = || {
             edit_anchor_before(edit, &[17; 32], Instant::now() + SHORTCUT_READ_BUDGET)

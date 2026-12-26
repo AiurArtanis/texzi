@@ -227,6 +227,7 @@ struct Host(
     IUIAutomationElement,
     Option<console::Cell>,
     UIA_CONTROLTYPE_ID,
+    bool, // native RichEdit50W contract
 );
 
 struct Witness {
@@ -388,9 +389,15 @@ impl Witness {
         leaf: &IUIAutomationElement,
         host: &Host,
     ) -> bool {
-        self.token.ptr_eq(&Arc::downgrade(token)) &&
-        // SAFETY: both proxies are kept on this MTA.
-        self.host.3==host.3 && self.host.0 == host.0 && unsafe {client.CompareElements(&self.host.1,&host.1).is_ok_and(|v|v.as_bool()) && client.CompareElements(&self.leaf,leaf).is_ok_and(|v|v.as_bool())}
+        self.token.ptr_eq(&Arc::downgrade(token))
+            && self.host.4 == host.4
+            && self.host.3 == host.3
+            && self.host.0 == host.0
+            // SAFETY: both proxies are kept on this MTA.
+            && unsafe {
+                client.CompareElements(&self.host.1, &host.1).is_ok_and(|v| v.as_bool())
+                    && client.CompareElements(&self.leaf, leaf).is_ok_and(|v| v.as_bool())
+            }
     }
 
     // Receipt-only path for an edit proxy whose UIA point stays at zero.
@@ -717,6 +724,7 @@ fn start() -> Option<SyncSender<Request>> {
                                 // Never fall through to system keyboard input on
                                 // a refused Standard Edit (selection, capacity...).
                                 if let Some(t) = req.identity.target(req.until)
+                                    && t.rich_receipt() == host.4
                                     && current()
                                 {
                                     witness = Some(Witness {
@@ -850,13 +858,16 @@ fn start() -> Option<SyncSender<Request>> {
                                 let native = t.provider_source().is_none();
                                 let delta = !native
                                     || (evidence == Evidence::NativeEdit
-                                        && t.standard_delta(text, req.until));
+                                        && t.native_delta(text, req.until));
                                 if native && delta && original.pattern.is_none() {
                                     super::trace("receipt", "native_delta_only");
                                 }
+                                // The Windows message carried CRLF. RichEdit's Text range
+                                // exposes a single CR per paragraph, even in an empty field.
+                                let expected = receipt_needle(text, t.rich_receipt());
                                 if delta
                                     && original
-                                        .confirms(c, text, &req.identity, || {
+                                        .confirms(c, &expected, &req.identity, || {
                                             current() && t.has_focus()
                                         })
                                         .is_some()
@@ -1198,12 +1209,23 @@ fn observe(
         };
         let flag = |id| bit(id).flatten();
         let mapped = source.console_pair();
+        // The system 50W provider can omit Offscreen. Never treat that
+        // as false for other controls, or accept an unsupported Password.
+        let offscreen = bit(UIA_IsOffscreenPropertyId)?;
+        // Keep every previously supported explicit-false provider on its
+        // established single-line path. Only the measured system proxy has
+        // this missing-property profile and a real native child/caret.
+        let rich = offscreen.is_none() && mapped.is_none() && source.rich_field();
+        if rich
+            && (bit(UIA_IsPasswordPropertyId)? != Some(false)
+                || leaf.CurrentIsPassword().ok()?.as_bool()
+                || leaf.CurrentIsOffscreen().ok()?.as_bool())
+        {
+            return Some(Evidence::Protected);
+        }
         let Some(unknown) = console::safety(
-            mapped.is_some(),
-            [
-                bit(UIA_IsPasswordPropertyId),
-                bit(UIA_IsOffscreenPropertyId),
-            ],
+            mapped.is_some() || rich,
+            [bit(UIA_IsPasswordPropertyId), Some(offscreen)],
         ) else {
             return Some(Evidence::Protected);
         };
@@ -1238,7 +1260,7 @@ fn observe(
         let standard = source.standard_edit();
         let mut leaf_handle = native(&leaf)?;
         let initial_handle = leaf_handle;
-        if standard {
+        if standard || rich {
             // Classic proxies may cache a missing/zero handle. Only the
             // actual focused Edit may supply a replacement identity.
             let expected = source.focused_handle()?;
@@ -1424,21 +1446,37 @@ fn observe(
                 return None;
             }
         }
+        if rich
+            && (!rich_profile(
+                ty,
+                initial_handle,
+                flag(UIA_IsKeyboardFocusablePropertyId),
+                text_available,
+                flag(UIA_IsTextPattern2AvailablePropertyId),
+                value_available,
+                text_edit,
+            ) || leaf.CurrentControlType().ok()? != ty
+                || !single_surface(client, source)?
+                || !current())
+        {
+            return Some(Evidence::Unsupported);
+        }
         // CUIAutomation8 can expose a multiline Win32 Edit as Document.
-        // Only the exact Standard child already verified above may use
-        // this adapter. Keep virtual documents and prompt handling separate.
-        let native_document = standard && ty == UIA_DocumentControlTypeId;
-        let native_edit = if standard {
-            let accepted_kind = if native_document
-                && initial_handle != 0
-                && leaf.CurrentControlType().ok()? == ty
-                && standard_document_patterns(
-                    flag(UIA_IsKeyboardFocusablePropertyId),
-                    text_available,
-                    flag(UIA_IsTextPattern2AvailablePropertyId),
-                    value_available,
-                    text_edit,
-                ) {
+        // Both native contracts require the exact focused child. Virtual
+        // documents and prompts must stay on their own delivery paths.
+        let native_document = (standard || rich) && ty == UIA_DocumentControlTypeId;
+        let native_edit = if standard || rich {
+            let accepted_kind = if rich
+                || native_document
+                    && initial_handle != 0
+                    && leaf.CurrentControlType().ok()? == ty
+                    && standard_document_patterns(
+                        flag(UIA_IsKeyboardFocusablePropertyId),
+                        text_available,
+                        flag(UIA_IsTextPattern2AvailablePropertyId),
+                        value_available,
+                        text_edit,
+                    ) {
                 Evidence::FocusedEdit
             } else {
                 kind
@@ -1548,7 +1586,7 @@ fn observe(
                 };
                 *status = guard;
             }
-            *original = Some((leaf, Host(handle, host, cell, ty)));
+            *original = Some((leaf, Host(handle, host, cell, ty, rich)));
             current().then_some(if native_edit {
                 Evidence::NativeEdit
             } else if virtual_edit {
@@ -1557,11 +1595,97 @@ fn observe(
                 Evidence::CaretEdit
             })
         } else if native_edit && value_available == Some(true) {
-            *original = Some((leaf, Host(handle, host, None, ty)));
+            *original = Some((leaf, Host(handle, host, None, ty, false)));
             current().then_some(Evidence::NativeEdit)
         } else {
             Some(kind)
         }
+    }
+}
+
+fn receipt_needle(text: &str, rich: bool) -> std::borrow::Cow<'_, str> {
+    if rich && text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\r"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+#[test]
+fn only_a_pinned_rich_field_uses_logical_paragraph_marks() {
+    let message = "## 标题\r\n\r\n  - 列表😀";
+    assert_eq!(receipt_needle(message, true), "## 标题\r\r  - 列表😀");
+    assert_eq!(receipt_needle(message, false), message);
+    assert_eq!(receipt_needle("单行", true), "单行");
+}
+
+fn rich_profile(
+    ty: UIA_CONTROLTYPE_ID,
+    hwnd: usize,
+    focusable: Option<bool>,
+    text: Option<bool>,
+    text2: Option<bool>,
+    value: Option<bool>,
+    editing: bool,
+) -> bool {
+    ty == UIA_DocumentControlTypeId
+        && hwnd != 0
+        && editing
+        && [focusable, text, text2, value] == [Some(true); 4]
+}
+
+// No page identity is available on the single-field adapter. Reject tab
+// hosts, including an equal-size page using the same HWND. Never read titles.
+fn single_surface(client: &IUIAutomation, source: &ShortcutSource) -> Option<bool> {
+    // SAFETY: query only control types under the original, pinned foreground root.
+    unsafe {
+        let root = client
+            .ElementFromHandle(windows::Win32::Foundation::HWND(
+                source.original_window().0 as _,
+            ))
+            .ok()?;
+        let control = |ty: UIA_CONTROLTYPE_ID| {
+            client
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &ty.0.into())
+                .ok()
+        };
+        let tabs = client
+            .CreateOrCondition(
+                &control(UIA_TabControlTypeId)?,
+                &control(UIA_TabItemControlTypeId)?,
+            )
+            .ok()?;
+        Some(
+            root.FindAll(TreeScope_Descendants, &tabs)
+                .ok()?
+                .Length()
+                .ok()?
+                == 0,
+        )
+    }
+}
+
+#[test]
+fn rich_document_requires_the_full_native_50w_profile() {
+    let yes = Some(true);
+    let doc = UIA_DocumentControlTypeId;
+    assert!(rich_profile(doc, 1, yes, yes, yes, yes, true));
+    assert!(!rich_profile(
+        UIA_EditControlTypeId,
+        1,
+        yes,
+        yes,
+        yes,
+        yes,
+        true
+    ));
+    assert!(!rich_profile(doc, 0, yes, yes, yes, yes, true));
+    assert!(!rich_profile(doc, 1, yes, yes, yes, yes, false));
+    for no in [None, Some(false)] {
+        assert!(!rich_profile(doc, 1, no, yes, yes, yes, true));
+        assert!(!rich_profile(doc, 1, yes, no, yes, yes, true));
+        assert!(!rich_profile(doc, 1, yes, yes, no, yes, true));
+        assert!(!rich_profile(doc, 1, yes, yes, yes, no, true));
     }
 }
 
