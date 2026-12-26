@@ -68,6 +68,7 @@ fn tail_deletion_keeps_empty_neighbors_and_partial_bodies() {
         ("- C\n- \n- ‹D\n- E›", "- C\n- "),
         ("- C\n- ‹D\n- E›\n- ", "- C\n- "),
         ("- A\n- C  \n- ‹D\n- E›", "- A\n- C  "),
+        ("- A\n- C\n- ‹D\n- E›\n", "- A\n- C\n"),
         ("3) C\n4) ‹D\n5) E›", "3) C"),
         ("- C\n- ‹D›", "- C\n- "),
         ("- C\n- D‹E›F", "- C\n- DF"),
@@ -92,6 +93,14 @@ fn tail_deletion_keeps_empty_neighbors_and_partial_bodies() {
             "final":"- C\n- D\n- EF"
         }),
         "\r\n",
+    );
+    run_case(
+        &json!({
+            "id":"288-multiline","source":"- C\n- ‹D\n- E\n  lazy›\n\nTail\n","bom":true,
+            "steps":[{"key":"backspace","preserveEditorState":true,"statusContains":"无法完整映射"}],
+            "final":"- C\n- D\n- E\n  lazy\n\nTail\n"
+        }),
+        "\n",
     );
 }
 

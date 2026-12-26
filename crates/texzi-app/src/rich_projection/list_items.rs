@@ -1236,7 +1236,10 @@ pub(super) fn delete_items(
             || i + 1 >= items.len()
             || last.rich.end + base != step.to
             || last.parent.is_some()
-            || p.source.get(last.span.clone())?.contains('\n')
+            // The parser can include the terminating LF in the last
+            // item's span before a blank line. Never include a second
+            // content line, child or definition in that allowance.
+            || !matches!(p.source.get(last.head.body.end..last.span.end)?, "" | "\n")
             || items[i..].iter().any(|it| it.paragraph.is_empty())
         {
             return None;
@@ -1264,7 +1267,7 @@ pub(super) fn delete_items(
         // Leave the survivor's EOL in place whenever the removed item
         // owns a terminator. At EOF consume just the preceding LF instead.
         let start = items[i].span.start;
-        let end = items[j].span.end;
+        let end = items[j].head.body.end;
         if p.source.as_bytes().get(end) == Some(&b'\n') {
             start..end + 1
         } else if end == p.source.len()
