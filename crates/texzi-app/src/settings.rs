@@ -34,6 +34,7 @@ pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const LIST_SPACING: &str = "markdown.richListSpacing";
 pub const ORDERED_STYLE: &str = "markdown.orderedListStyle";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
+pub const MERMAID_PREVIEW: &str = "markdown.mermaidPreview";
 pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
 pub const MARKDOWN_COMMAND_TRIGGER: &str = "markdown.commandTrigger";
 pub(crate) const DOT_OR_BACKTICK: &str = "dot-or-backtick";
@@ -73,6 +74,7 @@ pub const ENABLED: &[&str] = &[
     LIST_SPACING,
     ORDERED_STYLE,
     MARKDOWN_AUTO_CJK_SPACING,
+    MERMAID_PREVIEW,
     MARKDOWN_COMMAND_TRIGGER,
     MARKDOWN_CONTENT_WIDTH,
     WORKBENCH_LAYOUT,
@@ -93,6 +95,7 @@ pub fn definition(id: &str) -> &'static Value {
     if matches!(
         id,
         BLITZ_SHORTCUT
+            | MERMAID_PREVIEW
             | UPDATE_CHECK_ON_STARTUP
             | BOOKSHELF_DESK_SHARE
             | UI_FONT
@@ -134,6 +137,12 @@ pub fn definition(id: &str) -> &'static Value {
                     "default": DEFAULT_BLITZ_SHORTCUT,
                     "apply": "立即生效",
                     "scope": ["user"]
+                },
+                MERMAID_PREVIEW: {
+                    "id": MERMAID_PREVIEW, "category": "Markdown", "name": "Mermaid 图表预览",
+                    "description": "在富文本的 Mermaid 代码块下离线显示图表。关闭后只显示源码。",
+                    "type": "boolean", "options": [{"label":"on","value":true},{"label":"off","value":false}],
+                    "default": true, "apply":"立即生效", "scope":["user"]
                 },
                 UPDATE_CHECK_ON_STARTUP: {
                     "id": UPDATE_CHECK_ON_STARTUP,

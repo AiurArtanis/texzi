@@ -1,0 +1,145 @@
+use super::*;
+use camera::Camera;
+
+pub(super) fn button(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
+    center_action(nsh_base::button())
+        .accessibility_label(label)
+        .h(px(28.))
+        .min_w(px(28.))
+        .px(px(7.))
+        .rounded(px(6.))
+        .bg(|| color("pill-hover"))
+        .app_class(CONTROL_STATES)
+        .child(
+            text(label)
+                .text_size(px(font_size("meta")))
+                .text_color(|| color("ink-1")),
+        )
+        .on_press(move |_: &()| action())
+}
+
+pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, full: bool) -> View {
+    let failed = signal(false);
+    let camera = signal(Camera::new(picture.natural));
+    let initial = stored(camera.get_untracked());
+    let fullscreen = Rc::new(fullscreen);
+    let menu = fullscreen.clone();
+    let live = Rc::new(Cell::new(true));
+    let retire = live.clone();
+    cleanup(move || retire.set(false));
+    let update = move |event: &ResponderEvent| {
+        let mut next = initial.get();
+        next.pan([event.gesture.delta.x.0, event.gesture.delta.y.0]);
+        camera.set(next);
+    };
+    let stage = view()
+        .test_id("texzi.viewer.stage")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .relative()
+        .accessible(true)
+        .label(tr("viewer.hint"))
+        .bg(|| color("paper-subtle"))
+        .on_layout(move |b: &Bounds<Points>| {
+            camera.update(|c| c.resize(b.size.width.0, b.size.height.0))
+        })
+        .on_wheel(move |e: &nsh_core::WheelEvent| {
+            let dy = e.delta.points(px(16.)).y.0;
+            let anchor = [e.position.x.0, e.position.y.0];
+            camera.update(|c| c.zoom_at(Some(anchor), (-dy / 200.).clamp(-1., 1.).exp()));
+        })
+        .on_context_menu(move |e: &nsh_core::ContextMenuEvent| {
+            let act = menu.clone();
+            let fit = live.clone();
+            let expand = live.clone();
+            let at = e.page_position;
+            let entries = vec![
+                MenuItem::new(tr("viewer.fit")).on_select(move || {
+                    if fit.get() {
+                        camera.update(Camera::fit)
+                    }
+                }),
+                MenuItem::new(tr(if full { "viewer.exit" } else { "viewer.full" })).on_select(
+                    move || {
+                        if expand.get() {
+                            act()
+                        }
+                    },
+                ),
+            ];
+            spawn(async move {
+                popup_menu_at(entries, at).await;
+            });
+        })
+        .on_press(move |e: &nsh_core::PressEvent| {
+            if e.clicks == 2 {
+                camera.update(Camera::fit)
+            }
+        })
+        .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
+            let d = request.event.gesture.delta;
+            if d.x.0.hypot(d.y.0) > 3. {
+                request.claim()
+            }
+        }))
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| {
+            initial.replace(camera.get_untracked());
+        })
+        .on_responder_move(update)
+        .on_responder_release(update)
+        .child(
+            image(picture.src)
+                .on_error(move |_: &str| failed.set(true))
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .w(move || px(camera.get().size(0)))
+                .h(move || px(camera.get().size(1)))
+                .left(move || px(camera.get().origin[0]))
+                .top(move || px(camera.get().origin[1])),
+        )
+        .child(when(
+            move || failed.get(),
+            || {
+                view()
+                    .absolute()
+                    .inset(px(0.))
+                    .bg(|| color("paper"))
+                    .items_center()
+                    .justify_center()
+                    .child(text(tr("viewer.bad")).text_color(|| color("ink-2")))
+            },
+        ));
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .bg(|| color("paper"))
+        .child(stage)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .py(px(5.))
+                .child(button("−", move || {
+                    camera.update(|c| c.zoom_at(None, 0.8))
+                }))
+                .child(
+                    text(move || format!("{:.1}%", 100. * camera.get().zoom))
+                        .text_size(px(font_size("meta")))
+                        .text_color(|| color("ink-2")),
+                )
+                .child(button("+", move || {
+                    camera.update(|c| c.zoom_at(None, 1.25))
+                }))
+                .child(button(tr("viewer.fit"), move || camera.update(Camera::fit)))
+                .child(button(
+                    tr(if full { "viewer.exit" } else { "viewer.full" }),
+                    move || fullscreen(),
+                )),
+        )
+}

@@ -147,6 +147,7 @@ pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl In
 pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl IntoElement {
     let strip = shell.tab_drag.strip;
     let strip_width = shell.tab_drag.strip_width;
+    let viewer_shell = shell.clone();
     let layout = shell.clone();
     view()
         .relative()
@@ -189,7 +190,8 @@ pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl
                         .h(px(metric("tabTrack")))
                         .gap(px(4.0))
                         .pl(px(metric("splitGap")))
-                        .child(tabs),
+                        .child(tabs)
+                        .child(viewer::tab(viewer_shell, false)),
                 ),
         )
         .child(

@@ -15,6 +15,7 @@ mod paragraph_drop;
 mod parallel;
 #[cfg(windows)]
 mod pasted_images;
+pub(crate) use pasted_images::relative_href;
 mod prepared;
 mod quiet_clipboard;
 mod quiet_edit;
@@ -1860,6 +1861,32 @@ impl ModeGate {
         }
     }
     pub fn edit_raw_block(&self, action: &RawBlockAction) -> Result<(), String> {
+        self.edit_source_range(action.revision, action.source.clone(), |b| {
+            b.has_source_action()
+        })
+    }
+    pub(crate) fn edit_mermaid_block(
+        &self,
+        revision: u64,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        self.edit_source_range(revision, range, |b| {
+            !b.opaque
+                && b.node.ty().name() == "codeBlock"
+                && b.node
+                    .attrs()
+                    .get("language")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| s.split_ascii_whitespace().next())
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+        })
+    }
+    fn edit_source_range(
+        &self,
+        revision: u64,
+        range: std::ops::Range<usize>,
+        permitted: impl Fn(&crate::rich_projection::Block) -> bool,
+    ) -> Result<(), String> {
         if self.busy() {
             return Err("请先完成或取消中文组合，再编辑此块源码".into());
         }
@@ -1870,15 +1897,15 @@ impl ModeGate {
         let owner = active.as_ref().ok_or("正文视图尚未准备完成")?;
         let rich = self.rich.snapshot()?;
         let source = self.source.snapshot()?;
-        if action.revision != owner.revision.get_untracked()
-            || action.revision != rich.revision
-            || action.revision != source.revision
+        if revision != owner.revision.get_untracked()
+            || revision != rich.revision
+            || revision != source.revision
             || !owner
                 .projection
                 .borrow()
                 .blocks
                 .iter()
-                .any(|block| block.has_source_action() && block.source == action.source)
+                .any(|block| block.source == range && permitted(block))
         {
             return Err("该原样块入口已过期，请使用更新后的“编辑源码”".into());
         }
@@ -1888,7 +1915,7 @@ impl ModeGate {
             source.view_epoch,
             ExternalSelections {
                 primary: 0,
-                ranges: vec![(action.source.start, action.source.end)],
+                ranges: vec![(range.start, range.end)],
             },
         )?;
         self.source.fence();
