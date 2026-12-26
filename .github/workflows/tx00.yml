@@ -1,13 +1,13 @@
-name: Isolated synthetic wheel observation
+name: Isolated first focus observation
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One fresh VM and one pre-approved wheel scene
+        description: One isolated check for Blitz and one synthetic input
         required: true
         type: choice
-        options: [cal226-wheel, active226-wheel]
-        default: cal226-wheel
+        options: [vscode-keys, pad, pad-empty, input, vscode-selection, password, button]
+        default: pad-empty
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && (inputs.scene == 'cal226-wheel' || inputs.scene == 'active226-wheel') && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && (inputs.scene == 'vscode-keys' || inputs.scene == 'pad' || inputs.scene == 'pad-empty' || inputs.scene == 'input' || inputs.scene == 'vscode-selection' || inputs.scene == 'password' || inputs.scene == 'button') && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
