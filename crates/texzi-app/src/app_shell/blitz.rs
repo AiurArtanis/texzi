@@ -295,10 +295,6 @@ fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
 
 pub(super) struct Blitz {
     binding: workbench::Binding,
-    // A collection stays internal across close/reopen and shortcut invocations.
-    collection: Cell<bool>,
-    #[cfg(windows)]
-    collection_history: RefCell<HashSet<texzi_document::StateToken>>,
     draft_plain: Cell<Option<ComponentRef<nsh_base::editor::Editor>>>,
     draft_rich: Cell<Option<ComponentRef<nsh_base::rich_editor::view::RichEditor>>>,
     motion: motion::Motion,
@@ -376,9 +372,6 @@ impl Blitz {
         };
         Rc::new(Self {
             binding: Default::default(),
-            collection: Cell::new(false),
-            #[cfg(windows)]
-            collection_history: RefCell::default(),
             draft_plain: Cell::new(None),
             draft_rich: Cell::new(None),
             motion: motion::Motion::new(),
@@ -570,114 +563,6 @@ impl Blitz {
         self.open(Invocation::Internal);
     }
 
-    #[cfg(test)]
-    pub(super) fn test_collected_draft(&self) -> String {
-        self.draft().unwrap()
-    }
-
-    pub(super) fn collection_stamp(&self) -> Option<(u64, bool, u64)> {
-        self.invocation.with(|_| ());
-        self.source.track();
-        let snap = self.source.snapshot().ok()?;
-        Some((
-            snap.revision,
-            snap.rope.len_bytes() != 0,
-            self.generation.get(),
-        ))
-    }
-
-    // No focus capture or Send route here. Freeze both the user's decision and the
-    // draft revision. A late IME edit or a closing/sending window invalidates it.
-    pub(super) fn collect(
-        self: &Rc<Self>,
-        shell: &super::Shell,
-        expected: (u64, bool, u64),
-        text: &str,
-        append: bool,
-    ) -> Result<(), String> {
-        let blocked = crate::i18n::text("collect.blocked");
-        if text.is_empty()
-            || self.sending.get_untracked()
-            || self.gate.busy()
-            || self.motion.folding.get_untracked()
-            || self.collection_stamp() != Some(expected)
-            || append && !expected.1
-        {
-            return Err(blocked.into());
-        }
-        let backup = if !append && expected.1 {
-            Some(super::collect::independent(shell, &self.draft()?)?)
-        } else {
-            None
-        };
-        self.gate.to_source();
-        if self.gate.rich_mode.get_untracked()
-            || self.gate.busy()
-            || self.collection_stamp() != Some(expected)
-        {
-            return Err(blocked.into());
-        }
-        let snap = self.source.snapshot()?;
-        let end = snap.rope.len_bytes();
-        let (start, payload) = if append {
-            (end, format!("\n\n{text}"))
-        } else {
-            (0, text.to_owned())
-        };
-        let caret = start + payload.len();
-        #[cfg(windows)]
-        {
-            self.revoke();
-            self.opening_source.take();
-            self.submit_keys.reset();
-        }
-        self.generation.set(self.generation.get().wrapping_add(1));
-        self.invocation.set(Some(Invocation::Internal));
-        self.source.edit_scoped(
-            snap.revision,
-            snap.view_epoch,
-            vec![(start..end, payload)],
-            ExternalSelections {
-                ranges: vec![(caret, caret)],
-                primary: 0,
-            },
-            texzi_document::InputKind::Structural,
-        )?;
-        self.collection.set(true);
-        self.source.notify();
-        if let Some(previous) = backup {
-            let doc = shell.unlisted_document(previous, None, Some(false));
-            shell.docs.update(|docs| docs.push(doc));
-        }
-        self.open_internal();
-        self.editor_generation.update(|generation| *generation += 1);
-        Ok(())
-    }
-    fn internal_collection(&self) -> bool {
-        if self.collection.get() {
-            return true;
-        }
-        #[cfg(windows)]
-        if !self.collection_history.borrow().is_empty() {
-            return self.source.body_snapshot().is_none_or(|state| {
-                state.body.len_bytes() != 0
-                    && self.collection_history.borrow().contains(&state.token)
-            });
-        }
-        false
-    }
-
-    fn collection_invocation(&self, invocation: Invocation) -> Invocation {
-        if self.internal_collection() {
-            self.collection.set(true);
-            #[cfg(windows)]
-            self.opening_source.take();
-            Invocation::Internal
-        } else {
-            invocation
-        }
-    }
-
     fn focus_window(&self) {
         if self.motion.folding.get_untracked() {
             return;
@@ -698,7 +583,6 @@ impl Blitz {
             self.focus_window();
             return;
         }
-        let invocation = self.collection_invocation(invocation);
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         if !self.opened_once.replace(true) {
@@ -927,22 +811,6 @@ impl Blitz {
                 return;
             }
         }
-        // Clear is undoable. Preserve state identities, not body bytes: Undo
-        // may restore an earlier edited collection after a fresh hotkey.
-        #[cfg(windows)]
-        let history = if self.internal_collection() {
-            self.source.inspect(|store, view| {
-                let doc = store.view(view).ok()?.doc;
-                Some(
-                    store
-                        .retained_state_tokens(doc)
-                        .ok()?
-                        .collect::<HashSet<_>>(),
-                )
-            })
-        } else {
-            Some(self.collection_history.borrow().clone())
-        };
         let result = (|| {
             let snapshot = self.source.snapshot()?;
             if snapshot.rope.len_bytes() == 0 {
@@ -970,13 +838,6 @@ impl Blitz {
                 #[cfg(windows)]
                 self.unconfirmed_drafts
                     .update(|drafts| drafts.retained = false);
-                #[cfg(windows)]
-                if let Some(history) = history {
-                    self.collection_history.replace(history);
-                    self.collection.set(false);
-                }
-                #[cfg(not(windows))]
-                self.collection.set(false);
             }
             Err(error) => self.gate.status.set(error),
         }
@@ -1049,7 +910,6 @@ impl Blitz {
                 Some(DraftWarning::PreviousInserted) => "blitz.previousInserted",
                 Some(DraftWarning::Refused) => "blitz.notInserted",
                 Some(DraftWarning::InsertRefused) => "blitz.insertRefused",
-                _ if self.internal_collection() => "blitz.independent",
                 _ if self.show_insert() && self.needs_prompt_confirmation() => {
                     "blitz.promptWarning"
                 }
@@ -1104,7 +964,6 @@ impl Blitz {
             self.invocation
                 .with(|mode| mode.as_ref().is_some_and(Invocation::can_write_back))
                 && self.draft_warning().is_none()
-                && !self.internal_collection()
                 && (self.sending.get() || self.ticket.borrow().is_some())
         }
         #[cfg(not(windows))]
@@ -1506,14 +1365,6 @@ impl Blitz {
         {
             let draft = self.clone();
             effect(move || {
-                // If Undo crosses Clear while a fresh ticket exists, retire
-                // that ticket before a subsequent edit can reuse it.
-                if !draft.collection.get() && draft.internal_collection() {
-                    draft.collection.set(true);
-                    draft.revoke();
-                    draft.invocation.set(Some(Invocation::Internal));
-                    draft.warning.set(None);
-                }
                 if draft.sending.get() {
                     draft.source.track();
                     let stale = draft.pending.borrow().as_ref().is_some_and(|a| {
@@ -4482,114 +4333,6 @@ mod tests {
     #[cfg(windows)]
     pub(super) use writeback::{ProbeFocus, WritebackProbe};
 
-    #[component]
-    fn CollectionFixture() -> impl IntoElement {
-        use super::super::{Shell, collect};
-        let shell = Shell::new();
-        shell.add(NativeView::fixture("正文🌿"), None);
-        let blitz = &shell.blitz;
-        let stamp = blitz.collection_stamp().unwrap();
-        blitz.collect(&shell, stamp, "旧稿", false).unwrap();
-        let old = blitz.collection_stamp().unwrap();
-        assert!(blitz.collect(&shell, stamp, "拒绝", false).is_err());
-        assert_eq!(blitz.draft().unwrap(), "旧稿");
-        #[cfg(windows)]
-        let old_target = writeback::probe(Ok(()), true);
-        #[cfg(windows)]
-        let bind = || {
-            blitz
-                .invocation
-                .set(Some(Invocation::WritebackProbe(old_target.clone())));
-            blitz.ticket.replace(Some(delivery::Permit {
-                generation: blitz.generation.get(),
-            }));
-        };
-        #[cfg(windows)]
-        bind();
-        shell.panel.set(collect::PANEL.into());
-        collect::cancel(&shell);
-        assert_eq!(blitz.collection_stamp(), Some(old));
-        #[cfg(windows)]
-        assert!(blitz.ticket.borrow().is_some());
-        blitz.source.set_composing(true);
-        assert!(blitz.collect(&shell, old, "拒绝", true).is_err());
-        blitz.source.set_composing(false);
-        blitz.collect(&shell, old, "新稿\n🌟", true).unwrap();
-        assert_eq!(blitz.draft().unwrap(), "旧稿\n\n新稿\n🌟");
-        #[cfg(windows)]
-        assert!(blitz.ticket.borrow().is_none());
-        assert!(!blitz.show_insert());
-        blitz.gate.shell_history(true).unwrap();
-        assert_eq!(blitz.draft().unwrap(), "旧稿");
-        let n = shell.docs.with_untracked(Vec::len);
-        #[cfg(windows)]
-        bind();
-        blitz
-            .collect(&shell, blitz.collection_stamp().unwrap(), "新稿", false)
-            .unwrap();
-        assert_eq!(blitz.draft().unwrap(), "新稿");
-        assert!(matches!(
-            blitz.invocation.get_untracked(),
-            Some(Invocation::Internal)
-        ));
-        assert!(!blitz.show_insert());
-        #[cfg(windows)]
-        {
-            assert!(blitz.ticket.borrow().is_none());
-            assert!(matches!(
-                blitz.collection_invocation(Invocation::WritebackProbe(old_target.clone())),
-                Invocation::Internal
-            ));
-            assert!(old_target.insertions.borrow().is_empty());
-            let before_clear = blitz.collection_stamp().unwrap();
-            blitz.clear();
-            assert_eq!(blitz.draft().unwrap(), "");
-            // A new hotkey on the blank draft followed by Undo must not
-            // silently attach the recovered material to that destination.
-            bind();
-            blitz.gate.shell_history(true).unwrap();
-            assert_eq!(blitz.draft().unwrap(), "新稿");
-            assert!(!blitz.show_insert());
-            blitz.send(true);
-            blitz.send(false);
-            assert!(blitz.pending.borrow().is_none());
-            assert!(old_target.insertions.borrow().is_empty());
-            assert_ne!(blitz.collection_stamp(), Some(before_clear));
-            let stamp = blitz.collection_stamp().unwrap();
-            blitz.closed();
-            assert!(blitz.collect(&shell, stamp, "错误换代", true).is_err());
-            assert!(matches!(
-                blitz.collection_invocation(Invocation::WritebackProbe(old_target.clone())),
-                Invocation::Internal
-            ));
-        }
-        let docs = shell.docs.get_untracked();
-        assert_eq!(docs.len(), n + 1);
-        assert!(docs[n].path.get_untracked().is_none());
-        assert!(docs[n].source.is_dirty().unwrap());
-        assert_eq!(docs[n].source.text().unwrap(), "旧稿");
-        assert_eq!(shell.current().unwrap().source.text().unwrap(), "正文🌿");
-        view()
-    }
-
-    #[test]
-    fn collect_keeps_old_draft_append_undo_cancel_and_internal_isolation() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _entered = runtime.enter();
-        let dimensions = size(px(800.0), px(600.0));
-        let mut core = Core::new(ApproxTextEngine, dimensions);
-        core.set_environment(Environment {
-            os: Os::Windows,
-            window: dimensions,
-            ..Default::default()
-        });
-        core.mount_root(&Root::of::<CollectionFixture>());
-        core.run_component_tasks();
-        core.commit().expect("collection opens the internal draft");
-    }
     #[test]
     fn closing_blitz_keeps_the_isolated_source_and_clear_undo_restores_it() {
         let runtime = nsh_core::element::Runtime::default();

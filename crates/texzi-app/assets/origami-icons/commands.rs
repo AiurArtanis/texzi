@@ -3,7 +3,6 @@
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("texzi.appearance.dark", "moon-dark"),
     ("texzi.appearance.light", "sun-light"),
-    ("texzi.blitz.collect", "blitz-collect"),
     ("texzi.compare.open", "compare-docs"),
     ("texzi.edit.copy", "copy"),
     ("texzi.edit.copyLineDown", "duplicate-line-down"),

@@ -8,7 +8,6 @@ mod bookshelf;
 mod bookshelf_new_file;
 mod breadcrumbs;
 mod caption_art;
-mod collect;
 mod compare_docs;
 mod directory_watch;
 mod draft_close;
@@ -736,7 +735,6 @@ struct Shell {
     line_endings_cancel: ElementRef,
     goto_line: goto_line::State,
     compare: Rc<compare_docs::State>,
-    collect: Rc<collect::State>,
     results: results::State,
     language_picker: language_picker::State,
     text_transform: text_transform_panel::State,
@@ -1290,7 +1288,6 @@ impl Shell {
             line_endings_cancel: element_ref(),
             goto_line: goto_line::State::new(),
             compare: Rc::new(compare_docs::State::new()),
-            collect: Rc::new(collect::State::new()),
             results: results::State::new(),
             language_picker: language_picker::State::new(),
             text_transform: text_transform_panel::State::new(),
@@ -3803,8 +3800,6 @@ impl Shell {
         let panel = self.panel.get();
         if panel == "folder" && self.search_help.get_untracked() {
             self.search_help.set(false);
-        } else if panel == collect::PANEL {
-            collect::cancel(self);
         } else if panel == goto_line::PANEL {
             goto_line::escape(self);
         } else if panel == language_picker::PANEL {
@@ -3836,7 +3831,6 @@ impl Shell {
             || matches!(
                 panel.as_str(),
                 compare_docs::PANEL
-                    | collect::PANEL
                     | goto_line::PANEL
                     | text_transform_panel::PANEL
                     | language_picker::PANEL
@@ -3867,7 +3861,6 @@ impl Shell {
                         && (!matches!(
                             panel.as_str(),
                             compare_docs::PANEL
-                                | collect::PANEL
                                 | goto_line::PANEL
                                 | text_transform_panel::PANEL
                                 | language_picker::PANEL
@@ -4228,7 +4221,6 @@ impl Shell {
             "texzi.view.openPagedPreview" => large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
             "texzi.compare.open" => compare_docs::open(self),
-            "texzi.blitz.collect" => collect::open(self),
             "texzi.find.openResultsAsDocument" => results::open(self),
 
             text_transform_panel::FORMAT => text_transform_panel::open_format(self),
@@ -4611,7 +4603,7 @@ pub(crate) fn supported(id: &str) -> bool {
         || source_command(id).is_some()
         || matches!(
             id,
-            "texzi.compare.open" | "texzi.blitz.collect" | "texzi.find.openResultsAsDocument"
+            "texzi.compare.open" | "texzi.find.openResultsAsDocument"
         )
         || matches!(
             id,
@@ -7477,7 +7469,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .child(workspace_motion::drop_feedback(s.clone()))
         .child(goto_line::overlay(s.clone()))
         .child(compare_docs::view(s.clone()))
-        .child(collect::view(s.clone()))
         .child(file_actions::rename_overlay(s.clone()))
         .child(when(
             move || zen.get(),
@@ -8178,7 +8169,6 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         .child(
             view()
                 .child(file_actions::root_row(s.clone(), root.clone()))
-                .child(collect::tree::tools(s.clone(), root.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
                 .children(folder_motion::rows(&s, &rows, &|row| {
                     let TreeEntry {
@@ -8217,11 +8207,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                     let drop_shell = s.clone();
                     let drop_path = path.clone();
                     let row_path = path.clone();
-                    let select_root = root.clone();
                     let selected = computed(move || {
-                        if let Some(marked) = collect::tree::marked(&highlighted, &row_path) {
-                            return marked;
-                        }
                         highlighted.current().is_some_and(|d| {
                             d.path.with(|p| {
                                 p.as_ref().is_some_and(|current| {
@@ -8322,9 +8308,6 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                             },
                         ))
                         .on_press(move |_: &()| {
-                            if collect::tree::toggle(&s, &select_root, &path) {
-                                return;
-                            }
                             if directory {
                                 folder_motion::toggle(&s, &path);
                             } else {
@@ -8350,8 +8333,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                         )
                         .into_element()
                     } else {
-                        collect::tree::file(drop_shell, root.clone(), drop_path, button)
-                            .into_element()
+                        button.into_element()
                     }
                 })),
         )
@@ -8629,7 +8611,6 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
         mode.as_str(),
         "" | "folder"
             | compare_docs::PANEL
-            | collect::PANEL
             | goto_line::PANEL
             | text_transform_panel::PANEL
             | language_picker::PANEL
