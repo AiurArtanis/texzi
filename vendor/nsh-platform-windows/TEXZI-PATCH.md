@@ -411,3 +411,17 @@ the OS request without reading text or returning window identities.
 For a guarded first show, defer reentrant state reports until the
 original foreground check decides the sole request. Keep only a weak
 reference during ShowWindow so cancellation cannot resurrect a guard.
+
+### Long mixed-script DirectWrite cost (#129, #279)
+
+Keep DirectWrite for all glyphs, wrapping and metrics. A long, single-style,
+leading LTR leaf with a small independent-scalar alphabet may use bounded
+native layouts. Wrapped joins require a measured space break and matching
+overlap. Leave unwrapped text on its existing path, including long single
+lines. Fall back to the whole layout for custom spacing, complex context,
+clipping, uncertain joins and native call failures. Storage is confined to one prepared text. Never retain an
+unrelated document, a previous revision or a previous soft-wrap width.
+
+Check text::long_ltr against the native whole layout before changing these
+limits. Compare the mounted single_markdown_paragraph_edit_and_undo and
+single_line_source_scale opt-in fixtures under the same profile.
