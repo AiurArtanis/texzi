@@ -1158,7 +1158,7 @@ impl Pen {
 }
 
 /// A source row remains one logical line. These are paint boundaries at
-/// ordinary spaces between independent words, never editor positions.
+/// ordinary spaces or backed by a native glyph check, never editor positions.
 #[derive(Clone, PartialEq)]
 pub(super) struct HorizontalStops(Vec<(usize, f32)>);
 
@@ -1191,6 +1191,14 @@ impl HorizontalStops {
 
 impl DisplayMap {
     pub(super) fn horizontal_stops(&self, text: &str) -> Option<HorizontalStops> {
+        self.paint_stops(text, false)
+    }
+
+    pub(super) fn checked_stops(&self, text: &str) -> Option<HorizontalStops> {
+        self.paint_stops(text, true)
+    }
+
+    fn paint_stops(&self, text: &str, checked: bool) -> Option<HorizontalStops> {
         if self.wrap_width.is_some() || text.len() < 65536 {
             return None;
         }
@@ -1201,8 +1209,9 @@ impl DisplayMap {
             if !matches!(ch,' '..='~'|'\u{4e00}'..='\u{9fff}') {
                 return None;
             }
-            if after_space
-                && (ch.is_ascii_alphanumeric() || matches!(ch, '\u{4e00}'..='\u{9fff}'))
+            if (checked
+                || after_space
+                    && (ch.is_ascii_alphanumeric() || matches!(ch, '\u{4e00}'..='\u{9fff}')))
                 && pen.position() - stops.last()?.1 >= 128.
             {
                 stops.push((at, pen.position()));

@@ -429,6 +429,18 @@ Check text::long_ltr against the native whole layout before changing these
 limits. Compare the mounted single_markdown_paragraph_edit_and_undo and
 single_line_source_scale opt-in fixtures under the same profile.
 
+### Unbroken source paint windows (#282)
+
+The editor can ask DWriteTextEngine::source_window to verify a plain
+unwrapped row. Compare every scalar's native font face, size, cluster
+index, glyph, advance and offsets against the complete native row.
+Retain at most 256 distinct scalar shapes. Do not cache the text or its
+full layout. Unknowns, substitutions, repeated clusters and direction
+changes refuse the window. Keep the normal path for other editors.
+
+Check native_source_end_hit_on_long_rows with the real canvas provider,
+including End, insertion and deletion, middle hit, Home and first deletion.
+
 ## Registered chord for first draft presentation (#164)
 
 Expose the registered virtual key and modifier mask from the existing native

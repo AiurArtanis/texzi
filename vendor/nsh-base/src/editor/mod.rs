@@ -133,6 +133,15 @@ pub struct EditorScrollAnchor {
 #[derive(Clone, Copy)]
 pub struct EditorTextAdvance(pub fn(&nsh_core::canvas::CanvasFont, &str) -> Points);
 
+/// A native shape check scoped to one source row and font.
+pub type EditorWindowCheck = std::rc::Rc<dyn Fn(&str) -> bool>;
+
+/// Optional native checker for a long unwrapped token without word breaks.
+#[derive(Clone, Copy)]
+pub struct EditorTextWindow(
+    pub fn(&nsh_core::canvas::CanvasFont, &str) -> Option<EditorWindowCheck>,
+);
+
 /// Identifies the mounted foreground text of an opted-in document row to the
 /// native painter. Each live row has its own ID, independent of accessibility.
 pub const DOCUMENT_ROW_NATIVE_PREFIX: &str = "texzi.editor.document-ink.";

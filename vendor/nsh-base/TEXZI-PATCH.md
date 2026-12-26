@@ -316,3 +316,10 @@ dirtied the layout, there are no folds and the row count agrees. Preserve
 the reflow anchor and existing notifications. The direct index used above
 20,000 lines keeps its original update path. Exercise both sides with
 source_width_feedback_around_eager_threshold and the offscreen tail test.
+
+For very long unbroken tokens the host may additionally provide
+EditorTextWindow. The same unwrapped single-span rules apply. Require the
+host's whole-row shape witness and an exact check of each paint fragment,
+including both overscan margins. A rejected check returns the original
+full row. The checker is scoped to one row and font. No data moves to the
+buffer, input sink, selection, accessibility name or save path.

@@ -11,6 +11,9 @@ thread_local! {
 #[component]
 fn SourceScaleFixture() -> impl IntoElement {
     if NATIVE_ADVANCE.take() {
+        provide_context(nsh_base::editor::EditorTextWindow(
+            DWriteTextEngine::source_window,
+        ));
         provide_context(nsh_base::editor::EditorTextAdvance(|font, text| {
             thread_local! {
                 static ENGINE: DWriteTextEngine = DWriteTextEngine::default();
@@ -541,6 +544,7 @@ fn native_source_end_hit_on_long_rows() {
         .unwrap();
     let _entered = rt.enter();
     let mut misses = Vec::new();
+    let filter = std::env::var("TEXZI_TEST_NATIVE_CASE").ok();
     for (name, mut raw) in [
         (
             "words",
@@ -553,7 +557,18 @@ fn native_source_end_hit_on_long_rows() {
         ),
         ("latin", "abcdefghijklmnopqrstuvwxyz".repeat(50_000)),
         ("han", "行至水穷处坐看云起时".repeat(44_000)),
+        (
+            "code",
+            "let result = call(index + 31); // abcdefghijklmnop ".repeat(25_000),
+        ),
+        (
+            "mixed",
+            "测试:abcdefghijklmnopqrstuvwxyz,汉字;".repeat(32_000),
+        ),
     ] {
+        if filter.as_ref().is_some_and(|pick| pick != name) {
+            continue;
+        }
         SAMPLE.with(|s| s.replace(raw.clone()));
         NATIVE_ADVANCE.set(true);
         let window = Size::new(px(960.), px(640.));
@@ -584,7 +599,9 @@ fn native_source_end_hit_on_long_rows() {
         SAMPLE.with(|s| s.take());
         let (_shell, doc) = MOUNTED.with(|f| f.take().unwrap());
         let mut leaf = latest.expect("initial row");
-        for step in 0..4 {
+        let start_x = core.measure(leaf.0).unwrap().page.x.0;
+        let half = raw.encode_utf16().count() as u32 / 2;
+        for step in 0..6 {
             let file = doc.clone();
             let t = Instant::now();
             inspect(&mut core, move || {
@@ -593,7 +610,13 @@ fn native_source_end_hit_on_long_rows() {
                     0 => api.run(EditorCommand::MoveLineEnd),
                     1 => api.insert("X".into()),
                     2 => api.run(EditorCommand::DeleteBackward),
-                    _ => api.run(EditorCommand::MoveLineStart),
+                    3 => {
+                        let position = EditorPosition::new(0, half);
+                        api.set_selections(vec![EditorSelection::caret(position)]);
+                        api.reveal_position(position, true);
+                    }
+                    4 => api.run(EditorCommand::MoveLineStart),
+                    _ => api.run(EditorCommand::DeleteForward),
                 }
             });
             settle_layout(&mut core, |item| {
@@ -614,7 +637,12 @@ fn native_source_end_hit_on_long_rows() {
             if step == 2 {
                 assert_eq!(raw.pop(), Some('X'));
             }
+            if step == 5 {
+                raw.remove(0);
+            }
             let units = if step == 3 {
+                half
+            } else if step > 3 {
                 0
             } else {
                 raw.encode_utf16().count() as u32
@@ -626,9 +654,16 @@ fn native_source_end_hit_on_long_rows() {
                     api.selections(),
                     [EditorSelection::caret(EditorPosition::new(0, units))]
                 );
-                let caret = api
-                    .caret_bounds()
-                    .map(|b| b.page_bounds.origin.x.0 + b.page_bounds.size.width.0 / 2.);
+                // The headless pump does not acknowledge native scrolling. Both
+                // ranges share the same page origin, which cancels out here.
+                let zero = EditorPosition::new(0, 0);
+                let x0 = api.range_bounds(nsh_base::editor::EditorRange::new(zero, zero))[0]
+                    .page_bounds
+                    .origin
+                    .x
+                    .0;
+                let bounds = api.caret_bounds().unwrap().page_bounds;
+                let caret = bounds.origin.x.0 + bounds.size.width.0 / 2. - x0;
                 (
                     file.source.snapshot().unwrap(),
                     api.scroll_offset().x.0,
@@ -642,7 +677,7 @@ fn native_source_end_hit_on_long_rows() {
             assert_eq!(lines.len(), 1);
             let line = &lines[0];
             let right = page.x.0 + line.x.0 + line.width.0;
-            let probe = caret.unwrap_or(910.);
+            let probe = start_x + (caret - scroll);
             let hit = engine
                 .hit_test(
                     layout,
@@ -657,19 +692,25 @@ fn native_source_end_hit_on_long_rows() {
                 .offset;
             let n = text.text.encode_utf16().count() as u32;
             eprintln!(
-                "SOURCE_NATIVE name={name} step={step} mount_us={mounted} elapsed_us={elapsed} units={units} paint_units={n} line_end={} x={right} scroll={scroll} caret={caret:?} hit={hit} end_hit={end_hit}",
+                "SOURCE_NATIVE name={name} step={step} mount_us={mounted} elapsed_us={elapsed} units={units} paint_units={n} line_end={} x={right} scroll={scroll} caret={probe} hit={hit} end_hit={end_hit}",
                 line.end
             );
-            if step != 3 {
+            if step < 3 {
                 assert!(raw.ends_with(text.text.as_str()));
-                if !(760.0..=960.0).contains(&right)
-                    || n != line.end
-                    || end_hit != n
-                    || (caret.is_some() && hit != n)
-                {
+                if !(760.0..=960.0).contains(&right) || n != line.end || end_hit != n || hit != n {
                     misses.push((name, step));
                 }
+            } else if step == 3 {
+                let logical = raw.encode_utf16().collect::<Vec<_>>();
+                let painted = text.text.encode_utf16().collect::<Vec<_>>();
+                let at = units.checked_sub(hit).expect("no hit before start") as usize;
+                assert!(
+                    logical[at..].starts_with(&painted),
+                    "wrong midpoint hit {name} at {at}"
+                );
+                assert!((320.0..=960.0).contains(&probe));
             } else {
+                assert_eq!(hit, 0);
                 assert!(raw.starts_with(text.text.as_str()));
                 assert_eq!(scroll, 0.);
             }

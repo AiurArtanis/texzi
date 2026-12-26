@@ -29,6 +29,7 @@ mod long_ltr;
 #[cfg(test)]
 mod mixed_font_tests;
 mod source_ink;
+mod source_window;
 mod span_fallback;
 
 use std::{
