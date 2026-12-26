@@ -1,5 +1,5 @@
 use super::*;
-use nsh_base::editor::{EditorPosition, EditorRange};
+use nsh_base::editor::EditorPosition;
 use nsh_base::rich_editor::state::Affinity;
 use nsh_base::rich_editor::view::RichReadingAnchor;
 use nsh_core::{LayoutAnimation, LayoutCurve, LayoutTransition};
@@ -159,13 +159,7 @@ impl PortableReadingAnchor {
 
 fn source_anchor(api: &EditorApi) -> Option<ReadingAnchor> {
     let position = api.visible_range().start;
-    let offset = api
-        .range_bounds(EditorRange::new(position, position))
-        .first()?
-        .bounds
-        .origin
-        .y
-        .0;
+    let offset = api.viewport_row_top(position)?;
     Some(ReadingAnchor::Source { position, offset })
 }
 
@@ -175,11 +169,7 @@ fn restore_anchor(doc: &Document, anchor: &ReadingAnchor) -> bool {
             let Some(api) = doc.reference.api::<EditorApi>() else {
                 return false;
             };
-            let Some(now) = api
-                .range_bounds(EditorRange::new(position, position))
-                .first()
-                .map(|box_| box_.bounds.origin.y.0)
-            else {
+            let Some(now) = api.viewport_row_top(position) else {
                 return false;
             };
             let previous = api.scroll_offset();

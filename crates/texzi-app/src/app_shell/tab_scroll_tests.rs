@@ -538,3 +538,129 @@ fn shared_text_panes_keep_independent_carets_and_scroll_in_both_layouts() {
 }
 
 mod position;
+
+#[test]
+fn existing_receiver_preserves_source_viewport_after_first_layout() {
+    use session_recovery::EditorHandoff;
+    TEST_RICH.set(false);
+    TEST_SPLIT.set(None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(654.), px(578.));
+    // The native scroll may land before or after the first row measurement.
+    // Exercise both orders with two independently mounted workbenches.
+    let mount = |apply_initial| {
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<TabScrollWorkbench>(|| ()));
+        let mut m = Mounts {
+            apply_initial,
+            ..Default::default()
+        };
+        m.pump(&mut core);
+        (core, m)
+    };
+    for (y, line, immediate) in [
+        (0., 12, false),
+        (162., 18, false),
+        (324., 26, false),
+        (324., 26, true),
+    ] {
+        let (mut from, mut a) = mount(true);
+        let body = (1..=44)
+            .map(|i| match i {
+                26 => "左🧭甲右乙".to_string(),
+                27 => "末尾不改".to_string(),
+                _ => i.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        inspect(&mut from, move |s| {
+            let source = NativeView::recover_file(
+                body.into(),
+                settings::new_document_format("utf-8", "LF").0,
+                texzi_document::Eol::Lf,
+                None,
+                None,
+            )
+            .unwrap();
+            let d = s.add_with_mode(source, None, Some(false));
+            d.wrap.set(Some(false));
+            s.activate_primary(d.id);
+        });
+        a.pump(&mut from);
+        inspect(&mut from, move |s| {
+            s.current()
+                .unwrap()
+                .source
+                .go_to_line_column(line, if line == 26 { 4 } else { 1 })
+                .unwrap()
+        });
+        a.pump(&mut from);
+        inspect(&mut from, move |s| {
+            s.current()
+                .unwrap()
+                .reference
+                .api::<EditorApi>()
+                .unwrap()
+                .set_scroll_offset(point(px(0.), px(y)))
+        });
+        a.pump(&mut from);
+        for &(id, p) in &a.scrolls {
+            if y > 0. && p.y == px(y) {
+                acknowledge_scroll(&mut from, id, p);
+            }
+        }
+        a.pump(&mut from);
+        let sample = |s: Rc<Shell>| {
+            let d = s.current().unwrap();
+            let api = d.reference.api::<EditorApi>().unwrap();
+            (
+                api.scroll_offset().y,
+                api.visible_range().start,
+                api.viewport_caret_top(),
+                d.gate.recovery_selection().unwrap(),
+            )
+        };
+        let before = inspect(&mut from, sample);
+        assert_eq!(before.0, px(y));
+        assert!(before.2.is_some());
+        let (state, body) = inspect(&mut from, |s| {
+            EditorHandoff::capture(&s.current().unwrap()).unwrap()
+        });
+        let (mut to, mut b) = mount(immediate);
+        let state = inspect(&mut to, move |s| {
+            s.handoff_pending.set(true);
+            let doc = state.attach(&s, None, None, body).unwrap();
+            s.docs.update(|all| all.push(doc.clone()));
+            s.activate_primary(doc.id);
+            state
+        });
+        b.pump(&mut to);
+        for &(id, p) in &b.initial_scrolls {
+            if y > 0. && p.y == px(y) {
+                acknowledge_scroll(&mut to, id, p);
+            }
+        }
+        b.pump(&mut to);
+        assert_eq!(inspect(&mut to, sample), before);
+        inspect(&mut to, move |s| {
+            state.view.restore_reading_anchor(&s.current().unwrap())
+        });
+        b.pump(&mut to);
+        assert_eq!(inspect(&mut to, sample), before);
+        inspect(&mut to, |s| {
+            s.handoff_pending.set(false);
+            s.restore_editor_focus();
+        });
+        b.pump(&mut to);
+        assert_eq!(inspect(&mut to, sample), before);
+    }
+}

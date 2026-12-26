@@ -887,6 +887,17 @@ impl EditorApi {
         self.ed.reveal_position(position, center);
     }
 
+    /// Signed row position in the current text viewport. Unlike pointer
+    /// bounds this cannot mix a pre-scroll measurement with a seeded offset.
+    pub fn viewport_row_top(&self, position: EditorPosition) -> Option<f32> {
+        if self.ed.viewport.get_untracked().height <= px(0.) {
+            return None;
+        }
+        let state = self.ed.st.borrow();
+        let point = state.caret_point(state.offset_of(position));
+        Some((self.ed.rows_top.get_untracked() + point.y - self.ed.scroll_y.get_untracked()).0)
+    }
+
     /// The visible primary caret's distance from the top of the viewport.
     pub fn viewport_caret_top(&self) -> Option<f32> {
         self.ed.viewport_caret_top()
