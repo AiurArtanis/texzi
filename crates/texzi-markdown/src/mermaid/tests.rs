@@ -1,0 +1,126 @@
+use super::*;
+
+fn render(body: &str, dark: bool) -> Result<Diagram, Diagnostic> {
+    Request::new(&format!("~~~Mermaid\n{body}\n~~~"), 3, 5, dark)?.render()
+}
+
+#[test]
+fn authored_fence_and_result_identity_follow_exact_utf8_bytes() {
+    for eol in ["\n", "\r\n"] {
+        let input =
+            "🙂\n\n~~~~Mermaid option\nflowchart TD\n  A-->B\n~~~~\n\n尾".replace('\n', eol);
+        let begin = input.find("~~~~").unwrap();
+        let end = input.rfind("~~~~").unwrap() + 4;
+        let range = fence_at(&input, input.find('A').unwrap()).unwrap();
+        assert_eq!(range, begin..end);
+        let fence = &input[range.clone()];
+        let request = Request::new(fence, begin, 7, false).unwrap();
+        assert_eq!(request.source_range(), range);
+        assert_eq!(
+            &input[request.body_range()],
+            "flowchart TD\n  A-->B\n".replace('\n', eol)
+        );
+        assert!(request.matches(fence, begin, 7, false));
+        assert!(!request.matches(&fence.replace("B", "C"), begin, 7, false));
+        assert!(!request.matches(fence, begin + 1, 7, false));
+        assert!(!request.matches(fence, begin, 8, false));
+        assert!(!request.matches(fence, begin, 7, true));
+        assert!(fence_at(&input, 1).is_none());
+        assert!(fence_at(&input, input.len()).is_none());
+    }
+    let ticks = "\u{60}".repeat(3);
+    let code = format!("{ticks}mermaid\nmindmap\n  本文\n{ticks}");
+    assert_eq!(fence_at(&code, 1), Some(0..code.len()));
+    let literal = format!("{ticks}\u{60}md\n{code}\n{ticks}\u{60}");
+    assert_eq!(fence_at(&literal, literal.find("mindmap").unwrap()), None);
+    for (raw, reason) in [
+        ("~~~mermaid\nmindmap\n~~", Diagnostic::Unclosed),
+        ("~~~mermaid\n~~~\nextra", Diagnostic::Invalid),
+        ("~~~mermaidx\n~~~", Diagnostic::NotMermaid),
+        ("    ~~~mermaid\n~~~", Diagnostic::NotMermaid),
+    ] {
+        assert_eq!(Request::new(raw, 0, 0, false).err(), Some(reason));
+    }
+}
+
+#[test]
+fn three_languages_use_literal_themes_and_reject_active_and_oversized_inputs() {
+    for (body, kind) in [
+        (
+            "graph TD\n A[中文长标签从这里开始] --> B[结果]",
+            Kind::Flowchart,
+        ),
+        (
+            "sequenceDiagram\n 用户->>服务: 中文长标签从这里开始",
+            Kind::Sequence,
+        ),
+        ("mindmap\n  核心\n    中文长标签从这里开始", Kind::Mindmap),
+    ] {
+        let light = render(body, false).unwrap();
+        let dark = render(body, true).unwrap();
+        assert_ne!(light.svg, dark.svg);
+        for d in [light, dark] {
+            let svg = std::str::from_utf8(&d.svg).unwrap();
+            assert_eq!(d.kind, kind);
+            assert!(d.width > 0. && d.height > 0.);
+            assert!(
+                svg.contains("中文") && svg.contains("Microsoft YaHei UI") && !svg.contains("var("),
+                "{svg}"
+            );
+        }
+    }
+    assert_eq!(
+        render("pie\n \"One\" : 1", false).unwrap_err(),
+        Diagnostic::Unsupported
+    );
+    assert!(render("flowchart TD\n A[unfinished", false).is_err());
+    assert_eq!(
+        render("%%{init: {}}%%\ngraph LR\n A-->B", false).unwrap_err(),
+        Diagnostic::Unsafe
+    );
+    let linked = render(
+        "flowchart LR\n A-->B\n click A \"https://example.invalid\"",
+        false,
+    )
+    .unwrap();
+    let svg = std::str::from_utf8(&linked.svg).unwrap();
+    assert!(!svg.contains("href=") && !svg.contains("example.invalid"));
+    assert_eq!(
+        render(&"中".repeat(6000), false).unwrap_err(),
+        Diagnostic::TooLarge
+    );
+    assert_eq!(
+        render(&format!("graph LR\n{}", "A-->B\n".repeat(130)), false).unwrap_err(),
+        Diagnostic::TooLarge
+    );
+    let a = Permit::acquire().unwrap();
+    let b = Permit::acquire().unwrap();
+    assert_eq!(
+        render("graph LR\n A-->B", false).unwrap_err(),
+        Diagnostic::Busy
+    );
+    drop((a, b));
+    assert!(render("graph LR\n A-->B", false).is_ok());
+}
+
+#[test]
+fn preview_rejects_script_local_file_external_and_css_resources() {
+    for inner in [
+        r#"<a href="file:/x"/>"#,
+        r#"<image href="data:image/png;base64,AA=="/>"#,
+        "<script/>",
+        r#"<path onclick="alert(1)"/>"#,
+        "<foreignObject/>",
+        r#"<circle style="fill:url(https://example.invalid)"/>"#,
+        r#"<style>@import "a.css"</style>"#,
+        r#"<use href="foo.svg#bar"/>"#,
+        "<animateTransform/>",
+        r#"<set attributeName="href"/>"#,
+    ] {
+        assert!(
+            !is_static_svg(format!("<svg>{inner}</svg>").as_bytes()),
+            "{inner}"
+        );
+    }
+    assert!(is_static_svg(br##"<svg><use href="#shape"/></svg>"##));
+}

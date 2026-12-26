@@ -46,6 +46,8 @@ mod rich_links;
 #[cfg(windows)]
 mod settings;
 mod shortcuts;
+#[cfg(windows)]
+mod static_svg;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;
 #[cfg(windows)]
