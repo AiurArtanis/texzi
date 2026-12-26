@@ -317,3 +317,148 @@ fn reading_bookmarks_persist_notes_without_body_and_do_not_follow_a_replacement_
     fs::remove_file(saved.with_file_name("settings.lock")).unwrap();
     fs::remove_file(saved).unwrap();
 }
+
+#[test]
+fn reading_split_settings_keeps_the_first_source_row_instead_of_the_blurred_caret() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let raw = (1..=35)
+        .map(|i| format!("章节{i:02} {}\n\n", "春夏秋冬，四季有序。".repeat(6)))
+        .collect::<String>();
+    let file = FixtureFile::new(&raw);
+    let (mut m, shell, left) = mount(&file.0, &runtime);
+    m.core.set_viewport(Size::new(px(960.), px(640.)));
+    let s = shell.clone();
+    observe(&mut m, move || {
+        s.sidebar.set(false);
+        assert!(
+            s.settings
+                .apply(crate::settings::FONT_SIZE, None, Some(16.into()))
+        );
+    });
+    m.pump();
+    focus_input(&mut m);
+    switch_rich(&mut m, &left);
+    m.key_in("pagedown", true);
+    let s = shell.clone();
+    let right = observe(&mut m, move || {
+        s.split_editor(false);
+        s.visible_split().unwrap()
+    });
+    m.pump();
+    let d = right.clone();
+    let sink = observe(&mut m, move || {
+        assert!(!d.displayed_rich());
+        d.reference
+            .api::<EditorApi>()
+            .unwrap()
+            .input_node()
+            .unwrap()
+    });
+    let focus = |m: &mut Mounted, active| {
+        m.core.set_states(
+            sink,
+            if active {
+                nsh_core::tailwind::state::FOCUSED
+            } else {
+                0
+            },
+        );
+        m.event(
+            sink,
+            if active {
+                EventKind::Focus
+            } else {
+                EventKind::Blur
+            },
+            EventPayload::None,
+        );
+    };
+    focus(&mut m, true);
+    let scroll = *m
+        .scroll_content
+        .iter()
+        .filter(|(id, _)| m.core.measure(**id).is_some_and(|b| b.page.x.0 > 450.))
+        .max_by_key(|(_, content)| content.height.0 as i32)
+        .unwrap()
+        .0;
+    let acknowledge = |m: &mut Mounted| {
+        let d = right.clone();
+        let offset = observe(m, move || {
+            d.reference.api::<EditorApi>().unwrap().scroll_offset()
+        });
+        crate::app_shell::tab_scroll_tests::acknowledge_scroll(&mut m.core, scroll, offset);
+        m.pump();
+    };
+    for _ in 0..2 {
+        m.key_in("pagedown", true);
+        acknowledge(&mut m);
+    }
+    let sample = |m: &mut Mounted| {
+        acknowledge(m);
+        let (l, r) = (left.clone(), right.clone());
+        observe(m, move || {
+            let api = r.reference.api::<EditorApi>().unwrap();
+            let other = l.reference.api::<EditorApi>().unwrap();
+            assert_eq!(other.visible_range().start.line, 0);
+            let offset = api.scroll_offset();
+            let at = api.visible_range().start;
+            eprintln!(
+                "first={at:?} scroll={offset:?} caret_y={:?} selection={:?}",
+                api.viewport_caret_top(),
+                api.selections()
+            );
+            (at, api.viewport_caret_top(), api.selections())
+        })
+    };
+    let (first, caret, selection) = sample(&mut m);
+    assert!(first.line > 0 && caret.is_some());
+    for size in [20, 16] {
+        let s = shell.clone();
+        observe(&mut m, move || s.show_settings());
+        m.pump();
+        focus(&mut m, false);
+        let s = shell.clone();
+        observe(&mut m, move || {
+            assert!(
+                s.settings
+                    .apply(crate::settings::FONT_SIZE, None, Some(size.into()))
+            )
+        });
+        m.pump();
+        let s = shell.clone();
+        observe(&mut m, move || s.dismiss_settings(true));
+        m.pump();
+        focus(&mut m, true);
+        let (at, _, after) = sample(&mut m);
+        assert_eq!(after, selection);
+        assert_eq!(at.line, first.line, "settings {size}px");
+    }
+    // A live editor that still owns keyboard focus must continue following its caret.
+    m.key_in("pagedown", true);
+    let before = sample(&mut m).1.unwrap();
+    let s = shell.clone();
+    observe(&mut m, move || {
+        assert!(
+            s.settings
+                .apply(crate::settings::FONT_SIZE, None, Some(20.into()))
+        )
+    });
+    m.pump();
+    let after = sample(&mut m).1.unwrap();
+    assert!((after - before).abs() <= 1.);
+    let d = right.clone();
+    observe(&mut m, move || {
+        d.reference
+            .api::<EditorApi>()
+            .unwrap()
+            .set_scroll_offset(point(px(0.), px(120.)))
+    });
+    assert!(sample(&mut m).0.line < first.line);
+    assert_eq!(history(&right), (0, 0));
+    assert_eq!(body_bytes(&mut m, &right), raw.as_bytes());
+    assert_eq!(fs::read(&file.0).unwrap(), raw.as_bytes());
+}

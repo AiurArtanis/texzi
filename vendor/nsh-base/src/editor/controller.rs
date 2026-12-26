@@ -449,7 +449,10 @@ impl Ed {
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
             if st.font != font {
-                let offset = ed.reflow_position(&mut st, true, |st| {
+                // While settings owns focus, a visible caret in the inactive
+                // editor must not displace the first row the user was reading.
+                let editing = ed.focused.get_untracked();
+                let offset = ed.reflow_position(&mut st, editing, |st| {
                     st.display.set_measure(measurer(&font));
                     st.font = font;
                     st.relayout();
