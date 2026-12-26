@@ -519,6 +519,9 @@ fn restored_table_caret_reveals_only_its_column_once_before_input() {
             );
         };
         assert_eq!((target, y), (table, 0.));
+        // Offscreen column text may mount only on native scroll feedback.
+        core.set_scroll_offset(table, Point::new(px(x), px(0.)), 0);
+        mounted.flush(&mut core);
         let header = mounted.table_headers[&10];
         let mut left = 0.;
         let mut node = header;
@@ -532,10 +535,8 @@ fn restored_table_caret_reveals_only_its_column_once_before_input() {
             "column {left}..{}, requested {x} for {viewport}",
             left + width
         );
-        for offset in [x, 0.] {
-            core.set_scroll_offset(table, Point::new(px(offset), px(0.)), 0);
-            mounted.flush(&mut core);
-        }
+        core.set_scroll_offset(table, Point::new(px(0.), px(0.)), 0);
+        mounted.flush(&mut core);
         core.set_viewport(Size::new(px(460.), window.height));
         mounted.flush(&mut core);
         assert_eq!(

@@ -332,8 +332,8 @@ workbench tests after rebasing.
 ## Restored Markdown table caret (#298)
 
 The first layout of a mounted Markdown editor may already have a collapsed
-text selection in a wide table. Once its text geometry, cell and horizontal
-viewport are available, use the existing cell reveal once for that view.
+text selection in a wide table. Use the measured cell and horizontal viewport
+for one reveal. Only oversized cells require shaped caret geometry.
 Preserve the document's vertical reading position. Selection changes, edits,
 composition, an explicit reveal or a nonzero table offset supersede this
 initial request. No session transaction or Markdown mapping changes.

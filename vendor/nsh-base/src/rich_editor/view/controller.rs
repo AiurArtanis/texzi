@@ -3607,21 +3607,38 @@ impl Rv {
                 .get(&table)
                 .and_then(|h| h.node())
                 .is_none()
-            || !node_box(&self.tree.borrow(), &geo, &state, cell.pos)
-                .is_some_and(|b| b.size.width > px(0.) && b.size.height > px(0.))
-            || !geo
-                .text_at(sel.head())
-                .and_then(|id| geo.text_box(id))
-                .is_some_and(|(_, t)| t.owner.is_some() && t.geometry.is_some())
         {
             return true;
         }
-        let Some(caret) = geo.caret_rect(sel.head(), sel.affinity()) else {
+        let Some(bounds) = node_box(&self.tree.borrow(), &geo, &state, cell.pos) else {
             return true;
         };
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return true;
+        }
+        // Offscreen columns can have real cell frames but no shaped lines
+        // until they enter the horizontal viewport. Reveal the whole cell
+        // when it fits; reserve exact caret geometry for oversized cells.
+        let target = if bounds.size.width <= *width {
+            bounds
+        } else {
+            if !geo
+                .text_at(sel.head())
+                .and_then(|id| geo.text_box(id))
+                .is_some_and(|(_, t)| t.owner.is_some() && t.geometry.is_some())
+            {
+                return true;
+            }
+            let Some(caret) = geo.caret_rect(sel.head(), sel.affinity()) else {
+                return true;
+            };
+            caret
+        };
         drop(geo);
-        if self.viewport_caret_top().is_some() {
-            self.scroll_selected_cell(&state, caret);
+        let (inset, size) = self.visible_viewport();
+        let top = self.scroll_y.get_untracked() + inset;
+        if target.origin.y < top + size.height && target.bottom() > top {
+            self.scroll_selected_cell(&state, target);
         }
         false
     }
