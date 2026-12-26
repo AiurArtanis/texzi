@@ -997,7 +997,7 @@ def drive():
                   direction="down",amount=3,delivery_mode="foreground")
         params=dict(name="run_steps",arguments=dict(session="native-check",pid=pid,window_id=main,
             delivery_mode="foreground",foreground_fallback=False,steps=[dict(tool="scroll",args=args)],
-            observe=dict(tree_format="elements",max_elements=1500,include_screenshot=True,max_image_dimension=0)))
+            observe=dict(tree_format="elements",max_elements=1500,include_screenshot=True,max_image_dimension=0,since=None)))
         require(single(),"other-window")
         own_point(last[0][3],last[0][2])
         before=cursor()
