@@ -266,3 +266,11 @@ Unicode line separators that Ropey treats differently, folds and wrapping
 use explicit rows. Count non-LF separators by UTF-8 chunk during full
 snapshot installation. Check the display tests and opt-in mounted
 large_source_mount_resize_and_edit with the same build before and after.
+
+## Markdown table hover
+
+Share the hovered table/row lookup between an editor's cell backgrounds.
+The memo belongs to the editor, so removing the first cell cannot detach
+its observers. It follows the hovered cell, document and selection like
+the grip overlay. No change to selection, geometry or pointer targeting.
+Check table_header_fill_tests and large_table_hover_tracks_the_current_row.
