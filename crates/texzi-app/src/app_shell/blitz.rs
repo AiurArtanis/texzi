@@ -4093,6 +4093,8 @@ mod tests {
                         texzi_document::InputKind::Structural,
                     )
                     .unwrap();
+                // edit_scoped returns the update; the editing caller publishes it.
+                b.source.notify();
             });
             m.pump();
             assert!(!m.controls["回填"].1);
