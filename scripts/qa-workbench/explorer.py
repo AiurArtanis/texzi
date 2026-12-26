@@ -413,7 +413,7 @@ def pixel_anchor(before, after, png):
 
 
 def witnessed_tab(before):
-    # One in-memory, full-resolution Texzi-only frame. Never capture Explorer.
+    # One in-memory, full-resolution Texzi-only frame. No Explorer data in this function.
     require(target_window() == main and before["pid"] == pid and before["window_id"] == main)
     owns(main, pid, process)
     reply = call("get_window_state", pid=pid, window_id=main, tree_format="elements",
@@ -532,6 +532,60 @@ def selected_pair(pair):
 
 
 
+import zlib
+def rgb_rows(data, width, height):
+    # Decode the private in-memory WGC PNG stream. Only approved fixture regions may leave the observer.
+    require(data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) <= 8000000)
+    require(0 < width <= 4096 and 0 < height <= 2304 and width*height <= 8400000)
+    pos = 8
+    compressed = bytearray()
+    channels = None
+    while pos < len(data):
+        n, kind = struct.unpack_from(">I4s",data,pos)
+        pos += 8
+        require(pos+n+4<=len(data) and zlib.crc32(data[pos-4:pos+n])==int.from_bytes(data[pos+n:pos+n+4],"big"))
+        chunk=data[pos:pos+n]
+        if kind == b"IHDR":
+            require(pos==16 and n==13)
+            w,h,depth,color,comp,filt,inter=struct.unpack(">IIBBBBB",chunk)
+            require((w,h)==(width,height) and (depth,comp,filt,inter)==(8,0,0,0) and color in (6,2))
+            channels=4 if color==6 else 3
+        if kind == b"IDAT":
+            compressed.extend(chunk)
+        pos+=n+4
+        if kind == b"IEND":break
+    require(pos==len(data) and kind==b"IEND" and channels)
+    stride=width*channels
+    limit=height*(stride+1)
+    z=zlib.decompressobj()
+    buf=z.decompress(compressed,limit+1)
+    require(len(buf)==limit and z.eof and not z.unused_data)
+    prior=bytes(stride)
+    for i in range(0,limit,stride+1):
+        mode=buf[i]
+        cur=bytearray(buf[i+1:i+stride+1])
+        if mode==2:
+            cur=bytearray((a+b)&255 for a,b in zip(cur,prior))
+        elif mode in (1,3,4):
+            for j,x in enumerate(cur):
+                left=cur[j-channels] if j>=channels else 0
+                if mode==1:
+                    predictor=left
+                elif mode==3:
+                    predictor=(left+prior[j])//2
+                else:
+                    up=prior[j]
+                    ul=prior[j-channels] if j>=channels else 0
+                    pa,pb,pc=abs(up-ul),abs(left-ul),abs(up+left-2*ul)
+                    predictor=left if pa<=pb and pa<=pc else (up if pb<=pc else ul)
+                cur[j]=(x+predictor)&255
+        else:
+            require(mode==0)
+        yield channels,cur
+        prior=cur
+
+
+
 def control(observed, owner, hwnd, handle):
     # Only after freezing product readback. Neither open files nor use
     # coordinates in Explorer. Never give a foreign folder the foreground.
@@ -562,7 +616,69 @@ def control(observed, owner, hwnd, handle):
                     and user.IsChild(c.c_void_p(hwnd),c.c_void_p(info.focus))
                     and class_name(info.focus) in ('DirectUIHWND','SysListView32')
                     and user.GetForegroundWindow()==hwnd)
+    layout=[]
+    def measure(tag):
+        prior,base=observed()
+        require(active() and eligible_list(base),"before-measure")
+        require(new_folder()==(owner,hwnd) and user.IsWindowEnabled(c.c_void_p(hwnd)))
+        owns(hwnd,owner,handle)
+        reply=call("get_window_state",pid=owner,window_id=hwnd,tree_format="elements",
+                   include_screenshot=True,max_image_dimension=0,max_elements=1400,timeout_ms=5000)
+        owns(hwnd,owner,handle)
+        require(active() and new_folder()==(owner,hwnd),"during-measure")
+        tree=reply["structuredContent"]
+        require(all(tree[k]==prior[k] for k in ("pid","window_id","window_title","window_bounds")))
+        require(tree.get("elements_complete") and not tree.get("truncated") and tree["coordinate_frame"]=="window")
+        require(tree.get("capture_id") and selection(tree)==base)
+        pic,=[r for r in reply["content"] if r["type"]=="image"]
+        require(pic["mimeType"]=="image/png")
+        w,h=tree["screenshot_width"],tree["screenshot_height"]
+        dx,dy=tree["window_bounds"]["width"]-w,tree["window_bounds"]["height"]-h
+        result["border"]=[dx,dy]
+        require(0<=dx<=32 and 0<=dy<=32,"non-device-frame")
+        def items(t):
+            for file in (west,neighbor):
+                row,=[r for r in t["elements"] if r["role"] in ("ListItem","DataItem")
+                      and not r.get("offscreen") and r.get("label") in (file.name,file.stem)]
+                yield row
+        tiles=[]
+        for row,old in zip(items(tree),items(prior)):
+            screen,local=row["frame"],row["screenshot_frame"]
+            require(screen==old["frame"] and screen["w"]==local["w"] and screen["h"]==local["h"],"inconsistent-frame")
+            x,y=local["x"],local["y"]
+            require(0<=screen["x"]-x-tree["window_bounds"]["x"]<=dx
+                    and 0<=screen["y"]-y-tree["window_bounds"]["y"]<=dy,"coordinate-offset")
+            require(0<=x and y>=25 and local["w"]>=80 and local["h"]>=12
+                    and x+75<w and y+local["h"]<=h,"clipped-list")
+            tiles.append((x+3,y+3,min(w-1,x+local["w"]-3,x+163),y+local["h"]-3))
+        require(tiles[0][0]==tiles[1][0] and
+                (tiles[0][3]<=tiles[1][1] or tiles[1][3]<=tiles[0][1]),"different-column")
+        if not layout:
+            layout.extend(tiles)
+        require(tiles==layout,"moving-list")
+        result['target_first']=layout[0][1]<layout[1][1]
+        pixels=[[],[]]
+        for line,(n,row) in enumerate(rgb_rows(base64.b64decode(pic["data"],validate=True),w,h)):
+            for j,(x,y,r,b) in enumerate(tiles):
+                if y<=line<b:
+                    pixels[j].extend(tuple(row[k:k+3]) for k in range(n*x,n*r,n))
+        require(active() and new_folder()==(owner,hwnd))
+        from collections import Counter
+        result[tag+"_rows"]=[dict(rgb=list(color),count=count,total=len(px))
+                      for px in pixels for color,count in Counter(px).most_common(1)]
+        return pixels
+    def diff(a,b):
+        return [sum(u!=v for u,v in zip(x,y)) for x,y in zip(a,b)]
+    def pair(tag):
+        a=measure(tag)
+        b=measure(tag+"2")
+        result[tag+"_stability"]=diff(a,b)
+        require(a==b,"unstable-pixels")
+        return a
+    stage("verify-two-rows")
+    initial=pair("original")
     prior=report['samples'][-1]
+    observed_rows={}
     for key in ('home','end'):
         _,current=observed()
         if prior!=current or not active():
@@ -570,7 +686,7 @@ def control(observed, owner, hwnd, handle):
             return
         stage('control-'+key)
         owns(hwnd, owner, handle)
-        require(active())
+        require(active() and not any(user.GetAsyncKeyState(k)&0x8000 for k in (1,2,4,16,17,18,91,92)))
         reply=call('run_steps',pid=owner,window_id=hwnd,delivery_mode='foreground',
             foreground_fallback=False,steps=[dict(tool='press_key',args=dict(pid=owner,window_id=hwnd,
             delivery_mode='foreground',key=key))],observe={'include_screenshot':False})
@@ -580,10 +696,18 @@ def control(observed, owner, hwnd, handle):
         _,prior=observed()
         result['samples'].append(prior)
         require(eligible_list(prior) and active())
-        if prior['selected_count']!=1:
-            result['state']='selection-unconfirmed'
-            return
-    result['state']='distinct' if prior['target_state']!=result['samples'][0]['target_state'] else 'same'
+        observed_rows[key]=pair(key)
+    wanted,other=('home','end') if result['target_first'] else ('end','home')
+    desired=observed_rows[wanted]
+    opposite=observed_rows[other]
+    result["to_target"]=diff(initial,desired)
+    result["to_sibling"]=diff(initial,opposite)
+    result["between"]=diff(desired,opposite)
+    first,second=result[wanted+"_rows"],result[other+"_rows"]
+    result["inverted"]=bool(first[0]["rgb"]==second[1]["rgb"] and
+                            first[1]["rgb"]==second[0]["rgb"] and first[0]["rgb"]!=first[1]["rgb"])
+    result["state"]="target-visual" if (initial==desired and result["inverted"] and
+            all(n>len(px)//3 for n,px in zip(result['between'],initial))) else "unconfirmed"
 
 
 def exercise():
@@ -663,7 +787,7 @@ def exercise():
     unchanged()
     require(target_window() == main and tabs(state(main, pid, process)), "active-changed")
     passed("unchanged")
-    require(selected_pair(report["samples"]), "selection-not-proven")
+    require(selected_pair(report["samples"]) or report.get("control",{}).get("state")=="target-visual", "selection-not-proven")
 
 
 def observe():
