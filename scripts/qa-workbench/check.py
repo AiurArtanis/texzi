@@ -14,7 +14,7 @@ import zipfile
 
 HEAD = "c3417302a2cc786e96ef8edaa5020d0b19fd53bc"
 TREE = "ad580569feed3b46ba1c14f92116a85d21ca613a"
-SCENES = ("conflict", "compare", "receipt", "locate", "moderate", "compact", "marks", "links", "groups", "settings", "outline", "reflow", "range")
+SCENES = ("conflict", "compare", "receipt", "locate", "moderate", "compact", "marks", "links", "groups", "settings", "outline", "reflow", "range", "table", "folders")
 api = "https://api.github.com/repos/AiurArtanis/texzi"
 ZIP = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
 EXE = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
@@ -608,6 +608,10 @@ plus = "在 下层 中新建文件"
 clock = re.compile(r"\d\d:\d\d:\d\d")
 
 
+def folder_roots():
+    return [FIX/name/"同名" for name in ("A","B",*[f"other{i:02d}" for i in range(12)])]
+
+
 def fixture():
     global prefs,original,peer
     scene=report["scene"]
@@ -617,6 +621,21 @@ def fixture():
         peer="".join("章节%02d "%i+"春夏秋冬，四季有序。" * 6+"\n\n" for i in range(1,36))
     if scene=="settings":
         options.update({"editor.tabDisplayWidth":2,"editor.lineNumbers":False})
+    second=0
+    if scene=="folders":
+        for path in folder_roots():
+            path.mkdir(parents=True)
+            expected[(path/"safe.md").relative_to(FIX).as_posix()]=b"guard"
+    if scene=="table":
+        def row(labels):
+            return "| "+" | ".join(labels)+" |\n"
+        values=[f"Q{i:02d}" for i in range(11)]
+        values[1]="汉字e\u0301"
+        values[3]="https://example.invalid/abcdef0123456789abcdef"
+        peer=("TOP MARKER\n\n"+row([f"H{i:02d}" for i in range(11)])
+              +row(["---"]*11)+row(values)+"\nBOTTOM MARKER\n")
+        second=len(peer.split("Q09")[0].encode())+1
+        options["markdown.fitTables"]=True
     if scene=="range":
         options.update({"markdown.outlineRange":[2,4],"editor.minimap":"right"})
     if scene=="links":
@@ -639,14 +658,16 @@ def fixture():
             f.write(data)
     recovery = prefs.parent / "recovery"
     recovery.mkdir(parents=True)
+    if scene=="folders":
+        (prefs.parent/"workspaces.json").write_text(json.dumps(list(map(str,folder_roots()))),encoding="ascii")
     prefs.write_text(json.dumps(dict(version=1, folders={}, appShortcuts={}, user={
         "updates.checkOnStartup":False, "blitz.globalShortcut":"",
         "appearance.theme":"light", "appearance.uiLanguage":"zh-CN",
         "files.autoSave":"off", "workbench.layout":"modern",
         **options})),encoding="ascii")
     tabs = [dict(id=i, path=list(map(ord,str(FIX/name))), draft=None, blank=None,
-                 view=dict(rich=((scene in views or scene=="reflow") and i==2), selection=[[[pos,pos]],0]))
-            for i,name,pos in ((1,"alpha.md",caret),(2,"beta.md",0))]
+                 view=dict(rich=((scene in views or scene in ("table","reflow")) and i==2), selection=[[[pos,pos]],0]))
+            for i,name,pos in ((1,"alpha.md",caret),(2,"beta.md",second))]
     if scene in views:
         for i,name in ((3,"check.sql"),(4,"list.md")):
             tabs.append(dict(id=i,path=list(map(ord,str(FIX/name))),draft=None,blank=None,
@@ -675,7 +696,8 @@ def crop(tag, rows, xy):
                     "gone","dirty","stale1","stale2","refresh1","refresh2","reselect",
                     "two","one","zero","first","other","repeat","draft","retried","returned","suggest0","suggest1",
                     "after0","after1","groups","active","peer","read","expanded","code","list","base","pg1",
-                    "pg2","wide","narrow","linequery","lines-on","lines-off","range","range-set"))
+                    "pg2","wide","narrow","linequery","lines-on","lines-off","range","range-set",
+                    "table-start","table-next","table-edited","table-undo"))
     x,y,u,v = xy
     require(0<=x<u<=len(rows[0])//3 and 0<=y<v<=len(rows))
     payload = b"".join(b"\0"+row[x*3:u*3] for row in rows[y:v])
@@ -747,13 +769,13 @@ def send(tag,t,method,**args):
     mode="background" if method in ("click","set_value") else "foreground"
     require(tag not in report["actions"] and method in TOOLS and len(report["actions"])<42)
     if method=="press_key":
-        require(args["key"] in ("pagedown","right","enter","escape","home","end","up","down"))
+        require(args["key"] in ("tab","pagedown","right","enter","escape","home","end","up","down"))
     if method=="hotkey":
         require(args["keys"] in (["ctrl","s"],["ctrl","z"],["ctrl","end"],["ctrl","w"]))
     if method=="type_text":
         require(args["text"] in ("L","R","X","Y","#"))
     if method=="set_value":
-        require(args["value"] in ("同名.md","draft.md","主动比较文稿","书签 +校订","书签","editor.lineNumbers","大纲层级"))
+        require(args["value"] in ("同名.md","draft.md","主动比较文稿","书签 +校订","书签","editor.lineNumbers","大纲层级","3000","4000","*.json","dist/**"))
     require(set(args)<=schema[method].keys())
     if "ui_tree_revision" in schema[method]:
         args["ui_tree_revision"]=t["ui_tree_revision"]
@@ -774,7 +796,7 @@ def send(tag,t,method,**args):
 def click(tag,t,label):
     allowed={"A","下层",plus,"知道了","命令面板（Spotlight）","主动比较文稿","另一标签",
              "beta.md","重新比较","关闭比较","beta.md（已保存）","alpha.md（已保存）"}
-    require(label in ("展开侧边栏","文件夹") or label in allowed or label in special or label=="list.md（已保存）")
+    require(label in ("展开侧边栏","文件夹","保存此目录规则") or label in allowed or label in special or label=="list.md（已保存）")
     rr=[x for x in t["elements"] if x.get("label")==label and x.get("enabled")
         and "invoke" in x.get("actions",[]) and not x.get("offscreen") and
         (label!="beta.md" or x["screenshot_frame"]["w"]>450)]
@@ -1220,6 +1242,116 @@ def check_settings(t):
 
 
 
+folders_limit="最大扫描文件数"
+folders_glob="排除 glob 规则（每行一条）"
+save_folder="保存此目录规则"
+def check_folders(t):
+    roots=folder_roots()
+    def disk():
+        return json.loads(prefs.read_bytes()).get("folderDiscovery",{})
+    def key(p):
+        return str(p).lower()
+    def tab(t,path):
+        return [x for x in t["elements"] if x.get("label","").replace("/","\\")==str(path)]
+    def content(t):
+        return tuple(one(t,("Edit",),(k,)).get("value","") for k in (folders_limit,folders_glob))
+    def choose(t,i,tag):
+        rr=tab(t,roots[i])
+        report.setdefault("targets",{})[tag]=dict(total=len(rr),available=sum(r.get("enabled")==True for r in rr),
+            invoke=sum("invoke" in x.get("actions",[]) for x in rr),select=sum("select" in x.get("actions",[]) for x in rr),
+            in_frame=sum(not x.get("offscreen") for x in rr))
+        rr=[r for r in rr if r.get("enabled") and not r.get("offscreen") and
+            set(r.get("actions",[])) & {"invoke","select"}]
+        require(len(rr)==1,"folder-tab")
+        return send(tag,t,"click",element_token=rr[0]["element_token"])
+    def set_one(t,idx,value,tag):
+        n=one(t,("Edit",),((folders_limit,folders_glob)[idx],))
+        require("set_value" in n["actions"] and not n.get("offscreen"))
+        t=send(tag,t,"set_value",element_token=n["element_token"],value=value)
+        require(content(t)[idx]==value,"rules-update")
+        return t
+    def checkpair(t,i,original):
+        return content(t)==values[i] and disk()==original and inventory()
+    t=click("open-settings",t,"设置")
+    require(has(t,"文件夹"))
+    t=click("choose-folder",t,"文件夹")
+    report["folders"]=dict(seen=[len(tab(t,path)) for path in roots],scroll=has(t,"横向滚动文件夹标签"),
+        fields=[has(t,k) for k in (folders_limit,folders_glob,save_folder)],strip=has(t,"文件夹设置"))
+    require(not disk() and inventory())
+    values=[("3000","dist/**"),("4000","*.json")]
+    for i in range(2):
+        t=choose(t,i,"select"+str(i))
+        require(not content(t)[1] and content(t)[0].isdigit() and not disk())
+        for j,s in enumerate(values[i]):
+            t=set_one(t,j,s,"draft"+str(i)+str(j))
+        require(checkpair(t,i,{}),"uncommitted")
+    passed("isolated-drafts")
+    stored={}
+    for i in range(2):
+        t=choose(t,i,"reselect"+str(i))
+        require(checkpair(t,i,stored),"draft-mix")
+        buttons=[r for r in t["elements"] if r.get("label")==save_folder]
+        report["save-target"+str(i)]=dict(total=len(buttons),visible=sum(not r.get("offscreen") for r in buttons))
+        t=click("save-"+str(i),t,save_folder)
+        stored[key(roots[i])]=dict(maxScanFiles=int(values[i][0]),excludeGlobs=[values[i][1]])
+        require(disk()==stored and inventory(),"independent-disk")
+        passed("persisted"+str(i))
+    t=click("editor",t,"alpha.md（已保存）")
+    require(writable(t,original))
+    t=click("reopen",t,"设置")
+    t=click("category",t,"文件夹")
+    for i in (0,1):
+        t=choose(t,i,"read"+str(i))
+        require(checkpair(t,i,stored),"settings-roundtrip")
+    passed("two-rules")
+
+
+def check_table(t):
+    def witness(t,tag):
+        matches=[]
+        for s in strings(t):
+            if s.startswith("转到行与列，当前第 "):
+                matches.append([int(n) for n in re.findall("[0-9]+",s)])
+        report.setdefault("cursor",{})[tag]=matches
+        return matches
+    def guarded(t):
+        return ("beta.md" in t["window_title"] and has(t,"富文本模式") and
+                not has(t,"知道了") and not has(t,"取消") and not has(t,"重新比较"))
+    t=click("switch-table",t,"beta.md（已保存）")
+    require(guarded(t) and inventory())
+    t=area("table-start")
+    start=witness(t,"original")
+    require(len(start)==1 and has(t,"beta.md（已保存）"))
+    t=send("next-cell",t,"press_key",key="tab")
+    t=area("table-next")
+    end=witness(t,"next")
+    require(guarded(t) and inventory() and "●" not in t["window_title"] and start!=end and len(end)==1,"table-next")
+    t=send("type-x",t,"type_text",text="X")
+    t=area("table-edited")
+    witness(t,"edit")
+    require(guarded(t) and inventory() and "●" in t["window_title"],"table-dirty")
+    send("save-cell",t,"hotkey",keys=["ctrl","s"])
+    t=observed("cell-saved",lambda t:guarded(t) and "●" not in t["window_title"] and has(t,"beta.md（已保存）"))
+    actual=(FIX/"beta.md").read_bytes()
+    report["edit-match"]={m:actual==peer.replace("Q10",s).encode() for m,s in
+        (("replace","X"),("append","Q10X"),("before","XQ10"))}
+    report["edit-sha"]=sha(actual)
+    require(any(report["edit-match"].values()),"unexpected-cell")
+    expected["beta.md"]=actual
+    require(inventory())
+    t=send("undo-cell",t,"hotkey",keys=["ctrl","z"])
+    t=area("table-undo")
+    witness(t,"undo")
+    require(guarded(t) and "●" in t["window_title"] and inventory())
+    send("save-old",t,"hotkey",keys=["ctrl","s"])
+    t=observed("old-saved",lambda t:guarded(t) and "●" not in t["window_title"] and has(t,"beta.md（已保存）"))
+    expected["beta.md"]=peer.encode()
+    require(inventory())
+    passed("table-history")
+
+
+
+
 def exercise(launch_returned):
     global owner_thread
     owner_thread=user.GetWindowThreadProcessId(P(main),None)
@@ -1239,6 +1371,7 @@ def exercise(launch_returned):
     passed("owned-focus")
     {"conflict":check_conflict, "compare":check_compare, "receipt":check_receipt,
      "moderate":check_views,"compact":check_views,"marks":check_marks,
+     "table":check_table,"folders":check_folders,
      "range":check_range,"settings":check_settings,"reflow":check_reflow,"outline":check_views,
      "links":check_links,"groups":check_groups}[report["scene"]](t)
     require(inventory())
