@@ -1,20 +1,20 @@
-name: Isolated VS Code direct focus baseline
+name: Isolated default binding after caption close
 on:
   workflow_dispatch:
     inputs:
       scene:
-        description: One isolated check for Blitz and one synthetic input
+        description: Two registration states and one caption close
         required: true
         type: choice
-        options: [vscode-keys]
-        default: vscode-keys
+        options: [reopen-default]
+        default: reopen-default
 
 permissions:
   contents: read
 
 jobs:
   native:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'vscode-keys' && github.run_attempt == '1'
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.ref == 'refs/heads/codex/v073-qa' && inputs.scene == 'reopen-default' && github.run_attempt == '1'
     runs-on: windows-2025
     timeout-minutes: 7
     steps:
@@ -29,13 +29,13 @@ jobs:
         env:
           RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
           SCENE: ${{ inputs.scene }}
-        run: python -I -B scripts/native-qa/check.py prepare
+        run: python -I -B scripts/native-qa/reopen.py prepare
       - name: Observe one synthetic scene via Cua stdio
         shell: pwsh
         env:
           RUNNER_ENVIRONMENT_CHECK: ${{ runner.environment }}
           SCENE: ${{ inputs.scene }}
-        run: python -I -B scripts/native-qa/check.py observe
+        run: python -I -B scripts/native-qa/reopen.py observe
       - name: Keep only the allowlisted receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
