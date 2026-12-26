@@ -145,6 +145,11 @@ fn typing_a_reference_shaped_line_cannot_bind_an_earlier_label() {
         "id":"Q-LITERAL-REFERENCE","source":"[AB][x]\n\n|","bom":true,
         "steps":[{"text":"["},{"text":"x"},{"text":"]"},{"text":":"},
             {"text":" ","textContent":"[x]: "},{"text":"#"},{"text":"x","textContent":"[x]: #x"}],
+        "final":"[AB][x]\n\n[x]\\: #x"
+    }));
+    replay(json!({
+        "id":"Q-AUTHORED-REFERENCE","source":"[AB][x]\n\n[x]\\:&#32;|","bom":true,
+        "steps":[{"text":"#"},{"text":"x","textContent":"[x]: #x","save":true}],
         "final":"[AB][x]\n\n[x]\\:&#32;#x"
     }));
 }

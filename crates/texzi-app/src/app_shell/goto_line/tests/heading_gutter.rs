@@ -441,8 +441,10 @@ fn entity_list_middle_delete_switches_to_source_and_reopens_at_the_surviving_ite
     const FIVE: &str =
         "- 条目&#32;A\r\n- 条目&#32;B\r\n- 条目&#32;C\r\n- 条目&#32;D\r\n- 条目&#32;E";
     const THREE: &str = "- 条目&#32;A\r\n- 条目&#32;D\r\n- 条目&#32;E";
-    // Start with an empty file. Retain the exact bytes from the typing
-    // contract as the independent input to the two workbench selections.
+    const TYPED_FIVE: &str = "- 条目 A\r\n- 条目 B\r\n- 条目 C\r\n- 条目 D\r\n- 条目 E";
+    const TYPED_THREE: &str = "- 条目 A\r\n- 条目 D\r\n- 条目 E";
+    // Ordinary new spaces become literal. Keep the original authored
+    // entity file as a separate, byte-for-byte navigation fixture.
     let mut steps = vec![json!({"text":"-"}), json!({"text":" "})];
     for label in ["A", "B", "C", "D", "E"] {
         if label != "A" {
@@ -456,8 +458,8 @@ fn entity_list_middle_delete_switches_to_source_and_reopens_at_the_surviving_ite
     }
     crate::quiet_input_tests::run_case(
         &json!({
-            "id":"160-typed-entity", "source":"|", "requiresEdit":true,
-            "steps":steps, "finalDisk":FIVE
+            "id":"160-typed-spaces", "source":"|", "requiresEdit":true,
+            "steps":steps, "finalDisk":TYPED_FIVE
         }),
         "\r\n",
     );
@@ -467,58 +469,67 @@ fn entity_list_middle_delete_switches_to_source_and_reopens_at_the_surviving_ite
         .unwrap();
     let _entered = runtime.enter();
     let ancestry = ["doc", "bulletList", "listItem", "paragraph"];
-    for (range, key) in [((17, 44), "delete"), ((47, 17), "backspace")] {
-        let file = FixtureFile::new(FIVE);
-        {
-            let (mut m, shell, doc) = mount(&file.0, &runtime);
-            focus_input(&mut m);
-            let view = doc.clone();
-            observe(&mut m, move || {
-                let snap = view.source.snapshot().unwrap();
-                view.source
-                    .select(
-                        snap.revision,
-                        snap.view_epoch,
-                        ExternalSelections {
-                            primary: 0,
-                            ranges: vec![range],
-                        },
-                    )
-                    .unwrap();
-            });
-            switch_rich(&mut m, &doc);
-            let view = doc.clone();
-            observe(&mut m, move || {
-                let state = view.gate.session().state();
-                let p = Projection::parse(state.schema(), view.source.text().unwrap()).unwrap();
-                assert_eq!(p.source_position(state.selection().anchor()), Some(range.0));
-                assert_eq!(p.source_position(state.selection().head()), Some(range.1));
-            });
-            m.key_in(key, true);
-            assert_eq!(history(&doc), (1, 0));
-            assert_caret(&mut m, &doc, 17, &ancestry);
+    assert_eq!((TYPED_FIVE.len(), TYPED_THREE.len()), (58, 34));
+    for (five, three, caret, through_c, before_d) in [
+        (FIVE, THREE, 17, 44, 47),
+        (TYPED_FIVE, TYPED_THREE, 13, 32, 35),
+    ] {
+        for (range, key) in [
+            ((caret, through_c), "delete"),
+            ((before_d, caret), "backspace"),
+        ] {
+            let file = FixtureFile::new(five);
+            {
+                let (mut m, shell, doc) = mount(&file.0, &runtime);
+                focus_input(&mut m);
+                let view = doc.clone();
+                observe(&mut m, move || {
+                    let snap = view.source.snapshot().unwrap();
+                    view.source
+                        .select(
+                            snap.revision,
+                            snap.view_epoch,
+                            ExternalSelections {
+                                primary: 0,
+                                ranges: vec![range],
+                            },
+                        )
+                        .unwrap();
+                });
+                switch_rich(&mut m, &doc);
+                let view = doc.clone();
+                observe(&mut m, move || {
+                    let state = view.gate.session().state();
+                    let p = Projection::parse(state.schema(), view.source.text().unwrap()).unwrap();
+                    assert_eq!(p.source_position(state.selection().anchor()), Some(range.0));
+                    assert_eq!(p.source_position(state.selection().head()), Some(range.1));
+                });
+                m.key_in(key, true);
+                assert_eq!(history(&doc), (1, 0));
+                assert_caret(&mut m, &doc, caret, &ancestry);
+                assert_painted_marks(&m, &[(1, 1), (2, 2), (3, 3)]);
+                m.key_in("ctrl+z", true);
+                assert_eq!(body_bytes(&mut m, &doc), five.as_bytes());
+                assert_eq!(history(&doc), (0, 1));
+                m.key_in("ctrl+y", true);
+                assert_eq!(body_bytes(&mut m, &doc), three.as_bytes());
+                assert_caret(&mut m, &doc, caret, &ancestry);
+                m.key_in("ctrl+e", true);
+                let view = doc.clone();
+                observe(&mut m, move || assert!(!view.displayed_rich()));
+                let source = doc.source.snapshot().unwrap();
+                assert_eq!(source.rope.to_string(), three.replace("\r\n", "\n"));
+                assert_eq!(source.selections.ranges, [(caret, caret)]);
+                assert_eq!(history(&doc), (1, 0));
+                assert_eq!(fs::read(&file.0).unwrap(), five.as_bytes());
+                save(&mut m, &shell, &doc, &file.0, three);
+            }
+            let (mut m, _, doc) = mount(&file.0, &runtime);
+            jump(&mut m, &doc, "2:3", caret);
+            assert_caret(&mut m, &doc, caret, &ancestry);
             assert_painted_marks(&m, &[(1, 1), (2, 2), (3, 3)]);
-            m.key_in("ctrl+z", true);
-            assert_eq!(body_bytes(&mut m, &doc), FIVE.as_bytes());
-            assert_eq!(history(&doc), (0, 1));
-            m.key_in("ctrl+y", true);
-            assert_eq!(body_bytes(&mut m, &doc), THREE.as_bytes());
-            assert_caret(&mut m, &doc, 17, &ancestry);
-            m.key_in("ctrl+e", true);
-            let view = doc.clone();
-            observe(&mut m, move || assert!(!view.displayed_rich()));
-            let source = doc.source.snapshot().unwrap();
-            assert_eq!(source.rope.to_string(), THREE.replace("\r\n", "\n"));
-            assert_eq!(source.selections.ranges, [(17, 17)]);
-            assert_eq!(history(&doc), (1, 0));
-            assert_eq!(fs::read(&file.0).unwrap(), FIVE.as_bytes());
-            save(&mut m, &shell, &doc, &file.0, THREE);
+            assert_eq!(history(&doc), (0, 0));
+            assert_eq!(fs::read(&file.0).unwrap(), three.as_bytes());
         }
-        let (mut m, _, doc) = mount(&file.0, &runtime);
-        jump(&mut m, &doc, "2:3", 17);
-        assert_caret(&mut m, &doc, 17, &ancestry);
-        assert_painted_marks(&m, &[(1, 1), (2, 2), (3, 3)]);
-        assert_eq!(history(&doc), (0, 0));
-        assert_eq!(fs::read(&file.0).unwrap(), THREE.as_bytes());
     }
 }
