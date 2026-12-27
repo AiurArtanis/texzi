@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod portable;
+
 pub const ICON_EDITION: &str = "appearance.iconEdition";
 pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
 pub const THEME: &str = "appearance.theme";
@@ -52,6 +54,7 @@ pub const MINIMAP_STYLE: &str = "editor.minimapStyle";
 pub const RESTORE: &str = "session.restoreOnStartup";
 pub const DEFAULT_BLITZ_SHORTCUT: &str = "Ctrl+Win+B";
 pub const BLITZ_SHORTCUT: &str = "blitz.globalShortcut";
+pub const TASKBAR_HISTORY: &str = "workbench.taskbarHistory";
 pub const UPDATE_CHECK_ON_STARTUP: &str = "updates.checkOnStartup";
 pub const HUGE_FILE_THRESHOLD: &str = "performance.hugeFileThresholdMiB";
 pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
@@ -91,6 +94,7 @@ pub const ENABLED: &[&str] = &[
     MINIMAP_STYLE,
     RESTORE,
     BLITZ_SHORTCUT,
+    TASKBAR_HISTORY,
     UPDATE_CHECK_ON_STARTUP,
     HUGE_FILE_THRESHOLD,
     PAGED_PREVIEW_LINES,
@@ -102,6 +106,7 @@ pub fn definition(id: &str) -> &'static Value {
         id,
         BLITZ_SHORTCUT
             | MERMAID_PREVIEW
+            | TASKBAR_HISTORY
             | UPDATE_CHECK_ON_STARTUP
             | BOOKSHELF_DESK_SHARE
             | UI_FONT
@@ -149,6 +154,17 @@ pub fn definition(id: &str) -> &'static Value {
                     "description": "在富文本的 Mermaid 代码块下离线显示图表。关闭后只显示源码。",
                     "type": "boolean", "options": [{"label":"on","value":true},{"label":"off","value":false}],
                     "default": true, "apply":"立即生效", "scope":["user"]
+                },
+                TASKBAR_HISTORY: {
+                    "id": TASKBAR_HISTORY,
+                    "category": "窗口与标签",
+                    "name": "任务栏最近资料",
+                    "description": "允许 Windows 在 Texzi 的跳转列表中记录和展示新打开的本地文件与文件夹。关闭会清除本入口的历史，固定项由你管理。",
+                    "type": "boolean",
+                    "options": [{"label": "on", "value": true},{"label": "off", "value": false}],
+                    "default": false,
+                    "apply": "立即生效",
+                    "scope": ["user"]
                 },
                 UPDATE_CHECK_ON_STARTUP: {
                     "id": UPDATE_CHECK_ON_STARTUP,
@@ -478,6 +494,16 @@ fn legacy_command_trigger(value: &Value) -> bool {
 }
 
 fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>) -> io::Result<()> {
+    if id == TASKBAR_HISTORY && root.is_none() && value != Some(Value::Bool(true)) {
+        // Commit the opt-out and its cleanup intent in the same settings write.
+        // A quick re-enable must not forget a failed or interrupted STA job.
+        let next = data["taskbarReset"]["epoch"]
+            .as_u64()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        data["taskbarReset"] = json!({"epoch":next,"done":{}});
+    }
     let scope = match root {
         Some(root) => &mut data["folders"][folder_key(root)],
         None => &mut data["user"],
@@ -501,7 +527,57 @@ fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>)
     Ok(())
 }
 
+pub(crate) struct TaskbarReset {
+    path: PathBuf,
+    pub(crate) epoch: u64,
+}
+
+impl TaskbarReset {
+    fn pending(data: &Value, id: &str, path: &Path) -> Option<Self> {
+        let reset = data.get("taskbarReset")?;
+        if reset["done"][id] == true {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            epoch: reset["epoch"].as_u64()?,
+        })
+    }
+
+    // The STA acknowledges a completed AppID-scoped clear only. A later
+    // opt-out, a failed lock or a missing settings file never becomes a proof.
+    pub(crate) fn complete(&self, id: &str) -> io::Result<()> {
+        write_locked(&self.path, false, |data| {
+            let reset = &mut data["taskbarReset"];
+            if reset["epoch"].as_u64() != Some(self.epoch) {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            reset["done"]
+                .as_object_mut()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+                .insert(id.to_owned(), Value::Bool(true));
+            Ok(())
+        })
+        .map(|_| ())
+    }
+}
+
+impl Settings {
+    pub(crate) fn taskbar_reset(&self, id: &str) -> Option<TaskbarReset> {
+        self.data
+            .with(|data| TaskbarReset::pending(data, id, self.path.as_deref()?))
+    }
+}
+
 fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<Value> {
+    write_locked(path, true, edit)
+}
+
+fn write_locked(
+    path: &Path,
+    migrate_legacy: bool,
+    edit: impl FnOnce(&mut Value) -> io::Result<()>,
+) -> io::Result<Value> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = path.parent().expect("settings path has a parent");
     fs::create_dir_all(directory)?;
@@ -511,9 +587,13 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
         .create(true)
         .truncate(false)
         .open(directory.join("settings.lock"))?;
-    lock.lock()?;
+    if migrate_legacy {
+        lock.lock()?;
+    } else {
+        lock.try_lock().map_err(io::Error::from)?;
+    }
     let mut data = read(path)?;
-    if legacy_blitz_default(&data["user"][BLITZ_SHORTCUT]) {
+    if migrate_legacy && legacy_blitz_default(&data["user"][BLITZ_SHORTCUT]) {
         change(
             &mut data,
             BLITZ_SHORTCUT,
@@ -521,7 +601,7 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
             Some(json!(DEFAULT_BLITZ_SHORTCUT)),
         )?;
     }
-    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER]) {
+    if migrate_legacy && legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER]) {
         change(
             &mut data,
             MARKDOWN_COMMAND_TRIGGER,
@@ -556,6 +636,31 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taskbar_opt_out_survives_rapid_reenable_restart_and_late_completion() {
+        let root = std::env::temp_dir().join(format!("texzi-history-reset-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let toggle = |enabled| {
+            write(&path, |data| {
+                change(data, TASKBAR_HISTORY, None, Some(json!(enabled)))
+            })
+            .unwrap()
+        };
+        let pending = |id: &str| TaskbarReset::pending(&read(&path).unwrap(), id, &path);
+        toggle(false);
+        let old = pending("app1").unwrap();
+        toggle(true);
+        assert!(pending("app1").is_some());
+        toggle(false);
+        toggle(true);
+        assert!(old.complete("app1").is_err());
+        pending("app1").unwrap().complete("app1").unwrap();
+        assert!(pending("app1").is_none() && pending("app2").is_some());
+        assert_eq!(read(&path).unwrap()["user"][TASKBAR_HISTORY], true);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn blitz_migrates_the_old_chord_and_keeps_a_cleared_binding_after_restart() {
@@ -1385,6 +1490,32 @@ impl Settings {
     pub(crate) fn ui_language(&self) -> crate::i18n::Language {
         self.data
             .with(|data| crate::i18n::Language::from_setting(data["user"][UI_LANGUAGE].as_str()))
+    }
+
+    pub(crate) fn writing_templates<T: serde::de::DeserializeOwned>(&self) -> Vec<T> {
+        self.data.with(|data| {
+            serde_json::from_value(data["writingTemplates"].clone()).unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn edit_writing_templates<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        edit: impl FnOnce(&mut Vec<T>) -> bool,
+    ) -> io::Result<bool> {
+        let mut changed = false;
+        let data = self.write_settings(|data| {
+            let mut rows = match data.get("writingTemplates") {
+                None => Vec::new(),
+                Some(raw) => serde_json::from_value(raw.clone())?,
+            };
+            changed = edit(&mut rows);
+            if changed {
+                data["writingTemplates"] = serde_json::to_value(rows)?;
+            }
+            Ok(())
+        })?;
+        self.data.set(data);
+        Ok(changed)
     }
 
     pub(crate) fn has_reading_marks(&self) -> bool {

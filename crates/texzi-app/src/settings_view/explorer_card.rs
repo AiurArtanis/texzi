@@ -199,6 +199,12 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
                                 .install
                                 .map(|label| action(label, move || change(current, error, true))),
                         )
+                        .child(status.healthy.then(|| {
+                            action(crate::i18n::text("explorer.refresh"), move || {
+                                explorer_menu::notify_explorer();
+                                refresh(current, error);
+                            })
+                        }))
                         .child(
                             state
                                 .remove

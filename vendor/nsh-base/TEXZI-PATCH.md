@@ -343,3 +343,7 @@ See restored_table_caret_reveals_only_its_column_once_before_input.
 When only the bottom of a final wrapped continuation remains, preserve the
 following source line's viewport offset through font or width changes. This
 keeps the visible break stable without persisting a scroll target (#208).
+
+Expose the signed viewport row top from current editor layout and scroll
+for source reading anchors. A newly transferred tab can receive its initial
+scroll offset after the pointer geometry was measured (#309).

@@ -25,6 +25,8 @@ mod explorer_card;
 mod folder_rules;
 #[path = "settings_view/font_picker.rs"]
 mod font_picker;
+#[path = "settings_view/preferences.rs"]
+mod preferences;
 #[cfg(windows)]
 #[path = "settings_view/win_b_card.rs"]
 mod win_b_card;
@@ -85,6 +87,7 @@ pub(super) struct SettingsView {
     pub search: ElementRef,
     composing_input: Signal<Option<&'static str>>,
     recorder: Signal<Recorder>,
+    preferences: Signal<preferences::State>,
 }
 
 impl SettingsView {
@@ -127,6 +130,7 @@ impl SettingsView {
             search: element_ref(),
             composing_input: signal(None),
             recorder: signal(Recorder::Idle),
+            preferences: signal(preferences::State::Idle),
         }
     }
 
@@ -1454,6 +1458,26 @@ fn localized_content(
     let term = computed(move || query.with(|query| query.trim().to_lowercase()));
     let log_section = state.section;
     let has_history = shell.is_some();
+    let user_scope = state.folder_scope;
+    let search_preferences = computed(move || {
+        let term = term.get();
+        has_history
+            && !user_scope.get()
+            && log_section.get() != "快捷键"
+            && !term.is_empty()
+            && [
+                "偏好迁移",
+                "导入偏好",
+                "导出偏好",
+                "恢复备份",
+                "personal preferences",
+                "import preferences",
+                "export preferences",
+                "restore backup",
+            ]
+            .iter()
+            .any(|label| label.contains(&term))
+    });
     let search_folders = computed(move || {
         let term = term.get();
         has_history
@@ -1658,6 +1682,9 @@ fn localized_content(
                                                                 "count",
                                                                 &(results.len()
                                                                     + usize::from(
+                                                                        search_preferences.get(),
+                                                                    )
+                                                                    + usize::from(
                                                                         search_folders.get(),
                                                                     )
                                                                     + usize::from(
@@ -1751,6 +1778,11 @@ fn localized_content(
                             let term = term.get();
                             let results = results.get();
                             let category = section.get();
+                            let preferences = if term.is_empty() {
+                                shell.is_some() && category == "常用" && !rows.folder_scope.get()
+                            } else {
+                                search_preferences.get()
+                            };
                             let writing = shell.is_some()
                                 && if term.is_empty() {
                                     category == "窗口与标签"
@@ -1800,6 +1832,7 @@ fn localized_content(
                                     .any(|label| label.to_lowercase().contains(&term)));
                             if results.len() == 0
                                 && !show_explorer.get()
+                                && !preferences
                                 && !writing
                                 && !updates
                                 && !logs
@@ -1912,6 +1945,9 @@ fn localized_content(
                                 list = font_group(list);
                             }
                             if let Some(shell) = &shell {
+                                if preferences {
+                                    list = list.child(preferences::panel(shell, rows.clone()));
+                                }
                                 if folders {
                                     list = list.child(folder_rules::panel(shell, rows.clone()));
                                 }

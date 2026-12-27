@@ -31,7 +31,7 @@ Source: "{#Payload}\*"; Excludes: "\texzi-install.sha256"; DestDir: "{app}\Incom
 Source: "{#Payload}\texzi-install.sha256"; DestDir: "{app}\Incoming"; Flags: uninsneveruninstall; AfterInstall: ActivatePayload
 
 [Icons]
-Name: "{userprograms}\Texzi"; Filename: "{app}\App\texzi-app.exe"; WorkingDir: "{app}\App"
+Name: "{userprograms}\Texzi"; Filename: "{app}\App\texzi-app.exe"; WorkingDir: "{app}\App"; AppUserModelID: "dev.texzi.windows"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Texzi\Installer"; ValueType: string; ValueName: "AppRoot"; ValueData: "{app}\App"
@@ -42,6 +42,28 @@ const
   BackgroundVerb = 'Software\Classes\Directory\Background\shell\Texzi';
 
   Inventory = 'texzi-install.sha256';
+
+  JumpAppID = 'dev.texzi.windows';
+
+type
+  // Keep the unused COM slots in SDK order. Only invoke documented clears.
+  ITexziDestinations = interface(IUnknown)
+    '{12337D35-94C6-48A0-BCE7-6A9C69D4D600}'
+    function SetAppID(AppID: String): HResult;
+    procedure UnusedRemove;
+    function RemoveAllDestinations: HResult;
+  end;
+  ITexziJumpList = interface(IUnknown)
+    '{6332DEBF-87B5-4670-90C0-5E57B408A49E}'
+    procedure UnusedApp;
+    procedure UnusedBegin;
+    procedure UnusedCategory;
+    procedure UnusedKnown;
+    procedure UnusedTasks;
+    procedure UnusedCommit;
+    procedure UnusedRemoved;
+    function DeleteList(AppID: String): HResult;
+  end;
 
 var
   Switched, HadOriginal, Committed: Boolean;
@@ -264,12 +286,41 @@ begin
   RegDeleteKeyIfEmpty(HKCU, Key);
 end;
 
+procedure RemoveInstalledJumpList;
+var
+  ObjectRef: IUnknown;
+  History: ITexziDestinations;
+  JumpList: ITexziJumpList;
+begin
+  try
+    ObjectRef := CreateComObject(StringToGuid('{86C14003-4D6B-4EF3-A7B4-0506663B2E68}'));
+    History := ITexziDestinations(ObjectRef);
+    OleCheck(History.SetAppID(JumpAppID));
+  except
+    Log('Unable to bind to the installed Texzi AppID. Skipping Jump List cleanup.');
+    exit;
+  end;
+  try
+    OleCheck(History.RemoveAllDestinations);
+  except
+    Log('Unable to clear the installed Texzi recent destinations.');
+  end;
+  try
+    ObjectRef := CreateComObject(StringToGuid('{77F10CF0-3DB5-4966-B520-B7C54FD35ED6}'));
+    JumpList := ITexziJumpList(ObjectRef);
+    OleCheck(JumpList.DeleteList(JumpAppID));
+  except
+    Log('Unable to remove the installed Texzi Jump List.');
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Value: String;
 begin
   if CurUninstallStep <> usUninstall then exit;
   if not SafeRoot or not OwnsApp then exit;
+  RemoveInstalledJumpList;
   if not InventoryOK(ExpandConstant('{app}\App'), True, False) then
     SuppressibleMsgBox('Changed or additional files were preserved in the program folder.',
       mbInformation, MB_OK, IDOK);

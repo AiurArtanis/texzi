@@ -1,4 +1,4 @@
-# 0.7.3 依赖登记
+# 0.7.4 依赖登记
 
 本页按功能列出维护责任和复核点。精确版本、来源、许可和功能开关以同版 [resolved.json](resolved.json) 的 `packages` 为准。查 `名称@版本` 可见 `repository`、`license` 和 `source`，`used_by` 给出逐条声明约束及平台。工作区五个包见[根清单](../Cargo.toml)，均为本地 Apache-2.0 代码。下表中的外部 Rust 直依赖除明列的 Git 和本地源外均来自 crates.io，工作区成员使用 `=` 锁定下列版本。普通依赖在 Windows 生产构建中可达。构建工具、纯测试及候选另列。发行包的实际文件和授权文本以打包输出复核。
 
@@ -18,7 +18,7 @@
 | unicode-properties 0.1.5、unicode-script 0.5.9（Windows） | 字符分类、标签与字数统计 | 混合脚本、标点及空白 |
 | proc-macro2 1.0.107、syn 2.0.119（Windows） | 应用普通声明启用 span-locations、full、parsing、visit。未找到应用直接调用，保留待核 | 单独验证移除及特性合并。构建图另有 syn 3.0.10 |
 | tokio 1.54.1（Windows） | 同步通道用 sync，开发依赖另开 rt | 异步完成、取消和退出 |
-| windows 0.62.2、windows-sys 0.61.2（Windows） | WinRT、COM、DWrite、原生控件、辅助功能、文件和包身份 | SDK 能力、窗口焦点、无包身份和系统降级 |
+| windows 0.62.2、windows-sys 0.61.2（Windows） | WinRT、COM、DWrite、原生控件、辅助功能、文件和包身份。跨窗口移签使用命名管道，任务栏使用 Shell 属性和结构化存储 | SDK 能力、窗口焦点、无包身份和系统降级 |
 | url 2.5.8、ureq 3.5.2（Windows） | URL 解析、网络请求与更新下载 | 本地路径、协议限制、超时、代理与证书链 |
 | semver 1.0.28、sha2 0.10.9、zip 9.6.0（Windows） | 版本、摘要及压缩包处理。zip 只声明 deflate | 版本排序、篡改拒绝、解包范围和失败恢复 |
 
@@ -77,7 +77,7 @@
 |---|---|---|
 | [Origami Icon](../crates/texzi-app/assets/origami-icons/README.md) | Windows 内建图标，MIT | 保留原批次 `50e3bf0` 和后续 `ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe` 的适用范围。按[导入脚本](../scripts/import-origami-icons.mjs)检查 Git、许可、线型、动效及映射 |
 | [Satin Z 1.0](../crates/texzi-app/assets/README.md)、主题与徽标 | 应用 ICO、origami-tokens.json、v050-palettes.json、主题 RGBA 内建 | 交付图源及 ICO 摘要见资源说明。项目设计素材，独立再分发授权待核。图标和主题数据摘要见 `inputs` |
-| [Emoji Mart v5](../vendor/quiet-core/LICENSE-Emoji-Mart) | Quiet 输入、HTML 粘贴与表情检索共用 `vendor/quiet-core/src/emoji.tsv` | MIT，许可 blob `a82512e9801fc52264be325de678c6cf692a6abc` 见 NOTICE。数据与引用声明分开跟踪，核名字、标识符和顺序 |
+| [Emoji Mart v5](../vendor/quiet-core/LICENSE-Emoji-Mart) | Quiet 输入、HTML 粘贴与表情检索共用 `vendor/quiet-core/src/emoji.tsv` | MIT，许可 blob `a82512e9801fc52264be325de678c6cf692a6abc` 见 NOTICE。[只读数据声明](../vendor/quiet-core/TEXZI-PATCH.md)与表内容分开跟踪，核名字、标识符和顺序 |
 | [KaTeX 字体](../vendor/nsh-base/fonts/katex.LICENSE.txt) | 仓内 zstd 字体包，许可随分发材料携带 | SIL OFL 1.1，包摘要见 `inputs`。实际嵌入另查字体加载路径 |
 | [emojibase-data 与 CLDR](../vendor/nsh-base/src/emoji_picker/emoji.LICENSE.txt) | NSH 资源留在源码，应用未开 emoji-picker | MIT 与 Unicode 许可，和 Quiet 的 Emoji Mart 数据分开 |
 | [marked 17.0.5](../docs/design-v1/tools/vendor/marked-LICENSE.md) | [设计文档工具](../docs/design-v1/tools/vendor/marked.mjs)专用，MIT | 复核同步源码和许可。未进入 Windows Rust 生产图 |

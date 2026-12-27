@@ -20,7 +20,7 @@ const GUI_EXE: &str = "texzi-app.exe";
 const LABEL: &str = "在 Texzi 中打开";
 const ICON: &str = "Icon";
 const ICON_INDEX: &str = ",0";
-const VISIBILITY_FLAGS: [&str; 2] = ["ProgrammaticAccessOnly", "Extended"];
+const VISIBILITY_FLAGS: [&str; 3] = ["ProgrammaticAccessOnly", "Extended", "LegacyDisable"];
 // Appending the dot keeps the closing quote separate from the root's backslash.
 const WORKSPACE_ARGUMENTS: &str = r#" "--workspace" "%V\.""#;
 
@@ -280,7 +280,7 @@ struct Verb {
     title: Option<OsString>,
     icon: Option<OsString>,
     command: Option<OsString>,
-    flags: [Option<FlagValue>; 2],
+    flags: [Option<FlagValue>; VISIBILITY_FLAGS.len()],
     counts: (u32, u32),
 }
 
@@ -311,9 +311,10 @@ impl Verb {
             [
                 root.raw(VISIBILITY_FLAGS[0])?,
                 root.raw(VISIBILITY_FLAGS[1])?,
+                root.raw(VISIBILITY_FLAGS[2])?,
             ]
         } else {
-            [None, None]
+            [None, None, None]
         };
         Ok(Some(Self {
             title: root.string(None)?,
@@ -871,11 +872,21 @@ fn delete_value(path: &str, name: &str) -> io::Result<()> {
     }
 }
 
-fn notify_explorer() {
+/// Ask the Shell to refresh its associations without blocking the workbench.
+/// This does not prove that an Explorer process has displayed the verb.
+pub fn notify_explorer() {
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0;
+    const SHCNF_FLUSHNOWAIT: u32 = 0x3000;
     // SAFETY: this event takes neither item pointer.
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null(), null()) };
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST | SHCNF_FLUSHNOWAIT,
+            null(),
+            null(),
+        )
+    };
 }
 
 #[cfg(test)]
@@ -895,7 +906,7 @@ mod tests {
             icon: Some(quoted_exe(current, ICON_INDEX)),
             command: None,
             counts: (0, 2),
-            flags: [None, None],
+            flags: [None, None, None],
         };
         assert!(verb.allows_batch(&expected, Some(current)));
         // The uninstaller leaves this commandless side untouched.
@@ -1149,7 +1160,7 @@ mod tests {
         let registry = Registry { classes: &classes };
         let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
         let [folder, background] = VERBS.map(|verb| registry.key(verb));
-        let [hidden, extended] = VISIBILITY_FLAGS;
+        let [hidden, extended, legacy] = VISIBILITY_FLAGS;
         let sibling = format!(r"{classes}\Directory\shell\Other");
         let empty = OsStr::new("");
         assert!(registry.install(&expected).unwrap().healthy);
@@ -1173,6 +1184,14 @@ mod tests {
             );
         }
 
+        set_string(&folder, Some(legacy), empty).unwrap();
+        assert_eq!(
+            registry.status(&expected).unwrap().folder.invalid_values,
+            vec![
+                MenuValue::new(&folder, Some(hidden)),
+                MenuValue::new(&folder, Some(legacy))
+            ]
+        );
         let other_package = scratch.directory.join("另一 安装位置").join(GUI_EXE);
         set_string(
             &format!(r"{background}\command"),
@@ -1193,6 +1212,7 @@ mod tests {
             vec![MenuValue::new(&background, Some(extended))]
         );
         assert_eq!(read_string(&folder, Some(hidden)).unwrap(), None);
+        assert_eq!(read_string(&folder, Some(legacy)).unwrap(), None);
         assert_eq!(
             read_string(&background, Some(extended)).unwrap().as_deref(),
             Some(empty)

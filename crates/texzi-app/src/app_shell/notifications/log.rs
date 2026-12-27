@@ -85,7 +85,7 @@ impl Event {
             Self::FolderClosed => "shell.folderClosed",
             Self::Launch => "shell.someLaunchTargetsCouldNotOrLocated",
             Self::NewWindow => "shell.openedANewTexziWindow",
-            Self::Transfer => "transfer.cannotMoveTabToNewWindow",
+            Self::Transfer => "transfer.cannotMoveTab",
             Self::Save => "saveoverwrite.saveFailed",
             Self::Open => "shell.cannotOpenFile",
             Self::Read => "shell.readFailed",

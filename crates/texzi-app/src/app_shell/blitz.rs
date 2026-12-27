@@ -1428,8 +1428,10 @@ impl Blitz {
                     },
                 )
                 .await;
-                if result == Err(windows::InsertError::Unconfirmed)
-                    && blitz.generation.get() == attempt.generation
+                if matches!(
+                    result,
+                    Err(windows::InsertError::Unconfirmed | windows::InsertError::NotDelivered)
+                ) && blitz.generation.get() == attempt.generation
                     && let (Some(report), Some(stage)) = (blitz.active_report.get(), receipt)
                     && let Some(line) = untracked(|| report.try_get())
                 {

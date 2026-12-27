@@ -165,6 +165,9 @@ pub struct Projection {
     pub source: String,
     pub doc: Node,
     pub blocks: Vec<Block>,
+    // Set only by a complete raw-block scan, or inherited by an exact
+    // paragraph edit that preserves every block's opaque flag.
+    pub(crate) opaque_free: OnceCell<()>,
     // Only physical line numbers, by paragraph ordinal. Never retain old
     // projections, source bytes, model positions or a view's selection.
     pub(crate) paragraph_lines: OnceCell<Arc<[u32]>>,
@@ -1281,6 +1284,7 @@ impl Projection {
             source,
             doc,
             blocks,
+            opaque_free: Default::default(),
             paragraph_lines: Default::default(),
             handle_siblings: Default::default(),
             footnote_index: Default::default(),

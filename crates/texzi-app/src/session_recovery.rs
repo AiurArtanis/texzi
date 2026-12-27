@@ -1021,7 +1021,7 @@ fn select_startup(
     if !recovery_enabled
         || matches!(
             startup,
-            StartupMode::Explicit(_) | StartupMode::TabTransfer(_)
+            StartupMode::Explicit(_) | StartupMode::TabTransfer(_) | StartupMode::TaskbarBlitz
         )
     {
         // An explicit window gets its own lease before looking at any previous window.
@@ -1053,7 +1053,7 @@ fn select_startup(
             files.sort_unstable_by(|a, b| b.cmp(a));
             files.into_iter().map(|(_, id)| id).collect()
         }
-        StartupMode::Explicit(_) | StartupMode::TabTransfer(_) => {
+        StartupMode::Explicit(_) | StartupMode::TabTransfer(_) | StartupMode::TaskbarBlitz => {
             unreachable!("explicit startup returned above")
         }
     };
@@ -1994,6 +1994,16 @@ mod tests {
         old.folder = Some(LocalPath::from_path(&directory.join("A")));
         let old_bytes = serde_json::to_vec(&old).unwrap();
         fs::write(&old_path, &old_bytes).unwrap();
+
+        let taskbar = select_startup(&directory, &StartupMode::TaskbarBlitz, true).unwrap();
+        assert!(taskbar.record.is_none());
+        assert!(taskbar.other_windows.is_empty());
+        assert_ne!(&taskbar.disk.path, &old_path);
+        assert!(!directory.join("401.lock").exists());
+        assert_eq!(fs::read(&old_path).unwrap(), old_bytes);
+        let blitz_lock = taskbar.disk.path.with_extension("lock");
+        drop(taskbar);
+        fs::remove_file(blitz_lock).unwrap();
 
         let startup = StartupMode::Explicit(crate::workspace::StartupLaunchRequest {
             workspace: Some(directory.join("B")),

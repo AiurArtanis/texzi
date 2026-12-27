@@ -476,6 +476,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
                         let mut items=palette_commands(&command_shell, &registry, &folded, false);
+                        items.extend(templates::items(&command_shell));
                         items.extend(query.with(|q|bookmarks::items(&command_shell,q)));
                         return items;
                     }
@@ -505,6 +506,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     items.extend(commands.into_iter()
                         .filter(|item| active != QuickScope::All || !QUICK_ACTIONS.contains(&item.id.as_ref()))
                         .map(|item| item.group(crate::i18n::text("spotlight.commands"))));
+                    items.extend(templates::items(&command_shell));
                     items.extend(query.with(|q|bookmarks::items(&command_shell,q)));
                     items.extend(settings.iter().cloned().map(|item| item.group(crate::i18n::text("spotlight.commands"))));
                     items
@@ -705,6 +707,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                 .on_select(move |id: &SharedString| {
                     if composing.get() || nested.active() {
                         return;
+                    }
+                    if let Some(action)=id.strip_prefix("template:"){
+                        return templates::run(&run,action);
                     }
                     if let Some(action)=id.strip_prefix("reading:"){
                         return bookmarks::run(&run,action);

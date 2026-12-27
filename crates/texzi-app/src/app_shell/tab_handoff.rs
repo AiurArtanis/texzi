@@ -18,6 +18,47 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
+mod existing;
+mod pipe;
+pub(super) use existing::Hover;
+#[cfg(not(test))]
+pub(super) use existing::install;
+
+enum Receiver {
+    Child(Child),
+    Existing(pipe::Channel),
+}
+
+impl Receiver {
+    fn exited(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Child(child) => Ok(child.try_wait()?.is_some()),
+            Self::Existing(channel) => channel.disconnected(),
+        }
+    }
+}
+
+fn moved_notice(shell: &Rc<Shell>, existing: bool) {
+    let message = crate::i18n::text(if existing {
+        "transfer.movedToExisting"
+    } else {
+        "transfer.movedToNewWindow"
+    })
+    .to_owned();
+    let serial = shell.tab_drag.notice_serial.get().wrapping_add(1);
+    shell.tab_drag.notice_serial.set(serial);
+    shell.notice.set(message.clone());
+    let weak = Rc::downgrade(shell);
+    set_timeout(Duration::from_secs(5), move || {
+        if let Some(shell) = weak.upgrade()
+            && shell.tab_drag.notice_serial.get() == serial
+            && shell.notice.get_untracked() == message
+        {
+            shell.notice.set(String::new());
+        }
+    });
+}
+
 const HANDOFF_DEADLINE: Duration = Duration::from_secs(18);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -227,7 +268,7 @@ fn failure(shell: &Shell, error: impl std::fmt::Display) {
     shell.notifications.post(
         "tab-handoff-failed",
         notifications::Severity::Warning,
-        crate::i18n::Message::Resource("transfer.cannotMoveTabToNewWindow"),
+        crate::i18n::Message::Resource("transfer.cannotMoveTab"),
         crate::i18n::Message::template("transfer.failed", &[("error", &error)]),
         None,
     );
@@ -311,14 +352,18 @@ fn retire_source(shell: &Rc<Shell>, target: Target) {
 
 async fn wait_for(
     deadline: Instant,
-    child: &mut Child,
+    child: &mut Receiver,
     is_unchanged: impl Fn() -> bool,
     condition: impl Fn() -> io::Result<bool>,
 ) -> io::Result<()> {
     loop {
-        if child.try_wait()?.is_some() {
+        if child.exited()? {
             return Err(io::Error::other(crate::i18n::text(
-                "transfer.newWindowDidNotCompleteTheTransfer",
+                if matches!(child, Receiver::Existing(_)) {
+                    "transfer.unavailable"
+                } else {
+                    "transfer.newWindowDidNotCompleteTheTransfer"
+                },
             )));
         }
         if !is_unchanged() {
@@ -332,7 +377,11 @@ async fn wait_for(
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                crate::i18n::text("transfer.newWindowTimedOut"),
+                crate::i18n::text(if matches!(child, Receiver::Existing(_)) {
+                    "transfer.unavailable"
+                } else {
+                    "transfer.newWindowTimedOut"
+                }),
             ));
         }
         let _ = next_frame().await;
@@ -366,6 +415,16 @@ async fn prepare_peer(origin: &Document, peer: &Document, payload: &mut Payload)
 }
 
 pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::Origin>) {
+    send_to(shell, target, origin, None);
+}
+
+pub(super) fn send_to(
+    shell: &Rc<Shell>,
+    target: Target,
+    origin: Option<tab_drag::Origin>,
+    destination: Option<pipe::Channel>,
+) {
+    let existing = destination.is_some();
     if !valid_shell(shell) || !tab_actions::exists(shell, target) {
         return;
     }
@@ -463,9 +522,14 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
     if expected_settings.is_some() {
         shell.settings_view.set_transfer_pending(true);
     }
-    shell
-        .notice
-        .set(crate::i18n::text("transfer.movingTabToNewWindow").into());
+    shell.notice.set(
+        crate::i18n::text(if existing {
+            "transfer.movingToExisting"
+        } else {
+            "transfer.movingTabToNewWindow"
+        })
+        .into(),
+    );
     let shell = shell.clone();
     shell.owner.run(|| {
         let shell = shell.clone();
@@ -521,14 +585,18 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
                 }
                 let launch = blocking(move || {
                     let offer = Offer::create(&payload, &body)?;
+                    if let Some(mut channel) = destination {
+                        channel.write(offer.token().as_str().as_bytes())?;
+                        return Ok((offer, Receiver::Existing(channel)));
+                    }
                     #[cfg(test)]
                     if let Some(child) = named_commit::launch_receiver(offer.token())? {
-                        return Ok((offer, child));
+                        return Ok((offer, Receiver::Child(child)));
                     }
                     let child = Command::new(std::env::current_exe()?)
                         .arg(format!("{FLAG}{}", offer.token()))
                         .spawn()?;
-                    Ok::<_, io::Error>((offer, child))
+                    Ok::<_, io::Error>((offer, Receiver::Child(child)))
                 })
                 .await
                 .map_err(io::Error::other)?;
@@ -579,7 +647,20 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
                         let _ = std::thread::Builder::new()
                             .name("tab-handoff-cleanup".into())
                             .spawn(move || {
-                                if child.wait().is_ok() {
+                                let ended = match child {
+                                    Receiver::Child(mut child) => child.wait().is_ok(),
+                                    Receiver::Existing(channel) => {
+                                        // The receiver drops the pipe only after rollback.
+                                        let deadline = Instant::now() + HANDOFF_DEADLINE;
+                                        while matches!(channel.disconnected(), Ok(false))
+                                            && Instant::now() < deadline
+                                        {
+                                            std::thread::sleep(Duration::from_millis(50));
+                                        }
+                                        matches!(channel.disconnected(), Ok(true))
+                                    }
+                                };
+                                if ended {
                                     let _ = offer.reclaim_after_receiver_exit();
                                 }
                             });
@@ -600,9 +681,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::O
                 shell.settings_view.set_transfer_pending(false);
             }
             match result {
-                Ok(()) => shell
-                    .notice
-                    .set(crate::i18n::text("transfer.movedToNewWindow").into()),
+                Ok(()) => moved_notice(&shell, existing),
                 Err(error) => failure(&shell, error),
             }
             if shell.settings_active() {
@@ -1403,6 +1482,13 @@ mod tests {
         doc.page_zoom.restore_percent(150);
         let expected = doc.source.current_body().unwrap().to_utf8();
         let (state, body) = EditorHandoff::capture(&doc).unwrap();
+        let duplicate = Payload::Document {
+            file: Some(NamedFile::capture(&alias).unwrap()),
+            state: state.clone(),
+        };
+        let existing = existing::Stage::new(&source_shell, false).unwrap();
+        assert!(existing.check(&source_shell, &duplicate).is_err());
+        assert!(Rc::ptr_eq(&source_shell.current().unwrap(), &doc));
         let (moved, body) = roundtrip(&state, &body);
         let reopened = source_shell
             .open_canonical_with_view(alias.clone(), None)
@@ -1600,7 +1686,18 @@ mod tests {
 }
 
 async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, String> {
+    receive_into(shell, token, None).await
+}
+
+async fn receive_into(
+    shell: &Rc<Shell>,
+    token: Token,
+    mut stage: Option<&mut existing::Stage>,
+) -> Result<Received, String> {
     let (claim, body) = Claim::<Payload>::open(token).map_err(|error| error.to_string())?;
+    if let Some(stage) = stage.as_ref() {
+        stage.check(shell, claim.payload())?;
+    }
     let (expected, _workspace_pin) = match claim.payload() {
         Payload::Document { file, state } => {
             let (path, pinned) = match file {
@@ -1611,15 +1708,23 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
                 None => (None, None),
             };
             let doc = state.attach(shell, path, pinned, body)?;
-            shell.docs.set(vec![doc.clone()]);
-            shell.active.set(doc.id);
+            if let Some(stage) = stage.as_mut() {
+                stage.attach(shell, doc.clone());
+            } else {
+                shell.docs.set(vec![doc.clone()]);
+                shell.active.set(doc.id);
+            }
             (Some(doc), None)
         }
         Payload::Settings { state, workspace } => {
             if !body.is_empty() {
                 return Err(crate::i18n::text("handoff.unexpectedText").into());
             }
-            (None, attach_settings(shell, state, workspace.as_ref())?)
+            let pin = attach_settings(shell, state, workspace.as_ref())?;
+            if stage.is_some() {
+                tab_actions::move_before(shell, Target::Settings, None);
+            }
+            (None, pin)
         }
     };
     let deadline = Instant::now() + HANDOFF_DEADLINE;
