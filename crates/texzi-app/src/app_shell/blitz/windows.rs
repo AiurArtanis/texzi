@@ -397,6 +397,7 @@ fn host_label(stem: &str) -> Option<&'static str> {
 
 pub(super) enum ObservedDelta {
     Text(String),
+    Measured(String),
     Proxy(String),
 }
 pub(super) const MAX_RECEIPT_BYTES: usize = 32768;

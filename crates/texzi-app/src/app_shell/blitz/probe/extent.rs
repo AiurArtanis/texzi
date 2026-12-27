@@ -30,13 +30,16 @@ impl Extent {
             let right = probe
                 .MoveEndpointByUnit(END, TextUnit_Character, LIMIT)
                 .ok()?;
-            ((0..LIMIT).contains(&left)
-                && (0..LIMIT).contains(&right)
-                && (left == 0) == point.at_start
-                && probe.CompareEndpoints(START, &bounds, START) == Ok(0)
+            let measured = Self::bounded(left, right, point.at_start)?;
+            (probe.CompareEndpoints(START, &bounds, START) == Ok(0)
                 && probe.CompareEndpoints(END, &bounds, END) == Ok(0))
-            .then_some(Self { left, right })
+            .then_some(measured)
         }
+    }
+
+    fn bounded(left: i32, right: i32, at_start: bool) -> Option<Self> {
+        ((0..LIMIT).contains(&left) && (0..LIMIT).contains(&right) && (left == 0) == at_start)
+            .then_some(Self { left, right })
     }
 
     pub(super) fn advance(self, after: Self, expected: &str) -> Option<i32> {
@@ -58,16 +61,18 @@ impl Extent {
     ) -> Option<IUIAutomationTextRange> {
         // SAFETY: both anchors are on this same bound provider. No Select.
         unsafe {
-            for side in [START, END] {
-                if original.range.CompareEndpoints(side, &after.range, side) != Ok(0) {
-                    return None;
-                }
+            // Caret::delta enters this branch only for equal starts.
+            // Check the other endpoint before measuring either side.
+            if original.range.CompareEndpoints(END, &after.range, END) != Ok(0) {
+                return None;
             }
             mark(100);
-            let live = Self::measure(after, pattern)?;
-            mark(if self.right == live.right { 102 } else { 101 });
+            let Some(live) = Self::measure(after, pattern) else {
+                mark(101);
+                return None;
+            };
+            mark(if self.right == live.right { 103 } else { 102 });
             let units = self.advance(live, expected)?;
-            mark(103);
             let span = after.range.Clone().ok()?;
             mark(104);
             if span.MoveEndpointByUnit(START, TextUnit_Character, -units) != Ok(-units)
@@ -91,6 +96,23 @@ impl Extent {
             Some(span)
         }
     }
+}
+
+#[test]
+fn clipped_or_inconsistent_character_distances_cannot_prove_a_receipt() {
+    let before = Extent::bounded(250, 255, false).unwrap();
+    let after = Extent::bounded(255, 255, false).unwrap();
+    assert_eq!(before.advance(after, "nihao"), Some(5));
+    assert!(Extent::bounded(256, 255, false).is_none());
+    assert!(Extent::bounded(255, 256, false).is_none());
+    assert!(Extent::bounded(0, 2, false).is_none());
+    assert!(Extent::bounded(1, 2, true).is_none());
+    assert!(Extent::bounded(0, 2, true).is_some());
+    // Advancing by the right number of cells by moving over existing text.
+    assert_eq!(
+        before.advance(Extent::bounded(255, 250, false).unwrap(), "nihao"),
+        None
+    );
 }
 
 #[test]

@@ -25,9 +25,10 @@ use windows::{
 };
 
 pub(super) const BUDGET: Duration = Duration::from_millis(120);
-// Only after a complete dispatch. Includes the initial render interval and
-// both observations; never used to acquire focus, submit, or extend a ticket.
-const PROXY_RECEIPT: Duration = Duration::from_millis(800);
+// Only after a complete dispatch. Two proxy observations or two bounded
+// cross-process extent measurements plus exact range verification. Never
+// used to acquire focus, submit, or extend a ticket.
+const EXTENDED_RECEIPT: Duration = Duration::from_millis(800);
 const FIRST_SAMPLE: Duration = Duration::from_millis(48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,7 @@ pub(super) enum Evidence {
     NoReceipt,
     Submitted,
     SubmittedProxy,
+    SubmittedMeasured,
     PlacementObserved,
     Confirmed,
     SelectionConflict,
@@ -928,6 +930,7 @@ fn start() -> Option<SyncSender<Request>> {
                                         evidence,
                                         w.status.as_ref().map(|s| s.zero_area),
                                         status.as_ref().map(|s| s.zero_area),
+                                        w.extent.is_some(),
                                     );
                                 } else if evidence == Evidence::CaretEdit {
                                     t.stage(64);
@@ -1098,6 +1101,7 @@ pub(super) async fn submit(
     }
     let delta = match result {
         Evidence::SubmittedProxy => ObservedDelta::Proxy(text),
+        Evidence::SubmittedMeasured => ObservedDelta::Measured(text),
         Evidence::Submitted => ObservedDelta::Text(text),
         _ if attempt.cancel() => return Err(InsertError::NotDelivered),
         _ => return Err(InsertError::Unconfirmed),
@@ -1105,43 +1109,56 @@ pub(super) async fn submit(
     target.confirm_delta(delta).await
 }
 
-// Called only on a full send. If proxy geometry was unknown or changed,
-// keep the draft locked without inferring either kind of receipt.
-fn completed_batch(kind: Evidence, bound: Option<bool>, submitted: Option<bool>) -> Evidence {
+// Called only on a full send. A measured text receipt still requires
+// exact content; it never enters the placement-only proxy path.
+fn completed_batch(
+    kind: Evidence,
+    bound: Option<bool>,
+    submitted: Option<bool>,
+    measured: bool,
+) -> Evidence {
     match (kind, bound, submitted) {
         (Evidence::VirtualEdit, Some(true), Some(true)) => Evidence::SubmittedProxy,
+        (Evidence::CaretEdit, None, None) if measured => Evidence::SubmittedMeasured,
         (_, None, None) => Evidence::Submitted,
         _ => Evidence::NoReceipt,
     }
 }
 
 #[test]
-fn extended_observation_requires_both_zero_area_status_witnesses() {
+fn extended_observation_requires_a_measured_edit_or_both_proxy_witnesses() {
     use Evidence::*;
     assert_eq!(
-        completed_batch(VirtualEdit, Some(true), Some(true)),
+        completed_batch(VirtualEdit, Some(true), Some(true), false),
         SubmittedProxy
     );
+    assert_eq!(
+        completed_batch(CaretEdit, None, None, true),
+        SubmittedMeasured
+    );
+    for kind in [VirtualEdit, NativeEdit] {
+        assert_eq!(completed_batch(kind, None, None, true), Submitted);
+    }
     for kind in [VirtualEdit, CaretEdit, NativeEdit] {
-        assert_eq!(completed_batch(kind, None, None), Submitted);
+        assert_eq!(completed_batch(kind, None, None, false), Submitted);
         for (a, b) in [
             (Some(false), Some(true)),
             (Some(true), Some(false)),
             (None, Some(true)),
             (Some(true), None),
         ] {
-            assert_eq!(completed_batch(kind, a, b), NoReceipt);
+            assert_eq!(completed_batch(kind, a, b, true), NoReceipt);
         }
     }
     assert_eq!(
-        completed_batch(CaretEdit, Some(true), Some(true)),
+        completed_batch(CaretEdit, Some(true), Some(true), true),
         NoReceipt
     );
 }
 
 fn receipt_window(delta: ObservedDelta) -> (String, Duration) {
     match delta {
-        ObservedDelta::Proxy(text) => (text, PROXY_RECEIPT),
+        ObservedDelta::Proxy(text) | ObservedDelta::Measured(text) => (text, EXTENDED_RECEIPT),
         ObservedDelta::Text(text) => (text, BUDGET),
     }
 }
@@ -1200,22 +1217,47 @@ fn enqueue(check: Check, identity: &ShortcutSource, until: Instant) -> Pending {
     Ok(receive)
 }
 #[test]
-fn only_complete_proxy_receipts_can_outlast_the_first_120ms_observation() {
+fn only_complete_measured_or_proxy_receipts_can_outlast_the_first_120ms_observation() {
     use std::task::{Context, Poll, Waker};
-    let start = Instant::now();
-    let elapsed = Duration::from_millis(150);
-    for (kind, expected) in [
-        (ObservedDelta::Text("你好".into()), Evidence::Timeout),
+    for (kind, elapsed, reply, expected) in [
+        (
+            ObservedDelta::Text("你好".into()),
+            150,
+            Evidence::Confirmed,
+            Evidence::Timeout,
+        ),
         (
             ObservedDelta::Proxy("你好".into()),
+            150,
             Evidence::PlacementObserved,
+            Evidence::PlacementObserved,
+        ),
+        (
+            ObservedDelta::Measured("你好".into()),
+            250,
+            Evidence::Confirmed,
+            Evidence::Confirmed,
+        ),
+        (
+            ObservedDelta::Measured("你好".into()),
+            250,
+            Evidence::NoReceipt,
+            Evidence::NoReceipt,
+        ),
+        (
+            ObservedDelta::Measured("你好".into()),
+            801,
+            Evidence::Confirmed,
+            Evidence::Timeout,
         ),
     ] {
         let (text, budget) = receipt_window(kind);
         assert_eq!(text, "你好");
         assert!(budget <= Duration::from_millis(800));
         let (tx, rx) = oneshot::channel();
-        assert!(tx.send((Evidence::PlacementObserved, None)).is_ok());
+        assert!(tx.send((reply, None)).is_ok());
+        let start = Instant::now();
+        let elapsed = Duration::from_millis(elapsed);
         let mut reply = std::pin::pin!(finish(Ok(rx), start - elapsed + budget));
         let Poll::Ready((outcome, None)) =
             std::future::Future::poll(reply.as_mut(), &mut Context::from_waker(Waker::noop()))
