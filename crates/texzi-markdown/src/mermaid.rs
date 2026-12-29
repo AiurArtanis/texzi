@@ -15,7 +15,11 @@ use std::{
 };
 
 mod budget;
+#[cfg(feature = "mermaid-offline")]
+mod offline;
 mod static_svg;
+#[cfg(feature = "mermaid-offline")]
+pub use offline::OfflineReport;
 pub use static_svg::is_static_svg;
 
 pub const MAX_FENCE_BYTES: usize = 16 * 1024;
@@ -157,55 +161,47 @@ impl Request {
     }
 
     pub fn render(&self) -> Result<Diagram, Diagnostic> {
-        let _permit = Permit::acquire()?;
-        std::panic::catch_unwind(|| self.layout()).unwrap_or(Err(Diagnostic::Invalid))
+        self.guarded(|header, body| {
+            // Avoid invoking additional parsers if Cargo unified features.
+            // Everything else still goes to limu for its usual diagnostics.
+            if offline_family(header).is_some() {
+                return Err(Diagnostic::Unsupported);
+            }
+            let model = parse(body)?;
+            let kind = match model.diagram_type() {
+                limu::DiagramType::Flowchart => Kind::Flowchart,
+                limu::DiagramType::Sequence => Kind::Sequence,
+                limu::DiagramType::Mindmap => Kind::Mindmap,
+                _ => return Err(Diagnostic::Unsupported),
+            };
+            let scene = layout(&model)?;
+            Ok(Diagram {
+                kind,
+                svg: self.static_markup(&scene)?.into_bytes().into(),
+                width: scene.width as f32,
+                height: scene.height as f32,
+            })
+        })
     }
 
-    fn layout(&self) -> Result<Diagram, Diagnostic> {
+    fn guarded<T>(
+        &self,
+        job: impl FnOnce(&str, &str) -> Result<T, Diagnostic> + std::panic::UnwindSafe,
+    ) -> Result<T, Diagnostic> {
+        let _permit = Permit::acquire()?;
         let body = &self.fence[self.body.clone()];
-        budget::preflight(body)?;
-        let model = limu::parse(
-            body,
-            &limu::ParseOptions {
-                limit: Some(MAX_FENCE_BYTES),
-                max_edges: Some(MAX_EDGES),
-                ..Default::default()
-            },
-        )
-        .map_err(reason)?;
-        let kind = match model.diagram_type() {
-            limu::DiagramType::Flowchart => Kind::Flowchart,
-            limu::DiagramType::Sequence => Kind::Sequence,
-            limu::DiagramType::Mindmap => Kind::Mindmap,
-            _ => return Err(Diagnostic::Unsupported),
-        };
-        let scene = model
-            .layout(&limu::layout::Options {
-                links: false,
-                images: false,
-                link_schemes: &[],
-                image_schemes: &[],
-                padding: Some(16.0),
-                ..Default::default()
-            })
-            .map_err(reason)?;
-        if scene.items.is_empty() {
-            return Err(Diagnostic::Invalid);
-        }
-        if scene.items.len() > 2048
-            || ![scene.width, scene.height]
-                .iter()
-                .all(|&v| v > 0. && v <= MAX_SIDE)
-        {
-            return Err(Diagnostic::TooLarge);
-        }
+        std::panic::catch_unwind(|| job(budget::preflight(body)?, body))
+            .unwrap_or(Err(Diagnostic::Invalid))
+    }
+
+    fn static_markup(&self, scene: &limu::scene::Scene) -> Result<String, Diagnostic> {
         let theme = if self.dark {
             Theme::KOHU_DARK
         } else {
             Theme::KOHU
         };
         let markup = svg::render(
-            &scene,
+            scene,
             &svg::Options {
                 look: Look {
                     theme_only: true,
@@ -234,13 +230,60 @@ impl Request {
         if !is_static_svg(markup.as_bytes()) {
             return Err(Diagnostic::Unsafe);
         }
-        Ok(Diagram {
-            kind,
-            svg: markup.into_bytes().into(),
-            width: scene.width as f32,
-            height: scene.height as f32,
-        })
+        Ok(markup)
     }
+}
+
+// Same case-sensitive prefixes as the pinned limu detector. A prefix alone
+// cannot admit anything: both paths check the actual parsed type as well.
+fn offline_family(header: &str) -> Option<limu::DiagramType> {
+    use limu::DiagramType;
+    [
+        ("gantt", DiagramType::Gantt),
+        ("classDiagram", DiagramType::Class),
+        ("stateDiagram", DiagramType::State),
+        ("pie", DiagramType::Pie),
+        ("journey", DiagramType::Journey),
+        ("C4", DiagramType::C4),
+    ]
+    .into_iter()
+    .find_map(|(prefix, family)| header.starts_with(prefix).then_some(family))
+}
+
+fn parse(body: &str) -> Result<limu::Diagram, Diagnostic> {
+    limu::parse(
+        body,
+        &limu::ParseOptions {
+            limit: Some(MAX_FENCE_BYTES),
+            max_edges: Some(MAX_EDGES),
+            ..Default::default()
+        },
+    )
+    .map_err(reason)
+}
+
+fn layout(model: &limu::Diagram) -> Result<limu::scene::Scene, Diagnostic> {
+    let scene = model
+        .layout(&limu::layout::Options {
+            links: false,
+            images: false,
+            link_schemes: &[],
+            image_schemes: &[],
+            padding: Some(16.0),
+            ..Default::default()
+        })
+        .map_err(reason)?;
+    if scene.items.is_empty() {
+        return Err(Diagnostic::Invalid);
+    }
+    if scene.items.len() > 2048
+        || ![scene.width, scene.height]
+            .iter()
+            .all(|&v| v > 0. && v <= MAX_SIDE)
+    {
+        return Err(Diagnostic::TooLarge);
+    }
+    Ok(scene)
 }
 
 fn reason(error: limu::Error) -> Diagnostic {

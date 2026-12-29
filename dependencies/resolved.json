@@ -19,7 +19,7 @@
     "crates/texzi-app/assets/theme-badges/soft-ribbon.rgba": "2ac5fc397447c1807cf9dbde5cccf38602c5f60b366e3a658f9a101979e6a45c",
     "crates/texzi-app/assets/v050-palettes.json": "c78ecd973419f79f8126852ad2b8da2aa129e086c5dbf238767c52fcb8d8fe76",
     "crates/texzi-document/Cargo.toml": "015bfd2e606df8fc020f81c7c9892891c01b350d08d04aea5240e4aba837bc8d",
-    "crates/texzi-markdown/Cargo.toml": "909eb07c4ef49896285ba7c9c7d688d8aebd0b3f200d8dbd41378d6e89331885",
+    "crates/texzi-markdown/Cargo.toml": "5daea2529668c1a466b1defeae899bbbed2ee6e4f40d4c1cd5f81091e34f351d",
     "crates/texzi-search/Cargo.toml": "53974b4d4b219a192c71fff62e3dd925f5872ac5b9ca697520d7cc251f7d984c",
     "crates/texzi-search/PCRE2-LICENCE.md": "9cf7ac6976099a1d856826d3ef1b093bd6b84489dc6100628ac79e740cf9885a",
     "crates/texzi-search/SLJIT-LICENSE": "5f216505c0f6ea3273caec89e766eef93cdeb7bbb0c429f9360116d7c938feeb",

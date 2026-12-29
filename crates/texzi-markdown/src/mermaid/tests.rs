@@ -73,7 +73,18 @@ fn three_languages_use_literal_themes_and_reject_active_and_oversized_inputs() {
         render("pie\n \"One\" : 1", false).unwrap_err(),
         Diagnostic::Unsupported
     );
-    assert!(render("flowchart TD\n A[unfinished", false).is_err());
+    for body in [
+        "flowchart TD\n A[unfinished",
+        "graph TD\n A[x(y)]",
+        "sequenceDiagram\n participant",
+        "mindmap\n  A\n  B",
+    ] {
+        assert_eq!(
+            render(body, false).unwrap_err(),
+            Diagnostic::Invalid,
+            "{body}"
+        );
+    }
     assert_eq!(
         render("%%{init: {}}%%\ngraph LR\n A-->B", false).unwrap_err(),
         Diagnostic::Unsafe
@@ -85,6 +96,16 @@ fn three_languages_use_literal_themes_and_reject_active_and_oversized_inputs() {
     .unwrap();
     let svg = std::str::from_utf8(&linked.svg).unwrap();
     assert!(!svg.contains("href=") && !svg.contains("example.invalid"));
+    for dark in [false, true] {
+        let colored = |color| {
+            render(
+                &format!("graph TD\n A:::demo\n classDef demo fill:#{color}"),
+                dark,
+            )
+            .unwrap()
+        };
+        assert!(colored("123abc").svg == colored("fed421").svg);
+    }
     assert_eq!(
         render(&"中".repeat(6000), false).unwrap_err(),
         Diagnostic::TooLarge
@@ -95,6 +116,13 @@ fn three_languages_use_literal_themes_and_reject_active_and_oversized_inputs() {
     );
     let a = Permit::acquire().unwrap();
     let b = Permit::acquire().unwrap();
+    #[cfg(feature = "mermaid-offline")]
+    assert_eq!(
+        Request::new("~~~mermaid\npie\n \"One\" : 1\n~~~", 0, 0, false)
+            .unwrap()
+            .inspect_offline(),
+        Err(Diagnostic::Busy)
+    );
     assert_eq!(
         render("graph LR\n A-->B", false).unwrap_err(),
         Diagnostic::Busy

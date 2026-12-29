@@ -78,7 +78,7 @@ fn long_original_is_parsed_without_rewriting_invalid_labels() {
             content += &format!("A{}_5 --> A{i}_0;\n", i - 1);
         }
     }
-    content += "\n%% 保留\n\n";
+    content += "\n%% 保留\nA10_5 --> B(\"(x)y\")\n";
     assert_eq!(content.lines().count(), 146);
     let compact = content
         .lines()
@@ -97,8 +97,14 @@ fn long_original_is_parsed_without_rewriting_invalid_labels() {
             assert!(req.matches(&fence, range.start, 7, dark));
             assert_eq!(&doc[req.body_range()], content.replace('\n', eol));
         }
-        let invalid = content.replacen("\"中文(x)\"", "中文(x)", 1);
-        assert_eq!(render(&invalid, dark), Err(Diagnostic::Invalid));
+        for value in ["中文(x)", "服务(0)", "(x)y"] {
+            let invalid = content.replacen(&format!("\"{value}\""), value, 1);
+            assert_eq!(
+                render(&invalid, dark).unwrap_err(),
+                Diagnostic::Invalid,
+                "{value}"
+            );
+        }
     }
     assert!(fence_at("~~~ad-code\ngraph TD\nA-->B\n~~~", 13).is_none());
 }

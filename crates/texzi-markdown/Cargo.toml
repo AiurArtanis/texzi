@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Offline analysis only. Enabling it does not change Request::render's allowlist.
+mermaid-offline = ["limu/gantt", "limu/class", "limu/state", "limu/pie", "limu/journey", "limu/c4"]
+
 [dependencies]
 limu = { git = "https://github.com/firede/limu-rs", rev = "62dec0109df66aa43c5c6ff23c31d83bb3fa8166", default-features = false, features = ["flowchart", "sequence", "mindmap"] }
 roxmltree = "=0.21.2"

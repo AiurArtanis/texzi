@@ -2,14 +2,13 @@
 //! line endings, blank lines and comments, so its source positions stay valid.
 use super::Diagnostic;
 
-const MAX_STATEMENTS: usize = 128;
+pub(super) const MAX_STATEMENTS: usize = 128;
 const MAX_SUBGRAPHS: usize = 16;
 
-pub(super) fn preflight(body: &str) -> Result<(), Diagnostic> {
+pub(super) fn preflight(body: &str) -> Result<&str, Diagnostic> {
     let mut statements = 0;
     let mut groups = 0;
-    let mut flowchart = false;
-    let mut outline = false;
+    let mut header = None;
     // limu normalises lone CR as well as CRLF. An empty component costs nothing.
     for line in body.split(['\r', '\n']) {
         let s = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
@@ -24,17 +23,17 @@ pub(super) fn preflight(body: &str) -> Result<(), Diagnostic> {
         if s.is_empty() || s.starts_with("%%") {
             continue;
         }
-        if statements == 0 {
-            flowchart = s.starts_with("graph") || s.starts_with("flowchart");
-            outline = s.starts_with("mindmap");
-        }
+        let first = *header.get_or_insert(s);
+        let flowchart = first.starts_with("graph") || first.starts_with("flowchart");
+        let outline = first.starts_with("mindmap");
+        let quoted_labels = flowchart || first.starts_with("pie") || first.starts_with("C4");
 
         // A mindmap is an indented outline. In a flowchart a quoted label can
         // contain ';'. In a sequence message even a literal double quote can
         // be followed by a semicolon that really starts the next message.
         let mut quoted = false;
         for part in s.split(|c| {
-            if flowchart && c == '"' {
+            if quoted_labels && c == '"' {
                 quoted = !quoted;
             }
             c == ';' && !quoted && !outline
@@ -59,7 +58,7 @@ pub(super) fn preflight(body: &str) -> Result<(), Diagnostic> {
     if statements == 0 {
         return Err(Diagnostic::Invalid);
     }
-    Ok(())
+    header.ok_or(Diagnostic::Invalid)
 }
 
 #[cfg(test)]
@@ -86,7 +85,7 @@ mod tests {
         assert_eq!(preflight("\n%% only\n"), Err(Invalid));
         assert_eq!(
             preflight(&format!("mindmap\n  A{}", ";a".repeat(128))),
-            Ok(())
+            Ok("mindmap")
         );
     }
 
@@ -94,12 +93,12 @@ mod tests {
     fn the_header_and_every_nonempty_statement_share_the_same_budget() {
         for separator in ["\n", "\r", "\r\n", ";", ";;"] {
             let mut body = format!("graph LR\n{}", format!("A-->B{separator}").repeat(127));
-            assert_eq!(preflight(&body), Ok(()));
+            assert!(preflight(&body).is_ok());
             body.push_str("A-->B");
             assert_eq!(preflight(&body), Err(TooLarge));
         }
         let groups = "subgraph X; A-->B; end;".repeat(16);
-        assert_eq!(preflight(&format!("graph LR;{groups}")), Ok(()));
+        assert!(preflight(&format!("graph LR;{groups}")).is_ok());
         assert_eq!(
             preflight(&format!("graph LR;{groups}subgraph Y")),
             Err(TooLarge)
