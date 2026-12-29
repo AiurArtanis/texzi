@@ -70,7 +70,7 @@ fn three_languages_use_literal_themes_and_reject_active_and_oversized_inputs() {
         }
     }
     assert_eq!(
-        render("pie\n \"One\" : 1", false).unwrap_err(),
+        render("erDiagram\n A ||--o{ B : connects", false).unwrap_err(),
         Diagnostic::Unsupported
     );
     for body in [
@@ -151,4 +151,21 @@ fn preview_rejects_script_local_file_external_and_css_resources() {
         );
     }
     assert!(is_static_svg(br##"<svg><use href="#shape"/></svg>"##));
+}
+
+#[test]
+fn cache_key_includes_palette_and_exact_system_colors() {
+    let fence = "~~~mermaid\n%% comment\nerDiagram\n A ||--o{ B : connects\n~~~";
+    let theme = DiagramTheme::palette("indigo-sea", true);
+    let req = Request::new(fence, 6, 9, theme).unwrap();
+    assert_eq!(req.diagram_name(), Some("erDiagram"));
+    assert!(req.matches(fence, 6, 9, theme));
+    assert!(!req.matches(fence, 6, 9, true));
+    assert!(!req.matches(fence, 6, 9, DiagramTheme::palette("indigo-sea", false)));
+    assert_eq!(DiagramTheme::palette("other", true), true.into());
+    let a = DiagramTheme::high_contrast(0, 0xffffff, 0xff0000);
+    let b = DiagramTheme::high_contrast(0, 0xffffff, 0xffff00);
+    let req = Request::new("~~~mermaid\nunknown-personal-title\n~~~", 0, 1, a).unwrap();
+    assert_eq!(req.diagram_name(), None);
+    assert!(!req.matches(&req.fence, 0, 1, b));
 }

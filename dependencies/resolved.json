@@ -19,7 +19,7 @@
     "crates/texzi-app/assets/theme-badges/soft-ribbon.rgba": "2ac5fc397447c1807cf9dbde5cccf38602c5f60b366e3a658f9a101979e6a45c",
     "crates/texzi-app/assets/v050-palettes.json": "c78ecd973419f79f8126852ad2b8da2aa129e086c5dbf238767c52fcb8d8fe76",
     "crates/texzi-document/Cargo.toml": "015bfd2e606df8fc020f81c7c9892891c01b350d08d04aea5240e4aba837bc8d",
-    "crates/texzi-markdown/Cargo.toml": "5daea2529668c1a466b1defeae899bbbed2ee6e4f40d4c1cd5f81091e34f351d",
+    "crates/texzi-markdown/Cargo.toml": "25b666cb9b05252d46d2abd6c4501d9eb46c67e9642600f4c65300ed9881906e",
     "crates/texzi-search/Cargo.toml": "53974b4d4b219a192c71fff62e3dd925f5872ac5b9ca697520d7cc251f7d984c",
     "crates/texzi-search/PCRE2-LICENCE.md": "9cf7ac6976099a1d856826d3ef1b093bd6b84489dc6100628ac79e740cf9885a",
     "crates/texzi-search/SLJIT-LICENSE": "5f216505c0f6ea3273caec89e766eef93cdeb7bbb0c429f9360116d7c938feeb",
@@ -630,8 +630,8 @@
     "limu-scene@0.2.2": {"source": "git+https://github.com/firede/limu-rs?rev=62dec0109df66aa43c5c6ff23c31d83bb3fa8166#62dec0109df66aa43c5c6ff23c31d83bb3fa8166", "repository": "https://github.com/firede/limu-rs", "license": "MIT", "windows": "normal", "features": [], "windows_parents": ["limu@0.2.2"], "used_by": [
         {"from": "limu@0.2.2", "kind": "normal", "req": "^0.2.2"}
     ]},
-    "limu@0.2.2": {"source": "git+https://github.com/firede/limu-rs?rev=62dec0109df66aa43c5c6ff23c31d83bb3fa8166#62dec0109df66aa43c5c6ff23c31d83bb3fa8166", "repository": "https://github.com/firede/limu-rs", "license": "MIT", "windows": "normal", "features": ["flowchart", "mindmap", "sequence"], "windows_parents": ["texzi-markdown@0.0.1"], "used_by": [
-        {"from": "texzi-markdown@0.0.1", "kind": "normal", "req": "*", "default_features": false, "features": ["flowchart", "mindmap", "sequence"]}
+    "limu@0.2.2": {"source": "git+https://github.com/firede/limu-rs?rev=62dec0109df66aa43c5c6ff23c31d83bb3fa8166#62dec0109df66aa43c5c6ff23c31d83bb3fa8166", "repository": "https://github.com/firede/limu-rs", "license": "MIT", "windows": "normal", "features": ["c4", "class", "flowchart", "gantt", "journey", "mindmap", "pie", "sequence", "state"], "windows_parents": ["texzi-markdown@0.0.1"], "used_by": [
+        {"from": "texzi-markdown@0.0.1", "kind": "normal", "req": "*", "default_features": false, "features": ["c4", "class", "flowchart", "gantt", "journey", "mindmap", "pie", "sequence", "state"]}
     ]},
     "linux-raw-sys@0.12.1": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/sunfishcode/linux-raw-sys", "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT", "windows": "other", "features": [], "sha256": "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53", "used_by": [
         {"from": "rustix@1.1.6", "kind": "normal", "req": "^0.12", "target": "cfg(all(any(target_os = \"linux\", target_os = \"android\"), any(rustix_use_libc, miri, not(all(target_os = \"linux\", any(target_endian = \"little\", any(target_arch = \"s390x\", target_arch = \"powerpc\")), any(target_arch = \"arm\", all(target_arch = \"aarch64\", target_pointer_width = \"64\"), target_arch = \"riscv64\", all(rustix_use_experimental_asm, target_arch = \"powerpc\"), all(rustix_use_experimental_asm, target_arch = \"powerpc64\"), all(rustix_use_experimental_asm, target_arch = \"s390x\"), all(rustix_use_experimental_asm, target_arch = \"mips\"), all(rustix_use_experimental_asm, target_arch = \"mips32r6\"), all(rustix_use_experimental_asm, target_arch = \"mips64\"), all(rustix_use_experimental_asm, target_arch = \"mips64r6\"), target_arch = \"x86\", all(target_arch = \"x86_64\", target_pointer_width = \"64\")))))))", "default_features": false, "features": ["general", "ioctl", "no_std"]},

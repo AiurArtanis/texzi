@@ -1,10 +1,7 @@
 //! Read-only previews of authored Markdown fences. The app schedules the
 //! synchronous layout on a bounded worker, and checks both the view token and
 //! Request::matches before installing the result. No Store or editor state here.
-use limu::scene::{
-    style::{Look, Theme},
-    svg,
-};
+use limu::scene::{style::Look, svg};
 use markdown::mdast::Node;
 use std::{
     ops::Range,
@@ -15,8 +12,9 @@ use std::{
 };
 
 mod budget;
-#[cfg(feature = "mermaid-offline")]
 mod offline;
+mod theme;
+pub use theme::DiagramTheme;
 mod static_svg;
 #[cfg(feature = "mermaid-offline")]
 pub use offline::OfflineReport;
@@ -43,6 +41,12 @@ pub enum Kind {
     Flowchart,
     Sequence,
     Mindmap,
+    Class,
+    State,
+    Gantt,
+    Pie,
+    Journey,
+    C4,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +62,7 @@ pub struct Request {
     fence: Arc<str>,
     start: usize,
     revision: u64,
-    dark: bool,
+    theme: DiagramTheme,
     body: Range<usize>,
 }
 
@@ -131,7 +135,12 @@ fn fence_body(fence: &str) -> Result<Range<usize>, Diagnostic> {
 }
 
 impl Request {
-    pub fn new(fence: &str, start: usize, revision: u64, dark: bool) -> Result<Self, Diagnostic> {
+    pub fn new(
+        fence: &str,
+        start: usize,
+        revision: u64,
+        theme: impl Into<DiagramTheme>,
+    ) -> Result<Self, Diagnostic> {
         if fence.len() > MAX_FENCE_BYTES || start.checked_add(fence.len()).is_none() {
             return Err(Diagnostic::TooLarge);
         }
@@ -140,7 +149,7 @@ impl Request {
             fence: fence.into(),
             start,
             revision,
-            dark,
+            theme: theme.into(),
             body,
         })
     }
@@ -153,35 +162,130 @@ impl Request {
         self.start + self.body.start..self.start + self.body.end
     }
 
-    pub fn matches(&self, fence: &str, start: usize, revision: u64, dark: bool) -> bool {
+    pub fn matches(
+        &self,
+        fence: &str,
+        start: usize,
+        revision: u64,
+        theme: impl Into<DiagramTheme>,
+    ) -> bool {
         self.revision == revision
             && self.start == start
-            && self.dark == dark
+            && self.theme == theme.into()
             && &*self.fence == fence
+    }
+
+    /// A bounded name for diagnostic text. Never return an arbitrary source line.
+    pub fn diagram_name(&self) -> Option<&'static str> {
+        let header = budget::preflight(&self.fence[self.body.clone()]).ok()?;
+        let word = header.split([' ', '\t', ';', ':']).next()?;
+        const HEADERS: &[&str] = &[
+            "graph",
+            "flowchart",
+            "flowchart-elk",
+            "sequenceDiagram",
+            "mindmap",
+            "classDiagram",
+            "stateDiagram",
+            "stateDiagram-v2",
+            "gantt",
+            "pie",
+            "journey",
+            "C4Context",
+            "C4Container",
+            "C4Component",
+            "C4Dynamic",
+            "C4Deployment",
+            "agentflow-beta",
+            "architecture-beta",
+            "architecture",
+            "block-beta",
+            "block",
+            "swimlane-beta",
+            "erDiagram",
+            "usecase-beta",
+            "requirementDiagram",
+            "requirement",
+            "eventmodeling",
+            "gitGraph",
+            "kanban",
+            "timeline",
+            "ishikawa-beta",
+            "ishikawa",
+            "cynefin-beta",
+            "wardley-beta",
+            "xychart",
+            "xychart-beta",
+            "quadrantChart",
+            "radar-beta",
+            "sankey-beta",
+            "sankey",
+            "treemap",
+            "treemap-beta",
+            "venn-beta",
+            "packet",
+            "packet-beta",
+            "railroad-beta",
+            "railroad-ebnf-beta",
+            "railroad-abnf-beta",
+            "railroad-peg-beta",
+            "treeView-beta",
+            "info",
+        ];
+        HEADERS.iter().copied().find(|&name| word == name)
     }
 
     pub fn render(&self) -> Result<Diagram, Diagnostic> {
         self.guarded(|header, body| {
-            // Avoid invoking additional parsers if Cargo unified features.
-            // Everything else still goes to limu for its usual diagnostics.
-            if offline_family(header).is_some() {
-                return Err(Diagnostic::Unsupported);
-            }
-            let model = parse(body)?;
-            let kind = match model.diagram_type() {
-                limu::DiagramType::Flowchart => Kind::Flowchart,
-                limu::DiagramType::Sequence => Kind::Sequence,
-                limu::DiagramType::Mindmap => Kind::Mindmap,
+            let (scene, svg, _) = self.preview_output(header, body)?;
+            let kind = match scene.diagram.as_str() {
+                "flowchart" => Kind::Flowchart,
+                "sequence" => Kind::Sequence,
+                "mindmap" => Kind::Mindmap,
+                "class" => Kind::Class,
+                "state" => Kind::State,
+                "gantt" => Kind::Gantt,
+                "pie" => Kind::Pie,
+                "journey" => Kind::Journey,
+                "c4" => Kind::C4,
                 _ => return Err(Diagnostic::Unsupported),
             };
-            let scene = layout(&model)?;
             Ok(Diagram {
                 kind,
-                svg: self.static_markup(&scene)?.into_bytes().into(),
+                svg: svg.into_bytes().into(),
                 width: scene.width as f32,
                 height: scene.height as f32,
             })
         })
+    }
+
+    fn preview_output(
+        &self,
+        header: &str,
+        body: &str,
+    ) -> Result<(limu::scene::Scene, String, usize), Diagnostic> {
+        let family = offline_family(header);
+        if let Some(family) = family {
+            offline::input_budget(family, body)?;
+        }
+        let model = parse(body)?;
+        let ty = model.diagram_type();
+        if !(matches!(
+            ty,
+            limu::DiagramType::Flowchart | limu::DiagramType::Sequence | limu::DiagramType::Mindmap
+        ) && family.is_none()
+            || Some(ty) == family)
+        {
+            return Err(Diagnostic::Unsupported);
+        }
+        let scene = layout(&model)?;
+        let count = if family.is_some() {
+            offline::scene_budget(ty, &scene)?
+        } else {
+            0
+        };
+        let svg = self.static_markup(&scene)?;
+        Ok((scene, svg, count))
     }
 
     fn guarded<T>(
@@ -195,11 +299,7 @@ impl Request {
     }
 
     fn static_markup(&self, scene: &limu::scene::Scene) -> Result<String, Diagnostic> {
-        let theme = if self.dark {
-            Theme::KOHU_DARK
-        } else {
-            Theme::KOHU
-        };
+        let theme = self.theme.colors();
         let markup = svg::render(
             scene,
             &svg::Options {
@@ -218,11 +318,11 @@ impl Request {
         let markup = markup
             .replace(
                 r#"style="font-family:var(--limu-font,sans-serif)""#,
-                r#"font-family="Microsoft YaHei UI, Microsoft YaHei, sans-serif""#,
+                r#"font-family="Segoe UI Variable Text, Segoe UI, PingFang SC, Microsoft YaHei UI, sans-serif""#,
             )
             .replace(
                 r#"font-family="var(--limu-font-mono,monospace)""#,
-                r#"font-family="Consolas, Microsoft YaHei UI, monospace""#,
+                r#"font-family="Cascadia Mono, Consolas, Microsoft YaHei UI, monospace""#,
             );
         if markup.len() > MAX_SVG_BYTES {
             return Err(Diagnostic::TooLarge);
@@ -235,7 +335,7 @@ impl Request {
 }
 
 // Same case-sensitive prefixes as the pinned limu detector. A prefix alone
-// cannot admit anything: both paths check the actual parsed type as well.
+// cannot grant access: the parsed diagram type must agree with the preflight.
 fn offline_family(header: &str) -> Option<limu::DiagramType> {
     use limu::DiagramType;
     [
@@ -270,6 +370,7 @@ fn layout(model: &limu::Diagram) -> Result<limu::scene::Scene, Diagnostic> {
             link_schemes: &[],
             image_schemes: &[],
             padding: Some(16.0),
+            monospace: limu::layout::Monospace::MEMBERS,
             ..Default::default()
         })
         .map_err(reason)?;

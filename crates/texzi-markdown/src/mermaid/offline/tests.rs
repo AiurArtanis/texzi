@@ -1,5 +1,5 @@
 use super::*;
-use crate::mermaid::{budget, is_static_svg};
+use crate::mermaid::{budget, is_static_svg, layout, parse};
 use limu::roles::{c4, class, gantt, journey, state};
 
 fn inspect(body: &str, check: impl Fn(&Scene, &str)) {

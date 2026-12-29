@@ -24,7 +24,7 @@ fn request(body: &str, dark: bool) -> Request {
 }
 
 #[test]
-fn offline_families_never_become_workbench_previews() {
+fn six_families_render_with_the_same_guards_as_offline_inspection() {
     let small = context(2, 6);
     let large = context(8, 5);
     for (kind, expected_items, body) in [
@@ -55,11 +55,11 @@ fn offline_families_never_become_workbench_previews() {
     ] {
         for dark in [false, true] {
             let req = request(body, dark);
-            assert_eq!(
-                req.render().unwrap_err(),
-                Diagnostic::Unsupported,
-                "{kind} ({expected_items})"
-            );
+            let preview = req.render().unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+            assert_eq!(format!("{:?}", preview.kind).to_lowercase(), kind);
+            assert!(preview.width > 0. && preview.height > 0. && expected_items > 0);
+            assert!(texzi_markdown::mermaid::is_static_svg(&preview.svg));
+            assert!(req.matches(&format!("~~~mermaid\n{body}\n~~~"), 15, 8, dark));
             #[cfg(feature = "mermaid-offline")]
             {
                 let report = req
@@ -70,14 +70,14 @@ fn offline_families_never_become_workbench_previews() {
                 assert_eq!(report.structural_items, expected_items);
                 assert!(report.scene_items >= expected_items);
                 assert!(req.matches(&format!("~~~mermaid\n{body}\n~~~"), 15, 8, dark));
-                assert_eq!(req.render().unwrap_err(), Diagnostic::Unsupported);
+                assert_eq!(preview.width, report.width as f32);
+                assert_eq!(preview.height, report.height as f32);
                 eprintln!("{dark} {report:?}");
             }
         }
     }
 }
 
-#[cfg(feature = "mermaid-offline")]
 #[test]
 fn offline_limits_apply_before_and_after_expansion() {
     use Diagnostic::*;
@@ -107,6 +107,11 @@ fn offline_limits_apply_before_and_after_expansion() {
             Unsupported,
         ),
     ] {
-        assert_eq!(request(&body, false).inspect_offline().unwrap_err(), why);
+        let req = request(&body, false);
+        if !body.starts_with("graph") {
+            assert_eq!(req.render().unwrap_err(), why);
+        }
+        #[cfg(feature = "mermaid-offline")]
+        assert_eq!(req.inspect_offline().unwrap_err(), why);
     }
 }

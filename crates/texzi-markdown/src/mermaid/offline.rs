@@ -1,6 +1,7 @@
-//! Optional, non-interactive checks. No preview payload or scene escapes this
-//! path. The workbench does not select these parsers, even in an all-feature build.
-use super::{Diagnostic, Request, budget::MAX_STATEMENTS, layout, offline_family, parse};
+//! B-family expansion budgets shared by previews and optional inspection.
+use super::{Diagnostic, budget::MAX_STATEMENTS};
+#[cfg(feature = "mermaid-offline")]
+use super::{Request, offline_family};
 use limu::{DiagramType, roles, scene::Scene};
 
 // Separate caps for work that is not proportional to the number of lines.
@@ -8,6 +9,7 @@ const MAX_DEPTH: usize = 16;
 const MAX_DURATION_DAYS: f64 = 10_000.;
 const MAX_NATURAL_AREA: f64 = 12_000_000.;
 
+#[cfg(feature = "mermaid-offline")]
 /// Resource observations after a successful parse, layout and static SVG check.
 /// Dimensions are natural layout units, not the size of an allocated bitmap.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +23,7 @@ pub struct OfflineReport {
     pub svg_bytes: usize,
 }
 
+#[cfg(feature = "mermaid-offline")]
 impl Request {
     /// Inspect the six additional families without publishing a preview.
     /// Shares the renderer's two permits and all source and output limits.
@@ -31,22 +34,13 @@ impl Request {
         })
     }
 
-    // Produce the validated artifacts once. Until a preview consumer exists,
-    // only their measurements are returned to the caller.
     fn offline_output(
         &self,
         header: &str,
         body: &str,
     ) -> Result<(OfflineReport, Scene, String), Diagnostic> {
         let family = offline_family(header).ok_or(Diagnostic::Unsupported)?;
-        input_budget(family, body)?;
-        let model = parse(body)?;
-        if model.diagram_type() != family {
-            return Err(Diagnostic::Unsupported);
-        }
-        let scene = layout(&model)?;
-        let structural_items = scene_budget(family, &scene)?;
-        let svg = self.static_markup(&scene)?;
+        let (scene, svg, structural_items) = self.preview_output(header, body)?;
         let report = OfflineReport {
             kind: family.name(),
             width: scene.width,
@@ -61,7 +55,7 @@ impl Request {
 
 // limu's max_edges applies to flowcharts, not to these languages. Bound
 // expansions that are cheap to request on a single line before layout.
-fn input_budget(family: DiagramType, body: &str) -> Result<(), Diagnostic> {
+pub(super) fn input_budget(family: DiagramType, body: &str) -> Result<(), Diagnostic> {
     let mut depth: usize = 0;
     let mut actors = 0;
     let mut days = 0.;
@@ -129,7 +123,7 @@ fn duration_days(field: &str) -> f64 {
 
 // Count structural roles rather than decorations (one class, for example,
 // can produce separate labels, dividers, a box and member rows).
-fn scene_budget(family: DiagramType, scene: &Scene) -> Result<usize, Diagnostic> {
+pub(super) fn scene_budget(family: DiagramType, scene: &Scene) -> Result<usize, Diagnostic> {
     use roles::{c4, class, gantt, journey, pie, state};
     let structural: &[&str] = match family {
         DiagramType::Gantt => &[gantt::TASK, gantt::VERT, gantt::SECTION],
@@ -163,5 +157,5 @@ fn scene_budget(family: DiagramType, scene: &Scene) -> Result<usize, Diagnostic>
     Ok(count)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mermaid-offline"))]
 mod tests;
