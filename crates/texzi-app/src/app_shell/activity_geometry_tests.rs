@@ -142,8 +142,16 @@ fn mounted_activity_buttons_fit_above_status_in_short_and_normal_windows() {
         (false, 335.2, 240.0, 40.0),
         (true, 335.2, 240.0, 40.0),
         (false, 335.2, 285.0, 76.0),
-        (false, 335.2, 286.0, 40.0),
-        (true, 335.2, 286.0, 40.0),
+        (false, 335.2, 286.0, 76.0),
+        (true, 335.2, 286.0, 71.0),
+        (false, 335.2, 274.0, 40.0),
+        (false, 335.2, 275.0, 76.0),
+        (true, 335.2, 269.0, 40.0),
+        (true, 335.2, 270.0, 71.0),
+        (false, 479.2, 640.0, 76.0),
+        (false, 480.0, 640.0, 76.0),
+        (false, 960.0, 285.0, 40.0),
+        (false, 960.0, 286.0, 40.0),
         (false, 960.0, 240.0, 40.0),
         (false, 960.0, 640.0, 40.0),
         (false, 335.2, 640.0, 76.0),
@@ -194,9 +202,18 @@ fn mounted_activity_buttons_fit_above_status_in_short_and_normal_windows() {
                 "second header row lost its layout area: {context}, {row:?}"
             );
         }
-        let expected = if height < 286.0 { 34.0 } else { 44.0 };
+        let compact = width < 480.0 || height < 286.0;
+        let expected = if compact { 34.0 } else { 44.0 };
+        if compact {
+            assert!(
+                boxes
+                    .iter()
+                    .all(|&(_, _, w, h)| (w - 34.).abs() <= PIXEL && (h - 34.).abs() <= PIXEL),
+                "compact hit target: {context}"
+            );
+        }
         for pair in boxes[..4].windows(2) {
-            // The 32 DIP toolbox target is centered in the same slot as the others.
+            // The hit target is centered in each slot.
             let spacing = pair[1].1 + pair[1].3 / 2.0 - pair[0].1 - pair[0].3 / 2.0;
             assert!(
                 (spacing - expected).abs() <= PIXEL + 0.001,
@@ -303,7 +320,9 @@ fn mounted_second_header_keeps_controls_and_scroll_at_the_rail_breakpoint() {
             scrolled
         });
         let original = core.measure(header).expect("mounted control").page;
-        for height in [286.0, 240.0, 285.0] {
+        // 40 title + 26 status + five 34 DIP slots + 3 padding + second row.
+        let threshold = if bookshelf { 270.0 } else { 275.0 };
+        for height in [286.0, threshold, threshold - 1., 240.0, threshold, 285.0] {
             let env = environment(height);
             core.set_viewport(env.window);
             core.set_environment(env);
@@ -322,9 +341,7 @@ fn mounted_second_header_keeps_controls_and_scroll_at_the_rail_breakpoint() {
                 retired_profiles.push((bookshelf, height));
                 break;
             }
-            let shift = if height == 285.0 {
-                0.0
-            } else if bookshelf {
+            let shift = if height >= threshold || bookshelf {
                 0.0
             } else {
                 44.0
