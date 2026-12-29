@@ -282,7 +282,7 @@ mod app {
     }
 
     // The native app has one immutable launch request per process.
-    static STARTUP: std::sync::OnceLock<crate::workspace::StartupMode> = std::sync::OnceLock::new();
+    static STARTUP: std::sync::OnceLock<crate::app_shell::Launch> = std::sync::OnceLock::new();
 
     fn workbench_minimum_client_size() -> Size<Points> {
         use crate::app_shell::window_metrics::{MIN_CLIENT_HEIGHT, MIN_CLIENT_WIDTH};
@@ -308,9 +308,18 @@ mod app {
     }
 
     pub fn run(startup: crate::workspace::StartupMode) -> std::process::ExitCode {
-        STARTUP
-            .set(startup)
-            .expect("only one launch request per process");
+        let launch = match crate::app_shell::Launch::prepare(startup) {
+            Ok(Some(request)) => request,
+            Ok(None) => return std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                log::warn!("Automatic recovery skipped: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        assert!(
+            STARTUP.set(launch).is_ok(),
+            "only one launch request per process"
+        );
         platform::set_inline_code_edges(crate::origami::inline_code_edges());
         let mut main_window = nsh_core::desktop::MainWindowOptions::default();
         main_window.attributes.min_size = Some(Some(workbench_minimum_client_size()));

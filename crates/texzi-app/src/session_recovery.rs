@@ -6,7 +6,7 @@ use crate::{
     },
     settings,
     tab_transfer::Token,
-    workspace::{NEW_WINDOW, RESUME_WINDOW, StartupMode},
+    workspace::{NEW_WINDOW, RecoveryChild, StartupMode},
 };
 use nsh_base::{
     editor::{EditorApi, ExternalDocument, ExternalSelections},
@@ -625,8 +625,10 @@ impl Disk {
             .create(true)
             .truncate(false)
             .open(directory.join(format!("{id}.lock")))?;
-        if lease.try_lock().is_err() {
-            return Ok(None);
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
         }
         Ok(Some(Arc::new(Self {
             path: directory.join(format!("{id}.json")),
@@ -636,9 +638,12 @@ impl Disk {
     }
 
     fn read(&self) -> io::Result<WindowRecord> {
+        Self::read_path(&self.path)
+    }
+
+    fn read_path(path: &Path) -> io::Result<WindowRecord> {
         // serde_json reads one byte at a time from a Read source.
-        let record: WindowRecord =
-            serde_json::from_reader(BufReader::new(File::open(&self.path)?))?;
+        let record: WindowRecord = serde_json::from_reader(BufReader::new(File::open(path)?))?;
         if record.version != 1
             || record
                 .tabs
@@ -924,27 +929,85 @@ pub(super) struct UpdateLease {
     _owner: Arc<Disk>,
 }
 
+// Acquired before the platform creates any window. Transfer the same lock and
+// immutable snapshot into the mounted session, without a second open race.
+pub(crate) struct Launch {
+    pub(super) mode: StartupMode,
+    prepared: Mutex<Option<RecoveryStartup>>,
+}
+
+impl Launch {
+    pub(crate) fn prepare(mode: StartupMode) -> io::Result<Option<Self>> {
+        let prepared = if let StartupMode::Automatic(child) = &mode {
+            if !settings::automatic_restore_enabled()? {
+                return Ok(None);
+            }
+            let Some(directory) = recovery_directory() else {
+                return Ok(None);
+            };
+            let Some(startup) = claim_child(&directory, child)? else {
+                return Ok(None);
+            };
+            Some(startup)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            mode,
+            prepared: Mutex::new(prepared),
+        }))
+    }
+}
+
+fn live_draft(record: &WindowRecord) -> bool {
+    record
+        .tabs
+        .iter()
+        .any(|tab| tab.archived.is_none() && tab.draft.is_some())
+}
+
+fn claim_child(directory: &Path, child: &RecoveryChild) -> io::Result<Option<RecoveryStartup>> {
+    let Some((disk, record)) = claim_recovery_window(directory, child.id())? else {
+        return Ok(None);
+    };
+    if only_archives(&record) || matches!(child, RecoveryChild::Draft(_)) && !live_draft(&record) {
+        return Ok(None);
+    }
+    Ok(Some(RecoveryStartup {
+        disk,
+        record: Some(record),
+        other_windows: Vec::new(),
+        receipt: None,
+    }))
+}
+
 pub(super) fn start(
     shell: &Rc<Shell>,
-    startup: &StartupMode,
+    launch: &Launch,
     update_window: Option<&str>,
 ) -> io::Result<Option<UpdateLease>> {
     if cfg!(test) {
         return Ok(None);
     }
-    let Some(directory) = recovery_directory() else {
-        return Ok(None);
+    let (startup, claimed_update_window) = if matches!(launch.mode, StartupMode::Automatic(_)) {
+        let child = launch.prepared.lock().unwrap().take();
+        let Some(child) = child.filter(|_| enabled(shell)) else {
+            return Ok(None);
+        };
+        (child, false)
+    } else {
+        let Some(directory) = recovery_directory() else {
+            return Ok(None);
+        };
+        fs::create_dir_all(&directory)?;
+        select_application_startup(&directory, &launch.mode, enabled(shell), update_window)?
     };
-    fs::create_dir_all(&directory)?;
-    let (
-        RecoveryStartup {
-            disk,
-            record,
-            other_windows,
-            receipt,
-        },
-        claimed_update_window,
-    ) = select_application_startup(&directory, startup, enabled(shell), update_window)?;
+    let RecoveryStartup {
+        disk,
+        record,
+        other_windows,
+        receipt,
+    } = startup;
     let lease = claimed_update_window.then(|| UpdateLease {
         _owner: receipt.unwrap_or_else(|| disk.clone()),
     });
@@ -956,14 +1019,21 @@ pub(super) fn start(
     if let Some(record) = record {
         restore(shell, record);
     }
-    for id in other_windows {
+    for child in other_windows {
+        let id = child.id();
         if let Err(error) = Command::new(std::env::current_exe()?)
-            .arg(format!("{RESUME_WINDOW}{id}"))
+            .arg(child.argument())
             .spawn()
         {
             log::warn!("无法恢复窗口 {id}：{error}");
         }
     }
+    bind_activation(shell);
+    periodic(shell);
+    Ok(lease)
+}
+
+fn bind_activation(shell: &Rc<Shell>) {
     let weak = Rc::downgrade(shell);
     let was_focused = Cell::new(false);
     effect(move || {
@@ -975,14 +1045,12 @@ pub(super) fn start(
             });
         }
     });
-    periodic(shell);
-    Ok(lease)
 }
 
 struct RecoveryStartup {
     disk: Arc<Disk>,
     record: Option<WindowRecord>,
-    other_windows: Vec<String>,
+    other_windows: Vec<RecoveryChild>,
     receipt: Option<Arc<Disk>>,
 }
 
@@ -1051,6 +1119,15 @@ fn only_archives(record: &WindowRecord) -> bool {
     record.folder.is_none() && record.tabs.iter().all(|tab| tab.archived.is_some())
 }
 
+fn valid_archive(record: &WindowRecord) -> bool {
+    record.tabs.iter().any(|tab| {
+        tab.draft.is_some()
+            && tab
+                .archived
+                .as_ref()
+                .is_some_and(|a| a.preview_id != 0 && a.preview_id != u64::MAX)
+    })
+}
 fn claim_recovery_window(
     directory: &Path,
     id: &str,
@@ -1061,14 +1138,7 @@ fn claim_recovery_window(
     match disk.read() {
         Ok(record)
             if record_is_recoverable(&record)
-                && (!only_archives(&record)
-                    || record.tabs.iter().any(|tab| {
-                        tab.draft.is_some()
-                            && tab
-                                .archived
-                                .as_ref()
-                                .is_some_and(|a| a.preview_id != 0 && a.preview_id != u64::MAX)
-                    })) =>
+                && (!only_archives(&record) || valid_archive(&record)) =>
         {
             return Ok(Some((disk, record)));
         }
@@ -1145,7 +1215,13 @@ fn select_recent(directory: &Path, target: Option<&str>) -> io::Result<(Recovery
     let mut other_windows = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in fs::read_dir(directory)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                log::warn!("Skipping unreadable recovery entry: {error}");
+                continue;
+            }
+        };
         let path = entry.path();
         let Some(id) = path
             .file_stem()
@@ -1161,18 +1237,26 @@ fn select_recent(directory: &Path, target: Option<&str>) -> io::Result<(Recovery
         {
             continue;
         }
-        let (disk, record) = match claim_recovery_window(directory, id) {
-            Ok(Some(pair)) => pair,
-            Ok(None) => continue,
-            Err(err) if Some(id) == target => {
-                log::warn!("无法领取更新前的恢复窗口 {id}：{err}");
+        let disk = match Disk::claim(directory, id) {
+            Ok(disk) => disk,
+            Err(err) => {
+                log::warn!("Skipping inaccessible recovery lock {id}: {err}");
                 continue;
             }
-            Err(err) => return Err(err),
+        };
+        // A live owner still contributes to the global ranking. Its snapshot
+        // can never supply a launch, another child or an installer lease.
+        let record = match Disk::read_path(&path) {
+            Ok(record) if record_is_recoverable(&record) => record,
+            Ok(_) => continue,
+            Err(err) => {
+                log::warn!("Skipping unreadable recovery record {id}: {err}");
+                continue;
+            }
         };
         if only_archives(&record) {
-            if Some(id) == target {
-                receipt = Some(disk);
+            if Some(id) == target && valid_archive(&record) {
+                receipt = disk;
             }
             continue;
         }
@@ -1188,20 +1272,16 @@ fn select_recent(directory: &Path, target: Option<&str>) -> io::Result<(Recovery
         let key = (record.last_active_ns, legacy, id.to_owned());
         let displaced = if winner.as_ref().is_none_or(|rank| key > *rank) {
             winner = Some(key);
-            chosen.replace((id.to_owned(), disk, record))
+            std::mem::replace(&mut chosen, disk.map(|disk| (id.to_owned(), disk, record)))
         } else {
-            Some((id.to_owned(), disk, record))
+            disk.map(|disk| (id.to_owned(), disk, record))
         };
         if let Some((name, disk, record)) = displaced {
-            if record
-                .tabs
-                .iter()
-                .any(|tab| tab.archived.is_none() && tab.draft.is_some())
-            {
+            if live_draft(&record) {
                 if Some(name.as_str()) == target {
                     update_draft = Some((name, disk, record));
                 } else {
-                    other_windows.push(name);
+                    other_windows.push(RecoveryChild::Draft(name));
                 }
             } else if Some(name.as_str()) == target {
                 receipt = Some(disk);
@@ -1212,9 +1292,21 @@ fn select_recent(directory: &Path, target: Option<&str>) -> io::Result<(Recovery
     if let Some(update) = update_draft
         && let Some((recent, _, _)) = chosen.replace(update)
     {
-        other_windows.push(recent);
+        other_windows.push(RecoveryChild::Recent(recent));
     }
     other_windows.sort_unstable();
+    // If the latest is already open, use this process for one eligible draft.
+    while chosen.is_none()
+        && let Some(child) = other_windows.pop()
+    {
+        match claim_child(directory, &child) {
+            Ok(Some(startup)) => {
+                chosen = Some((child.id().to_owned(), startup.disk, startup.record.unwrap()))
+            }
+            Ok(None) => {}
+            Err(err) => log::warn!("Skipping unavailable draft: {err}"),
+        }
+    }
     let claimed = receipt.is_some()
         || chosen
             .as_ref()
@@ -1399,6 +1491,10 @@ pub(super) fn checkpoint(shell: &Rc<Shell>, force: bool) {
                 return;
             }
             session.writing.set(false);
+            // A newer activation can arrive while this snapshot is being written.
+            // Collapse all such transitions into one follow-up, even on a failed
+            // write. A failure alone never queues another write.
+            let changed = session.last_active_ns.get() != signature.0.last_active_ns;
             match result {
                 Ok(Ok(())) => {
                     session.archive_checkpoint(&signature.0, ArchiveState::Written);
@@ -1416,6 +1512,16 @@ pub(super) fn checkpoint(shell: &Rc<Shell>, force: bool) {
                         .archive_checkpoint(&signature.0, ArchiveState::Failed(error.to_string()));
                     log::warn!("恢复写入任务退出：{error}");
                 }
+            }
+            if changed
+                && let Some(shell) = shell.upgrade()
+                && shell
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|current| Rc::ptr_eq(current, &session))
+            {
+                checkpoint(&shell, false);
             }
         })
     });
@@ -2138,6 +2244,110 @@ mod tests {
         }
     }
 
+    fn queued_draft(dir: &Path, id: &str) -> Option<RecoveryStartup> {
+        claim_child(dir, &RecoveryChild::Draft(id.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn queued_draft_rechecks_the_current_record_without_releasing_its_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "texzi-auto-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("301.json");
+        let mut rec = record(recovery_tab(&dir.join("a.txt"), b"saved"));
+        fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        let live = queued_draft(&dir, "301").unwrap();
+        assert!(live.record.as_ref().unwrap().tabs[0].draft.is_some());
+        assert!(Disk::claim(&dir, "301").unwrap().is_none());
+        assert!(
+            queued_draft(&dir, "301").is_none(),
+            "locked draft started another window"
+        );
+        drop(live);
+        rec.tabs[0].archived = Some(ArchivedDraft {
+            preview_id: 11,
+            reason: "closed".into(),
+        });
+        fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        assert!(queued_draft(&dir, "301").is_none());
+        rec.tabs[0].archived = None;
+        rec.tabs[0].draft = None;
+        fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        assert!(queued_draft(&dir, "301").is_none());
+        assert!(
+            select_startup(&dir, &StartupMode::RestoreWindow("301".into()), true)
+                .unwrap()
+                .record
+                .is_some()
+        );
+        fs::remove_file(path).unwrap();
+        assert!(queued_draft(&dir, "301").is_none());
+        fs::remove_file(dir.join("301.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn inaccessible_sibling_does_not_abort_recovery_or_the_update_lease() {
+        let dir = std::env::temp_dir().join(format!(
+            "texzi-sibling-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        for id in 1..=5 {
+            let mut rec = record(recovery_tab(&dir.join("a.txt"), b"saved"));
+            if id <= 2 {
+                rec.tabs[0].draft = None;
+            }
+            rec.last_active_ns = Some(10 - id);
+            fs::write(
+                dir.join(format!("{id}.json")),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+        }
+        fs::create_dir(dir.join("5.lock")).unwrap();
+        let (selected, claimed) = select_recent(&dir, Some("2")).unwrap();
+        assert!(claimed && selected.disk.path.ends_with("1.json"));
+        assert_eq!(
+            selected
+                .other_windows
+                .iter()
+                .map(RecoveryChild::id)
+                .collect::<Vec<_>>(),
+            ["3", "4"]
+        );
+        assert!(Disk::claim(&dir, "2").unwrap().is_none());
+        drop(selected);
+        fs::remove_dir(dir.join("5.lock")).unwrap();
+        fs::remove_file(dir.join("5.json")).unwrap();
+        let _owner = Disk::claim(&dir, "1").unwrap().unwrap();
+        let (selected, claimed) = select_recent(&dir, Some("3")).unwrap();
+        assert!(claimed && selected.disk.path.ends_with("3.json"));
+        assert_eq!(
+            selected.other_windows,
+            [RecoveryChild::Draft("4".into())],
+            "a clean runner-up must not reopen"
+        );
+        drop((_owner, selected));
+        for id in 1..=4 {
+            for suffix in ["lock", "json"] {
+                fs::remove_file(dir.join(format!("{id}.{suffix}"))).unwrap();
+            }
+        }
+        fs::remove_dir(&dir).unwrap();
+        assert!(select_recent(&dir, None).is_err());
+    }
+
     #[test]
     fn latest_activation_and_live_drafts_survive_restart_without_reopening_history() {
         let nonce = SystemTime::now()
@@ -2208,7 +2418,7 @@ mod tests {
                 select_application_startup(&dir, &StartupMode::RestoreAll, true, update).unwrap();
             let first = result.disk.path.file_stem().unwrap().to_str().unwrap();
             let mut ids = vec![first];
-            ids.extend(result.other_windows.iter().map(String::as_str));
+            ids.extend(result.other_windows.iter().map(RecoveryChild::id));
             ids.sort_unstable();
             assert_eq!(ids, ["101", "103", "104"], "update={update:?}");
             assert_eq!(
@@ -2219,9 +2429,10 @@ mod tests {
             if let Some(id @ ("102" | "105" | "106")) = update {
                 assert!(Disk::claim(&dir, id).unwrap().is_none());
             }
-            for id in result.other_windows {
-                let child =
-                    select_startup(&dir, &StartupMode::RestoreWindow(id.clone()), true).unwrap();
+            for queued in result.other_windows {
+                let id = queued.id();
+                assert_eq!(matches!(queued, RecoveryChild::Recent(_)), id == "101");
+                let child = claim_child(&dir, &queued).unwrap().unwrap();
                 assert!(child.other_windows.is_empty());
                 let restored = child.record.unwrap();
                 if id != "101" {
@@ -2244,7 +2455,7 @@ mod tests {
         let (result, claimed) =
             select_application_startup(&dir, &StartupMode::RestoreAll, true, Some("103")).unwrap();
         assert!(!claimed);
-        assert_eq!(result.other_windows, ["104"]);
+        assert_eq!(result.other_windows, [RecoveryChild::Draft("104".into())]);
         drop((held, result));
         for (path, bytes) in original {
             assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -2310,7 +2521,7 @@ mod tests {
         let first_id = restarted.disk.path.file_stem().unwrap().to_str().unwrap();
         let mut expected_ids = vec![old_id, &new_id];
         let mut actual_ids = vec![first_id];
-        actual_ids.extend(restarted.other_windows.iter().map(String::as_str));
+        actual_ids.extend(restarted.other_windows.iter().map(RecoveryChild::id));
         expected_ids.sort_unstable();
         actual_ids.sort_unstable();
         assert_eq!(actual_ids, expected_ids);

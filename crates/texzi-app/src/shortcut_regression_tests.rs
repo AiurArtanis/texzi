@@ -49,7 +49,10 @@ struct Probe {
 
 #[component]
 fn SavePickerFixture() -> impl IntoElement {
-    super::view_shell(&crate::workspace::StartupMode::RestoreAll)
+    let launch = super::Launch::prepare(crate::workspace::StartupMode::RestoreAll)
+        .unwrap()
+        .unwrap();
+    super::view_shell(&launch)
 }
 
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";

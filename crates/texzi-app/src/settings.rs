@@ -1409,6 +1409,18 @@ impl PendingWrite {
     }
 }
 
+pub(crate) fn automatic_restore_enabled() -> io::Result<bool> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return Ok(false);
+    };
+    Ok(effective(
+        &read(&PathBuf::from(base).join("texzi").join("settings.json"))?,
+        RESTORE,
+        None,
+    )
+    .0 == true)
+}
+
 impl Settings {
     pub fn new() -> Self {
         let path = if cfg!(test) {

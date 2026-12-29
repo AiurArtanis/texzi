@@ -1348,7 +1348,7 @@ fn native_clean_requester_and_other_offline_draft_use_normal_restart_selection()
         select_application_startup(&folder.0, &StartupMode::RestoreAll, true, None).unwrap();
     assert!(!claimed);
     assert_eq!(selected.disk.path, path);
-    assert_eq!(selected.other_windows, ["732"]);
+    assert_eq!(selected.other_windows, [RecoveryChild::Draft("732".into())]);
     let child = select_startup(&folder.0, &StartupMode::RestoreWindow("732".into()), true).unwrap();
     assert_eq!(
         draft_at(&child.record.unwrap(), A).unwrap(),
@@ -1359,4 +1359,49 @@ fn native_clean_requester_and_other_offline_draft_use_normal_restart_selection()
         fs::remove_file(path.with_extension("lock")).unwrap();
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn activation_during_checkpoint_coalesces_real_window_transitions() {
+    use nsh_core::desktop::{WindowMode, WindowState};
+    let mut wb = Workbench::new();
+    wb.in_shell(bind_activation);
+    let report = |wb: &mut Workbench, focused, width| {
+        let size = Size::new(px(width), px(640.0));
+        let bounds = Bounds::new(point(px(0.), px(0.)), size);
+        let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        state.visible = true;
+        state.focused = focused;
+        wb.core.set_environment(Environment {
+            window: size,
+            window_state: Some(state),
+            os: Os::Windows,
+            file_requests: true,
+            ..Default::default()
+        });
+        wb.in_shell(|s| {
+            let session = s.session.borrow();
+            let session = session.as_ref().unwrap();
+            (
+                session.last_active_ns.get(),
+                session.sequence.get(),
+                session.writing.get(),
+            )
+        })
+    };
+    assert_eq!(report(&mut wb, false, 960.), (None, 1, false));
+    let first = report(&mut wb, true, 960.);
+    assert!(first.0.is_some() && first.2);
+    assert_eq!(report(&mut wb, true, 965.), first);
+    assert_eq!(report(&mut wb, false, 965.), first);
+    std::thread::sleep(Duration::from_millis(2));
+    let latest = report(&mut wb, true, 965.);
+    assert!(latest.0 > first.0 && latest.1 == first.1 && latest.2);
+    wb.await_settled();
+    assert_eq!(wb.disk.read().unwrap().last_active_ns, latest.0);
+    assert_eq!(
+        wb.in_shell(|s| s.session.borrow().as_ref().unwrap().sequence.get()),
+        first.1 + 1
+    );
+    wb.assert_original_files();
 }

@@ -129,6 +129,7 @@ mod auto_save;
 mod minimap;
 #[path = "session_recovery.rs"]
 mod session_recovery;
+pub(crate) use session_recovery::Launch;
 #[path = "settings_view.rs"]
 mod settings_view;
 mod shortcut_routes;
@@ -5913,14 +5914,15 @@ fn groups(s: Rc<Shell>) -> AnyElement {
     )
 }
 
-pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
+pub(crate) fn view_shell(launch: &Launch) -> impl IntoElement + use<> {
+    let startup = &launch.mode;
     let shell = Shell::new();
     let normal_start = matches!(startup, StartupMode::RestoreAll);
     let update_target = normal_start
         .then(|| shell.updates.recovery_target(&shell))
         .flatten();
     let update_window = update_target.as_ref().map(updates::RecoveryTarget::window);
-    let recovery = session_recovery::start(&shell, startup, update_window);
+    let recovery = session_recovery::start(&shell, launch, update_window);
     #[cfg(not(test))]
     let recovered = recovery.is_ok();
     #[cfg(not(test))]
