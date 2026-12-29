@@ -508,7 +508,7 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
                 .on_press(move |_: &()| select(&open, id)),
         )
         .child(
-            icon_button("close", tr("resultsDoc.close"), 24., 13.)
+            icon_button("close", tr("resultsDoc.close"), 22., 14.)
                 .on_press(move |_: &()| close(&s, id)),
         )
 }

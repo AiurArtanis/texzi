@@ -153,7 +153,7 @@ use crate::origami::{
     local_glass_surface_when, metric, shell_border, shell_divider,
 };
 const TITLE_ICON_WIDTH: f32 = 44.0;
-const TITLE_WORKSPACE_BUTTON: f32 = 32.0;
+const TITLE_WORKSPACE_BUTTON: f32 = 30.0;
 const TITLE_COMPACT_WORKSPACE: f32 = 106.0;
 const TITLE_MIN_INLINE_WORKSPACE: f32 = 150.0;
 const TITLE_MENU_WIDTH: f32 = 50.0;
@@ -1663,7 +1663,7 @@ impl Shell {
 
     fn modern_tabs_second_row(&self) -> bool {
         // Reserve the split affordance even while a document is active.
-        let controls = 36.0 + 28.0 + workbench_chrome::SPLIT_CONTROL_WIDTH + 4.0;
+        let controls = 2.0 * TITLE_WORKSPACE_BUTTON + workbench_chrome::SPLIT_CONTROL_WIDTH + 8.0;
         let tab = metric("tabLimit") * if self.split.get().is_some() { 1.7 } else { 1.0 };
         self.compact_menu()
             || self.title_room()
@@ -1677,7 +1677,8 @@ impl Shell {
     fn bookshelf_path_row(&self) -> bool {
         // The title menu can still fit when there is no longer room between
         // the workspace group and the shelf controls for a usable leaf.
-        const BOOKSHELF_ACTIONS: f32 = 28.0 + workbench_chrome::SPLIT_CONTROL_WIDTH + 4.0 + 28.0;
+        const BOOKSHELF_ACTIONS: f32 =
+            2.0 * TITLE_WORKSPACE_BUTTON + workbench_chrome::SPLIT_CONTROL_WIDTH + 4.0;
         const PATH_MIN: f32 = 208.0;
         self.is_bookshelf()
             && (self.compact_menu()
@@ -6166,14 +6167,13 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
         .popup_decoration(|_| local_glass_surface(px(12.0)))
         .trigger(
             view()
-                .w(px(28.0))
-                .h(px(30.0))
+                .size(px(TITLE_WORKSPACE_BUTTON))
                 .items_center()
                 .justify_center()
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .label(crate::i18n::text("shell.openFiles"))
-                .child(shell_glyph(FILES_ICON, 16.0)),
+                .child(shell_glyph(FILES_ICON, 18.0)),
         )
         .child(dynamic(move || {
             let documents = shell.docs.get();
@@ -6260,7 +6260,7 @@ impl ActivityRailLayout {
 
     fn for_shell(shell: &Shell) -> Self {
         let height = shell.content_height();
-        let compact = height < 286.0;
+        let compact = height < 286.0 || shell.content_width() < metric("compactBelow");
         let (slot, top, bottom) = if compact {
             (34.0, 1.0_f32, 2.0_f32)
         } else {
@@ -6321,7 +6321,6 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         None,
         "explorer",
         crate::i18n::text("titlemenu.explorer"),
-        34.0,
         compact,
         Some(files_ref),
         {
@@ -6342,7 +6341,6 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
             None,
             SEARCH_ICON,
             label,
-            34.0,
             compact,
             None,
             move || panel.get() == "folder",
@@ -6353,7 +6351,6 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         None,
         TOOLBOX_ICON,
         crate::i18n::text("titlemenu.textToolbox"),
-        32.0,
         compact,
         None,
         move || toolbox_selection.toolbox_visible(),
@@ -6363,7 +6360,6 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         Some(blitz.clone()),
         "blitz-bolt",
         crate::i18n::text("framecontext.blitz"),
-        34.0,
         compact,
         None,
         || false,
@@ -6383,7 +6379,6 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         None,
         SETTINGS_ICON,
         crate::i18n::text("common.settings"),
-        34.0,
         compact,
         None,
         move || settings_selected.get() == SettingsTab::Active,
@@ -6396,7 +6391,6 @@ fn activity_icon(
     capture: Option<Rc<blitz::Blitz>>,
     path: &'static str,
     label: &'static str,
-    target_size: f32,
     compact: Memo<bool>,
     anchor: Option<ElementRef>,
     selected: impl Fn() -> bool + Clone + 'static,
@@ -6412,8 +6406,8 @@ fn activity_icon(
         .justify_center()
         .child(
             nsh_base::button()
-                .w(px(target_size))
-                .h(px(target_size))
+                .w(move || px(if compact.get() { 34.0 } else { 36.0 }))
+                .h(move || px(if compact.get() { 34.0 } else { 36.0 }))
                 .items_center()
                 .justify_center()
                 .rounded(px(6.0))
@@ -6431,7 +6425,7 @@ fn activity_icon(
                 ))
                 .child(dynamic(move || {
                     let size = if compact.get() {
-                        18.0
+                        21.0
                     } else {
                         metric("railIcon")
                     };
@@ -6643,8 +6637,8 @@ fn file_sidebar_with_top(
                         icon_button(
                             CLOSE_ICON,
                             crate::i18n::text("shell.closeExplorer"),
-                            24.0,
-                            12.0,
+                            22.0,
+                            14.0,
                         )
                         .on_press(move |_: &()| {
                             close.close_navigation_drawer();
@@ -6728,7 +6722,7 @@ fn workbench_layout_button(shell: Rc<Shell>) -> impl IntoElement {
     let name = shell.clone();
     let icon = shell.clone();
     let state = shell.clone();
-    icon_button_base(28.0)
+    icon_button_base(TITLE_WORKSPACE_BUTTON)
         .child(hints::with_label(
             hints::Group::Controls,
             "layout-switch",
@@ -6751,7 +6745,7 @@ fn workbench_layout_button(shell: Rc<Shell>) -> impl IntoElement {
         })
         .child(crate::origami_icons::state_glyph(
             "layout-switch",
-            16.0,
+            18.0,
             move || icon.is_bookshelf(),
         ))
         .on_press(move |_: &()| shell.toggle_workbench_layout())
@@ -6764,7 +6758,7 @@ fn tab_close_button(
     close: impl Fn() + 'static,
 ) -> impl IntoElement {
     let active_shell = shell.clone();
-    icon_button(CLOSE_ICON, label, 24.0, 12.0)
+    icon_button(CLOSE_ICON, label, 22.0, 14.0)
         .text_color(|| color("muted-readable"))
         .style_when(
             move || active_shell.preference(settings::TAB_CLOSE) == "active" && !active(),
@@ -7063,9 +7057,14 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
             workbench_tabs(s, false),
         ))
         .child(
-            icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 32.0, 16.0)
-                .ml(px(4.0))
-                .on_press(move |_: &()| new_tab.run("texzi.file.new")),
+            icon_button(
+                ADD_ICON,
+                crate::i18n::text("shell.newTab"),
+                TITLE_WORKSPACE_BUTTON,
+                18.0,
+            )
+            .ml(px(4.0))
+            .on_press(move |_: &()| new_tab.run("texzi.file.new")),
         )
         .child(when(
             move || !compact.compact_menu(),

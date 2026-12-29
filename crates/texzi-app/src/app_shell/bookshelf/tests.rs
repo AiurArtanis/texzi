@@ -717,8 +717,8 @@ fn five_shelf_cards_follow_activation_and_clear_the_add_button_after_manual_scro
         closes.sort_by_key(|&id| core.measure(id).unwrap().page.y.0 as i32);
         for (index, &id) in closes.iter().enumerate() {
             let close = core.measure(id).unwrap();
-            near(close.frame.size.width.0, 24.);
-            near(close.frame.size.height.0, 24.);
+            near(close.frame.size.width.0, 22.);
+            near(close.frame.size.height.0, 22.);
             let edge = close.page.x.0 + close.frame.size.width.0;
             if close.page.y + close.frame.size.height > add.page.y {
                 assert_eq!(index, 4);

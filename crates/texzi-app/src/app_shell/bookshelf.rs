@@ -485,8 +485,8 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                 icon_button(
                     CLOSE_ICON,
                     crate::i18n::text("shell.closeExplorer"),
-                    24.0,
-                    12.0,
+                    22.0,
+                    14.0,
                 )
                 .on_press(move |_: &()| {
                     close.close_navigation_drawer();

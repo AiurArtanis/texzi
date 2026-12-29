@@ -68,8 +68,8 @@ fn menu(shell: Rc<Shell>, doc: Rc<Document>, second: bool, tool: Option<Tool>) -
         .justify_center()
         .rounded(px(6.0))
         .app_class(CONTROL_STATES)
-        .w(px(if tool.is_none() { 29.0 } else { 35.0 }))
-        .h(px(29.0))
+        .w(px(if tool.is_none() { 28.0 } else { 34.0 }))
+        .h(px(28.0))
         .disabled(move || guard.blocked())
         .child(hints::with_label(
             hints::Group::Format,
@@ -84,7 +84,7 @@ fn menu(shell: Rc<Shell>, doc: Rc<Document>, second: bool, tool: Option<Tool>) -
             "",
             || true,
         ))
-        .child(shell_glyph(glyph, 16.0))
+        .child(shell_glyph(glyph, 17.0))
         .child(tool.map(|_| shell_glyph(CHEVRON_DOWN_ICON, 10.0)));
     nsh_base::menu()
         .open(move || Some(page.get().is_some()))

@@ -174,9 +174,9 @@ fn side(
     };
     let half_width = signal(f32::INFINITY);
     let icon = move || {
-        // Keep the 24 DIP close target and room for two label glyphs before
+        // Keep the 22 DIP close target and room for two label glyphs before
         // spending space on the optional file chip, gaps and dirty marker.
-        if shelf && !down.get() && half_width.get() < 24.0 + 16.0 + 12.0 + 2.0 * font_size("label")
+        if shelf && !down.get() && half_width.get() < 22.0 + 16.0 + 12.0 + 2.0 * font_size("label")
         {
             return None;
         }
@@ -929,7 +929,7 @@ mod tests {
                 }
                 assert!(left(chip_text) >= left(chip) - 0.5);
                 assert!(right(chip_text) <= right(chip) + 0.5);
-                assert!((close.frame.size.width.0 - 24.0).abs() <= 0.5);
+                assert!((close.frame.size.width.0 - 22.0).abs() <= 0.5);
                 if i == 0 {
                     assert!(right(close) <= left(chip) + 0.5);
                     assert!(right(chip) <= left(text) + 0.5);

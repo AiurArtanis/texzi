@@ -9,7 +9,7 @@ pub(super) const OMNIBAR_HEIGHT: f32 = 29.0 + OMNIBAR_DIVIDER;
 pub(super) const OMNIBAR_ID: &str = "texzi.workbench.omnibar";
 pub(super) const OMNIBAR_SPLIT_ID: &str = "texzi.workbench.omnibar.split";
 const OMNIBAR_SPLIT_SIZE: f32 = 24.0;
-pub(super) const SPLIT_CONTROL_WIDTH: f32 = 48.0;
+pub(super) const SPLIT_CONTROL_WIDTH: f32 = TITLE_WORKSPACE_BUTTON + 20.0;
 
 fn direction(down: bool) -> (&'static str, &'static str, &'static str) {
     if down {
@@ -68,8 +68,11 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
     };
     let hold_direction = choose_direction.clone();
     let primary = view()
-        .h(px(if compact { OMNIBAR_SPLIT_SIZE } else { 30.0 }))
-        .w(px(if compact { OMNIBAR_SPLIT_SIZE } else { 28.0 }))
+        .size(px(if compact {
+            OMNIBAR_SPLIT_SIZE
+        } else {
+            TITLE_WORKSPACE_BUTTON
+        }))
         .items_center()
         .justify_center()
         .rounded(px(6.0))
@@ -100,11 +103,9 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
             }
         })
         .child(dynamic(move || {
-            crate::origami_icons::state_glyph(
-                direction(preferred.get()).1,
-                if compact { 15.0 } else { 16.0 },
-                move || second_active.get(),
-            )
+            crate::origami_icons::state_glyph(direction(preferred.get()).1, 18.0, move || {
+                second_active.get()
+            })
             .into_element()
         }));
     let items = dynamic(move || {
@@ -570,7 +571,7 @@ mod tests {
         assert!(!mounted.expanded());
         let primary = mounted.named(AccessibilityRole::Button, direction(false).2);
         let target = core.measure(primary).unwrap();
-        let width = if compact { 24.0 } else { 28.0 };
+        let width = if compact { 24.0 } else { 30.0 };
         let height = if compact { 24.0 } else { 30.0 };
         assert_eq!(target.frame.size, Size::new(px(width), px(height)));
         assert_eq!(

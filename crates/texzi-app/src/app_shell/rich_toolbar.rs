@@ -338,11 +338,11 @@ fn toolbar_icon_button(
         tool.action,
         FormatAction::Paragraph | FormatAction::BlockActions
     );
-    icon_button_base(29.0)
+    icon_button_base(28.0)
         .when(matches!(tool.action, FormatAction::Image), |button| {
             button.test_id("texzi.rich.image-properties")
         })
-        .w(px(if dropdown { 35.0 } else { 29.0 }))
+        .w(px(if dropdown { 34.0 } else { 28.0 }))
         .disabled(disabled)
         .app_class("group")
         .accessibility_label(move || Some(SharedString::from(label())))
@@ -406,7 +406,7 @@ fn toolbar_icon_button(
                         .group_active(|s| s.text_color(color("ink-1")))
                 })
                 .flex_row()
-                .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active))
+                .child(crate::origami_icons::state_glyph(tool.glyph, 17.0, active))
                 .child(dropdown.then(|| shell_glyph(CHEVRON_DOWN_ICON, 10.0))),
         )
 }

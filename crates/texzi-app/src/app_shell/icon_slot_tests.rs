@@ -42,7 +42,8 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("frame-open-file", "markdown-doc", 16.0, false),
     ("command-entry", "command", 18.0, false),
     ("command-header", "command", 16.0, false),
-    ("folder-search", "search", 20.0, false),
+    ("folder-search", "search", 24.0, false),
+    ("compact-search", "search", 21.0, false),
     ("settings-general", "settings-general", 16.0, false),
     ("settings-editor", "settings-editor", 16.0, false),
     ("settings-files", "settings-files", 16.0, false),
@@ -941,10 +942,21 @@ fn mounted_command_panel_entry_and_header_share_the_command_icon() {
         });
         let entry = app.named(AccessibilityRole::Button, SPOTLIGHT_LABEL);
         app.check_icon(&mut issues, entry, "command-entry");
-        if width == 960.0 {
-            let search = app.named(AccessibilityRole::Button, "当前文件搜索");
-            app.check_icon(&mut issues, search, "folder-search");
-        }
+        assert_eq!(
+            app.core.measure(entry).unwrap().frame.size,
+            Size::new(px(30.), px(30.))
+        );
+        let search = app.named(AccessibilityRole::Button, "当前文件搜索");
+        let (asset, side) = if width < 480. {
+            ("compact-search", 34.)
+        } else {
+            ("folder-search", 36.)
+        };
+        app.check_icon(&mut issues, search, asset);
+        assert_eq!(
+            app.core.measure(search).unwrap().frame.size,
+            Size::new(px(side), px(side))
+        );
         app.click(entry);
         let (&header, _) = app
             .props
