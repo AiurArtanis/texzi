@@ -351,3 +351,6 @@ keeps the visible break stable without persisting a scroll target (#208).
 Expose the signed viewport row top from current editor layout and scroll
 for source reading anchors. A newly transferred tab can receive its initial
 scroll offset after the pointer geometry was measured (#309).
+
+Measure the pending rich reading destination in the existing secondary block
+window or a single offscreen text scope without moving the caret (#310).

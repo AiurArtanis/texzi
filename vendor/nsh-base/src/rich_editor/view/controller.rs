@@ -446,6 +446,7 @@ pub(crate) struct Rv {
     pub(crate) scroll_y: Signal<Points>,
     pub(super) initial_y: Signal<crate::initial_scroll::InitialScroll>,
     pub(super) thumb: Rc<super::thumb::ThumbScroll>,
+    pub(super) reading_target: Signal<Option<(usize, Option<u64>)>>,
     pub(super) outline: Signal<Option<Rc<super::outline::Navigation>>>,
     pub(super) outline_id: Rc<Cell<u64>>,
     /// `scroll_y` outside the reactive graph, for the page queries JS
@@ -550,6 +551,7 @@ impl Rv {
             scroll_y: signal(y),
             initial_y: signal(initial_y),
             thumb: super::thumb::ThumbScroll::new(),
+            reading_target: signal(None),
             outline: signal(None),
             outline_id: Rc::default(),
             scrolled: Rc::new(Cell::new(y)),

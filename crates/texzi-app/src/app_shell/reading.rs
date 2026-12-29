@@ -520,6 +520,7 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
             {
                 // A later return to the original offset must not revive this request.
                 pending.take();
+                api.prepare_reading_layout(None);
             }
         }
         if top <= 0.5 && doc.reading.pending.borrow().is_none() {
@@ -561,9 +562,19 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
                     return;
                 };
                 let pending = doc.reading.pending.borrow().is_some();
-                if pending && (resume(&shell, &doc) || doc.reading.pending.borrow().is_some()) {
-                    previous.take();
-                    return;
+                if pending {
+                    let restored = resume(&shell, &doc);
+                    let pending = doc.reading.pending.borrow();
+                    api.prepare_reading_layout(pending.as_ref().and_then(|request| {
+                        match request.anchor {
+                            Anchor::Rich { position, .. } if request.resolved => Some(position),
+                            _ => None,
+                        }
+                    }));
+                    if restored || pending.is_some() {
+                        previous.take();
+                        return;
+                    }
                 }
                 if top <= 0.5 {
                     previous.take();

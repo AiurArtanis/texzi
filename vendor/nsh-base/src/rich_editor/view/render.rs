@@ -751,7 +751,10 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
                 doc_window(&window_rv, items, max * fraction)
             })
             .or_else(|| {
-                let position = destination.as_ref()?.head;
+                let position = destination
+                    .as_ref()
+                    .map(|r| r.head)
+                    .or_else(|| window_rv.reading_target.get().map(|(at, _)| at))?;
                 if items.len() <= WINDOWED_BLOCKS {
                     return None;
                 }
@@ -2018,12 +2021,24 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
                 list
             }))
     };
-    let text = if block.node.ty().name() == "heading" && os() == nsh_core::platform::Os::Windows {
+    let text = if os() == nsh_core::platform::Os::Windows {
+        let heading = block.node.ty().name() == "heading";
         let outline = rv.outline;
-        let destination =
-            computed(move || outline.get().filter(|request| request.measure == Some(id)));
+        let reading = rv.reading_target;
+        let destination = computed(move || {
+            let navigation = if heading {
+                outline.get().filter(|request| request.measure == Some(id))
+            } else {
+                None
+            };
+            (
+                navigation,
+                reading.get().is_some_and(|(_, leaf)| leaf == Some(id)),
+            )
+        });
         dynamic(move || {
-            let Some(request) = destination.get() else {
+            let (request, measuring) = destination.get();
+            if request.is_none() && !measuring {
                 return make_text().into_element();
             };
             // An offscreen command creates this text, but Core can reclaim
@@ -2031,7 +2046,20 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
             // leaf an intrinsic culling scope until the navigation ends.
             // The block, selection, input and outer scroller stay mounted.
             let leaf = element_ref();
-            request.leaf.set(Some(leaf));
+            if let Some(request) = request {
+                request.leaf.set(Some(leaf));
+            } else {
+                spawn(async move {
+                    next_frame().await;
+                    if leaf.node().is_some()
+                        && reading
+                            .get_untracked()
+                            .is_some_and(|(_, target)| target == Some(id))
+                    {
+                        leaf.command("texziReadingMeasure", Value::Null);
+                    }
+                });
+            }
             scroll()
                 .accessible(false)
                 .scrollable(false)

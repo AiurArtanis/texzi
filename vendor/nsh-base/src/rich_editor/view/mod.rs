@@ -413,6 +413,16 @@ impl RichEditorApi {
         restored.is_some()
     }
 
+    /// Keep only a pending reading destination measurable without moving the
+    /// selection or publishing an estimated scroll. None releases the scope.
+    pub fn prepare_reading_layout(&self, position: Option<usize>) {
+        let rv = &self.rv;
+        let target = position.map(|at| (at, render::unmeasured_text(rv, at)));
+        if rv.reading_target.get_untracked() != target {
+            rv.reading_target.set(target);
+        }
+    }
+
     /// Resolves a model-space reading position after the same document is
     /// mounted into a different view.
     pub fn restore_document_reading_position(

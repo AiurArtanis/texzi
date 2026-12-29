@@ -890,3 +890,97 @@ fn rich_scroll_before_deferred_restore_wins_over_the_old_anchor() {
     TEST_SHELL.set(None);
     TEST_RICH.set(false);
 }
+
+thread_local! {
+    static RECOVERY_ROWS: Cell<usize> = const { Cell::new(150) };
+}
+
+#[component]
+fn RichRecoveryWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    let body = (0..RECOVERY_ROWS.get())
+        .map(|i| format!("Anchor {i:03} 资料位置核对🧭"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let anchor = workspace_motion::PortableReadingAnchor::Rich {
+        position: 1576,
+        downstream: Some(true),
+        offset: 0.,
+    };
+    let old = shell.add_with_mode(NativeView::fixture(&body), Some(FIRST.into()), Some(true));
+    let saved = reading::Saved::capture(&old, &anchor).unwrap();
+    let d = shell.add_with_mode(
+        NativeView::fixture(&format!("追加一段\n\n{body}")),
+        Some(SECOND.into()),
+        Some(true),
+    );
+    d.reading.queue(&d, anchor, Some(saved));
+    TEST_SHELL.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+#[test]
+fn projected_rich_paragraph_reaches_the_viewport_with_selection_at_start() {
+    check_projection(150);
+}
+
+#[test]
+fn projected_rich_paragraph_in_a_windowed_document() {
+    check_projection(420);
+}
+
+fn check_projection(rows: usize) {
+    RECOVERY_ROWS.set(rows);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<RichRecoveryWorkbench>(|| ()));
+    let mut mounts = Mounts::default();
+    mounts.pump(&mut core);
+    let selection = inspect(&mut core, |s| {
+        s.current()
+            .unwrap()
+            .gate
+            .recovery_selection()
+            .unwrap()
+            .ranges
+    });
+    for _ in 0..8 {
+        core.run_frame(std::time::Instant::now());
+        mounts.pump(&mut core);
+        for &(id, p) in &mounts.scrolls {
+            if p.y.0 > 0. {
+                acknowledge_scroll(&mut core, id, p);
+            }
+        }
+    }
+    inspect(&mut core, move |shell| {
+        let d = shell.current().unwrap();
+        assert_eq!(d.gate.recovery_selection().unwrap().ranges, selection);
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        assert!(
+            d.reading.waiting(&d).is_none(),
+            "pending at {}, projected {:?}, visible {:?}",
+            api.scroll_top(),
+            d.reading.waiting(&d).and_then(|(a, _)| {
+                if let workspace_motion::PortableReadingAnchor::Rich { position, .. } = a {
+                    Some(position)
+                } else {
+                    None
+                }
+            }),
+            api.reading_anchor().map(|a| a.position())
+        );
+        assert_eq!(api.reading_anchor().unwrap().position(), 1582);
+    });
+    TEST_SHELL.set(None);
+}
