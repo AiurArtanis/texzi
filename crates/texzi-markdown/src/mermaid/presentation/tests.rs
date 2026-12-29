@@ -391,3 +391,35 @@ fn saturated_labels_gain_callout_space_rather_than_obscuring_the_title() {
     assert_eq!(words(label), "显示");
     assert_eq!(role(&scene, "label.leader").count(), 1);
 }
+
+#[test]
+fn c4_callouts_wrap_in_bounds_and_count_towards_the_final_limit() {
+    let body = "C4Context\nPerson(p, \"人\")\nSystem(q, \"服务\")\nRel(p,q,\"请求\",\"API\")\nRel(q,p,\"回应\")";
+    // Reserve the original scene and force all relations onto the rail.
+    let occupied = |width| {
+        let mut scene = crate::mermaid::layout(&crate::mermaid::parse(body).unwrap()).unwrap();
+        scene.width = width;
+        scene.height = 3000.;
+        let mut obstacle = Item::new(Kind::Node, "test.occupied");
+        obstacle.bounds = Rect::new(0., 0., width, scene.height);
+        scene.items.push(obstacle);
+        scene
+    };
+    let mut scene = occupied(80.);
+    connectors::position(&mut scene);
+    let boxes: Vec<_> = role(&scene, c4::REL_LABEL).map(|i| i.bounds).collect();
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(role(&scene, "label.leader").count(), 2);
+    assert!(boxes[0].y + boxes[0].h <= boxes[1].y || boxes[1].y + boxes[1].h <= boxes[0].y);
+    for b in boxes {
+        assert!(b.x >= 0. && b.x + b.w <= scene.width);
+        assert!(b.y > 3000. && b.y + b.h < scene.height);
+    }
+    let mut full = occupied(4000.);
+    assert!(crate::mermaid::offline::area_budget(&full).is_ok());
+    connectors::position(&mut full);
+    assert_eq!(
+        crate::mermaid::offline::area_budget(&full),
+        Err(Diagnostic::TooLarge)
+    );
+}

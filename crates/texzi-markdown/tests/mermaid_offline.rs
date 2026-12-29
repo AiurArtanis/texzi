@@ -1,6 +1,6 @@
 use texzi_markdown::mermaid::{Diagnostic, Request};
 
-fn context(groups: usize, systems: usize) -> String {
+fn context(groups: usize, systems: usize, paired: bool) -> String {
     let mut body =
         String::from("C4Context\nPerson(p, \"用户\")\nEnterprise_Boundary(org, \"组织\") {\n");
     for g in 0..groups {
@@ -13,7 +13,11 @@ fn context(groups: usize, systems: usize) -> String {
     body += "}\n";
     for g in 0..groups {
         for i in 0..systems {
-            body += &format!("Rel(p, s{g}_{i}, \"访问\")\n");
+            if paired {
+                body += &format!("Rel(p, s{g}_{i}, \"事件{g}-{i}\", \"HTTP\")\n");
+            } else {
+                body += &format!("Rel(p, s{g}_{i}, \"访问\")\n");
+            }
         }
     }
     body
@@ -25,8 +29,8 @@ fn request(body: &str, dark: bool) -> Request {
 
 #[test]
 fn six_families_render_with_the_same_guards_as_offline_inspection() {
-    let small = context(2, 6);
-    let large = context(8, 5);
+    let small = context(2, 6, false);
+    let large = context(8, 5, false);
     for (kind, expected_items, body) in [
         (
             "gantt",
@@ -75,6 +79,40 @@ fn six_families_render_with_the_same_guards_as_offline_inspection() {
                 eprintln!("{dark} {report:?}");
             }
         }
+    }
+}
+
+#[test]
+fn dense_c4_context_keeps_every_relation_and_technology_within_budget() {
+    // The natural scene fits. Giving each callout its own full-width row
+    // would put this otherwise valid graph over the raster area budget.
+    let body = context(9, 5, true);
+    for dark in [false, true] {
+        let req = request(&body, dark);
+        let preview = req.render().unwrap();
+        assert!(preview.width.ceil() * preview.height.ceil() <= 12_000_000.);
+        assert!(texzi_markdown::mermaid::is_static_svg(&preview.svg));
+        let text = std::str::from_utf8(&preview.svg).unwrap();
+        let doc = roxmltree::Document::parse(text).unwrap();
+        let count = |role: &str| {
+            doc.descendants()
+                .filter(|n| {
+                    n.attribute("class")
+                        .is_some_and(|class| class.split_ascii_whitespace().any(|c| c == role))
+                })
+                .count()
+        };
+        assert_eq!(count("limu-c4-rel"), 45);
+        assert_eq!(count("limu-c4-rel-label"), 45);
+        assert_eq!(count("limu-c4-rel-techn"), 45);
+        assert!(count("limu-label-leader") > 1);
+        assert_eq!(text.matches("[HTTP]").count(), 45);
+        for g in 0..9 {
+            for i in 0..5 {
+                assert_eq!(text.matches(&format!("事件{g}-{i}")).count(), 1);
+            }
+        }
+        assert!(req.matches(&format!("~~~mermaid\n{body}\n~~~"), 15, 8, dark));
     }
 }
 

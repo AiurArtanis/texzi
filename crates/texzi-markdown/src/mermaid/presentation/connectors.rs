@@ -46,6 +46,7 @@ fn footprints(item: &Item) -> Vec<Rect> {
 pub(super) fn position(scene: &mut Scene) {
     let mut foreign = Vec::new();
     let mut guides = Vec::new();
+    let mut callouts = Vec::new();
     let mut taken = Vec::new();
     for item in &scene.items {
         if let Some(edge) = item.edge() {
@@ -147,9 +148,13 @@ pub(super) fn position(scene: &mut Scene) {
                 }
             }
         }
-        // Never paint an opaque fallback over a conflicting arrow or
-        // title. Keep the measured pair together on a new callout row.
-        // The normal scene count, side and area guards run again after this.
+        let twin = adjacent.is_some();
+        if pos.is_none() && r == c4::REL_LABEL {
+            // Pack the relation and its optional technology together, after
+            // routing all labels within the original diagram.
+            callouts.push((index, b, twin));
+            continue;
+        }
         let pos = pos.unwrap_or_else(|| {
             scene.width = scene.width.max(b.w + 32.);
             let p = Rect::new(
@@ -159,34 +164,79 @@ pub(super) fn position(scene: &mut Scene) {
                 b.h,
             );
             scene.height = p.y + p.h + 12.;
-            let mut line = Path::new();
-            line.move_to(b.center().x, b.center().y)
-                .line_to(p.center().x, p.y);
-            let mut guide = Item::new(Kind::Mark, "label.leader");
-            guide.bounds = line.bounds();
-            guide.parts.push(Part::path(line, Painting::StrokeOnly));
-            guide.style.stroke_width = Some(1.5);
-            guide.style.stroke = Some(Paint::MUTED);
-            guide.style.dash = Some(vec![2., 3.]);
-            guides.push(guide);
+            guides.push(leader(b, p));
             p
         });
-        let twin = adjacent.is_some();
         taken.push(pos);
-        for i in &mut scene.items[index..=index + usize::from(twin)] {
-            if let Some(label) = &mut i.label {
-                label.at.x += pos.x - b.x;
-                label.at.y += pos.y - b.y;
-            }
-        }
-        let i = &mut scene.items[index];
-        i.bounds = pos;
-        i.parts = vec![Part::rect(pos, true, Painting::FillOnly)];
-        i.style.fill = Some(Paint::BG);
-        i.style.radius = Some(4.);
-        i.style.fill_opacity = None;
-        i.style.text.get_or_insert(Paint::FG);
+        place(scene, index, twin, b, pos);
     }
+    pack_callouts(scene, &mut callouts, &mut guides);
     // Route secondary guides underneath every original mark.
     scene.items.splice(..0, guides);
+}
+
+fn leader(from: Rect, to: Rect) -> Item {
+    let mut line = Path::new();
+    line.move_to(from.center().x, from.center().y)
+        .line_to(to.center().x, to.y);
+    let mut guide = Item::new(Kind::Mark, "label.leader");
+    guide.bounds = line.bounds();
+    guide.parts.push(Part::path(line, Painting::StrokeOnly));
+    guide.style.stroke_width = Some(1.5);
+    guide.style.stroke = Some(Paint::MUTED);
+    guide.style.dash = Some(vec![2., 3.]);
+    guide
+}
+
+fn place(scene: &mut Scene, index: usize, twin: bool, b: Rect, pos: Rect) {
+    for i in &mut scene.items[index..=index + usize::from(twin)] {
+        if let Some(label) = &mut i.label {
+            label.at.x += pos.x - b.x;
+            label.at.y += pos.y - b.y;
+        }
+    }
+    let i = &mut scene.items[index];
+    i.bounds = pos;
+    i.parts = vec![Part::rect(pos, true, Painting::FillOnly)];
+    i.style.fill = Some(Paint::BG);
+    i.style.radius = Some(4.);
+    i.style.fill_opacity = None;
+    i.style.text.get_or_insert(Paint::FG);
+}
+
+// A wide C4 diagram may have many short, disjoint captions. Reserve only
+// their measured widths, not a whole extra canvas row for each one. Preserve
+// left-to-right order and leave room for every remaining caption in a row.
+fn pack_callouts(scene: &mut Scene, labels: &mut [(usize, Rect, bool)], guides: &mut Vec<Item>) {
+    const GAP: f64 = 8.;
+    labels.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
+    for (_, b, _) in labels.iter() {
+        scene.width = scene.width.max(b.w + 32.);
+    }
+    let mut pending = &labels[..];
+    while let Some((_, first, _)) = pending.first() {
+        let mut free = scene.width - 2. * GAP - first.w;
+        let mut count = 1;
+        let mut height = first.h;
+        for (_, b, _) in &pending[1..] {
+            if b.w + GAP > free {
+                break;
+            }
+            count += 1;
+            height = height.max(b.h);
+            free -= b.w + GAP;
+        }
+        let (row, rest) = pending.split_at(count);
+        let mut left = GAP;
+        for &(index, b, twin) in row {
+            let shift = (b.x - left).clamp(0., free);
+            let p = Rect::new(left + shift, scene.height + GAP, b.w, b.h);
+            place(scene, index, twin, b, p);
+            guides.push(leader(b, p));
+            left = p.x + b.w + GAP;
+            free -= shift;
+        }
+        scene.height += GAP + height + 12.;
+        pending = rest;
+    }
 }
