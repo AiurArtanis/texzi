@@ -257,10 +257,11 @@ pub(super) fn tab(s: Rc<Shell>, target: Target, opened: Signal<bool>) -> View {
     bind_actions(&s, &hit, opened);
     operations(&s, &hit).child(separator())
 }
-pub(super) fn root_row(s: Rc<Shell>, root: PathBuf) -> View {
+pub(super) fn root_row(s: Rc<Shell>, root: PathBuf, shelf: bool) -> View {
     let name = display_path(&root);
     let row = view()
-        .h(px(28.0))
+        .h(px(if shelf { bookshelf::TREE_HEIGHT } else { 28.0 }))
+        .when(shelf, |view| view.mb(px(bookshelf::TREE_GAP)))
         .px(px(6.0))
         .justify_center()
         .role(AccessibilityRole::Button)

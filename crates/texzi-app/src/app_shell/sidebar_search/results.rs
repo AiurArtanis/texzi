@@ -481,7 +481,7 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
         .element_ref(&here)
         .flex_row()
         .items_center()
-        .h(px(32.))
+        .h(px(if shelf { bookshelf::ROW_HEIGHT } else { 32. }))
         .flex_shrink_0();
     (if shelf { tab.w_full() } else { tab.w(px(166.)) })
         .bg(move || {

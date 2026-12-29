@@ -84,9 +84,43 @@ fn shortest_distinct_tab_titles_follow_open_peers() {
     assert_eq!(short_path(&paths[0], &paths[..1]), ("纪要".into(), false));
 }
 
-pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+pub(super) fn document_tab_title(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    shelf: bool,
+) -> impl IntoElement {
     let full = doc.clone();
-    let title = computed(move || short_title(&shell, &doc));
+    let title = computed(move || {
+        if shelf {
+            (file_list_title(&shell, &doc), false)
+        } else {
+            short_title(&shell, &doc)
+        }
+    });
+    measured_title(
+        move || title.get().0,
+        move || title.get().1,
+        move || {
+            if title.get().1 {
+                full.path
+                    .get()
+                    .as_deref()
+                    .map(display_path)
+                    .unwrap_or_else(|| full.name())
+            } else if shelf {
+                title.get().0
+            } else {
+                full.name()
+            }
+        },
+    )
+}
+
+pub(super) fn measured_title(
+    label: impl Fn() -> String + Clone + 'static,
+    always_hint: impl Fn() -> bool + 'static,
+    hint: impl Fn() -> String + 'static,
+) -> View {
     let available = signal(0.0f32);
     let natural = signal(0.0f32);
     // Middle trimming maps both ends back to the original UTF-16 range.
@@ -108,7 +142,7 @@ pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl In
                 .opacity(0.0)
                 .accessibility_elements_hidden(true)
                 .child(
-                    text(move || title.get().0)
+                    text(label.clone())
                         .flex_shrink_0()
                         .text_size(px(font_size("label")))
                         .whitespace_nowrap()
@@ -118,28 +152,15 @@ pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl In
                 ),
         )
         .child(
-            text(move || title.get().0)
+            text(label)
                 .text_size(px(font_size("label")))
                 .whitespace_nowrap()
                 .number_of_lines(1)
                 .text_overflow(EllipsizeMode::Middle)
                 .tooltip(
                     nsh_base::tooltip()
-                        .disabled(move || !title.get().1 && natural.get() <= available.get())
-                        .child(
-                            text(move || {
-                                if title.get().1 {
-                                    full.path
-                                        .get()
-                                        .as_deref()
-                                        .map(display_path)
-                                        .unwrap_or_else(|| full.name())
-                                } else {
-                                    full.name()
-                                }
-                            })
-                            .max_w(px(340.0)),
-                        ),
+                        .disabled(move || !always_hint() && natural.get() <= available.get())
+                        .child(text(hint).max_w(px(340.0))),
                 ),
         )
 }

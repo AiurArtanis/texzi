@@ -6803,7 +6803,11 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
     view()
         .relative()
         .group_named(TAB_CLOSE_GROUP)
-        .h(px(if shelf { 32. } else { metric("tab") }))
+        .h(px(if shelf {
+            bookshelf::ROW_HEIGHT
+        } else {
+            metric("tab")
+        }))
         .rounded(px(if shelf { 7.0 } else { metric("tabRadius") }))
         .flex_row()
         .flex_shrink_0()
@@ -6969,7 +6973,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                         })
                     }
                 }))
-                .child(tab_actions::document_tab_title(s.clone(), tab_name))
+                .child(tab_actions::document_tab_title(s.clone(), tab_name, false))
                 .child(when(
                     move || save_status::is_dirty(&tab_document),
                     || {
@@ -8323,9 +8327,9 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         .flex_1()
         .child(
             view()
-                .child(file_actions::root_row(s.clone(), root.clone()))
+                .child(file_actions::root_row(s.clone(), root.clone(), bookshelf))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
-                .children(folder_motion::rows(&s, &rows, &|row| {
+                .children(folder_motion::rows(&s, &rows, bookshelf, &|row| {
                     let TreeEntry {
                         path,
                         depth,
@@ -8373,7 +8377,11 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                     });
                     let button = nsh_base::button()
                         .w_full()
-                        .h(px(28.0))
+                        .h(px(if bookshelf {
+                            bookshelf::TREE_HEIGHT
+                        } else {
+                            28.0
+                        }))
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
@@ -8418,7 +8426,9 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                                 .map(|icon| crate::origami_icons::glyph(icon, 15.0)),
                         )
                         .child((!bookshelf).then(|| kind.map(file_type_chip)).flatten())
-                        .child(
+                        .child(if bookshelf {
+                            bookshelf::tree_title(label, selected).into_element()
+                        } else {
                             text(label)
                                 .text_color(move || {
                                     color(if selected.get() {
@@ -8434,8 +8444,9 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                                 .min_w(px(0.0))
                                 .flex_1()
                                 .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Tail),
-                        )
+                                .text_overflow(EllipsizeMode::Tail)
+                                .into_element()
+                        })
                         .child(size.filter(|&bytes| bytes >= LARGE_BYTES).map(|bytes| {
                             let mib = bytes as f64 / (1024.0 * 1024.0);
                             large_file_chip(if mib >= 1024.0 {
