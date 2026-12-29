@@ -163,6 +163,13 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
         let p = s.viewer.path.get()?;
         let here = element_ref();
         let active = s.viewer.active;
+        let label_ink = move || {
+            color(if active.get() {
+                "selected-text"
+            } else {
+                "ink-1"
+            })
+        };
         if !shelf {
             tab_drag::reveal_when_active(&s, here, move || active.get());
         }
@@ -200,13 +207,10 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
                                 move || hint.clone(),
                             )
                             .flex_1()
-                            .text_color(|| color("ink-1"))
+                            .text_color(label_ink)
                             .into_element()
                         } else {
-                            text(title)
-                                .truncate()
-                                .text_color(|| color("ink-1"))
-                                .into_element()
+                            text(title).truncate().text_color(label_ink).into_element()
                         })
                         .on_press(move |_: &()| {
                             if !active.get_untracked() {
@@ -221,6 +225,7 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
                         if shelf { 22. } else { 26. },
                         if shelf { 14. } else { 13. },
                     )
+                    .text_color(label_ink)
                     .on_press(move |_: &()| close(&exit)),
                 ),
         )

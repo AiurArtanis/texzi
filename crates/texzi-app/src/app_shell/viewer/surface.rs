@@ -9,12 +9,17 @@ pub(super) fn button(label: &'static str, action: impl Fn() + 'static) -> impl I
         .px(px(7.))
         .rounded(px(6.))
         .bg(|| color("pill-hover"))
+        .text_color(|| {
+            color(
+                if nsh_core::element::tokens().number("workbench-high-contrast") == Some(1.) {
+                    "selected-text"
+                } else {
+                    "ink-1"
+                },
+            )
+        })
         .app_class(CONTROL_STATES)
-        .child(
-            text(label)
-                .text_size(px(font_size("meta")))
-                .text_color(|| color("ink-1")),
-        )
+        .child(text(label).text_size(px(font_size("meta"))))
         .on_press(move |_: &()| action())
 }
 

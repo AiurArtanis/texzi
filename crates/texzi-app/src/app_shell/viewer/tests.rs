@@ -664,3 +664,58 @@ fn twelve_fences_drain_without_retrying_by_editing_the_note() {
     assert_eq!(fs::read(&path).unwrap(), body.as_bytes());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[component]
+fn ContrastPreviewFixture() -> impl IntoElement {
+    crate::origami::VisualPreferences::install_spotlight_fixture()(
+        Some(false),
+        false,
+        Some([0x000000, 0xffffff, 0xffff00, 0x000000]),
+    );
+    crate::origami::install(Default::default);
+    let shell = Shell::new();
+    shell.viewer.active.set(true);
+    shell.viewer.path.set(Some("visible.png".into()));
+    view()
+        .size_full()
+        .child(tab(shell.clone(), false))
+        .child(tab(shell, true))
+        .child(button("retry-test", || {}))
+}
+
+#[test]
+fn system_highlight_uses_its_paired_text_for_image_tabs_and_retry() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(720.), px(480.));
+    let mut core = Core::new(DWriteTextEngine::default(), size);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::of::<ContrastPreviewFixture>());
+    let mut found = std::collections::HashMap::new();
+    settle_layout(&mut core, |item| {
+        if let MountItem::Text { id, text, .. } = item
+            && matches!(text.text.as_str(), "visible.png" | "retry-test")
+        {
+            found.insert(id, (text.text.clone(), text.spans[0].style.color));
+        }
+    });
+    assert!(
+        found
+            .values()
+            .filter(|(label, _)| label == "visible.png")
+            .count()
+            >= 2
+    );
+    assert!(found.values().any(|(label, _)| label == "retry-test"));
+    for (label, ink) in found.values() {
+        assert_eq!(*ink, nsh_core::Color(0x000000ff), "{label}");
+    }
+}
