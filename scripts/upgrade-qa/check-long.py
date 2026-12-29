@@ -4,6 +4,7 @@ import ctypes as c
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -163,7 +164,7 @@ def sample(target, tag, data, deleted=False):
                 require(process_ids()==[target[0]] and window(*target[:2])==target[2], "extra-instance")
                 report["checks"].append(tag+"-same-doc-and-history")
                 stage(tag+"-stable")
-                return
+                return v
         else:
             observed=0
         time.sleep(.25)
@@ -232,31 +233,79 @@ def pair_disk():
     return records[doc][1], pair[0], records[history()][1]
 
 
+def pane_reading(v):
+    anchor = (v.get("reading_anchor") or {}).get("Source", {})
+    row, offset = anchor.get("line"), anchor.get("offset")
+    scroll = v.get("scroll")
+    def finite(x):
+        return type(x) in (float, int) and math.isfinite(x)
+    y = scroll[1] if isinstance(scroll, list) and len(scroll) == 2 else None
+    measured = finite(y) and 0 <= y
+    valid_row = type(row) is int and 0 <= row <= 150
+    valid = (measured and valid_row and finite(scroll[0]) and finite(offset)
+             and (y > 0 or row == 0) and source_position(v))
+    identity = (v.get("reading_place") or {}).get("identity")
+    return dict(valid=valid, y=y if measured else None, positive=measured and y > 0,
+                row=row if type(row) is int and 0 <= row <= FIXTURE.count("\n") else None,
+                 at_least_75=valid_row and row >= 75,
+                original_file=identity is not None and identity == source_identity)
+
+
+def pair_reading(observed, expected):
+    if observed is None:
+        return dict(record=False, same_file=False, middle=False, same=False, valid=False)
+    left, right, peer = observed
+    a, b = pane_reading(left), pane_reading(right)
+    ident = (left.get("reading_place") or {}).get("identity")
+    same_file = ident is not None and ident == (right.get("reading_place") or {}).get("identity")
+    flags = dict(record=True, left=a, right=b, same_file=same_file)
+    if expected is not None:
+        flags.update(left_equal=left == expected[0], right_equal=right == expected[1],
+                     peer_equal=peer == expected[2])
+    flags["same"] = expected is None or observed == expected
+    flags["valid"] = (a["valid"] and b["valid"] and same_file
+                      and a["original_file"] and b["original_file"] and flags["same"])
+    # A preserved split does not by itself prove that the right viewport was in the middle.
+    flags["middle"] = flags["valid"] and b["positive"] and b["at_least_75"] and same_file
+    return flags
+
+
+def confirm_pair(tag, reason):
+    observed = pair_disk()
+    flags = pair_reading(observed, frozen_pair)
+    report[tag] = flags
+    require(flags["valid"] and observed == frozen_pair, reason)
+
+
 def pair_sample(target, tag, expected_pair=None):
     end = time.monotonic()+12
     previous = None
+    consecutive = 0
     while time.monotonic() < end:
         tree = state(target)
-        flags = pair_ui(tree)
+        ui = pair_ui(tree)
         observed = pair_disk()
-        flags.update(left=False, right=False, middle=False, same=False)
-        if observed:
-            left, right, peer = observed
-            flags.update(left=source_position(left), right=source_position(right),
-                         same=expected_pair is None or observed == expected_pair)
-            if flags["left"] and flags["right"]:
-                flags["middle"] = (right["scroll"][1] > 0 and right["reading_anchor"]["Source"]["line"] >= 75
-                                   and right["reading_place"]["identity"] == left["reading_place"]["identity"])
+        reading = pair_reading(observed, expected_pair)
+        ready = all(ui.values()) and reading["valid"]
+        consecutive = (consecutive + 1 if previous == observed else 1) if ready else 0
+        previous = observed if ready else None
+        flags = dict(ui, **reading, consecutive=consecutive,
+                     as_is_stable=consecutive >= 2, middle_stable=consecutive >= 2 and reading["middle"])
         report.setdefault(tag+"_first", flags)
         report[tag+"_last"] = flags
-        if all(flags.values()):
-            if previous == observed:
-                require(process_ids() == [target[0]] and window(*target[:2]) == target[2], "split-instance")
-                stage(tag+"-stable")
-                return tree, observed
-            previous = observed
-        else:
-            previous = None
+        if observed:
+            report.setdefault(tag+"_first_record", flags)
+            require(reading["same_file"] and reading["left"]["original_file"]
+                    and reading["right"]["original_file"], "split-identity")
+        if flags["as_is_stable"]:
+            require(process_ids() == [target[0]] and window(*target[:2]) == target[2], "split-instance")
+            group = "right-middle" if flags["middle_stable"] else "as-is-only"
+            if expected_pair is None:
+                report["split_group"] = group
+            else:
+                require(report["split_group"] == group, "split-group-changed")
+            stage(tag+"-stable")
+            return tree, observed
         time.sleep(.25)
     raise Stop(tag+"-unconfirmed")
 
@@ -300,7 +349,8 @@ def wait_peer(peer):
 def close_own(target, tag):
     tree=state(target)
     if tag=="close-upgraded":
-        require(all(pair_ui(tree).values()) and pair_disk()==frozen_pair, "split-before-close")
+        require(all(pair_ui(tree).values()), "split-before-close")
+        confirm_pair("before_close", "split-before-close")
     elif tag=="close-peer":
         require(clear_tab(tree,True), "not-own-clean")
         require(peer_ready(tree, "peer_close"), "peer-identity")
@@ -314,7 +364,7 @@ def close_own(target, tag):
 
 
 def create_history(target):
-    global history_ids, closed_peer
+    global history_ids, closed_peer, source_identity
     stage("other-clean-window")
     check_files(FIXTURE)
     require(process_ids()==[target[0]] and clear_tab(state(target)) and sha(plain(gui).read_bytes())==PINS[A]["pe"]["gui"])
@@ -337,7 +387,12 @@ def create_history(target):
     require(clear_tab(t) and has_fixture(labels(t)) and in_frame(t,"H2 "+MARK)
             and in_frame(t,"H1 "+FIRST,True) and not in_frame(t,"折叠正文 · "+MARK),"outline-origin")
     invoke(target,t,"jump","H2 "+MARK)
-    sample(target,"source-place",FIXTURE)
+    view = sample(target,"source-place",FIXTURE)
+    source_identity = view["reading_place"].get("identity")
+    wide = (source_identity or {}).get("Wide", {})
+    file_key = wide.get("file")
+    require(type(wide.get("volume")) is int and isinstance(file_key, list) and len(file_key) == 16
+            and all(type(n) is int and 0 <= n <= 255 for n in file_key), "missing-source-identity")
     return state(target)
 
 
@@ -1113,7 +1168,7 @@ def await_choice(target, defer, saved=False):
                 return
             require(saved and not defer,"unarmed")
             check_files(FIXTURE)
-            require(pair_disk() == frozen_pair, "split-checkpoint-lost")
+            confirm_pair("before_upgrade", "split-checkpoint-lost")
             check=state(target)
             require(native_offer(labels(check)),"no-longer-ready")
             require(pair_tabs(check, settings=True)
@@ -1313,7 +1368,7 @@ def handoff(old, since):
     pair_sample(target, "new-split", frozen_pair)
     close_own(target, "close-upgraded")
     require(not process_ids() and not live(target[1]), "not-closed")
-    require(pair_disk() == frozen_pair, "split-final-checkpoint")
+    confirm_pair("after_exit", "split-final-checkpoint")
     report["checks"].append("same-split-views-and-closed-history-after-exit")
     stage("closed-exact-split")
 
@@ -1360,6 +1415,8 @@ def exercise():
     require(report["actions"] == {**{k:"medium" for k in ("setup","app","reopen","peer")},
               **{k:"uia-invoke" for k in ("view","later","close-settings","close","close-peer","jump","split-right",
                                           "settings","about","manual","upgrade","close-upgraded")}})
+    report["split_outcome"] = dict(as_is_preserved=True,
+                                   right_middle_preserved=report["split_group"] == "right-middle")
     report["passed"] = True
     stage("verified")
 
@@ -1421,6 +1478,7 @@ if __name__ == "__main__":
     root.mkdir()
     receipt = root / "result.json"
     start = time.monotonic_ns()
+    report.update(split_group="unconfirmed", split_outcome=None)
     report.update(scene="long-split",head=os.environ["GITHUB_SHA"], run=int(os.environ["GITHUB_RUN_ID"]), attempt=1,
                   releases=[PINS[v]["release"] for v in (A, B)], pins=sha((HERE/"releases.json").read_bytes()
                       .replace(b"\r\n", b"\n")), assisted=False)
