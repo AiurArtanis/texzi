@@ -1384,6 +1384,7 @@ fn outline_row(
     fold: Rc<dyn Fn(usize, bool)>,
 ) -> impl IntoElement {
     let (swatch, label) = crate::origami::heading_tokens(entry.level);
+    let row_hovered = signal(false);
     let selected = move || active.get() == Some(index);
     let ink = |token: &str, highlighted: bool| {
         color(
@@ -1415,6 +1416,8 @@ fn outline_row(
         .items_start()
         .pl(px(4.0 + entry.depth.min(6) as f32 * 8.0))
         .rounded(px(6.0))
+        .on_mouse_enter(move |_: &MouseEvent| row_hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| row_hovered.set(false))
         .text_color(move || ink(label, selected()))
         .style_when(selected, |v| v.bg(|| color("selected-bg")))
         .hover(move |style| {
@@ -1506,7 +1509,7 @@ fn outline_row(
                         .h(px(11.0))
                         .rounded_full()
                         .flex_shrink_0()
-                        .bg(move || ink(swatch, selected()))
+                        .bg(move || ink(swatch, selected() || row_hovered.get()))
                         .pointer_events(PointerEvents::None),
                 )
                 .child(
