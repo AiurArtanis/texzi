@@ -279,7 +279,28 @@ mod tests {
         let mut controls = None;
         let mut buttons = HashMap::new();
         let mut percent = String::new();
+        let mut zoom_label = None;
+        let mut picture = None;
+        let mut readout = None;
         let mut observe = |item| {
+            // The first commit precedes the stage's layout callback. A label-only
+            // change on the next commit does not repeat the full ViewProps.
+            match &item {
+                MountItem::AccessibilityLabel { id, label } if Some(*id) == zoom_label => {
+                    percent = label.as_deref().unwrap_or_default().to_owned();
+                }
+                MountItem::Image {
+                    id,
+                    source: Some(src),
+                    ..
+                } if src.data.as_ref().is_some_and(|d| d.rgba().is_some()) => {
+                    picture = Some(*id);
+                }
+                MountItem::Text { id, text, .. } if text.text.ends_with('%') => {
+                    readout = Some((*id, text.text.to_string()));
+                }
+                _ => {}
+            }
             if let MountItem::ViewProps { id, props } = item {
                 match props.test_id.as_deref() {
                     Some("texzi.viewer.stage") => stage = Some(id),
@@ -291,6 +312,7 @@ mod tests {
                         assert!(props.focus_stop(true));
                         buttons.insert(label.to_owned(), id);
                     } else if label.ends_with('%') {
+                        zoom_label = Some(id);
                         percent = label.to_owned();
                     }
                 }
@@ -298,6 +320,12 @@ mod tests {
         };
         settle_layout(&mut core, &mut observe);
         assert_eq!(percent, "125.0%");
+        let (text_id, visible) = readout.unwrap();
+        assert_eq!(visible, percent);
+        let picture = picture.unwrap();
+        let initial = core.measure(picture).unwrap().frame;
+        assert_eq!(initial.size, Size::new(px(100.), px(50.)));
+        assert_eq!(initial.origin, point(px(40.), px(135.)));
         let stage = core.measure(stage.unwrap()).unwrap();
         let bar = core.measure(controls.unwrap()).unwrap();
         assert_eq!(stage.frame.size.height, px(320.));
@@ -321,24 +349,32 @@ mod tests {
             ]
             .map(tr)
         });
-        for (name, expected) in [
-            (out, "100.0%"),
-            (zoom, "125.0%"),
-            (zoom, "156.2%"),
-            (fit, "125.0%"),
+        for (name, expected, width) in [
+            (out, "100.0%", 80.),
+            (zoom, "125.0%", 100.),
+            (zoom, "156.2%", 125.),
+            (fit, "125.0%", 100.),
         ] {
             assert!(core.component_event(buttons[name], EventKind::Press, &EventPayload::None));
             let mut observed = None;
-            settle_layout(&mut core, |item| {
-                if let MountItem::ViewProps { props, .. } = item
-                    && let Some(label) = props.accessibility.label.as_deref()
-                    && label.ends_with('%')
-                {
-                    observed = Some(label.to_owned());
+            let mut visible = None;
+            settle_layout(&mut core, |item| match item {
+                MountItem::ViewProps { id, props } if Some(id) == zoom_label => {
+                    observed = props.accessibility.label.as_deref().map(str::to_owned);
                 }
+                MountItem::AccessibilityLabel { id, label } if Some(id) == zoom_label => {
+                    observed = label.as_deref().map(str::to_owned);
+                }
+                MountItem::Text { id, text, .. } if id == text_id => {
+                    visible = Some(text.text.to_string());
+                }
+                _ => {}
             });
             assert_eq!(observed.as_deref(), Some(expected));
+            assert_eq!(visible.as_deref(), Some(expected));
+            assert_eq!(core.measure(picture).unwrap().frame.size.width, px(width));
         }
+        assert_eq!(core.measure(picture).unwrap().frame, initial);
         assert_eq!(EXPANSIONS.get(), 0);
         assert!(core.component_event(buttons[expand], EventKind::Press, &EventPayload::None));
         settle_layout(&mut core, |_| {});
