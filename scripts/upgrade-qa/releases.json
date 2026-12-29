@@ -1,0 +1,90 @@
+{
+  "0.7.4": {
+    "tag": "v0.7.4",
+    "tagObject": "b7d10b6d7183301179e1406ceb34432d1f00f10a",
+    "tree": "3525240a0630228f21e8c5af88ef966c7ac976ef",
+    "commit": "4fcc0acc988d6c9334107ee0d6e5e9bc6873d9f4",
+    "release": 499234250,
+    "run": 52063195116,
+    "assets": {
+      "SHA256SUMS.txt": [
+        950628653,
+        444,
+        "68041ee58a310870bd7d11743b80553c0ddce94567081b068bf49f5593ed0cf6"
+      ],
+      "latest.json": [
+        950628649,
+        269,
+        "1afdc4e8bacb544202c1dc032a9ad326dd8ce23d9983dc09dc8c685ca0767def"
+      ],
+      "latest.json.sig": [
+        950628659,
+        88,
+        "f520a82e82ac5f81f36264195f81606afd2b0e4ef515935f7f359a9be39cb0cd"
+      ],
+      "texzi-4fcc0ac-win-x64.zip": [
+        950628655,
+        26697044,
+        "5cb6c85392609afe93f251a230f8203d7cebb40165700909c2b0131d9f385a5e"
+      ],
+      "texzi-v0.7.4-win-x64.nsh.zip": [
+        950628714,
+        26883947,
+        "a36d3154c7d061f322d0a6c5ea695f62fbc4b4cdfbb58ec18e3a7f1fb5b0ca15"
+      ],
+      "texzi-v0.7.4-win-x64-setup.exe": [
+        950628648,
+        19777030,
+        "b2b47fb75ba2aeb51aee65ecee1b7a73aad6fa01c6ef2996dfb3507909dd646b"
+      ]
+    },
+    "pe": {
+      "gui": "409bd4c70c9959e7dfe01adff69b11046ea5639bf4fe841e3eb22afcb3daaff9",
+      "cli": "1b898e4d1b42f4416a8960a267f2d018f3f362fcdaf5404a58209d4dd6e422c9"
+    }
+  },
+  "0.7.5": {
+    "tag": "v0.7.5",
+    "tagObject": "24e74a3ac0b8fe193a4ad4162e612804e5a8e765",
+    "tree": "73d0610d843ccc6a835d82bd31443369589550bb",
+    "commit": "e4456d8dbb58b00128b8fd406cfa8b3d3caaf502",
+    "release": 502064610,
+    "run": 52474393056,
+    "assets": {
+      "latest.json": [
+        963755412,
+        269,
+        "351696a79534136210dbfb8c4b8c092d4b3c6267ef480ba35033181778635cf0"
+      ],
+      "latest.json.sig": [
+        963755405,
+        88,
+        "e3932b0c17d77649b512da39f1e0624a7d48094c5515231b55ba29eb6dea70f3"
+      ],
+      "SHA256SUMS.txt": [
+        963755400,
+        444,
+        "0f074378b57e449337bc60e13be60cb907cd93284771a9e31f3247d4486342cd"
+      ],
+      "texzi-e4456d8-win-x64.zip": [
+        963755398,
+        27330714,
+        "bb52ef5df1fca7945a4542110d0e41f9da396ab2985f7bdef75a3fb103f471f2"
+      ],
+      "texzi-v0.7.5-win-x64-setup.exe": [
+        963755406,
+        20216210,
+        "74654093c4d667ad8f0cfabf5f2e4a3abc85090cc629e0888fdc961c6b5fe0ef"
+      ],
+      "texzi-v0.7.5-win-x64.nsh.zip": [
+        963755453,
+        27524654,
+        "d89a38ff73b7cd24410006500d17002e418cf9c0829a6f428a2acca78d2cf788"
+      ]
+    },
+    "pe": {
+      "gui": "9d46486317611bbc0e9fce05106e4bc250e9e9e209a98cc9720321be5940a072",
+      "cli": "fb81bc8f3d071b38f0ca891c9b832bd190c843ac3eb6d70c28c83a9363130907"
+    }
+  }
+}
