@@ -14,11 +14,11 @@ use std::{
     },
 };
 
+mod budget;
 mod static_svg;
 pub use static_svg::is_static_svg;
 
 pub const MAX_FENCE_BYTES: usize = 16 * 1024;
-const MAX_LINES: usize = 128;
 const MAX_EDGES: usize = 128;
 const MAX_SIDE: f64 = 16_384.;
 const MAX_SVG_BYTES: usize = 2 << 20;
@@ -163,7 +163,7 @@ impl Request {
 
     fn layout(&self) -> Result<Diagram, Diagnostic> {
         let body = &self.fence[self.body.clone()];
-        preflight(body)?;
+        budget::preflight(body)?;
         let model = limu::parse(
             body,
             &limu::ParseOptions {
@@ -249,28 +249,6 @@ fn reason(error: limu::Error) -> Diagnostic {
         limu::ErrorCode::UnsupportedDiagram => Diagnostic::Unsupported,
         _ => Diagnostic::Invalid,
     }
-}
-
-fn preflight(body: &str) -> Result<(), Diagnostic> {
-    if body.trim().is_empty() {
-        return Err(Diagnostic::Invalid);
-    }
-    // Bound repeated statements on a single line as well as line-oriented
-    // messages. Do not accept diagram-side layout configuration or front matter.
-    let mut statements = 0;
-    let mut groups = 0;
-    for line in body.lines() {
-        let s = line.trim_start();
-        if s.starts_with("---") || s.contains("%%{") || s.contains("@{") {
-            return Err(Diagnostic::Unsafe);
-        }
-        statements += 1 + s.matches(';').count();
-        groups += usize::from(s.starts_with("subgraph"));
-        if statements > MAX_LINES || groups > 16 || line.len() > 1024 || line.len() - s.len() > 64 {
-            return Err(Diagnostic::TooLarge);
-        }
-    }
-    Ok(())
 }
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
