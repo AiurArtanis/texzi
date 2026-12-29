@@ -143,6 +143,22 @@ const ALIASES: &[(&str, &str)] = &[
     ("editor-syntax-quote", "syn-str"),
 ];
 
+// The outline swatch always uses the prose hue. At label size only
+// light H1/H2 require a different ink. H6 ends the palette. The legacy
+// display-only H7 token keeps the same endpoint.
+pub(super) fn heading_tokens(level: u8) -> (&'static str, &'static str) {
+    match level {
+        1 => ("syn-h1", "outline-h1"),
+        2 => ("syn-h2", "outline-h2"),
+        3 => ("syn-h3", "syn-h3"),
+        4 => ("syn-h4", "syn-h4"),
+        5 => ("syn-h5", "syn-h5"),
+        6 => ("syn-h6", "syn-h6"),
+        7 => ("syn-h7", "syn-h7"),
+        _ => ("ink-1", "ink-1"),
+    }
+}
+
 static PALETTES: [OnceLock<Tokens>; PaletteId::ALL.len()] =
     [const { OnceLock::new() }; PaletteId::ALL.len()];
 
@@ -266,6 +282,44 @@ fn build_palette(id: PaletteId) -> Tokens {
     palette.set_color("active-paper-edge", required(&palette, "iris-border"));
     for (alias, name) in ALIASES {
         palette.set_color(alias, required(&palette, name));
+    }
+    // Rich text draws Theme::selection() behind the glyphs. This is
+    // distinct from the opaque selected-bg used by workbench controls.
+    let paper = required(&palette, "paper");
+    let selection = palette
+        .color("selection")
+        .unwrap_or_else(|| required(&palette, "primary").opacity(0.22));
+    let selected = required(&palette, "selected-text");
+    for level in 1..=7 {
+        let (large, small) = heading_tokens(level);
+        let normal = required(&palette, large);
+        let calibrated = required(&palette, small);
+        let choose = |bg: Hsla, ink: Hsla, alternate: Hsla, fallback: Hsla| {
+            if ink.contrast_ratio(bg) >= 4.5 {
+                ink
+            } else if alternate.contrast_ratio(bg) >= 4.5 {
+                alternate
+            } else {
+                fallback
+            }
+        };
+        palette.set_color(
+            &format!("rich-selected-h{level}"),
+            AdaptiveColor::new(
+                choose(
+                    paper.light.blend(selection.light),
+                    normal.light,
+                    calibrated.light,
+                    selected.light,
+                ),
+                choose(
+                    paper.dark.blend(selection.dark),
+                    normal.dark,
+                    calibrated.dark,
+                    selected.dark,
+                ),
+            ),
+        );
     }
     let (ink, paper, edge) = inline_code_colors(id);
     palette.set_color("inline-code-ink", ink);
@@ -617,6 +671,13 @@ pub(super) fn install(palette: impl Fn() -> PaletteId + 'static) {
 pub(super) struct VisualPreferences(Signal<SystemVisuals>);
 
 impl VisualPreferences {
+    pub(super) fn contrast_colors(self) -> Option<(u32, u32, u32)> {
+        self.0
+            .get()
+            .high_contrast
+            .map(|c| (c.surface, c.text, c.highlight))
+    }
+
     #[cfg(test)]
     pub(super) fn install_menu_contrast_fixture(text: u32, disabled_text: u32) {
         let system = SystemColors {
@@ -824,6 +885,8 @@ impl SystemVisuals {
                         "syn-h5",
                         "syn-h6",
                         "syn-h7",
+                        "outline-h1",
+                        "outline-h2",
                         "syn-type",
                         "syn-del",
                         "seam",
@@ -868,6 +931,9 @@ impl SystemVisuals {
                 for name in names {
                     palette.set_color(name, rgb(color).into());
                 }
+            }
+            for level in 1..=7 {
+                palette.set_color(&format!("rich-selected-h{level}"), rgb(system.text).into());
             }
             for (alias, name) in ALIASES {
                 palette.set_color(alias, required(&palette, name));
@@ -1100,29 +1166,93 @@ mod tests {
     }
 
     #[test]
-    fn heading_ramps_approach_body_ink_on_every_paper() {
-        for id in PaletteId::ALL {
-            let paper = palette_sample(id, "paper");
-            let ink = palette_sample(id, "ink-1");
-            let mut prior = [f32::MAX; 2];
-            for level in 1..=7 {
-                let step = palette_sample(id, &format!("syn-h{level}"));
-                for (i, (color, paper, ink)) in [
-                    (step.light, paper.light, ink.light),
-                    (step.dark, paper.dark, ink.dark),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let distance = color.contrast_ratio(ink) as f32;
-                    assert!(
-                        color.contrast_ratio(paper) >= 4.5 && distance < prior[i],
-                        "{id:?} H{level} side={i}"
-                    );
-                    prior[i] = distance;
+    fn heading_hues_and_outline_inks_across_themes_and_states() {
+        let ribbon = PaletteId::SoftRibbon;
+        assert_eq!(
+            palette_sample(ribbon, "syn-h1"),
+            AdaptiveColor::rgb(0xcf7450, 0xf5cbb6)
+        );
+        for (id, light, dark) in [
+            (PaletteId::SoftRibbon, 0x3d4c85, 0xafc5f0),
+            (PaletteId::IndigoSea, 0x28336b, 0xbcc7eb),
+            (PaletteId::AutumnGlow, 0x3a4e48, 0xb6c8be),
+            (PaletteId::BurgundyAmber, 0x4a2a52, 0xccb8da),
+            (PaletteId::MistWhite, 0x3a3f48, 0xd4dbe4),
+        ] {
+            let endpoint = AdaptiveColor::rgb(light, dark);
+            for level in [6, 7] {
+                let (swatch, label) = heading_tokens(level);
+                assert_eq!(palette_sample(id, swatch), endpoint);
+                assert_eq!(palette_sample(id, label), endpoint);
+            }
+            for dark in [false, true] {
+                let get = |name| {
+                    let pair = palette_sample(id, name);
+                    if dark { pair.dark } else { pair.light }
+                };
+                let bg = get("paper");
+                let active = get("selected-bg");
+                let over = get("pill-hover");
+                let current = get("paper-active-line");
+                let mut seen = std::collections::HashSet::new();
+                for level in 1..=6 {
+                    let (swatch, label) = heading_tokens(level);
+                    let ink = get(swatch);
+                    let text = get(label);
+                    assert!(seen.insert(ink));
+                    let highlight = bg.blend(get("primary").opacity(0.22));
+                    let pair = palette_sample(id, &format!("rich-selected-h{level}"));
+                    let selected_ink = if dark { pair.dark } else { pair.light };
+                    if level == 6 {
+                        eprintln!(
+                            "{id:?} dark={dark} H6 paper={:.3} line={:.3} selection={:.3} hover={:.3} active={:.3}",
+                            ink.contrast_ratio(bg),
+                            ink.contrast_ratio(bg.blend(current)),
+                            selected_ink.contrast_ratio(highlight),
+                            text.contrast_ratio(bg.blend(over)),
+                            text.contrast_ratio(bg.blend(active)),
+                        );
+                    }
+                    assert!(selected_ink.contrast_ratio(highlight) >= 4.5);
+                    if ink.contrast_ratio(highlight) >= 4.5 {
+                        assert_eq!(selected_ink, ink);
+                    }
+                    assert_eq!(ink == text, dark || level > 2);
+                    for surface in [bg, bg.blend(active), bg.blend(over)] {
+                        assert!(
+                            text.contrast_ratio(surface) >= 4.5,
+                            "{id:?} H{level} outline dark={dark}"
+                        );
+                    }
+                    if !dark && level <= 2 {
+                        // The approved large-text threshold is on paper only.
+                        assert!(ink.contrast_ratio(bg) >= 3.0, "{id:?} H{level}");
+                    } else {
+                        for surface in [bg, bg.blend(active), bg.blend(current)] {
+                            assert!(
+                                ink.contrast_ratio(surface) >= 4.5,
+                                "{id:?} H{level} prose dark={dark}"
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_rich_titles_use_the_readable_ink_without_changing_heading_levels() {
+        let normal = crate::app::rich_classes().nodes.unwrap();
+        let small = crate::app::rich_classes_for_editor(false, false, 10.0)
+            .nodes
+            .unwrap();
+        for level in 1..=6 {
+            let key = format!("heading[level={level}]");
+            assert!(normal[&key].contains(&format!("text-(--syn-h{level})")));
+            let name = if level <= 2 { "outline" } else { "syn" };
+            assert!(small[&key].contains(&format!("text-(--{name}-h{level})")));
+        }
+        assert!(!small.contains_key("heading[level=7]"));
     }
 
     #[test]
@@ -1393,6 +1523,12 @@ mod tests {
                 "syn-h4",
                 "syn-h5",
                 "syn-h6",
+                "syn-h7",
+                "rich-selected-h1",
+                "rich-selected-h6",
+                "rich-selected-h7",
+                "outline-h1",
+                "outline-h2",
                 "syn-type",
                 "syn-del",
                 "stroke-control",

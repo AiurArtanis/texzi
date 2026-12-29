@@ -48,11 +48,34 @@ impl StartupLaunchRequest {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecoveryChild {
+    Draft(String),
+    Recent(String),
+}
+
+impl RecoveryChild {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Draft(id) | Self::Recent(id) => id,
+        }
+    }
+
+    pub fn argument(&self) -> String {
+        let kind = match self {
+            Self::Draft(_) => "draft",
+            Self::Recent(_) => "recent",
+        };
+        format!("{RESUME_WINDOW}{kind}:{}", self.id())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum StartupMode {
     #[default]
     RestoreAll,
     RestoreWindow(String),
+    Automatic(RecoveryChild),
     Explicit(StartupLaunchRequest),
     TabTransfer(String),
     TaskbarBlitz,
@@ -127,6 +150,14 @@ pub fn parse_gui_args(
         } else if arg == NEW_WINDOW {
             request.new_window = true;
         } else if let Some(id) = arg.to_str().and_then(|arg| arg.strip_prefix(RESUME_WINDOW)) {
+            let (id, mode): (&str, fn(String) -> StartupMode) =
+                if let Some(id) = id.strip_prefix("draft:") {
+                    (id, |id| StartupMode::Automatic(RecoveryChild::Draft(id)))
+                } else if let Some(id) = id.strip_prefix("recent:") {
+                    (id, |id| StartupMode::Automatic(RecoveryChild::Recent(id)))
+                } else {
+                    (id, StartupMode::RestoreWindow)
+                };
             if resume.is_some()
                 || id.is_empty()
                 || id.len() > 68
@@ -134,7 +165,7 @@ pub fn parse_gui_args(
             {
                 return Err(LaunchError("无效的恢复窗口编号".into()));
             }
-            resume = Some(id.to_owned());
+            resume = Some(mode(id.to_owned()));
         } else if arg.as_encoded_bytes().starts_with(b"-") {
             return Err(LaunchError(format!(
                 "不支持的启动选项：{}",
@@ -147,8 +178,8 @@ pub fn parse_gui_args(
     if request != StartupLaunchRequest::default() {
         // Explicit work always takes precedence over opening an older record.
         Ok(StartupMode::Explicit(request))
-    } else if let Some(id) = resume {
-        Ok(StartupMode::RestoreWindow(id))
+    } else if let Some(mode) = resume {
+        Ok(mode)
     } else {
         Ok(StartupMode::RestoreAll)
     }
@@ -358,6 +389,18 @@ mod tests {
     #[test]
     fn startup_routes_no_arguments_explicit_and_old_record_separately() {
         assert_eq!(parse(&[]).unwrap(), StartupMode::RestoreAll);
+        for child in [
+            RecoveryChild::Draft("12".into()),
+            RecoveryChild::Recent("34".into()),
+        ] {
+            let arg = child.argument();
+            assert_eq!(parse(&[&arg]).unwrap(), StartupMode::Automatic(child));
+            assert!(matches!(
+                parse(&[&arg, "file.md"]),
+                Ok(StartupMode::Explicit(_))
+            ));
+        }
+        assert!(parse(&["--texzi-restore-window=draft:../bad"]).is_err());
         assert_eq!(
             parse(&["--texzi-restore-window=123-456"]).unwrap(),
             StartupMode::RestoreWindow("123-456".into())

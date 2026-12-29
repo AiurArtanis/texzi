@@ -2,6 +2,13 @@
 
 按 Texzi 版本倒序。每条记录保留日期、变更前后身份、选择原因、影响面、核验和回退。每次筹备版本先按[复核流程](README.md)检查上游，再决定是否改锁。
 
+## 0.7.5 开发 · 2026-12-29
+
+- [#316](https://github.com/AiurArtanis/texzi/issues/316) 沿用 0.7.4 的 limu、limu-scene 0.2.2，修订 `62dec0109df66aa43c5c6ff23c31d83bb3fa8166`。可选 `mermaid-offline` 为六类图增加解析、布局预算与静态 SVG 校验，正式预览仍限流程、时序和思维导图。锁文件和生产依赖图不变。
+- 分别执行 `cargo test --locked -p texzi-markdown` 和同命令加 `--all-features`，再执行 `python dependencies/generate.py --check`。仅需停止离线检查时省去该特性。源码回退时一并撤回可选特性、离线入口及其用例，重算清单，可保留独立的语句预算修正。
+
+- 第二批按 [#317](https://github.com/AiurArtanis/texzi/issues/317) 的 A、B 组决定，将上述六类加入正式预览。仍使用同一 limu 修订，未开启其默认特性。可选特性仅增加离线报告，生产和报告共用预算和静态检查。两种构建均按上节命令验证。回退第二批时还原首批的 Cargo 特性、源码及清单，同步还原查看器的九类适配。
+
 ## 0.7.4 · 2026-12-27
 
 - 从 0.7.3 的 `abc8f8bb` 到 `bba2537a`，仅工作区应用包更新版本。Windows 仍用 windows-sys 0.61.2 和 windows 0.62.2，前者为移签启用 Win32_System_Pipes，后者为跳转列表声明 Shell_Common、Shell_PropertiesSystem 和 Com_StructuredStorage。复核目标窗口身份、旧窗口退出、系统策略和已移除项目。

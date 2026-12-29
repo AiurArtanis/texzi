@@ -219,7 +219,7 @@ fn rich_toolbar_pressed_face_uses_theme_fill_and_reduces_motion_without_losing_f
         for reduced in [false, true] {
             let mut ui = Mounted::new(dark, reduced, false);
             let button_frame = ui.core.measure(ui.button).unwrap().frame;
-            assert_eq!(button_frame.size, Size::new(px(29.0), px(29.0)));
+            assert_eq!(button_frame.size, Size::new(px(28.0), px(28.0)));
             assert_eq!(ui.set_states(HOVERED).background_color, HOVER);
             let pressed = ui.set_states(HOVERED | PRESSED);
             assert_eq!(pressed.background_color, pressed_fill);
@@ -450,7 +450,7 @@ fn toolbar_uses_pane_width_for_pinned_actions_and_reserves_both_mode_slots() {
         let mut right = 0.0;
         for (left, w, name) in buttons {
             assert!(
-                left >= right && w >= 29.0,
+                left >= right && w >= 28.0,
                 "{width}: {name} at {left}+{w} after {right}"
             );
             right = left + w;

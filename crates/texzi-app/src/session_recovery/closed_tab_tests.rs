@@ -816,12 +816,21 @@ fn interrupted_update_reopens_own_workspace(with_foreign_receipt: bool) {
 
 #[test]
 fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
+    exercise_receipt(false);
+}
+
+#[test]
+fn clean_older_installer_has_its_own_lease_without_reopening() {
+    exercise_receipt(true);
+}
+
+fn exercise_receipt(clean: bool) {
     use super::super::updates::{
         RecoveryTarget, attempt_recovery_target, complete_interrupted_recovery, take_install_result,
     };
     use crate::settings::{Settings, UpdateAttempt};
 
-    let mut workbench = Workbench::new();
+    let mut workbench = Workbench::with_drafts(!clean);
     assert!(workbench.finish_update_checkpoint());
     let pid = std::process::id();
     let serial = SystemTime::now()
@@ -881,6 +890,7 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
             None,
             "a different helper serial nominated the saved window"
         );
+        assert!(Disk::claim(&folder, RECORD_ID).unwrap().is_none());
         let selected = RecoveryTarget::for_attempt(&exact);
         assert!(complete_interrupted_recovery(&settings, family, Some(&selected)).is_none());
         assert!(!take_install_result(
@@ -939,10 +949,27 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
     drop(_runtime);
     let mut reopened = Workbench::with_drafts(false);
     let exact = attempt(0);
+    let original = fs::read(folder.0.join("730.json")).unwrap();
+    if clean {
+        let mut newer: WindowRecord = serde_json::from_slice(&original).unwrap();
+        newer.last_active_ns = Some(u64::MAX);
+        fs::write(
+            folder.0.join("731.json"),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+    }
     let (startup, claimed) =
-        select_application_startup(&folder.0, &StartupMode::RestoreAll, false, Some(RECORD_ID))
+        select_application_startup(&folder.0, &StartupMode::RestoreAll, clean, Some(RECORD_ID))
             .unwrap();
     assert!(claimed);
+    if clean {
+        assert!(startup.disk.path.ends_with("731.json"));
+        assert!(startup.other_windows.is_empty());
+        assert!(startup.receipt.as_ref().unwrap().path.ends_with("730.json"));
+    }
+    let lease = startup.receipt;
+    let owner = startup.disk.clone();
     let path = fixture_settings.clone();
     let folder_path = folder.0.clone();
     let restored = reopened.in_shell(move |shell| {
@@ -962,6 +989,7 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
             Some(&wrong),
             absent
         ));
+        assert!(Disk::claim(&folder_path, RECORD_ID).unwrap().is_none());
         let selected = RecoveryTarget::for_attempt(&exact);
         assert!(take_install_result(
             &settings,
@@ -1005,12 +1033,20 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
         fs::remove_file(folder_path.join("735.lock")).unwrap();
         tabs(shell)
     });
-    assert!(restored.iter().any(|(name, bytes, dirty)| name == A
-        && bytes == format!("{A_CHANGE}{A_ORIGINAL}").as_bytes()
-        && *dirty));
-    assert!(restored.iter().any(|(name, bytes, dirty)| name == B
-        && bytes == format!("{B_CHANGE}{B_ORIGINAL}").as_bytes()
-        && *dirty));
+    drop((lease, owner));
+    if clean {
+        assert_eq!(fs::read(folder.0.join("730.json")).unwrap(), original);
+        assert!(Disk::claim(&folder.0, RECORD_ID).unwrap().is_some());
+        fs::remove_file(folder.0.join("731.json")).unwrap();
+        fs::remove_file(folder.0.join("731.lock")).unwrap();
+    } else {
+        assert!(restored.iter().any(|(name, bytes, dirty)| name == A
+            && bytes == format!("{A_CHANGE}{A_ORIGINAL}").as_bytes()
+            && *dirty));
+        assert!(restored.iter().any(|(name, bytes, dirty)| name == B
+            && bytes == format!("{B_CHANGE}{B_ORIGINAL}").as_bytes()
+            && *dirty));
+    }
     fs::remove_file(receipt).unwrap();
     fs::remove_dir(stage).unwrap();
     fs::remove_file(fixture_settings).unwrap();
@@ -1184,4 +1220,186 @@ fn failed_real_recovery_write_keeps_the_two_live_drafts_and_neighbour_untouched(
     workbench.await_settled();
     fs::remove_dir(temporary).unwrap();
     workbench.assert_original_files();
+}
+
+#[test]
+fn reading_restore_never_overwrites_other_status_or_carries_a_failure_to_another_tab() {
+    use crate::app_shell::{reading, workspace_motion::PortableReadingAnchor as Anchor};
+    let mut workbench = Workbench::new();
+    workbench.in_shell(|shell| {
+        let current = tab(shell, B);
+        let other = tab(shell, A);
+        shell.activate_primary(current.id);
+        let before = tabs(shell);
+        let anchor = Anchor::Source {
+            line: 0,
+            column: 0,
+            offset: 0.,
+        };
+        let wrong = reading::Saved::capture(&other, &anchor).unwrap();
+        let failed = || {
+            current
+                .reading
+                .queue(&current, anchor.clone(), Some(wrong.clone()));
+            assert!(!reading::resume(shell, &current));
+        };
+        shell.notice.set("unrelated".into());
+        failed();
+        assert_eq!(shell.notice.get(), "unrelated");
+        shell.notice.set(String::new());
+        failed();
+        assert_eq!(
+            reading::hint(shell),
+            crate::i18n::text("reading.approximate")
+        );
+        shell.activate_primary(other.id);
+        assert_ne!(
+            reading::hint(shell),
+            crate::i18n::text("reading.approximate")
+        );
+        assert_eq!(tabs(shell), before);
+    });
+    workbench.assert_original_files();
+}
+
+#[test]
+fn checkpoint_without_target_recovers_drafts_but_not_an_older_clean_window() {
+    let mut wb = Workbench::new();
+    wb.in_shell(|shell| {
+        assert!(crate::app_shell::updates::native_guard(shell).is_err());
+        record_activation(shell, UNIX_EPOCH + Duration::from_secs(123));
+    });
+    assert!(wb.finish_update_checkpoint());
+    let before = wb.disk.read().unwrap();
+    assert_eq!(before.last_active_ns, Some(123_000_000_000));
+    let Workbench {
+        core,
+        _runtime,
+        shell,
+        disk,
+        folder,
+        ..
+    } = wb;
+    drop(core);
+    drop(shell);
+    drop(disk);
+    drop(_runtime);
+    let mut older = before.clone();
+    older.last_active_ns = Some(1);
+    for t in &mut older.tabs {
+        t.draft = None;
+    }
+    let old = folder.0.join("738.json");
+    fs::write(&old, serde_json::to_vec(&older).unwrap()).unwrap();
+    let (startup, claimed) =
+        select_application_startup(&folder.0, &StartupMode::RestoreAll, true, None).unwrap();
+    assert!(!claimed);
+    assert!(startup.disk.path.ends_with("730.json"));
+    assert!(startup.other_windows.is_empty());
+    let loaded = startup.record.unwrap();
+    assert_eq!(
+        draft_at(&loaded, A),
+        Some(format!("{A_CHANGE}{A_ORIGINAL}"))
+    );
+    assert_eq!(
+        draft_at(&loaded, B),
+        Some(format!("{B_CHANGE}{B_ORIGINAL}"))
+    );
+    fs::remove_file(&old).unwrap();
+    fs::remove_file(old.with_extension("lock")).unwrap();
+}
+
+#[test]
+fn native_clean_requester_and_other_offline_draft_use_normal_restart_selection() {
+    let mut wb = Workbench::with_drafts(false);
+    wb.in_shell(|shell| {
+        assert!(crate::app_shell::updates::native_guard(shell).is_ok());
+        record_activation(shell, UNIX_EPOCH + Duration::from_secs(100));
+    });
+    assert!(wb.finish_update_checkpoint());
+    let mut old = wb.disk.read().unwrap();
+    assert!(old.tabs.iter().all(|t| t.draft.is_none()));
+    let Workbench {
+        core,
+        _runtime,
+        shell,
+        disk,
+        folder,
+        ..
+    } = wb;
+    drop(core);
+    drop(shell);
+    drop(disk);
+    drop(_runtime);
+    let path = folder.0.join("730.json");
+    assert_eq!(old.last_active_ns, Some(100_000_000_000));
+    old.last_active_ns = None;
+    let plain = folder.0.join("731.json");
+    fs::write(&plain, serde_json::to_vec(&old).unwrap()).unwrap();
+    old.tabs = vec![super::tests::recovery_tab(
+        &folder.0.join(A),
+        A_ORIGINAL.as_bytes(),
+    )];
+    let dirty = folder.0.join("732.json");
+    fs::write(&dirty, serde_json::to_vec(&old).unwrap()).unwrap();
+    let (selected, claimed) =
+        select_application_startup(&folder.0, &StartupMode::RestoreAll, true, None).unwrap();
+    assert!(!claimed);
+    assert_eq!(selected.disk.path, path);
+    assert_eq!(selected.other_windows, [RecoveryChild::Draft("732".into())]);
+    let child = select_startup(&folder.0, &StartupMode::RestoreWindow("732".into()), true).unwrap();
+    assert_eq!(
+        draft_at(&child.record.unwrap(), A).unwrap(),
+        "private draft\r\nsecond\n"
+    );
+    drop(child.disk);
+    for path in [plain, dirty] {
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn activation_during_checkpoint_coalesces_real_window_transitions() {
+    use nsh_core::desktop::{WindowMode, WindowState};
+    let mut wb = Workbench::new();
+    wb.in_shell(bind_activation);
+    let report = |wb: &mut Workbench, focused, width| {
+        let size = Size::new(px(width), px(640.0));
+        let bounds = Bounds::new(point(px(0.), px(0.)), size);
+        let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        state.visible = true;
+        state.focused = focused;
+        wb.core.set_environment(Environment {
+            window: size,
+            window_state: Some(state),
+            os: Os::Windows,
+            file_requests: true,
+            ..Default::default()
+        });
+        wb.in_shell(|s| {
+            let session = s.session.borrow();
+            let session = session.as_ref().unwrap();
+            (
+                session.last_active_ns.get(),
+                session.sequence.get(),
+                session.writing.get(),
+            )
+        })
+    };
+    assert_eq!(report(&mut wb, false, 960.), (None, 1, false));
+    let first = report(&mut wb, true, 960.);
+    assert!(first.0.is_some() && first.2);
+    assert_eq!(report(&mut wb, true, 965.), first);
+    assert_eq!(report(&mut wb, false, 965.), first);
+    std::thread::sleep(Duration::from_millis(2));
+    let latest = report(&mut wb, true, 965.);
+    assert!(latest.0 > first.0 && latest.1 == first.1 && latest.2);
+    wb.await_settled();
+    assert_eq!(wb.disk.read().unwrap().last_active_ns, latest.0);
+    assert_eq!(
+        wb.in_shell(|s| s.session.borrow().as_ref().unwrap().sequence.get()),
+        first.1 + 1
+    );
+    wb.assert_original_files();
 }

@@ -163,6 +163,13 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
         let p = s.viewer.path.get()?;
         let here = element_ref();
         let active = s.viewer.active;
+        let label_ink = move || {
+            color(if active.get() {
+                "selected-text"
+            } else {
+                "ink-1"
+            })
+        };
         if !shelf {
             tab_drag::reveal_when_active(&s, here, move || active.get());
         }
@@ -171,7 +178,7 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
         Some(
             view()
                 .element_ref(&here)
-                .h(px(32.))
+                .h(px(if shelf { bookshelf::ROW_HEIGHT } else { 32. }))
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
@@ -192,7 +199,19 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
                         .min_w(px(0.))
                         .h_full()
                         .pl(px(8.))
-                        .child(text(title).truncate().text_color(|| color("ink-1")))
+                        .child(if shelf {
+                            let hint = title.clone();
+                            tab_actions::measured_title(
+                                move || title.clone(),
+                                || false,
+                                move || hint.clone(),
+                            )
+                            .flex_1()
+                            .text_color(label_ink)
+                            .into_element()
+                        } else {
+                            text(title).truncate().text_color(label_ink).into_element()
+                        })
                         .on_press(move |_: &()| {
                             if !active.get_untracked() {
                                 open(&select, p.clone())
@@ -200,8 +219,14 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
                         }),
                 )
                 .child(
-                    icon_button("close", tr("viewer.close"), 26., 13.)
-                        .on_press(move |_: &()| close(&exit)),
+                    icon_button(
+                        "close",
+                        tr("viewer.close"),
+                        if shelf { 22. } else { 26. },
+                        if shelf { 14. } else { 13. },
+                    )
+                    .text_color(label_ink)
+                    .on_press(move |_: &()| close(&exit)),
                 ),
         )
     })

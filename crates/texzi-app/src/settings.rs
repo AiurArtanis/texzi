@@ -151,7 +151,7 @@ pub fn definition(id: &str) -> &'static Value {
                 },
                 MERMAID_PREVIEW: {
                     "id": MERMAID_PREVIEW, "category": "Markdown", "name": "Mermaid 图表预览",
-                    "description": "在富文本的 Mermaid 代码块下离线显示图表。关闭后只显示源码。",
+                    "description": "在富文本中离线预览流程图、时序图、思维导图、类图、状态图、甘特图、饼图、旅程图和 C4 图。保留安全的 classDef 纯色和线型，低对比度时自动调整，系统高对比度下使用系统配色。关闭后只显示源码。",
                     "type": "boolean", "options": [{"label":"on","value":true},{"label":"off","value":false}],
                     "default": true, "apply":"立即生效", "scope":["user"]
                 },
@@ -761,6 +761,29 @@ mod tests {
         assert_eq!(effective(&data, FONT_FAMILY, Some(root)).0, "Consolas");
         assert_eq!(effective(&data, UI_FONT, Some(root)).0, "Segoe UI");
         assert_eq!(effective(&data, BODY_FONT, Some(root)).0, "Georgia");
+    }
+
+    #[test]
+    fn automatic_child_obeys_explicit_opt_out_and_keeps_malformed_settings_intact() {
+        let path = std::env::temp_dir().join(format!(
+            "texzi-auto-settings-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let original = b"{invalid";
+        fs::write(&path, original).unwrap();
+        assert!(restore_enabled_at(&path));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        for enabled in [false, true] {
+            let bytes = serde_json::to_vec(&json!({"user":{(RESTORE): enabled}})).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(restore_enabled_at(&path), enabled);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1407,6 +1430,19 @@ impl PendingWrite {
         );
         crate::i18n::format("settings.retrySave", &[("name", &name), ("value", &value)])
     }
+}
+
+pub(crate) fn automatic_restore_enabled() -> bool {
+    std::env::var_os("LOCALAPPDATA").is_some_and(|base| {
+        restore_enabled_at(&PathBuf::from(base).join("texzi").join("settings.json"))
+    })
+}
+
+fn restore_enabled_at(path: &Path) -> bool {
+    // Match a fresh Settings instance. Its refresh reports a read error
+    // without replacing the initial defaults or modifying the broken file.
+    let data = read(path).unwrap_or_else(|_| empty());
+    effective(&data, RESTORE, None).0 == true
 }
 
 impl Settings {

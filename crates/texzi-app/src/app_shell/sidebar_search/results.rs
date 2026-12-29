@@ -481,7 +481,7 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
         .element_ref(&here)
         .flex_row()
         .items_center()
-        .h(px(32.))
+        .h(px(if shelf { bookshelf::ROW_HEIGHT } else { 32. }))
         .flex_shrink_0();
     (if shelf { tab.w_full() } else { tab.w(px(166.)) })
         .bg(move || {
@@ -508,7 +508,7 @@ pub(in crate::app_shell) fn tab(s: Rc<Shell>, id: u64, shelf: bool) -> View {
                 .on_press(move |_: &()| select(&open, id)),
         )
         .child(
-            icon_button("close", tr("resultsDoc.close"), 24., 13.)
+            icon_button("close", tr("resultsDoc.close"), 22., 14.)
                 .on_press(move |_: &()| close(&s, id)),
         )
 }

@@ -119,13 +119,19 @@ pub(super) fn progress(shell: &Shell, path: &Path) -> impl Fn() -> f32 + Clone +
 pub(super) fn rows(
     shell: &Shell,
     entries: &[TreeEntry],
+    shelf: bool,
     render: &impl Fn(TreeEntry) -> AnyElement,
 ) -> Vec<AnyElement> {
     let mut content = Vec::new();
     let mut i = 0;
     while i < entries.len() {
         let entry = &entries[i];
-        content.push(render(entry.clone()));
+        let row = render(entry.clone());
+        content.push(if shelf {
+            view().mb(px(bookshelf::TREE_GAP)).child(row).into_element()
+        } else {
+            row
+        });
         i += 1;
         let first = i;
         while i < entries.len() && entries[i].depth > entry.depth {
@@ -134,13 +140,18 @@ pub(super) fn rows(
         if first == i {
             continue;
         }
-        let children = rows(shell, &entries[first..i], render);
+        let children = rows(shell, &entries[first..i], shelf, render);
         if shell
             .folder_transitions
             .with_untracked(|items| items.iter().any(|m| m.path == entry.path))
         {
             let value = progress(shell, &entry.path);
-            let height = signal(28.0 * (i - first) as f32);
+            let pitch = if shelf {
+                bookshelf::TREE_HEIGHT + bookshelf::TREE_GAP
+            } else {
+                28.0
+            };
+            let height = signal(pitch * (i - first) as f32);
             content.push(
                 view()
                     .test_id("texzi.tree.reveal")

@@ -238,11 +238,25 @@ mod tests {
                 .map(|c| (c.id.clone(), displayed_key(&c).map(str::to_owned)))
                 .collect::<Vec<_>>()
         };
+        let check_palette = |title: &str, open: &str, writing: &str, mode: &str| {
+            let registry = commands();
+            let name = |id: &str| registry.iter().find(|c| c.id == id).unwrap().name.as_str();
+            assert_eq!(text("spotlight.title"), title);
+            assert_eq!(name("texzi.navigation.spotlight"), open);
+            assert_eq!(name("texzi.view.toggleWritingSpotlight"), writing);
+            assert_eq!(text("writingmodes.spotlightMode"), mode);
+        };
         let initial = bindings();
         let path = r"D:\简体中文\{name}·设置.md";
         let notice = Message::template("notice.dismiss", &[("title", &path)]);
         let before = notice.render();
         locale.set(Language::English);
+        check_palette(
+            "Command Palette",
+            "Open Command Palette",
+            "Spotlight Writing Mode",
+            "Spotlight Mode",
+        );
         assert_eq!(
             MenuGroup::ALL.map(|g| (g.title(), g.label(), g.shortcut())),
             [
@@ -256,6 +270,7 @@ mod tests {
         assert!(notice.render().contains(path));
         assert_eq!(Message::from("打开").render(), "打开");
         locale.set(Language::Chinese);
+        check_palette("命令面板", "打开命令面板", "聚光灯模式", "聚光灯模式");
         assert_eq!(notice.render(), before);
         assert_eq!(bindings(), initial);
     }

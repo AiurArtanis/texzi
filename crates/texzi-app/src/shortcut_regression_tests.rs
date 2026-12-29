@@ -49,7 +49,10 @@ struct Probe {
 
 #[component]
 fn SavePickerFixture() -> impl IntoElement {
-    super::view_shell(&crate::workspace::StartupMode::RestoreAll)
+    let launch = super::Launch::prepare(crate::workspace::StartupMode::RestoreAll)
+        .unwrap()
+        .unwrap();
+    super::view_shell(&launch)
 }
 
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
@@ -1957,7 +1960,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let button = core.measure(trigger).unwrap();
     let workspace = core.measure(workspace_menu.get().unwrap()).unwrap();
     let sidebar = core.measure(sidebar.get().unwrap()).unwrap();
-    assert_eq!(button.frame.size.width, px(32.0));
+    assert_eq!(button.frame.size.width, px(30.0));
+    assert_eq!(button.frame.size.height, px(30.0));
     assert_eq!(workspace.page.x + workspace.frame.size.width, button.page.x);
     assert_eq!(button.page.x + button.frame.size.width, sidebar.page.x);
     assert!(button.page.x.0 + button.frame.size.width.0 < 321.0 - 138.0);

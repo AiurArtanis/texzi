@@ -8,8 +8,8 @@ fn click(h: &mut Harness, id: &str) {
         "cancel" => "取消",
         "resetAll" => "全部恢复默认",
         "record.texzi.navigation.gotoLine" => "转到行/列 · Ctrl+G",
-        "record.texzi.navigation.spotlight" => "打开命令面板（Spotlight） · Ctrl+K",
-        "reset.texzi.navigation.spotlight" => "恢复默认 · 打开命令面板（Spotlight）",
+        "record.texzi.navigation.spotlight" => "打开命令面板 · Ctrl+K",
+        "reset.texzi.navigation.spotlight" => "恢复默认 · 打开命令面板",
         _ => panic!("unknown action {id}"),
     };
     let nodes = h
@@ -230,6 +230,8 @@ fn ui_language_keeps_navigation_search_and_shortcut_routes_in_sync() {
     assert!(h.press("escape").consumed());
     settings(&mut h);
     rich_origin::checked(&mut h, |shell| {
+        let guide = super::super::shortcut_routes::guide(&shell.settings);
+        assert!(guide.contains("Ctrl+K 打开命令面板。"));
         assert!(shell.settings.apply(
             crate::settings::UI_LANGUAGE,
             None,
@@ -240,7 +242,7 @@ fn ui_language_keeps_navigation_search_and_shortcut_routes_in_sync() {
     assert!(
         h.control_labels
             .values()
-            .any(|s| s == "Open Command Palette (Spotlight) · Ctrl+K")
+            .any(|s| s == "Open Command Palette · Ctrl+K")
     );
     press_label(&mut h, "Go to Line or Column · Ctrl+G");
     assert!(h.press("ctrl+k").consumed());

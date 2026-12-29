@@ -664,3 +664,363 @@ fn existing_receiver_preserves_source_viewport_after_first_layout() {
         assert_eq!(inspect(&mut to, sample), before);
     }
 }
+
+#[test]
+fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
+    use workspace_motion::PortableReadingAnchor as Anchor;
+    TEST_RICH.set(false);
+    TEST_SPLIT.set(None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(800.), px(560.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<TabScrollWorkbench>(|| ()));
+    let mut mounts = Mounts {
+        apply_initial: true,
+        ..Default::default()
+    };
+    mounts.pump(&mut core);
+    let body = (0..200)
+        .map(|i| format!("段落{i} 中间🙂"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let anchor = Anchor::Source {
+        line: 100,
+        column: 0,
+        offset: 0.,
+    };
+    let (saved, selection) = inspect(&mut core, {
+        let body = body.clone();
+        let anchor = anchor.clone();
+        move |s| {
+            let d = s.add_with_mode(NativeView::fixture(&body), None, Some(false));
+            s.activate_primary(d.id);
+            let saved = reading::Saved::capture(&d, &anchor).unwrap();
+            let selection = d.gate.recovery_selection().unwrap();
+            d.reading.queue(&d, anchor, Some(saved.clone()));
+            assert!(d.reference.api::<EditorApi>().is_none());
+            assert!(!reading::resume(&s, &d));
+            assert_ne!(reading::hint(&s), crate::i18n::text("reading.approximate"));
+            (saved, selection)
+        }
+    });
+    mounts.pump(&mut core);
+    for &(id, offset) in &mounts.scrolls {
+        if offset.y > px(0.) {
+            acknowledge_scroll(&mut core, id, offset);
+        }
+    }
+    mounts.pump(&mut core);
+    inspect(&mut core, move |s| {
+        let d = s.current().unwrap();
+        let api = d.reference.api::<EditorApi>().unwrap();
+        assert!(
+            api.viewport_row_top(nsh_base::editor::EditorPosition::new(100, 0))
+                .unwrap()
+                .abs()
+                < 1.
+        );
+        assert_eq!(
+            d.gate.recovery_selection().unwrap().ranges,
+            selection.ranges
+        );
+        assert!(!d.needs_close_confirmation());
+        assert!(d.reading.waiting(&d).is_none());
+        // A column is relative to one logical line, never an offset into its successor.
+        let bad = s.add_with_mode(NativeView::fixture("a\nbc"), None, Some(false));
+        s.activate_primary(bad.id);
+        bad.reading.queue(
+            &bad,
+            Anchor::Source {
+                line: 0,
+                column: 3,
+                offset: 0.,
+            },
+            None,
+        );
+        assert!(!reading::resume(&s, &bad));
+        assert!(bad.reading.waiting(&bad).is_none());
+        assert_eq!(reading::hint(&s), crate::i18n::text("reading.approximate"));
+        bad.reading.queue(
+            &bad,
+            Anchor::Source {
+                line: 0,
+                column: 1,
+                offset: 0.,
+            },
+            None,
+        );
+        assert!(!reading::resume(&s, &bad));
+        assert!(bad.reading.waiting(&bad).is_some());
+        assert_ne!(reading::hint(&s), crate::i18n::text("reading.approximate"));
+        bad.source.go_to_line_column(2, 1).unwrap();
+        assert!(!reading::resume(&s, &bad));
+        assert!(bad.reading.waiting(&bad).is_none());
+        let rich = s.add_with_mode(
+            NativeView::fixture("# abc\n"),
+            Some("range.md".into()),
+            Some(true),
+        );
+        s.activate_primary(rich.id);
+        assert!(rich.displayed_rich());
+        rich.reading.queue(
+            &rich,
+            Anchor::Rich {
+                position: usize::MAX,
+                downstream: None,
+                offset: 0.,
+            },
+            None,
+        );
+        assert!(!reading::resume(&s, &rich));
+        assert!(rich.reading.waiting(&rich).is_none());
+        assert_eq!(reading::hint(&s), crate::i18n::text("reading.approximate"));
+        let changed = body.replace("段落100 中间🙂\n", "");
+        let next = s.add_with_mode(NativeView::fixture(&changed), None, Some(false));
+        next.reading.queue(&next, anchor, Some(saved));
+        s.activate_primary(next.id);
+    });
+    mounts.pump(&mut core);
+    inspect(&mut core, |s| {
+        assert_eq!(reading::hint(&s), crate::i18n::text("reading.approximate"));
+        assert!(!s.current().unwrap().needs_close_confirmation());
+        assert_eq!(
+            s.notifications.reading_body(),
+            crate::i18n::text("reading.approximate")
+        );
+        assert_ne!(
+            workbench_status(&s).0,
+            crate::i18n::text("reading.approximate")
+        );
+        s.activate_primary(fixture_document(&s, FIRST).id);
+        assert_ne!(reading::hint(&s), crate::i18n::text("reading.approximate"));
+    });
+    mounts.pump(&mut core);
+    inspect(&mut core, |s| {
+        assert!(s.reading_notice.get().is_none());
+        assert!(
+            s.notifications.reading_body().is_empty(),
+            "the inactive hint must leave the actual queue"
+        );
+    });
+    TEST_SHELL.set(None);
+}
+
+#[test]
+fn rich_scroll_before_deferred_restore_wins_over_the_old_anchor() {
+    TEST_RICH.set(true);
+    TEST_SPLIT.set(None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(800.), px(560.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<TabScrollWorkbench>(|| ()));
+    let mut mounts = Mounts::default();
+    mounts.pump(&mut core);
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        let anchor = workspace_motion::PortableReadingAnchor::capture_for_recovery(&d).unwrap();
+        d.reading.queue(&d, anchor, None);
+        api.set_scroll_top(120.);
+    });
+    // The layout effect observed this offset. No next_frame task has been pumped.
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        assert_eq!(api.scroll_top(), 120.);
+        assert!(d.reading.waiting(&d).is_some());
+        api.set_scroll_top(240.);
+        assert!(!reading::resume(&shell, &d));
+        assert_eq!(api.scroll_top(), 240.);
+        assert!(d.reading.waiting(&d).is_none());
+    });
+    // Separate observed changes before the deferred frame, ending at the
+    // original position. Equality of the two endpoints is not sufficient.
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        let anchor = workspace_motion::PortableReadingAnchor::capture_for_recovery(&d).unwrap();
+        d.reading.queue(&d, anchor, None);
+        api.set_scroll_top(120.);
+    });
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        assert!(d.reading.waiting(&d).is_some());
+        d.rich_reference
+            .api::<RichEditorApi>()
+            .unwrap()
+            .set_scroll_top(240.);
+    });
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        assert_eq!(api.scroll_top(), 240.);
+        assert!(d.reading.waiting(&d).is_none());
+        api.set_scroll_top(120.);
+    });
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        assert!(!reading::resume(&shell, &d));
+        assert_eq!(
+            d.rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .scroll_top(),
+            120.
+        );
+    });
+    mounts.pump(&mut core);
+    TEST_SHELL.set(None);
+    TEST_RICH.set(false);
+}
+
+thread_local! {
+    static RECOVERY_ROWS: Cell<usize> = const { Cell::new(150) };
+}
+
+#[component]
+fn RichRecoveryWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    if RECOVERY_ROWS.get() == 0 {
+        let old = shell.add_with_mode(NativeView::fixture("first"), Some(FIRST.into()), Some(true));
+        let d = shell.add_with_mode(
+            NativeView::fixture("# Heading\n\nrestored paragraph\n"),
+            Some(SECOND.into()),
+            Some(true),
+        );
+        shell.activate_primary(old.id);
+        d.reading.queue(
+            &d,
+            workspace_motion::PortableReadingAnchor::Rich {
+                position: 1,
+                downstream: None,
+                offset: 3.,
+            },
+            None,
+        );
+        shell.activate_primary(d.id);
+        TEST_SHELL.set(Some(shell.clone()));
+        return render_shell(shell);
+    }
+    let body = (0..RECOVERY_ROWS.get())
+        .map(|i| format!("Anchor {i:03} 资料位置核对🧭"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let anchor = workspace_motion::PortableReadingAnchor::Rich {
+        position: if RECOVERY_ROWS.get() == 420 {
+            21 * 350 + 1
+        } else {
+            1576
+        },
+        downstream: Some(true),
+        offset: 0.,
+    };
+    let old = shell.add_with_mode(NativeView::fixture(&body), Some(FIRST.into()), Some(true));
+    let saved = reading::Saved::capture(&old, &anchor).unwrap();
+    let d = shell.add_with_mode(
+        NativeView::fixture(&format!("追加一段\n\n{body}")),
+        Some(SECOND.into()),
+        Some(true),
+    );
+    d.reading.queue(&d, anchor, Some(saved));
+    TEST_SHELL.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+#[test]
+fn projected_rich_paragraph_reaches_the_viewport_with_selection_at_start() {
+    check_projection(150);
+}
+
+#[test]
+fn projected_rich_paragraph_in_a_windowed_document() {
+    check_projection(420);
+}
+
+#[test]
+fn legacy_atom_on_a_heading_is_not_a_late_layout() {
+    check_projection(0);
+}
+
+fn check_projection(rows: usize) {
+    RECOVERY_ROWS.set(rows);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<RichRecoveryWorkbench>(|| ()));
+    let mut mounts = Mounts::default();
+    mounts.pump(&mut core);
+    let selection = inspect(&mut core, |s| {
+        s.current()
+            .unwrap()
+            .gate
+            .recovery_selection()
+            .unwrap()
+            .ranges
+    });
+    for _ in 0..8 {
+        core.run_frame(std::time::Instant::now());
+        mounts.pump(&mut core);
+        for &(id, p) in &mounts.scrolls {
+            if p.y.0 > 0. {
+                acknowledge_scroll(&mut core, id, p);
+            }
+        }
+    }
+    inspect(&mut core, move |shell| {
+        let d = shell.current().unwrap();
+        assert_eq!(d.gate.recovery_selection().unwrap().ranges, selection);
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        assert!(
+            d.reading.waiting(&d).is_none(),
+            "pending at {}, projected {:?}, visible {:?}",
+            api.scroll_top(),
+            d.reading.waiting(&d).and_then(|(a, _)| {
+                if let workspace_motion::PortableReadingAnchor::Rich { position, .. } = a {
+                    Some(position)
+                } else {
+                    None
+                }
+            }),
+            api.reading_anchor().map(|a| a.position())
+        );
+        if rows == 0 {
+            assert_eq!(
+                reading::hint(&shell),
+                crate::i18n::text("reading.approximate")
+            );
+            return;
+        }
+        assert_eq!(
+            api.reading_anchor().unwrap().position(),
+            if rows == 420 { 21 * 350 + 7 } else { 1582 }
+        );
+    });
+    TEST_SHELL.set(None);
+}

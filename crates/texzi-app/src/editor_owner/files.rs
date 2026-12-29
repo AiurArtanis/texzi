@@ -1070,7 +1070,7 @@ impl NativeView {
                 let first = claim.first();
                 if let Some(published) = identity {
                     claim
-                        .finish(published)
+                        .finish(published, &bytes)
                         .map_err(shared_draft_publish_error)?;
                 } else if first {
                     return Err(shared_draft_publish_error("没有取得新文件身份"));

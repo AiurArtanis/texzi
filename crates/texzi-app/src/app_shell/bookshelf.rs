@@ -289,6 +289,23 @@ fn trailing_space(top: f32, bottom: f32, height: f32, compact: bool) -> f32 {
 }
 
 const BOTTOM_ROOM: f32 = 44.;
+pub(super) const ROW_HEIGHT: f32 = 26.;
+pub(super) const TREE_HEIGHT: f32 = 24.;
+pub(super) const TREE_GAP: f32 = 1.;
+
+pub(super) fn tree_title(label: String, selected: Memo<bool>) -> View {
+    let hint = label.clone();
+    tab_actions::measured_title(move || label.clone(), || false, move || hint.clone())
+        .flex_1()
+        .text_color(move || {
+            color(if selected.get() {
+                "selected-text"
+            } else {
+                "ink-2"
+            })
+        })
+        .app_class(move || selected.get().then(|| SharedString::from("font-semibold")))
+}
 
 #[derive(Clone, Copy)]
 struct RowFrame(Signal<(f32, f32)>);
@@ -385,11 +402,11 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         .min_h(px(0.0))
         .overflow_hidden()
         .rounded(px(9.0))
-        .p(px(6.0))
+        .p(px(4.0))
         // Align the scrollbar to the desk edge. The two independent corner
         // controls occupy only their own bounds, even at a partial row.
         .pr(px(0.0))
-        .gap(px(4.0))
+        .gap(px(2.0))
         .bg(|| color("paper-subtle"))
         .border(border_width)
         .border_color(divider_color)
@@ -418,7 +435,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .min_w(px(0.0))
                         .p(px(1.0))
                         .pb(px(BOTTOM_ROOM))
-                        .gap(px(4.0))
+                        .gap(px(2.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
                         .child(workbench_tabs(shell.clone(), true))
                         .child(viewer::tab(shell, true)),
@@ -485,8 +502,8 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                 icon_button(
                     CLOSE_ICON,
                     crate::i18n::text("shell.closeExplorer"),
-                    24.0,
-                    12.0,
+                    22.0,
+                    14.0,
                 )
                 .on_press(move |_: &()| {
                     close.close_navigation_drawer();
@@ -529,8 +546,8 @@ pub(super) fn selection_accent(selected: impl Fn() -> bool + Clone + 'static) ->
         view()
             .absolute()
             .left(px(0.0))
-            .top(px(5.0))
-            .bottom(px(5.0))
+            .top(px(4.0))
+            .bottom(px(4.0))
             .w(px(3.0))
             .rounded_full()
             .pointer_events(PointerEvents::None),
@@ -557,8 +574,6 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
     let selected_doc = doc.clone();
     let naming_doc = doc.clone();
     let naming_shell = shell.clone();
-    let metadata = doc.clone();
-    let metadata_root = shell.root;
     let close = shell.clone();
     let open = shell.clone();
     let file_icon_doc = doc.clone();
@@ -567,7 +582,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
         .group_named(TAB_CLOSE_GROUP)
         .w_full()
         .min_w(px(0.0))
-        .h(px(32.0))
+        .h(px(ROW_HEIGHT))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -609,7 +624,8 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                 .flex_col()
                 .items_start()
                 .justify_center()
-                .pl(px(10.0))
+                .pl(px(9.0))
+                .py(px(3.0))
                 .pr(px(3.0))
                 .gap(px(2.0))
                 .rounded(px(7.0))
@@ -626,7 +642,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(6.0))
                         .w_full()
                         .min_w(px(0.0))
                         .child(dynamic(move || {
@@ -643,6 +659,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                         .child(tab_actions::document_tab_title(
                             shell.clone(),
                             selected_doc.clone(),
+                            true,
                         ))
                         .child(when(
                             move || save_status::is_dirty(&selected_doc),
@@ -655,40 +672,6 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                             },
                         )),
                 ),
-        )
-        .tooltip(
-            nsh_base::tooltip().child(
-                text(move || {
-                    let mode = if metadata.displayed_rich() {
-                        crate::i18n::text("shell.richText").into()
-                    } else {
-                        metadata.source_language().map_or_else(
-                            || crate::i18n::text("shell.plainText").into(),
-                            |kind| crate::i18n::format("shelf.plain", &[("kind", &kind.label)]),
-                        )
-                    };
-                    metadata.path.with(|path| {
-                        let Some(parent) = path.as_deref().and_then(Path::parent) else {
-                            return mode.clone();
-                        };
-                        let root = metadata_root.get();
-                        let relative = root
-                            .as_deref()
-                            .and_then(|base| parent.strip_prefix(base).ok());
-                        let directory = relative
-                            .filter(|path| !path.as_os_str().is_empty())
-                            .map(|path| path.to_string_lossy().into_owned())
-                            .or_else(|| {
-                                parent
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                            });
-                        directory.map_or_else(|| mode.clone(), |dir| format!("{dir} · {mode}"))
-                    })
-                })
-                .max_w(px(340.))
-                .text_size(px(font_size("meta"))),
-            ),
         )
         .child(when(locked, tab_actions::lock_badge))
         .child(when(

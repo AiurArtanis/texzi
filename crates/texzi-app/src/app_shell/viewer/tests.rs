@@ -441,6 +441,28 @@ fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
 }
 
 #[test]
+fn all_nine_documented_fences_mount_offline_without_changing_source() {
+    let root = sample_dir();
+    let path = root.join("examples.md");
+    let guide = include_str!("../../../../../docs/MERMAID.md").replace("\r\n", "\n");
+    let mut seen = 0;
+    for part in guide.split("```mermaid\n").skip(1) {
+        let (body, _) = part.split_once("\n```").unwrap();
+        let source = format!("```mermaid\n{body}\n```");
+        fs::write(&path, &source).unwrap();
+        mounted(path.clone(), true, seen % 2 == 1, |core, s, _| {
+            until_picture(core);
+            inspect(core, move || {
+                assert_eq!(s.current().unwrap().source.text().unwrap(), source)
+            });
+        });
+        seen += 1;
+    }
+    assert_eq!(seen, 9);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pending_diagram_is_retired_by_an_edit_and_unsupported_syntax_stays_editable() {
     use nsh_base::editor::ExternalSelections;
     let root = sample_dir();
@@ -453,7 +475,7 @@ fn pending_diagram_is_retired_by_an_edit_and_unsupported_syntax_stays_editable()
         // polling it again. It must not present the old graph.
         let doc = inspect(core, move || s.current().unwrap());
         let d = doc.clone();
-        let replacement = "~~~mermaid\npie\n  \"A\" : 1\n~~~";
+        let replacement = "~~~mermaid\nerDiagram\n A ||--|| B : relates\n~~~";
         inspect(core, move || {
             let source = d.source.sibling_source().unwrap();
             let before = source.snapshot().unwrap();
@@ -473,7 +495,9 @@ fn pending_diagram_is_retired_by_an_edit_and_unsupported_syntax_stays_editable()
         });
         let start = Instant::now();
         let mut unsupported = false;
-        let message = inspect(core, || tr("viewer.unsupported"));
+        let message = inspect(core, || {
+            crate::i18n::format("viewer.unsupportedType", &[("kind", &"erDiagram")])
+        });
         while !unsupported && start.elapsed() < Duration::from_secs(5) {
             settle_layout(core, |item| match item {
                 MountItem::Text { text, .. } if text.text == message => unsupported = true,
@@ -639,4 +663,59 @@ fn twelve_fences_drain_without_retrying_by_editing_the_note() {
     });
     assert_eq!(fs::read(&path).unwrap(), body.as_bytes());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[component]
+fn ContrastPreviewFixture() -> impl IntoElement {
+    crate::origami::VisualPreferences::install_spotlight_fixture()(
+        Some(false),
+        false,
+        Some([0x000000, 0xffffff, 0xffff00, 0x000000]),
+    );
+    crate::origami::install(Default::default);
+    let shell = Shell::new();
+    shell.viewer.active.set(true);
+    shell.viewer.path.set(Some("visible.png".into()));
+    view()
+        .size_full()
+        .child(tab(shell.clone(), false))
+        .child(tab(shell, true))
+        .child(button("retry-test", || {}))
+}
+
+#[test]
+fn system_highlight_uses_its_paired_text_for_image_tabs_and_retry() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(720.), px(480.));
+    let mut core = Core::new(DWriteTextEngine::default(), size);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::of::<ContrastPreviewFixture>());
+    let mut found = std::collections::HashMap::new();
+    settle_layout(&mut core, |item| {
+        if let MountItem::Text { id, text, .. } = item
+            && matches!(text.text.as_str(), "visible.png" | "retry-test")
+        {
+            found.insert(id, (text.text.clone(), text.spans[0].style.color));
+        }
+    });
+    assert!(
+        found
+            .values()
+            .filter(|(label, _)| label == "visible.png")
+            .count()
+            >= 2
+    );
+    assert!(found.values().any(|(label, _)| label == "retry-test"));
+    for (label, ink) in found.values() {
+        assert_eq!(*ink, nsh_core::Color(0x000000ff), "{label}");
+    }
 }

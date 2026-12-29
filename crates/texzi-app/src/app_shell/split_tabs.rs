@@ -68,8 +68,8 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
     view()
         .relative()
         .h(move || {
-            px(if shelf && down.get() {
-                metric("tab") * 2.0
+            px(if shelf {
+                if down.get() { bookshelf::ROW_HEIGHT * 2.0 + 2.0 } else { bookshelf::ROW_HEIGHT }
             } else {
                 metric("tab")
             })
@@ -174,9 +174,9 @@ fn side(
     };
     let half_width = signal(f32::INFINITY);
     let icon = move || {
-        // Keep the 24 DIP close target and room for two label glyphs before
+        // Keep the 22 DIP close target and room for two label glyphs before
         // spending space on the optional file chip, gaps and dirty marker.
-        if shelf && !down.get() && half_width.get() < 24.0 + 16.0 + 12.0 + 2.0 * font_size("label")
+        if shelf && !down.get() && half_width.get() < 22.0 + 16.0 + 12.0 + 2.0 * font_size("label")
         {
             return None;
         }
@@ -192,7 +192,7 @@ fn side(
             },
         )
     };
-    let word = tab_actions::document_tab_title(shell.clone(), doc.clone());
+    let word = tab_actions::document_tab_title(shell.clone(), doc.clone(), shelf);
     let badge = when(
         move || save_status::is_dirty(&doc),
         || {
@@ -287,7 +287,7 @@ fn side(
         .items_center()
         .style_when(
             move || shelf && down.get(),
-            |half| half.w_full().h(px(metric("tab") - 2.0)),
+            |half| half.w_full().h(px(bookshelf::ROW_HEIGHT - 2.0)),
         );
     let close_button = when(
         move || locking.tab_actions.locked(target),
@@ -320,7 +320,7 @@ fn side(
         .h_full()
         .style_when(
             move || shelf && down.get(),
-            |style| style.w_full().h(px(metric("tab") - 2.0)),
+            |style| style.w_full().h(px(bookshelf::ROW_HEIGHT - 2.0)),
         )
         .child(tab_actions::decorate(shell, target, half))
 }
@@ -344,6 +344,8 @@ mod tests {
     const NEXT: &str = "测试轮换到下一纸面";
     const LONG_STEM: &str = "有一段需要截断但可访问名称仍完整保留的编辑资料";
     const SHORT_STEM: &str = "右半";
+    const SHELF_LONG: &str = "有一段需要截断但可访问名称仍完整保留的编辑资料.md";
+    const SHELF_SHORT: &str = "右半.md";
     const MODERN_LONG_STEM: &str = "QA109 reverse and wrap";
 
     #[derive(Clone, Copy)]
@@ -572,9 +574,10 @@ mod tests {
                     }
                 }
                 MountItem::Text { id, text, .. } => {
-                    if let Some(stem) = [LONG_STEM, SHORT_STEM, MODERN_LONG_STEM, "MD"]
-                        .into_iter()
-                        .find(|stem| text.text.as_str() == *stem)
+                    if let Some(stem) =
+                        [SHELF_LONG, SHELF_SHORT, SHORT_STEM, MODERN_LONG_STEM, "MD"]
+                            .into_iter()
+                            .find(|stem| text.text.as_str() == *stem)
                     {
                         self.stems.insert(*id, stem);
                     } else {
@@ -791,7 +794,7 @@ mod tests {
                 list_starts.push(slot.page.x.0);
 
                 let mut halves = [pair; 2];
-                for (i, stem) in [LONG_STEM, SHORT_STEM].into_iter().enumerate() {
+                for (i, stem) in [SHELF_LONG, SHELF_SHORT].into_iter().enumerate() {
                     let group = format!("编辑组 {}：", i + 1);
                     let label = labels
                         .iter()
@@ -819,7 +822,7 @@ mod tests {
                     );
                     // ApproxTextEngine assigns 7 DIP per character to the
                     // complete two-character short title. DirectWrite uses CJK advances.
-                    let minimum = if stem == SHORT_STEM {
+                    let minimum = if stem == SHELF_SHORT {
                         short_width
                     } else {
                         24.0
@@ -929,7 +932,7 @@ mod tests {
                 }
                 assert!(left(chip_text) >= left(chip) - 0.5);
                 assert!(right(chip_text) <= right(chip) + 0.5);
-                assert!((close.frame.size.width.0 - 24.0).abs() <= 0.5);
+                assert!((close.frame.size.width.0 - 22.0).abs() <= 0.5);
                 if i == 0 {
                     assert!(right(close) <= left(chip) + 0.5);
                     assert!(right(chip) <= left(text) + 0.5);

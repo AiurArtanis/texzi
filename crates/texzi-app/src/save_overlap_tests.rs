@@ -1690,21 +1690,24 @@ fn external_conflict_requires_comparison_and_a_separate_destructive_confirmation
             }
             loop {
                 harness.display_frame(&mut core);
+                // F7 snapshots the state before its own drain can deliver a new
+                // dialog. Compare only dialogs already committed at that point.
+                let shown = harness.commands.iter().find_map(|cmd| match cmd {
+                    Command::Dialog(d) => Some(d.title.clone()),
+                    _ => None,
+                });
                 let state = harness.sample(&mut core, &probe);
                 if stale {
                     assert!(state.dirty);
                     assert_eq!(state.bytes, b"Xbase\nsame\nlocalTail");
                     assert_eq!(std::fs::read(&path).unwrap(), b"next\nsame\nthirdTail");
-                    if let Some(dialog) = harness.commands.iter().find_map(|cmd| match cmd {
-                        Command::Dialog(d) => Some(d),
-                        _ => None,
-                    }) {
+                    if let Some(shown) = shown {
                         let title = if choice == "重载磁盘版本" {
                             "保存失败"
                         } else {
                             "磁盘上的文件已被其他程序修改"
                         };
-                        assert_eq!(dialog.title.as_deref(), Some(title));
+                        assert_eq!(shown.as_deref(), Some(title));
                         assert!(!state.notice.contains("正在保存"));
                         break;
                     }

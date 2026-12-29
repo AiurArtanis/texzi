@@ -150,7 +150,9 @@ fn model_byte(doc: &Document, anchor: &Anchor) -> Option<usize> {
             let pos = r
                 .try_utf16_cu_to_char(r.char_to_utf16_cu(first) + column as usize)
                 .ok()?;
-            Some(r.char_to_byte(pos))
+            (r.char_to_line(pos) == line as usize
+                && r.char_to_utf16_cu(pos) == r.char_to_utf16_cu(first) + column as usize)
+                .then(|| r.char_to_byte(pos))
         }
         Anchor::Rich { position, .. } => doc
             .gate
@@ -206,12 +208,82 @@ impl Saved {
 }
 #[derive(Default)]
 pub(super) struct State {
-    pending: RefCell<Option<(Anchor, Option<Saved>)>>,
+    pending: RefCell<Option<Request>>,
 }
+
+struct Request {
+    anchor: Anchor,
+    saved: Option<Saved>,
+    resolved: bool,
+    snapshot: (u64, u64),
+    top: Option<f32>,
+}
+
 impl State {
-    pub(super) fn queue(&self, anchor: Anchor, saved: Option<Saved>) {
-        self.pending.replace(Some((anchor, saved)));
+    pub(super) fn waiting(&self, doc: &Document) -> Option<(Anchor, Option<Saved>)> {
+        let pending = self.pending.borrow();
+        let req = pending.as_ref()?;
+        let snap = doc.source.snapshot().ok()?;
+        (req.snapshot == (snap.revision, snap.view_epoch))
+            .then(|| (req.anchor.clone(), req.saved.clone()))
     }
+
+    pub(super) fn queue(&self, doc: &Document, anchor: Anchor, saved: Option<Saved>) {
+        self.pending
+            .replace(doc.source.snapshot().ok().map(|s| Request {
+                anchor,
+                saved,
+                resolved: false,
+                snapshot: (s.revision, s.view_epoch),
+                top: None,
+            }));
+    }
+}
+
+#[derive(Debug)]
+enum Failure {
+    Identity,
+    Missing,
+    Projection,
+    InvalidPosition,
+}
+
+#[derive(Clone)]
+pub(super) struct Notice {
+    owner: Weak<Document>,
+    snapshot: (u64, u64),
+}
+
+impl Notice {
+    pub(super) fn matches(&self, doc: &Document) -> bool {
+        std::ptr::eq(self.owner.as_ptr(), doc)
+            && doc.reading.pending.borrow().is_none()
+            && doc
+                .source
+                .snapshot()
+                .is_ok_and(|s| (s.revision, s.view_epoch) == self.snapshot)
+    }
+}
+
+pub(super) fn watch_notice(shell: &Rc<Shell>) {
+    let weak = Rc::downgrade(shell);
+    effect(move || {
+        let Some(shell) = weak.upgrade() else { return };
+        let Some(previous) = shell.reading_notice.get() else {
+            return;
+        };
+        if !shell.notice.with(String::is_empty)
+            || !shell.current().is_some_and(|d| {
+                d.source.track();
+                previous.matches(&d)
+            })
+        {
+            shell
+                .notifications
+                .dismiss_source(super::notifications::READING);
+            shell.reading_notice.set(None);
+        }
+    });
 }
 
 pub(super) fn capture_mode(doc: &Document) -> Option<(u64, usize, f32)> {
@@ -244,35 +316,130 @@ fn track(doc: &Document, anchor: &Anchor) -> Option<Rc<RefCell<crate::editor_own
     doc.source.freeze_search_scope(&[(start, end)]).ok()
 }
 
-fn resume(shell: &Shell, doc: &Document) -> bool {
-    let Some((anchor, saved)) = doc.reading.pending.take() else {
+fn resolve(doc: &Document, request: &Request) -> Result<Anchor, Failure> {
+    let anchor = &request.anchor;
+    if !y(anchor).is_finite() {
+        return Err(Failure::InvalidPosition);
+    }
+    let Some(saved) = &request.saved else {
+        if model_byte(doc, anchor).is_none() {
+            return Err(Failure::InvalidPosition);
+        }
+        return Ok(anchor.clone());
+    };
+    if saved.identity.is_some() && saved.identity != identity(doc) {
+        return Err(Failure::Identity);
+    }
+    let (snapshot, _) = doc
+        .source
+        .search_snapshot()
+        .map_err(|_| Failure::Projection)?;
+    let byte = saved
+        .place
+        .resolve(
+            &snapshot.body,
+            &outline(doc, !saved.place.headings.is_empty()),
+        )
+        .ok_or(Failure::Missing)?;
+    if model_byte(doc, anchor) == Some(byte) {
+        Ok(anchor.clone())
+    } else {
+        project(doc, byte, y(anchor)).ok_or(Failure::Projection)
+    }
+}
+
+pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
+    let Some(mut request) = doc.reading.pending.take() else {
         return false;
     };
-    let restored = match saved {
-        None => Some(anchor),
-        Some(saved) => doc.source.search_snapshot().ok().and_then(|(s, _)| {
-            if saved.identity.is_some() && saved.identity != identity(doc) {
-                return None;
-            }
-            let byte = saved
-                .place
-                .resolve(&s.body, &outline(doc, !saved.place.headings.is_empty()))?;
-            if model_byte(doc, &anchor) == Some(byte) {
-                Some(anchor)
-            } else {
-                project(doc, byte, y(&anchor))
-            }
-        }),
+    if shell.reading_notice.with(|notice| {
+        notice
+            .as_ref()
+            .is_some_and(|notice| std::ptr::eq(notice.owner.as_ptr(), doc))
+    }) {
+        shell
+            .notifications
+            .dismiss_source(super::notifications::READING);
+        shell.reading_notice.set(None);
+    }
+    if doc.source.is_composing()
+        || !doc
+            .source
+            .snapshot()
+            .is_ok_and(|s| (s.revision, s.view_epoch) == request.snapshot)
+        || doc.displayed_rich() != matches!(request.anchor, Anchor::Rich { .. })
+    {
+        return false;
+    }
+    let resolved = if request.resolved {
+        Ok(request.anchor.clone())
+    } else {
+        resolve(doc, &request)
     };
-    if let Some(anchor) = restored {
+    let anchor = match resolved.and_then(|anchor| {
+        // Old records can predate the current file contents. A block atom
+        // cannot start inside a textblock, even when its lines are culled.
+        if let Anchor::Rich {
+            position,
+            downstream: None,
+            ..
+        } = &anchor
+            && let Some(api) = doc.rich_reference.api::<RichEditorApi>()
+            && api
+                .selection_state()
+                .doc()
+                .resolve(*position)
+                .is_ok_and(|p| p.parent().is_textblock())
+        {
+            return Err(Failure::InvalidPosition);
+        }
+        Ok(anchor)
+    }) {
+        Ok(a) => a,
+        Err(reason) => {
+            log::debug!("reading recovery: {reason:?}");
+            if let Some(active) = shell.current().filter(|d| std::ptr::eq(d.as_ref(), doc))
+                && shell.notice.with(String::is_empty)
+            {
+                shell.notifications.reading_hint();
+                shell.reading_notice.set(Some(Notice {
+                    owner: Rc::downgrade(&active),
+                    snapshot: request.snapshot,
+                }));
+            }
+            return false;
+        }
+    };
+    let top = if doc.displayed_rich() {
+        doc.rich_reference
+            .api::<RichEditorApi>()
+            .filter(|a| !a.initial_scroll_pending())
+            .map(|a| a.scroll_top())
+    } else {
+        doc.reference
+            .api::<EditorApi>()
+            .filter(|a| !a.initial_scroll_pending())
+            .map(|a| a.scroll_offset().y.0)
+    };
+    if let Some(top) = top {
+        if request
+            .top
+            .is_some_and(|previous| (top - previous).abs() > 0.5)
+        {
+            return false;
+        }
         if anchor.restore(doc) {
             doc.retained_scroll.set(None);
             return true;
         }
+        request.top = Some(top);
     }
-    shell
-        .notice
-        .set(crate::i18n::text("reading.approximate").into());
+    // Initial scrolling and individual text boxes arrive separately. Only a
+    // later observed layout may resume this request, never a timer or a poll.
+    log::debug!("reading recovery: waiting for layout");
+    request.resolved = true;
+    request.anchor = anchor;
+    doc.reading.pending.replace(Some(request));
     false
 }
 struct SourceFrame {
@@ -293,7 +460,7 @@ fn follow_source(
         return;
     }
     let pending = doc.reading.pending.borrow().is_some();
-    if pending && resume(shell, doc) {
+    if pending && (resume(shell, doc) || doc.reading.pending.borrow().is_some()) {
         previous.take();
         return;
     }
@@ -342,6 +509,9 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
             if doc.source_editor_laid_out.get()
                 && let Some(api) = doc.reference.api::<EditorApi>()
                 && let Some(top) = api.observe_reading_top()
+                // The outer editor body can lay out before the scroll viewport.
+                // Subscribe only while restoring; ordinary scrolling stays cheap.
+                && (doc.reading.pending.borrow().is_none() || api.paragraph_viewport().is_some())
             {
                 untracked(|| follow_source(&shell, &doc, &api, &source, top));
             }
@@ -360,6 +530,18 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
         let Some(top) = api.observe_reading_top(doc.reading.pending.borrow().is_some()) else {
             return;
         };
+        // Initial scroll is settled. Freeze the observed top before yielding
+        // to the layout frame, not after a user could already have scrolled.
+        {
+            let mut pending = doc.reading.pending.borrow_mut();
+            if let Some(request) = pending.as_mut()
+                && (*request.top.get_or_insert(top) - top).abs() > 0.5
+            {
+                // A later return to the original offset must not revive this request.
+                pending.take();
+                api.prepare_reading_layout(None);
+            }
+        }
         if top <= 0.5 && doc.reading.pending.borrow().is_none() {
             previous.take();
             return;
@@ -399,9 +581,19 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
                     return;
                 };
                 let pending = doc.reading.pending.borrow().is_some();
-                if pending && resume(&shell, &doc) {
-                    previous.take();
-                    return;
+                if pending {
+                    let restored = resume(&shell, &doc);
+                    let pending = doc.reading.pending.borrow();
+                    api.prepare_reading_layout(pending.as_ref().and_then(|request| {
+                        match request.anchor {
+                            Anchor::Rich { position, .. } if request.resolved => Some(position),
+                            _ => None,
+                        }
+                    }));
+                    if restored || pending.is_some() {
+                        previous.take();
+                        return;
+                    }
                 }
                 if top <= 0.5 {
                     previous.take();
@@ -487,5 +679,18 @@ mod tests {
         assert!(!stored.contains("段落"));
         assert_eq!(place, serde_json::from_str(&stored).unwrap());
         assert!(Place::at(&body(original), at - 1, &entries(original), true).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn hint(shell: &Shell) -> String {
+    if shell
+        .reading_notice
+        .get()
+        .is_some_and(|n| shell.current().is_some_and(|d| n.matches(&d)))
+    {
+        shell.notifications.reading_body()
+    } else {
+        String::new()
     }
 }

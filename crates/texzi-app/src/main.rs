@@ -242,12 +242,17 @@ mod app {
             (5, 15.0, 23.0, 12.0, 4.0),
             (6, 14.0, 22.0, 12.0, 4.0),
         ] {
+            // The workbench design reserves the lighter prose inks for
+            // large titles. Small titles use the same hue as outline text.
+            let (large, small) = crate::origami::heading_tokens(level);
+            let ink = if size * scale >= 21.0 { large } else { small };
+            let weight = if level <= 2 { "font-bold " } else { "" };
             nodes.insert(
                 format!("heading[level={level}]"),
                 typography(
                     size,
                     leading,
-                    &format!("text-(--syn-h{level}) {}", margins(top, bottom)),
+                    &format!("{weight}text-(--{ink}) {}", margins(top, bottom)),
                 ),
             );
         }
@@ -282,7 +287,7 @@ mod app {
     }
 
     // The native app has one immutable launch request per process.
-    static STARTUP: std::sync::OnceLock<crate::workspace::StartupMode> = std::sync::OnceLock::new();
+    static STARTUP: std::sync::OnceLock<crate::app_shell::Launch> = std::sync::OnceLock::new();
 
     fn workbench_minimum_client_size() -> Size<Points> {
         use crate::app_shell::window_metrics::{MIN_CLIENT_HEIGHT, MIN_CLIENT_WIDTH};
@@ -308,9 +313,18 @@ mod app {
     }
 
     pub fn run(startup: crate::workspace::StartupMode) -> std::process::ExitCode {
-        STARTUP
-            .set(startup)
-            .expect("only one launch request per process");
+        let launch = match crate::app_shell::Launch::prepare(startup) {
+            Ok(Some(request)) => request,
+            Ok(None) => return std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                log::warn!("Automatic recovery skipped: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        assert!(
+            STARTUP.set(launch).is_ok(),
+            "only one launch request per process"
+        );
         platform::set_inline_code_edges(crate::origami::inline_code_edges());
         let mut main_window = nsh_core::desktop::MainWindowOptions::default();
         main_window.attributes.min_size = Some(Some(workbench_minimum_client_size()));

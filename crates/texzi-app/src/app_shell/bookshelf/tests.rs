@@ -1,8 +1,8 @@
 use super::*;
 use crate::app_shell::reading_column_tests::{inspect, settle_layout};
 use nsh_core::{
-    ApproxTextEngine, Command, Core, MountItem, NodeId, PointerType, ROOT_ID, TouchEvent,
-    TouchPhase, TouchPoint,
+    ApproxTextEngine, Command, Core, MountItem, PointerType, ROOT_ID, TouchEvent, TouchPhase,
+    TouchPoint,
     element::{Environment, Root},
     platform::{Idiom, InputModality, Os},
     tailwind::state::FOCUSED,
@@ -323,6 +323,14 @@ fn exercise_directory_row(create: bool) {
     };
 
     let (mut ids, plus, child_mounted, focus) = observe(&mut core);
+    let directory = core.measure(ids[1]).unwrap();
+    let create_button = core.measure(ids[2]).unwrap();
+    let neighbor_button = core.measure(ids[3]).unwrap();
+    near(directory.frame.size.height.0, 24.);
+    near(
+        (neighbor_button.page.y.0 - create_button.page.y.0).abs(),
+        25.,
+    );
     assert_eq!(plus, [0.0, 0.0]);
     assert!(!child_mounted);
     let [(editor, Command::Focus)] = focus.as_slice() else {
@@ -530,7 +538,7 @@ fn CompactDesk() -> impl IntoElement {
         shell.add_with_mode(NativeView::fixture("稿"), Some(name.into()), Some(false));
     }
     WORKBENCH.set(Some(shell.clone()));
-    desk(shell, true).w(px(222.)).h(px(194.))
+    desk(shell, true).w(px(222.)).h(px(158.))
 }
 
 #[test]
@@ -552,6 +560,7 @@ fn compact_bookshelf_keeps_four_card_targets_clear_at_open_and_scroll_end() {
     core.mount_root(&Root::new::<CompactDesk>(|| ()).tokens(crate::origami::initial_tokens()));
     let mut slots = BTreeMap::new();
     let mut tabs = Vec::new();
+    let mut titles = Vec::new();
     let mut extents = BTreeMap::new();
     settle_layout(&mut core, |item| match item {
         MountItem::ViewProps { id, props } => {
@@ -570,6 +579,7 @@ fn compact_bookshelf_keeps_four_card_targets_clear_at_open_and_scroll_end() {
                 }
             }
         }
+        MountItem::Text { text, .. } => titles.push(text.text.to_string()),
         MountItem::ScrollContent { id, size } => {
             extents.insert(id, size);
         }
@@ -578,6 +588,20 @@ fn compact_bookshelf_keeps_four_card_targets_clear_at_open_and_scroll_end() {
     tabs.sort();
     tabs.dedup();
     assert_eq!(tabs.len(), 4);
+    for name in ["first.md", "纪要.md  A", "纪要.md  B", "纪要.txt"] {
+        assert!(
+            titles.iter().any(|label| label == name),
+            "{name}: {titles:?}"
+        );
+    }
+    let mut positions = tabs
+        .iter()
+        .map(|&id| core.measure(id).unwrap().page.y.0)
+        .collect::<Vec<_>>();
+    positions.sort_by(f32::total_cmp);
+    for pair in positions.windows(2) {
+        near(pair[1] - pair[0], 28.);
+    }
     let scroll = slots["texzi.bookshelf.tabs"];
     let strip = core.measure(scroll).unwrap();
     let add = core.measure(slots["texzi.bookshelf.add"]).unwrap();
@@ -630,18 +654,18 @@ fn FiveDocumentDesk() -> impl IntoElement {
         .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()));
     shell.docs.update(|docs| docs.clear());
     for name in [
-        "17-22.md",
-        "lf-before.md",
-        "lf-after.md",
-        "crlf-after.md",
-        "crlf-before.md",
+        ".gitignore",
+        "LICENSE",
+        "archive.tar.gz",
+        "notes.backup.md",
+        "raw.unknown",
     ] {
         shell.add_with_mode(NativeView::fixture("稿"), Some(name.into()), Some(false));
     }
-    // The 240 DIP sidebar in win05-shelf/011 has a 215 x 193 scroll viewport.
+    // Keep the same 28 DIP scroll range with the denser five-row list.
     view()
         .size_full()
-        .child(desk(shell, false).w(px(223.)).h(px(207.)))
+        .child(desk(shell, false).w(px(223.)).h(px(165.)))
 }
 
 #[test]
@@ -663,6 +687,7 @@ fn five_shelf_cards_follow_activation_and_clear_the_add_button_after_manual_scro
     core.mount_root(&Root::new::<FiveDocumentDesk>(|| ()).tokens(crate::origami::initial_tokens()));
     let mut ids = BTreeMap::new();
     let mut closes = Vec::new();
+    let mut filenames = Vec::new();
     let mut heights = BTreeMap::new();
     let mut requests = Vec::new();
     settle_layout(&mut core, |item| match item {
@@ -674,6 +699,7 @@ fn five_shelf_cards_follow_activation_and_clear_the_add_button_after_manual_scro
                 closes.push(id);
             }
         }
+        MountItem::Text { text, .. } => filenames.push(text.text.to_string()),
         MountItem::ScrollContent { id, size } => {
             heights.insert(id, size.height.0);
         }
@@ -688,11 +714,23 @@ fn five_shelf_cards_follow_activation_and_clear_the_add_button_after_manual_scro
     closes.sort();
     closes.dedup();
     assert_eq!(closes.len(), 5);
+    for name in [
+        ".gitignore",
+        "LICENSE",
+        "archive.tar.gz",
+        "notes.backup.md",
+        "raw.unknown",
+    ] {
+        assert!(
+            filenames.iter().any(|value| value == name),
+            "{name}: {filenames:?}"
+        );
+    }
     let scroll = ids["texzi.bookshelf.tabs"];
     let viewport = core.measure(scroll).unwrap();
     let add = core.measure(ids["texzi.bookshelf.add"]).unwrap();
-    near(viewport.frame.size.width.0, 215.);
-    near(viewport.frame.size.height.0, 193.);
+    near(viewport.frame.size.width.0, 217.);
+    near(viewport.frame.size.height.0, 155.);
     let right = viewport.page.x.0 + viewport.frame.size.width.0;
     near(right - add.page.x.0 - add.frame.size.width.0, 16.);
     let max = heights[&scroll] - viewport.frame.size.height.0;
@@ -717,8 +755,8 @@ fn five_shelf_cards_follow_activation_and_clear_the_add_button_after_manual_scro
         closes.sort_by_key(|&id| core.measure(id).unwrap().page.y.0 as i32);
         for (index, &id) in closes.iter().enumerate() {
             let close = core.measure(id).unwrap();
-            near(close.frame.size.width.0, 24.);
-            near(close.frame.size.height.0, 24.);
+            near(close.frame.size.width.0, 22.);
+            near(close.frame.size.height.0, 22.);
             let edge = close.page.x.0 + close.frame.size.width.0;
             if close.page.y + close.frame.size.height > add.page.y {
                 assert_eq!(index, 4);
@@ -735,7 +773,7 @@ fn five_shelf_cards_follow_activation_and_clear_the_add_button_after_manual_scro
                 viewport.page.y.0 + viewport.frame.size.height.0
                     - last.page.y.0
                     - last.frame.size.height.0,
-                48.,
+                46.,
             );
         }
     }

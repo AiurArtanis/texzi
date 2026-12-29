@@ -1161,7 +1161,7 @@ pub(super) fn complete_interrupted_recovery(
     Some(recovery)
 }
 
-fn native_guard(shell: &Shell) -> Result<(), &'static str> {
+pub(super) fn native_guard(shell: &Shell) -> Result<(), &'static str> {
     if shell.blitz.blocks_restart() {
         return Err("updates.resolveYourBlitzDraftAndBeforeInstalling");
     }

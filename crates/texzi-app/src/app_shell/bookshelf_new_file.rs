@@ -35,7 +35,7 @@ pub(super) fn directory_row(
         .pr(px(4.0))
         .child(disclosure.w(auto()).flex_1().min_w(px(0.0)))
         .child(
-            icon_button_base(24.0)
+            icon_button_base(22.0)
                 .accessibility_label(label)
                 .element_ref(&trigger)
                 .disabled(move || blocked(&disabled))

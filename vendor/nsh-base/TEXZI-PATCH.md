@@ -10,6 +10,10 @@ The Rust EditorApi and RichEditorApi expose only the mounted input NodeId for th
 
 `rich_editor/view/parts.rs` accepts optional numbering by document position. In `view/render.rs` each number is a separate label next to the existing heading text box. The text box still reports its own frame for pointer, selection and caret geometry. Numbers never enter inline text, source mapping, clipboard or history. The workbench derives labels from the complete projection before folding.
 
+## Rich heading selection contrast (#267)
+
+In `rich_editor/view/render.rs` a heading with visible selection rectangles can inherit a per-level `rich-selected-hN` ink from the host theme. The text box uses the same rectangle signal as the painted highlight. A caret, an empty range or a theme without the token leaves the normal heading style intact. The document, marks, range, geometry and selection background are unchanged.
+
 ## Source editor
 
 - Display rows already split by the source editor keep their natural single-line shape. An embedded mandatory line separator retains the line clamp. The viewport, scrolling, soft wrapping, input and document bytes are unchanged (#182).
@@ -347,3 +351,6 @@ keeps the visible break stable without persisting a scroll target (#208).
 Expose the signed viewport row top from current editor layout and scroll
 for source reading anchors. A newly transferred tab can receive its initial
 scroll offset after the pointer geometry was measured (#309).
+
+Measure the pending rich reading destination in the existing secondary block
+window or a single offscreen text scope without moving the caret (#310).
