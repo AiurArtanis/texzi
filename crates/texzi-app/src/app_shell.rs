@@ -5923,7 +5923,7 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
     #[cfg(not(test))]
     let claimed_update = update_target
         .as_ref()
-        .filter(|_| recovery.as_ref().is_ok_and(|claimed| *claimed));
+        .filter(|_| recovery.as_ref().is_ok_and(|claimed| claimed.is_some()));
     if let Err(error) = recovery {
         shell.notice.set(crate::i18n::format(
             "shell.recoveryFailed",

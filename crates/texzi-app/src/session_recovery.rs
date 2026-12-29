@@ -562,6 +562,9 @@ pub(super) struct Split {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct WindowRecord {
+    // Recorded only on a workbench focus transition. Older records have no such evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_active_ns: Option<u64>,
     version: u32,
     folder: Option<LocalPath>,
     sidebar: bool,
@@ -754,6 +757,7 @@ impl ArchiveLocation {
 }
 
 pub(super) struct Session {
+    last_active_ns: Cell<Option<u64>>,
     disk: Arc<Disk>,
     sequence: Cell<u64>,
     last: RefCell<Option<Signature>>,
@@ -767,6 +771,7 @@ impl Session {
     fn new(disk: Arc<Disk>) -> Self {
         Self {
             disk,
+            last_active_ns: Cell::new(None),
             sequence: Cell::new(0),
             last: RefCell::new(None),
             writing: Cell::new(false),
@@ -905,16 +910,22 @@ pub(super) fn spawn_blank_window() -> io::Result<()> {
         .map(|_| ())
 }
 
+// Own the exact installer checkpoint through receipt consumption, even
+// when that clean window is outside the visible restart set.
+pub(super) struct UpdateLease {
+    _owner: Arc<Disk>,
+}
+
 pub(super) fn start(
     shell: &Rc<Shell>,
     startup: &StartupMode,
     update_window: Option<&str>,
-) -> io::Result<bool> {
+) -> io::Result<Option<UpdateLease>> {
     if cfg!(test) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(directory) = recovery_directory() else {
-        return Ok(false);
+        return Ok(None);
     };
     fs::create_dir_all(&directory)?;
     let (
@@ -922,10 +933,18 @@ pub(super) fn start(
             disk,
             record,
             other_windows,
+            receipt,
         },
         claimed_update_window,
     ) = select_application_startup(&directory, startup, enabled(shell), update_window)?;
-    *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
+    let lease = claimed_update_window.then(|| UpdateLease {
+        _owner: receipt.unwrap_or_else(|| disk.clone()),
+    });
+    let session = Rc::new(Session::new(disk));
+    session
+        .last_active_ns
+        .set(record.as_ref().and_then(|r| r.last_active_ns));
+    *shell.session.borrow_mut() = Some(session);
     if let Some(record) = record {
         restore(shell, record);
     }
@@ -937,14 +956,26 @@ pub(super) fn start(
             log::warn!("无法恢复窗口 {id}：{error}");
         }
     }
+    let weak = Rc::downgrade(shell);
+    let was_focused = Cell::new(false);
+    effect(move || {
+        let Some(shell) = weak.upgrade() else { return };
+        let focused = shell.window.state().is_some_and(|state| state.focused);
+        if !was_focused.replace(focused) && focused {
+            untracked(|| {
+                record_activation(&shell, SystemTime::now());
+            });
+        }
+    });
     periodic(shell);
-    Ok(claimed_update_window)
+    Ok(lease)
 }
 
 struct RecoveryStartup {
     disk: Arc<Disk>,
     record: Option<WindowRecord>,
     other_windows: Vec<String>,
+    receipt: Option<Arc<Disk>>,
 }
 
 fn recovery_directory() -> Option<PathBuf> {
@@ -975,25 +1006,32 @@ fn select_application_startup(
     recovery_enabled: bool,
     update_window: Option<&str>,
 ) -> io::Result<(RecoveryStartup, bool)> {
-    if matches!(startup, StartupMode::RestoreAll)
-        && let Some(id) = update_window.filter(|id| valid_id(id))
-    {
-        match claim_recovery_window(directory, id) {
-            Ok(Some((disk, record))) => {
-                return Ok((
-                    RecoveryStartup {
-                        disk,
-                        record: Some(record),
-                        other_windows: Vec::new(),
-                    },
-                    true,
-                ));
-            }
-            Err(error) => log::warn!("无法领取更新前的恢复窗口 {id}：{error}"),
-            Ok(None) => {}
-        }
+    if !matches!(startup, StartupMode::RestoreAll) {
+        return select_startup(directory, startup, recovery_enabled).map(|s| (s, false));
     }
-    select_startup(directory, startup, recovery_enabled).map(|selected| (selected, false))
+    let target = update_window.filter(|id| valid_id(id));
+    if !recovery_enabled {
+        // An explicit installer checkpoint is independent of ordinary recovery.
+        if let Some(id) = target {
+            match claim_recovery_window(directory, id) {
+                Ok(Some((disk, record))) => {
+                    return Ok((
+                        RecoveryStartup {
+                            disk,
+                            record: Some(record),
+                            other_windows: Vec::new(),
+                            receipt: None,
+                        },
+                        true,
+                    ));
+                }
+                Err(error) => log::warn!("无法领取更新前的恢复窗口 {id}：{error}"),
+                Ok(None) => {}
+            }
+        }
+        return select_startup(directory, startup, false).map(|s| (s, false));
+    }
+    select_recent(directory, target)
 }
 
 fn claim_recovery_window(
@@ -1029,56 +1067,140 @@ fn select_startup(
             disk: claim_new_window(directory)?,
             record: None,
             other_windows: Vec::new(),
+            receipt: None,
         });
     }
-    let queues = match startup {
-        StartupMode::RestoreWindow(id) => vec![id.clone()],
-        StartupMode::RestoreAll => {
-            let mut files = fs::read_dir(directory)?
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let path = entry.path();
-                    let id = path.file_stem()?.to_str()?.to_owned();
-                    (path.extension()?.eq_ignore_ascii_case("json") && valid_id(&id)).then(|| {
-                        (
-                            entry
-                                .metadata()
-                                .and_then(|metadata| metadata.modified())
-                                .unwrap_or(UNIX_EPOCH),
-                            id,
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            files.sort_unstable_by(|a, b| b.cmp(a));
-            files.into_iter().map(|(_, id)| id).collect()
+    if let StartupMode::RestoreWindow(id) = startup {
+        if valid_id(id)
+            && let Some((disk, record)) = claim_recovery_window(directory, id)?
+        {
+            return Ok(RecoveryStartup {
+                disk,
+                record: Some(record),
+                other_windows: Vec::new(),
+                receipt: None,
+            });
         }
-        StartupMode::Explicit(_) | StartupMode::TabTransfer(_) | StartupMode::TaskbarBlitz => {
-            unreachable!("explicit startup returned above")
-        }
-    };
+        return Ok(RecoveryStartup {
+            disk: claim_new_window(directory)?,
+            record: None,
+            other_windows: Vec::new(),
+            receipt: None,
+        });
+    }
+    select_recent(directory, None).map(|s| s.0)
+}
 
+fn record_activation(shell: &Rc<Shell>, now: SystemTime) {
+    let Some(session) = shell.session.borrow().clone() else {
+        return;
+    };
+    let Some(stamp) = now
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+    else {
+        return;
+    };
+    session.last_active_ns.set(Some(stamp));
+    checkpoint(shell, false);
+}
+
+fn select_recent(directory: &Path, target: Option<&str>) -> io::Result<(RecoveryStartup, bool)> {
+    // Keep at most the current winner and the updater's live draft in memory.
+    // Other children must acquire their own exclusive lease before restoring.
     let mut chosen = None;
+    let mut winner = None;
+    let mut update_draft = None;
+    let mut receipt = None;
     let mut other_windows = Vec::new();
-    for id in queues {
-        let Some((disk, record)) = claim_recovery_window(directory, &id)? else {
+    let mut seen = std::collections::HashSet::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(id) = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .filter(|id| valid_id(id))
+        else {
             continue;
         };
-        if chosen.is_none() {
-            chosen = Some((disk, record));
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            || !seen.insert(id.to_owned())
+        {
+            continue;
+        }
+        let (disk, record) = match claim_recovery_window(directory, id) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
+            Err(err) if Some(id) == target => {
+                log::warn!("无法领取更新前的恢复窗口 {id}：{err}");
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if record.folder.is_none() && record.tabs.iter().all(|tab| tab.archived.is_some()) {
+            continue;
+        }
+        // mtime is only a fallback between legacy records, never evidence of activity.
+        let legacy = if record.last_active_ns.is_none() {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH)
         } else {
-            other_windows.push(id);
+            UNIX_EPOCH
+        };
+        let key = (record.last_active_ns, legacy, id.to_owned());
+        let displaced = if winner.as_ref().is_none_or(|rank| key > *rank) {
+            winner = Some(key);
+            chosen.replace((id.to_owned(), disk, record))
+        } else {
+            Some((id.to_owned(), disk, record))
+        };
+        if let Some((name, disk, record)) = displaced {
+            if record
+                .tabs
+                .iter()
+                .any(|tab| tab.archived.is_none() && tab.draft.is_some())
+            {
+                if Some(name.as_str()) == target {
+                    update_draft = Some((name, disk, record));
+                } else {
+                    other_windows.push(name);
+                }
+            } else if Some(name.as_str()) == target {
+                receipt = Some(disk);
+            }
         }
     }
+    // Only the process owning the requested session may consume its installer result.
+    if let Some(update) = update_draft
+        && let Some((recent, _, _)) = chosen.replace(update)
+    {
+        other_windows.push(recent);
+    }
+    other_windows.sort_unstable();
+    let claimed = receipt.is_some()
+        || chosen
+            .as_ref()
+            .is_some_and(|(id, _, _)| Some(id.as_str()) == target);
+    let chosen = chosen.map(|(_, disk, record)| (disk, record));
     let (disk, record) = match chosen {
         Some((disk, record)) => (disk, Some(record)),
         None => (claim_new_window(directory)?, None),
     };
-    Ok(RecoveryStartup {
-        disk,
-        record,
-        other_windows,
-    })
+    Ok((
+        RecoveryStartup {
+            disk,
+            record,
+            other_windows,
+            receipt,
+        },
+        claimed,
+    ))
 }
 
 fn claim_new_window(directory: &Path) -> io::Result<Arc<Disk>> {
@@ -1179,6 +1301,11 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
         tabs.extend(session.retained.borrow().iter().cloned());
     }
     let record = WindowRecord {
+        last_active_ns: shell
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.last_active_ns.get()),
         version: 1,
         folder: shell
             .recovery_workspace_path()
@@ -1980,6 +2107,99 @@ mod tests {
     }
 
     #[test]
+    fn latest_activation_and_live_drafts_survive_restart_without_reopening_history() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("texzi-activity-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        // Clean A was active last. B's checkpoint is newer. C and D have live drafts.
+        let mut original = Vec::new();
+        for (id, active) in [
+            ("101", 50),
+            ("102", 20),
+            ("103", 30),
+            ("104", 40),
+            ("105", 10),
+        ] {
+            let mut tab = recovery_tab(&dir.join(id), b"saved");
+            match id {
+                "101" | "102" => tab.draft = None,
+                "104" => tab.path = None,
+                "105" => {
+                    tab.archived = Some(ArchivedDraft {
+                        preview_id: 10,
+                        reason: "closed".into(),
+                    })
+                }
+                _ => {}
+            }
+            let mut rec = record(tab);
+            if id == "105" || id == "104" {
+                let mut extra = recovery_tab(&dir.join("extra"), b"saved");
+                extra.id = rec.tabs[0].id + 1;
+                if id == "105" {
+                    extra.draft = None;
+                } else {
+                    extra.archived = Some(ArchivedDraft {
+                        preview_id: 11,
+                        reason: "closed".into(),
+                    });
+                }
+                rec.tabs.push(extra);
+            }
+            let mut data = serde_json::to_value(rec).unwrap();
+            data["last_active_ns"] = active.into();
+            let path = dir.join(format!("{id}.json"));
+            let bytes = serde_json::to_vec(&data).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            original.push((path, bytes));
+        }
+        for update in [None, Some("101"), Some("102"), Some("103"), Some("999")] {
+            let (result, claimed) =
+                select_application_startup(&dir, &StartupMode::RestoreAll, true, update).unwrap();
+            let first = result.disk.path.file_stem().unwrap().to_str().unwrap();
+            let mut ids = vec![first];
+            ids.extend(result.other_windows.iter().map(String::as_str));
+            ids.sort_unstable();
+            assert_eq!(ids, ["101", "103", "104"], "update={update:?}");
+            assert_eq!(claimed, matches!(update, Some("101" | "102" | "103")));
+            assert_eq!(first, if update == Some("103") { "103" } else { "101" });
+            if update == Some("102") {
+                assert!(Disk::claim(&dir, "102").unwrap().is_none());
+            }
+            for id in result.other_windows {
+                let child =
+                    select_startup(&dir, &StartupMode::RestoreWindow(id.clone()), true).unwrap();
+                assert!(child.other_windows.is_empty());
+                let restored = child.record.unwrap();
+                if id != "101" {
+                    assert_eq!(
+                        restored.tabs[0].draft.as_ref().unwrap().text.as_ref(),
+                        "private draft\r\nsecond\n"
+                    );
+                }
+                assert!(claim_recovery_window(&dir, &id).unwrap().is_none());
+            }
+        }
+        let held = Disk::claim(&dir, "103").unwrap().unwrap();
+        let (result, claimed) =
+            select_application_startup(&dir, &StartupMode::RestoreAll, true, Some("103")).unwrap();
+        assert!(!claimed);
+        assert_eq!(result.other_windows, ["104"]);
+        drop((held, result));
+        for (path, bytes) in original {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(path.with_extension("lock")).unwrap();
+            fs::remove_file(path).unwrap();
+        }
+        let _ = fs::remove_file(dir.join("999.lock"));
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn an_explicit_window_owns_its_recovery_and_never_claims_old_drafts() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2193,6 +2413,7 @@ mod tests {
 
     pub(super) fn record(tab: Tab) -> WindowRecord {
         WindowRecord {
+            last_active_ns: None,
             version: 1,
             folder: None,
             sidebar: true,
