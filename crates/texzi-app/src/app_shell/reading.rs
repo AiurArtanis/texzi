@@ -217,6 +217,24 @@ struct SplitCaret {
     queued: Cell<bool>,
 }
 
+impl SplitCaret {
+    fn still_at_origin(&self, api: &EditorApi, top: f32) -> bool {
+        // Rewrapping can change the absolute offset while leaving the
+        // retained row in place. Compare that row, even if partly clipped.
+        match self.retained_row {
+            Some(Anchor::Source {
+                line,
+                column,
+                offset,
+            }) => api
+                .viewport_row_top(nsh_base::editor::EditorPosition::new(line, column))
+                .is_some_and(|current| (current - offset).abs() <= 0.5),
+            None => top.abs() <= 0.5,
+            Some(Anchor::Rich { .. }) => false,
+        }
+    }
+}
+
 struct Request {
     anchor: Anchor,
     saved: Option<Saved>,
@@ -515,15 +533,15 @@ pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
             if !shell
                 .visible_split()
                 .is_some_and(|d| std::ptr::eq(Rc::as_ptr(&d), caret.second.as_ptr()))
-                || caret
-                    .retained_row
-                    .is_some_and(|old| Anchor::capture_for_recovery(doc) != Some(old))
             {
                 return false;
             }
             let Some(api) = doc.reference.api::<EditorApi>() else {
                 return false;
             };
+            if !caret.still_at_origin(&api, top) {
+                return false;
+            }
             // A lower pane can be shorter than the old caret inset.
             api.reveal_primary_caret(Some(y(&anchor)));
             return true;
@@ -620,9 +638,10 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
                 let pending = doc.reading.pending.borrow();
                 if let Some(caret) = pending.as_ref().and_then(|r| r.split_caret.as_ref()) {
                     source.take();
-                    let Some(second) =
-                        split.filter(|d| std::ptr::eq(Rc::as_ptr(d), caret.second.as_ptr()))
-                    else {
+                    let Some(second) = split.filter(|d| {
+                        std::ptr::eq(Rc::as_ptr(d), caret.second.as_ptr())
+                            && caret.still_at_origin(&api, top)
+                    }) else {
                         drop(pending);
                         doc.reading.pending.take();
                         return;

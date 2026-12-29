@@ -561,6 +561,11 @@ fn split_rewrap_yields_to_scrolling_the_retained_pane_before_the_frame() {
 }
 
 #[test]
+fn split_rewrap_does_not_revive_after_an_observed_scroll_round_trip() {
+    split_at_heading(false, SplitOrigin::RoundTrip);
+}
+
+#[test]
 fn closing_the_split_before_rewrap_retires_the_caret_request() {
     split_at_heading(false, SplitOrigin::Closed);
 }
@@ -577,6 +582,7 @@ enum SplitOrigin {
     Source,
     Wrapped,
     ManualScroll,
+    RoundTrip,
     Closed,
     InterveningSelection,
 }
@@ -585,7 +591,10 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
     let scrolled = origin == SplitOrigin::Scrolled;
     let wrapped = matches!(
         origin,
-        SplitOrigin::Wrapped | SplitOrigin::ManualScroll | SplitOrigin::Closed
+        SplitOrigin::Wrapped
+            | SplitOrigin::ManualScroll
+            | SplitOrigin::RoundTrip
+            | SplitOrigin::Closed
     );
     let from_source = origin == SplitOrigin::Source || wrapped;
     let interrupted = origin == SplitOrigin::InterveningSelection;
@@ -669,20 +678,43 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
         }
         right
     });
-    if matches!(origin, SplitOrigin::ManualScroll | SplitOrigin::Closed) {
+    if matches!(
+        origin,
+        SplitOrigin::ManualScroll | SplitOrigin::RoundTrip | SplitOrigin::Closed
+    ) {
         core.run_component_tasks();
         let d = left.clone();
-        inspect(&mut core, move || {
+        let previous = inspect(&mut core, move || {
             assert!(d.reading.waiting(&d).is_some());
+            let api = d.reference.api::<EditorApi>().unwrap();
+            let previous = api.scroll_offset();
             if origin == SplitOrigin::Closed {
                 groups.leave_second_group();
             } else {
-                d.reference
-                    .api::<EditorApi>()
-                    .unwrap()
-                    .set_scroll_offset(point(px(0.), px(0.)));
+                api.set_scroll_offset(point(px(0.), px(0.)));
             }
+            previous
         });
+        if origin == SplitOrigin::RoundTrip {
+            // Two separate reactive turns before the layout frame.
+            let d = left.clone();
+            inspect(&mut core, move || {
+                let api = d.reference.api::<EditorApi>().unwrap();
+                assert!(previous.y.0 > 0.);
+                assert_eq!(api.observe_reading_top(), Some(0.));
+                assert!(d.reading.waiting(&d).is_none());
+                api.set_scroll_offset(previous);
+            });
+            let d = left.clone();
+            inspect(&mut core, move || {
+                let api = d.reference.api::<EditorApi>().unwrap();
+                assert_eq!(api.observe_reading_top(), Some(previous.y.0));
+                assert!(
+                    d.reading.waiting(&d).is_none(),
+                    "scrolling back must not revive the request"
+                );
+            });
+        }
     }
     mounted.settle(&mut core);
     if origin == SplitOrigin::Closed {
@@ -741,6 +773,12 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
     eprintln!(
         "split down={down} origin={origin:?} before={old_top:?} expected={expected} left={l:?} right={r:?}"
     );
+    if origin == SplitOrigin::RoundTrip {
+        assert_eq!(l.0, 138);
+        assert!(l.1.is_none());
+        assert_eq!(r.1, old_top);
+        return;
+    }
     if origin == SplitOrigin::ManualScroll {
         assert_eq!(l, (0, None, 0.));
         assert_eq!(r.1, old_top);
