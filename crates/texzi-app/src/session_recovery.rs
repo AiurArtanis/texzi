@@ -1022,6 +1022,11 @@ fn select_application_startup(
         // An explicit installer checkpoint is independent of ordinary recovery.
         if let Some(id) = target {
             match claim_recovery_window(directory, id) {
+                Ok(Some((disk, record))) if only_archives(&record) => {
+                    let mut startup = select_startup(directory, startup, false)?;
+                    startup.receipt = Some(disk);
+                    return Ok((startup, true));
+                }
                 Ok(Some((disk, record))) => {
                     return Ok((
                         RecoveryStartup {
@@ -1042,6 +1047,10 @@ fn select_application_startup(
     select_recent(directory, target)
 }
 
+fn only_archives(record: &WindowRecord) -> bool {
+    record.folder.is_none() && record.tabs.iter().all(|tab| tab.archived.is_some())
+}
+
 fn claim_recovery_window(
     directory: &Path,
     id: &str,
@@ -1050,7 +1059,19 @@ fn claim_recovery_window(
         return Ok(None);
     };
     match disk.read() {
-        Ok(record) if record_is_recoverable(&record) => return Ok(Some((disk, record))),
+        Ok(record)
+            if record_is_recoverable(&record)
+                && (!only_archives(&record)
+                    || record.tabs.iter().any(|tab| {
+                        tab.draft.is_some()
+                            && tab
+                                .archived
+                                .as_ref()
+                                .is_some_and(|a| a.preview_id != 0 && a.preview_id != u64::MAX)
+                    })) =>
+        {
+            return Ok(Some((disk, record)));
+        }
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             log::warn!("无法读取恢复记录 {id}：{error}");
         }
@@ -1149,7 +1170,10 @@ fn select_recent(directory: &Path, target: Option<&str>) -> io::Result<(Recovery
             }
             Err(err) => return Err(err),
         };
-        if record.folder.is_none() && record.tabs.iter().all(|tab| tab.archived.is_some()) {
+        if only_archives(&record) {
+            if Some(id) == target {
+                receipt = Some(disk);
+            }
             continue;
         }
         // mtime is only a fallback between legacy records, never evidence of activity.
@@ -2131,12 +2155,17 @@ mod tests {
             ("103", 30),
             ("104", 40),
             ("105", 10),
+            ("106", 70),
+            ("107", 80),
         ] {
             let mut tab = recovery_tab(&dir.join(id), b"saved");
             match id {
                 "101" | "102" => tab.draft = None,
                 "104" => tab.path = None,
-                "105" => {
+                "105" | "106" | "107" => {
+                    if id == "107" {
+                        tab.draft = None;
+                    }
                     tab.archived = Some(ArchivedDraft {
                         preview_id: 10,
                         reason: "closed".into(),
@@ -2165,7 +2194,16 @@ mod tests {
             fs::write(&path, &bytes).unwrap();
             original.push((path, bytes));
         }
-        for update in [None, Some("101"), Some("102"), Some("103"), Some("999")] {
+        for update in [
+            None,
+            Some("101"),
+            Some("102"),
+            Some("103"),
+            Some("105"),
+            Some("106"),
+            Some("107"),
+            Some("999"),
+        ] {
             let (result, claimed) =
                 select_application_startup(&dir, &StartupMode::RestoreAll, true, update).unwrap();
             let first = result.disk.path.file_stem().unwrap().to_str().unwrap();
@@ -2173,10 +2211,13 @@ mod tests {
             ids.extend(result.other_windows.iter().map(String::as_str));
             ids.sort_unstable();
             assert_eq!(ids, ["101", "103", "104"], "update={update:?}");
-            assert_eq!(claimed, matches!(update, Some("101" | "102" | "103")));
+            assert_eq!(
+                claimed,
+                matches!(update, Some("101" | "102" | "103" | "105" | "106"))
+            );
             assert_eq!(first, if update == Some("103") { "103" } else { "101" });
-            if update == Some("102") {
-                assert!(Disk::claim(&dir, "102").unwrap().is_none());
+            if let Some(id @ ("102" | "105" | "106")) = update {
+                assert!(Disk::claim(&dir, id).unwrap().is_none());
             }
             for id in result.other_windows {
                 let child =
@@ -2192,6 +2233,13 @@ mod tests {
                 assert!(claim_recovery_window(&dir, &id).unwrap().is_none());
             }
         }
+        let (blank, claimed) =
+            select_application_startup(&dir, &StartupMode::RestoreAll, false, Some("106")).unwrap();
+        assert!(claimed && blank.record.is_none() && blank.other_windows.is_empty());
+        assert!(Disk::claim(&dir, "106").unwrap().is_none());
+        let blank_lock = blank.disk.path.with_extension("lock");
+        drop(blank);
+        fs::remove_file(blank_lock).unwrap();
         let held = Disk::claim(&dir, "103").unwrap().unwrap();
         let (result, claimed) =
             select_application_startup(&dir, &StartupMode::RestoreAll, true, Some("103")).unwrap();
