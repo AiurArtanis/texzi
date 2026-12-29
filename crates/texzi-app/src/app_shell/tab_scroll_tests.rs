@@ -853,6 +853,41 @@ fn rich_scroll_before_deferred_restore_wins_over_the_old_anchor() {
         assert_eq!(api.scroll_top(), 240.);
         assert!(d.reading.waiting(&d).is_none());
     });
+    // Separate observed changes before the deferred frame, ending at the
+    // original position. Equality of the two endpoints is not sufficient.
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        let anchor = workspace_motion::PortableReadingAnchor::capture_for_recovery(&d).unwrap();
+        d.reading.queue(&d, anchor, None);
+        api.set_scroll_top(120.);
+    });
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        assert!(d.reading.waiting(&d).is_some());
+        d.rich_reference
+            .api::<RichEditorApi>()
+            .unwrap()
+            .set_scroll_top(240.);
+    });
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        assert_eq!(api.scroll_top(), 240.);
+        assert!(d.reading.waiting(&d).is_none());
+        api.set_scroll_top(120.);
+    });
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        assert!(!reading::resume(&shell, &d));
+        assert_eq!(
+            d.rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .scroll_top(),
+            120.
+        );
+    });
     mounts.pump(&mut core);
     TEST_SHELL.set(None);
     TEST_RICH.set(false);

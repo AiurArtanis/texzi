@@ -506,8 +506,14 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
         };
         // Initial scroll is settled. Freeze the observed top before yielding
         // to the layout frame, not after a user could already have scrolled.
-        if let Some(request) = doc.reading.pending.borrow_mut().as_mut() {
-            request.top.get_or_insert(top);
+        {
+            let mut pending = doc.reading.pending.borrow_mut();
+            if let Some(request) = pending.as_mut()
+                && (*request.top.get_or_insert(top) - top).abs() > 0.5
+            {
+                // A later return to the original offset must not revive this request.
+                pending.take();
+            }
         }
         if top <= 0.5 && doc.reading.pending.borrow().is_none() {
             previous.take();
