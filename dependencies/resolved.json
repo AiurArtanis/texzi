@@ -17,7 +17,7 @@
     "crates/texzi-app/assets/theme-badges/indigo-sea.rgba": "0428620e362762ad77971566a2c76564de0dfb0c1d508c1111e388bfcbb08080",
     "crates/texzi-app/assets/theme-badges/mist-white.rgba": "216f0d9494a0539beddc928083edfa5ca375051b2016cf95a84f0717acd44ed1",
     "crates/texzi-app/assets/theme-badges/soft-ribbon.rgba": "2ac5fc397447c1807cf9dbde5cccf38602c5f60b366e3a658f9a101979e6a45c",
-    "crates/texzi-app/assets/v050-palettes.json": "58ad21fa09d421b819deb56ef5176c61ca791b916c3caae1889e2a60487ca4bd",
+    "crates/texzi-app/assets/v050-palettes.json": "6f1912d551f65b8173062bbc78e244508188f1a515a4ccdfe0145a2412f4dcd7",
     "crates/texzi-document/Cargo.toml": "015bfd2e606df8fc020f81c7c9892891c01b350d08d04aea5240e4aba837bc8d",
     "crates/texzi-markdown/Cargo.toml": "25b666cb9b05252d46d2abd6c4501d9eb46c67e9642600f4c65300ed9881906e",
     "crates/texzi-search/Cargo.toml": "53974b4d4b219a192c71fff62e3dd925f5872ac5b9ca697520d7cc251f7d984c",

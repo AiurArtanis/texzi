@@ -9,6 +9,8 @@
 
 - 第二批按 [#317](https://github.com/AiurArtanis/texzi/issues/317) 的 A、B 组决定，将上述六类加入正式预览。仍使用同一 limu 修订，未开启其默认特性。可选特性仅增加离线报告，生产和报告共用预算和静态检查。两种构建均按上节命令验证。回退第二批时还原首批的 Cargo 特性、源码及清单，同步还原查看器的九类适配。
 
+- [#344](https://github.com/AiurArtanis/texzi/issues/344) 补登记正式版 `v050-palettes.json` 的 SHA-256，从 `58ad21fa09d421b819deb56ef5176c61ca791b916c3caae1889e2a60487ca4bd` 更新为 `6f1912d551f65b8173062bbc78e244508188f1a515a4ccdfe0145a2412f4dcd7`。保留 #267 五套明暗主题的 H6 端色，H1–H5 和兼容 H7 不变。离线执行 `--write` 仅变更这一项，再用 `--check` 核验两次。仅回退登记会恢复摘要失配，色板如需回退应另行核准并重新生成清单。
+
 ## 0.7.4 · 2026-12-27
 
 - 从 0.7.3 的 `abc8f8bb` 到 `bba2537a`，仅工作区应用包更新版本。Windows 仍用 windows-sys 0.61.2 和 windows 0.62.2，前者为移签启用 Win32_System_Pipes，后者为跳转列表声明 Shell_Common、Shell_PropertiesSystem 和 Com_StructuredStorage。复核目标窗口身份、旧窗口退出、系统策略和已移除项目。
