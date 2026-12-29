@@ -82,6 +82,41 @@ pub(super) fn pin_directory(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[derive(PartialEq, Eq)]
+struct RecordImage {
+    identity: SaveFileIdentity,
+    bytes: Vec<u8>,
+}
+
+impl RecordImage {
+    fn read(path: &Path) -> io::Result<Self> {
+        let file = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || !shared_save::ordinary(&metadata)
+            || metadata.len() > MAX_RECORD_BYTES
+        {
+            return Err(bad_record());
+        }
+        let identity = SaveFileIdentity::of(&file)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != metadata.len() {
+            return Err(bad_record());
+        }
+        Ok(Self { identity, bytes })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_DENIAL: std::cell::RefCell<Option<Box<dyn FnOnce(&Path, &Path)>>> = const { std::cell::RefCell::new(None) };
+}
+
 struct Slot {
     directory: PathBuf,
     id: DraftId,
@@ -155,25 +190,9 @@ impl Slot {
         }
     }
 
-    fn state(&self) -> io::Result<State> {
-        let file = File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(self.directory.join("claim.json"))?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || !shared_save::ordinary(&metadata)
-            || metadata.len() > MAX_RECORD_BYTES
-        {
-            return Err(bad_record());
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != metadata.len() {
-            return Err(bad_record());
-        }
-        let record: Record = serde_json::from_slice(&bytes).map_err(|_| bad_record())?;
+    fn state(&self) -> io::Result<(State, RecordImage)> {
+        let image = RecordImage::read(&self.directory.join("claim.json"))?;
+        let record: Record = serde_json::from_slice(&image.bytes).map_err(|_| bad_record())?;
         if record.version != VERSION || record.draft != self.id {
             return Err(bad_record());
         }
@@ -189,10 +208,15 @@ impl Slot {
             }
             State::Unbound => {}
         }
-        Ok(record.state)
+        Ok((record.state, image))
     }
 
-    fn publish(&self, state: State, replace: bool) -> io::Result<()> {
+    fn publish(
+        &self,
+        state: State,
+        previous: Option<&RecordImage>,
+        verify_target: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<RecordImage> {
         let bytes = serde_json::to_vec(&Record {
             version: VERSION,
             draft: self.id.clone(),
@@ -208,41 +232,68 @@ impl Slot {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&staging)?;
-        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+        let prepared = file
+            .write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| SaveFileIdentity::of(&file));
         drop(file);
-
-        let result = result.and_then(|()| {
-            let source: Vec<u16> = staging.as_os_str().encode_wide().chain([0]).collect();
-            let target: Vec<u16> = self
-                .directory
-                .join("claim.json")
-                .as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect();
-            let flags = MOVEFILE_WRITE_THROUGH
-                | if replace {
-                    MOVEFILE_REPLACE_EXISTING
-                } else {
-                    0
-                };
+        let identity = prepared.inspect_err(|_| {
+            let _ = fs::remove_file(&staging);
+        })?;
+        let staged = RecordImage { identity, bytes };
+        let path = self.directory.join("claim.json");
+        let source: Vec<u16> = staging.as_os_str().encode_wide().chain([0]).collect();
+        let target: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let flags = MOVEFILE_WRITE_THROUGH
+            | if previous.is_some() {
+                MOVEFILE_REPLACE_EXISTING
+            } else {
+                0
+            };
+        let publish = || {
             // SAFETY: Both paths are live, NUL-terminated buffers in this pinned directory.
             if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
+        };
+        let result = publish().or_else(|error| {
+            // Windows can deny replacement while a reader has claim.json open.
+            // Stay under the draft lock on the save worker. Only the private
+            // rename gets a second chance, never the document write.
+            let Some(old) = previous.filter(|_| error.raw_os_error() == Some(5)) else {
+                return Err(error);
+            };
+            let started = Instant::now();
+            #[cfg(test)]
+            AFTER_DENIAL.with(|hook| {
+                if let Some(run) = hook.take() {
+                    run(&path, &staging);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(15));
+            if !verify_target()?
+                || RecordImage::read(&path)? != *old
+                || RecordImage::read(&staging)? != staged
+            {
+                return Err(uncertain());
+            }
+            if started.elapsed() > Duration::from_millis(100) {
+                return Err(error);
+            }
+            publish()
         });
-        if result.is_err() {
+        if result.is_err() && RecordImage::read(&staging).is_ok_and(|image| image == staged) {
             let _ = fs::remove_file(staging);
         }
-        result
+        result.map(|()| staged)
     }
 }
 
 pub(super) fn register(profile: &Path, id: &DraftId) -> io::Result<()> {
     let slot = Slot::open(profile, id, true)?;
     let _lock = slot.lock_file(true)?;
-    slot.publish(State::Unbound, false)
+    slot.publish(State::Unbound, None, || Ok(false)).map(drop)
 }
 
 pub(super) fn validate(profile: &Path, id: &DraftId) -> io::Result<()> {
@@ -389,7 +440,7 @@ impl OriginalTarget {
 pub(super) struct SaveClaim {
     slot: Slot,
     target: PathBuf,
-    before: Option<OriginalTarget>,
+    before: Option<(OriginalTarget, RecordImage)>,
     _target_parent: File,
     _lock: File,
 }
@@ -399,7 +450,7 @@ impl SaveClaim {
         encode_target(target)?;
         let slot = Slot::open(profile, id, false)?;
         let lock = slot.lock()?;
-        let state = slot.state()?;
+        let (state, current) = slot.state()?;
         let parent = target.parent().ok_or_else(bad_record)?.canonicalize()?;
         let target_parent = pin_directory(&parent)?;
         let literal = parent.join(target.file_name().ok_or_else(bad_record)?);
@@ -444,8 +495,11 @@ impl SaveClaim {
             }
             State::Unbound => {
                 let before = OriginalTarget::capture(&target)?;
-                slot.publish(State::Pending { target: units }, true)?;
-                Some(before)
+                let pending =
+                    slot.publish(State::Pending { target: units }, Some(&current), || {
+                        Ok(before.matches(&OriginalTarget::capture(&target)?))
+                    })?;
+                Some((before, pending))
             }
         };
         Ok(Self {
@@ -465,38 +519,47 @@ impl SaveClaim {
         &self.target
     }
 
-    fn pending_target(&self) -> io::Result<Vec<u16>> {
-        let expected = encode_target(&self.target)?;
-        match self.slot.state()? {
-            State::Pending { target } if target == expected => Ok(target),
-            _ => Err(bad_record()),
+    fn check_pending(&self, pending: &RecordImage) -> io::Result<()> {
+        if RecordImage::read(&self.slot.directory.join("claim.json"))? != *pending {
+            return Err(bad_record());
         }
+        Ok(())
     }
 
-    pub(super) fn finish(self, identity: SaveFileIdentity) -> io::Result<()> {
+    pub(super) fn finish(self, identity: SaveFileIdentity, written: &[u8]) -> io::Result<()> {
         if target_identity(&self.target)? != Some(identity) {
             return Err(uncertain());
         }
-        if self.first() {
+        if let Some((_, pending)) = &self.before {
+            self.check_pending(pending)?;
             self.slot.publish(
                 State::Bound {
-                    target: self.pending_target()?,
+                    target: encode_target(&self.target)?,
                     volume: identity.volume,
                     file: identity.file,
                 },
-                true,
+                Some(pending),
+                || {
+                    let expected =
+                        OriginalTarget::Present(identity, Some(Sha256::digest(written).into()));
+                    Ok(expected.matches(&OriginalTarget::capture(&self.target)?))
+                },
             )?;
         }
         Ok(())
     }
 
     pub(super) fn abort(self) -> io::Result<()> {
-        if let Some(before) = &self.before {
-            self.pending_target()?;
-            if !before.matches(&OriginalTarget::capture(&self.target)?) {
+        if let Some((before, pending)) = &self.before {
+            self.check_pending(pending)?;
+            let unchanged = || -> io::Result<bool> {
+                Ok(before.matches(&OriginalTarget::capture(&self.target)?))
+            };
+            if !unchanged()? {
                 return Err(uncertain());
             }
-            self.slot.publish(State::Unbound, true)?;
+            self.slot
+                .publish(State::Unbound, Some(pending), unchanged)?;
         }
         Ok(())
     }
@@ -533,6 +596,172 @@ mod tests {
         }
     }
 
+    fn record_path(profile: &TestProfile, id: &DraftId) -> PathBuf {
+        Slot::open(&profile.0, id, false)
+            .unwrap()
+            .directory
+            .join("claim.json")
+    }
+
+    // Release the real Windows reader only after MoveFileExW has returned ERROR_ACCESS_DENIED.
+    fn hold_until_denied(record: &Path, action: impl FnOnce(&Path, &Path) + 'static) {
+        let reader = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(record)
+            .unwrap();
+        AFTER_DENIAL.with(|hook| {
+            assert!(
+                hook.replace(Some(Box::new(move |path, staging| {
+                    drop(reader);
+                    action(path, staging);
+                })))
+                .is_none()
+            )
+        });
+    }
+
+    #[test]
+    fn transient_record_readers_allow_reservation_binding_and_rollback() {
+        let profile = TestProfile::new();
+        let id = profile.register();
+        let record = record_path(&profile, &id);
+        let dest = profile.0.join("saved.md");
+        hold_until_denied(&record, |_, _| {});
+        let claim = profile.claim(&id, &dest).unwrap();
+        assert!(!dest.exists());
+        hold_until_denied(&record, |_, _| {});
+        claim.abort().unwrap();
+        let claim = profile.claim(&id, &dest).unwrap();
+        assert!(claim.first());
+        fs::write(&dest, b"once").unwrap();
+        let identity = target_identity(&dest).unwrap().unwrap();
+        hold_until_denied(&record, |_, _| {});
+        claim.finish(identity, b"once").unwrap();
+        AFTER_DENIAL.with(|hook| assert!(hook.take().is_none()));
+        assert_eq!(target_identity(&dest).unwrap(), Some(identity));
+        assert_eq!(fs::read(&dest).unwrap(), b"once");
+        let alias = profile.0.join("alias.md");
+        fs::hard_link(&dest, &alias).unwrap();
+        assert_eq!(
+            profile.claim(&id, &alias).err().unwrap().kind(),
+            ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn persistent_reader_leaves_old_record_and_never_removes_saved_file() {
+        let profile = TestProfile::new();
+        let id = profile.register();
+        let record = record_path(&profile, &id);
+        let dest = profile.0.join("saved.md");
+        let original = fs::read(&record).unwrap();
+        let hold = || {
+            File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&record)
+                .unwrap()
+        };
+        let reader = hold();
+        assert_eq!(
+            profile.claim(&id, &dest).err().unwrap().raw_os_error(),
+            Some(5)
+        );
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&record).unwrap(), original);
+        drop(reader);
+        let claim = profile.claim(&id, &dest).unwrap();
+        let pending = fs::read(&record).unwrap();
+        fs::write(&dest, b"once").unwrap();
+        let identity = target_identity(&dest).unwrap().unwrap();
+        let reader = hold();
+        assert_eq!(
+            claim.finish(identity, b"once").unwrap_err().raw_os_error(),
+            Some(5)
+        );
+        drop(reader);
+        assert_eq!(fs::read(&record).unwrap(), pending);
+        assert_eq!(fs::read(&dest).unwrap(), b"once");
+        assert!(profile.claim(&id, &dest).is_err());
+        assert!(
+            !fs::read_dir(record.parent().unwrap()).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|e| e == "tmp"))
+        );
+    }
+
+    #[test]
+    fn denied_replace_rejects_swapped_or_edited_record_and_stage() {
+        for stage in [false, true] {
+            for swap in [false, true] {
+                let profile = TestProfile::new();
+                let id = profile.register();
+                let record = record_path(&profile, &id);
+                let dest = profile.0.join("saved.md");
+                let original = fs::read(&record).unwrap();
+                hold_until_denied(&record, move |path, staging| {
+                    let file = if stage { staging } else { path };
+                    if swap {
+                        let old = file.with_extension("old");
+                        fs::rename(file, &old).unwrap();
+                        fs::copy(old, file).unwrap();
+                    } else {
+                        fs::write(file, b"changed").unwrap();
+                    }
+                });
+                assert!(profile.claim(&id, &dest).is_err());
+                AFTER_DENIAL.with(|hook| assert!(hook.take().is_none()));
+                assert!(!dest.exists());
+                if stage || swap {
+                    assert_eq!(fs::read(&record).unwrap(), original);
+                } else {
+                    assert_eq!(fs::read(&record).unwrap(), b"changed");
+                }
+                if stage {
+                    assert!(
+                        fs::read_dir(record.parent().unwrap()).unwrap().any(|e| e
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|e| e == "tmp"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn denial_does_not_authorize_a_changed_destination() {
+        for step in 0..3 {
+            let profile = TestProfile::new();
+            let id = profile.register();
+            let record = record_path(&profile, &id);
+            let dest = profile.0.join("saved.md");
+            let claim = (step != 0).then(|| profile.claim(&id, &dest).unwrap());
+            let old = fs::read(&record).unwrap();
+            if step == 2 {
+                fs::write(&dest, b"once").unwrap();
+            }
+            let other = dest.clone();
+            hold_until_denied(&record, move |_, _| fs::write(other, b"edit").unwrap());
+            match step {
+                0 => assert!(profile.claim(&id, &dest).is_err()),
+                1 => assert!(claim.unwrap().abort().is_err()),
+                _ => assert!(
+                    claim
+                        .unwrap()
+                        .finish(target_identity(&dest).unwrap().unwrap(), b"once")
+                        .is_err()
+                ),
+            }
+            assert_eq!(fs::read(&record).unwrap(), old);
+            assert_eq!(fs::read(&dest).unwrap(), b"edit");
+        }
+    }
+
     #[test]
     fn protected_copy_matches_canonical_parent_and_windows_ordinal_leaf() {
         let profile = TestProfile::new();
@@ -558,7 +787,7 @@ mod tests {
         assert!(claim.first());
         fs::write(claim.identified_path(), b"the saved draft").unwrap();
         let written = target_identity(claim.identified_path()).unwrap().unwrap();
-        claim.finish(written).unwrap();
+        claim.finish(written, b"the saved draft").unwrap();
         validate(&profile.0, &id).unwrap();
 
         let alias = profile.0.join("hard-link.md");
@@ -586,7 +815,7 @@ mod tests {
         let claim = profile.claim(&id, &distinct).unwrap();
         assert!(!claim.first());
         let identity = target_identity(claim.identified_path()).unwrap().unwrap();
-        claim.finish(identity).unwrap();
+        claim.finish(identity, b"the later save").unwrap();
         assert_eq!(fs::read(first).unwrap(), b"the later save");
         assert_eq!(fs::read(alias).unwrap(), b"the saved draft");
     }
