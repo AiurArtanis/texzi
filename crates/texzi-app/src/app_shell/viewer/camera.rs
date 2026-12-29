@@ -3,6 +3,7 @@
 pub(super) struct Camera {
     natural: [f32; 2],
     bounds: [f32; 2],
+    fit_limit: f32,
     pub zoom: f32,
     pub origin: [f32; 2],
 }
@@ -12,8 +13,15 @@ impl Camera {
         Self {
             natural,
             bounds: [1.; 2],
+            fit_limit: f32::INFINITY,
             zoom: 1.,
             origin: [0.; 2],
+        }
+    }
+    pub fn inline_diagram(natural: [f32; 2]) -> Self {
+        Self {
+            fit_limit: 1.25,
+            ..Self::new(natural)
         }
     }
     pub fn resize(&mut self, width: f32, height: f32) {
@@ -26,7 +34,8 @@ impl Camera {
         (self.bounds[0] / self.natural[0]).min(self.bounds[1] / self.natural[1])
     }
     pub fn fit(&mut self) {
-        self.zoom = self.fit_scale();
+        // Limit only automatic fitting. Manual zoom keeps the natural fit range.
+        self.zoom = self.fit_scale().min(self.fit_limit);
         self.origin = std::array::from_fn(|i| (self.bounds[i] - self.size(i)) / 2.);
     }
     pub fn size(self, axis: usize) -> f32 {
@@ -52,6 +61,41 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_diagram_fits_at_125_percent_but_manual_zoom_is_unrestricted_by_fit() {
+        let mut c = Camera::inline_diagram([160., 80.]);
+        c.resize(640., 320.);
+        assert_eq!((c.zoom, c.origin), (1.25, [220., 110.]));
+        let fitted = c;
+        c.zoom_at(None, 8.);
+        assert_eq!(c.zoom, 10.);
+        c.pan([10000., -10000.]);
+        assert_eq!(c.origin, [616., 24. - 800.]);
+        c.resize(640., 320.);
+        assert_eq!(c.zoom, 10.);
+        c.fit();
+        assert_eq!(c, fitted);
+        c.resize(120., 320.);
+        assert_eq!((c.zoom, c.origin), (0.75, [0., 130.]));
+        let mut image = Camera::new([160., 80.]);
+        image.resize(640., 320.);
+        assert_eq!((image.zoom, image.origin), (4., [0., 0.]));
+    }
+
+    #[test]
+    fn long_diagrams_fit_both_axes_and_keep_the_pointer_anchor() {
+        for natural in [[8192., 128.], [128., 8192.]] {
+            let mut c = Camera::inline_diagram(natural);
+            c.resize(512., 320.);
+            assert!(c.size(0) <= 512. && c.size(1) <= 320.);
+            assert!(c.size(0) == 512. || c.size(1) == 320.);
+            let anchor = [0, 1].map(|i| c.origin[i] + c.size(i) * 0.25);
+            c.zoom_at(Some(anchor), 2.);
+            for (i, p) in anchor.into_iter().enumerate() {
+                assert_eq!((p - c.origin[i]) / c.size(i), 0.25);
+            }
+        }
+    }
     #[test]
     fn cursor_keeps_the_same_pixel_at_different_display_scales() {
         for scale in [1., 1.25, 1.5, 2.] {
