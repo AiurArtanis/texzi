@@ -670,6 +670,13 @@ pub(super) fn install(palette: impl Fn() -> PaletteId + 'static) {
 pub(super) struct VisualPreferences(Signal<SystemVisuals>);
 
 impl VisualPreferences {
+    pub(super) fn contrast_colors(self) -> Option<(u32, u32, u32)> {
+        self.0
+            .get()
+            .high_contrast
+            .map(|c| (c.surface, c.text, c.highlight))
+    }
+
     #[cfg(test)]
     pub(super) fn install_menu_contrast_fixture(text: u32, disabled_text: u32) {
         let system = SystemColors {

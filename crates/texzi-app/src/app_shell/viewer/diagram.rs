@@ -2,26 +2,26 @@
 //! back into the Store is the normal revision-checked source selection.
 use super::*;
 use nsh_base::rich_editor::view::NodeViewCx;
-use texzi_markdown::mermaid::{Diagnostic, Request};
+use texzi_markdown::mermaid::{Diagnostic, DiagramTheme, Request};
 
 // NSH can replace a CodeCard when a preceding text edit changes its
 // coordinates. Retain only verified pictures within this editor mount, so a
 // remount can bind the same ImageSrc in its first commit. No cross-note keys.
 #[derive(Default)]
 struct Completed {
-    entries: std::collections::VecDeque<(bool, Rc<str>, Picture)>,
+    entries: std::collections::VecDeque<(DiagramTheme, Rc<str>, Picture)>,
 }
 impl Completed {
-    fn find(&self, dark: bool, fence: &str) -> Option<Picture> {
+    fn find(&self, theme: DiagramTheme, fence: &str) -> Option<Picture> {
         self.entries
             .iter()
-            .find(|(theme, bytes, _)| *theme == dark && bytes.as_ref() == fence)
+            .find(|(stored, bytes, _)| *stored == theme && bytes.as_ref() == fence)
             .map(|(_, _, picture)| picture.clone())
     }
-    fn keep(&mut self, dark: bool, bytes: Rc<str>, picture: Picture) {
+    fn keep(&mut self, theme: DiagramTheme, bytes: Rc<str>, picture: Picture) {
         self.entries
-            .retain(|(theme, fence, _)| *theme != dark || *fence != bytes);
-        self.entries.push_front((dark, bytes, picture));
+            .retain(|(stored, fence, _)| *stored != theme || *fence != bytes);
+        self.entries.push_front((theme, bytes, picture));
         while self.entries.len() > 24
             || self.entries.iter().map(|(_, _, p)| p.bytes).sum::<usize>() > 40 << 20
         {
@@ -33,6 +33,7 @@ impl Completed {
 #[derive(Clone)]
 struct Context {
     completed: Rc<RefCell<Completed>>,
+    visuals: Option<crate::origami::VisualPreferences>,
     shell: Weak<Shell>,
     doc: Weak<Document>,
     second: bool,
@@ -40,6 +41,7 @@ struct Context {
 pub(in crate::app_shell) fn provide(shell: &Rc<Shell>, doc: &Rc<Document>, second: bool) {
     provide_context(Context {
         completed: Default::default(),
+        visuals: use_context(),
         shell: Rc::downgrade(shell),
         doc: Rc::downgrade(doc),
         second,
@@ -50,10 +52,10 @@ pub(in crate::app_shell) fn provide(shell: &Rc<Shell>, doc: &Rc<Document>, secon
 struct Key {
     revision: u64,
     range: Range<usize>,
-    dark: bool,
+    theme: DiagramTheme,
 }
 impl Context {
-    fn enabled(&self) -> Option<(u64, bool)> {
+    fn enabled(&self) -> Option<(u64, DiagramTheme)> {
         let shell = self.shell.upgrade()?;
         let doc = self.doc.upgrade()?;
         if !doc.gate.rich_mode.get() || shell.preference(settings::MERMAID_PREVIEW) == false {
@@ -61,11 +63,16 @@ impl Context {
         }
         Some((
             doc.gate.selection_view().body_snapshot()?.revision.0,
-            dark(),
+            match self.visuals.and_then(|v| v.contrast_colors()) {
+                Some((canvas, text, highlight)) => {
+                    DiagramTheme::high_contrast(canvas, text, highlight)
+                }
+                None => DiagramTheme::palette(shell.settings.palette().key(), dark()),
+            },
         ))
     }
     fn key(&self, pos: usize) -> Option<Key> {
-        let (revision, dark) = self.enabled()?;
+        let (revision, theme) = self.enabled()?;
         self.doc
             .upgrade()?
             .gate
@@ -78,7 +85,7 @@ impl Context {
                 Some(Key {
                     revision,
                     range: b.source.clone(),
-                    dark,
+                    theme,
                 })
             })?
     }
@@ -144,7 +151,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                 }
                 let next = target.and_then(|v| {
                     let k = c.key(pos()?)?;
-                    ((k.revision, k.dark) == v).then_some(k)
+                    ((k.revision, k.theme) == v).then_some(k)
                 });
                 let _ = key.try_set(next);
             });
@@ -162,7 +169,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                 c.with_source(&k, |bytes| {
                     let fence = (bytes.len() <= texzi_markdown::mermaid::MAX_FENCE_BYTES)
                         .then(|| Rc::<str>::from(bytes));
-                    (k.dark, fence)
+                    (k.theme, fence)
                 })
             })
         }
@@ -174,6 +181,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                 .as_deref()
                 .and_then(|fence| context.completed.borrow().find(theme, fence));
             let data = signal_with(existing.map(Ok), SignalEquals::Never);
+            let name = signal(None::<&'static str>);
             let task = context.clone();
             let pos = get.clone();
             effect(move || {
@@ -205,7 +213,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                         return;
                     }
                     let Some(request) = task.with_source(&current, |bytes| {
-                        Request::new(bytes, current.range.start, current.revision, current.dark)
+                        Request::new(bytes, current.range.start, current.revision, current.theme)
                     }) else {
                         return;
                     };
@@ -224,13 +232,16 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                     .await;
                     if live()
                         && task.with_source(&current, |bytes| {
-                            req.matches(bytes, current.range.start, current.revision, current.dark)
+                            req.matches(bytes, current.range.start, current.revision, current.theme)
                         }) == Some(true)
                     {
+                        if matches!(result, Err("viewer.unsupported")) {
+                            name.set(req.diagram_name());
+                        }
                         if let (Some(fence), Ok(pic)) = (bytes, &result) {
                             task.completed
                                 .borrow_mut()
-                                .keep(current.dark, fence, pic.clone());
+                                .keep(current.theme, fence, pic.clone());
                         }
                         data.set(Some(result));
                     }
@@ -261,7 +272,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                             .items_center()
                             .justify_between()
                             .child(text("Mermaid").text_color(|| color("ink-2")))
-                            .child(button(tr("viewer.source"), move || {
+                            .child(super::surface::source_button(move || {
                                 if let Some(current) = key.get_untracked() {
                                     source.source(&current)
                                 }
@@ -272,7 +283,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                             let snap = pic.clone();
                             let show = shell.clone();
                             let id = fullscreen.clone();
-                            view().h(px(320.)).child(canvas(
+                            canvas(
                                 pic,
                                 move || {
                                     if let Some(s) = show.upgrade() {
@@ -280,20 +291,85 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                                     }
                                 },
                                 super::surface::Canvas::Embedded,
-                            ))
+                            )
                         }
-                        Some(Err("viewer.busy")) => view()
-                            .p(px(8.))
-                            .gap(px(4.))
-                            .child(text(tr("viewer.busy")).text_color(|| color("muted-readable")))
-                            .child(button(tr("viewer.reload"), move || data.set(None))),
-                        other => view().p(px(8.)).child(
-                            text(tr(other.and_then(Result::err).unwrap_or("viewer.loading")))
-                                .text_color(|| color("muted-readable")),
-                        ),
+                        state => {
+                            let code = state.and_then(Result::err).unwrap_or("viewer.loading");
+                            let (icon, tone) = match code {
+                                "viewer.loading" => ("info-help", "muted-readable"),
+                                "viewer.unsupported" => ("info-help", "iris"),
+                                "viewer.busy" | "viewer.unclosed" => {
+                                    ("warning-draft", "warning-fg")
+                                }
+                                "viewer.unsafe" => ("lock-readonly", "error-fg"),
+                                _ => ("error-octagon", "error-fg"),
+                            };
+                            let message = match (code, name.get()) {
+                                ("viewer.unsupported", Some(kind)) => crate::i18n::format(
+                                    "viewer.unsupportedType",
+                                    &[("kind", &kind)],
+                                ),
+                                ("viewer.limit", _) => tr("viewer.diagramLimit").to_owned(),
+                                _ => tr(code).to_owned(),
+                            };
+                            view()
+                                .test_id("texzi.mermaid.status")
+                                .p(px(10.))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    view()
+                                        .text_color(move || color(tone))
+                                        .child(crate::origami_icons::glyph(icon, 15.)),
+                                )
+                                .child(
+                                    text(message)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_color(|| color("ink-1")),
+                                )
+                                .child(
+                                    (code == "viewer.busy").then(|| {
+                                        button(tr("viewer.retry"), move || data.set(None))
+                                    }),
+                                )
+                        }
                     })),
             )
         })
         .into_element(),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn completed_pictures_are_scoped_to_the_full_theme_and_exact_fence() {
+    let mut cache = Completed::default();
+    let fence = "~~~mermaid\npie\n \"A\" : 2\n~~~";
+    let normal = DiagramTheme::palette("soft-ribbon", false);
+    let hc = DiagramTheme::high_contrast(0, 0xffffff, 0xffff00);
+    let diagram = Request::new(fence, 0, 1, normal).unwrap().render().unwrap();
+    let picture = decode::svg(&diagram.svg, 128).unwrap();
+    cache.keep(normal, fence.into(), picture.clone());
+    assert!(cache.find(normal, fence).is_some());
+    assert!(cache.find(normal, &fence.replace("2", "3")).is_none());
+    assert!(
+        cache
+            .find(DiagramTheme::palette("soft-ribbon", true), fence)
+            .is_none()
+    );
+    assert!(
+        cache
+            .find(DiagramTheme::palette("mist-white", false), fence)
+            .is_none()
+    );
+    assert!(cache.find(hc, fence).is_none());
+    cache.keep(hc, fence.into(), picture);
+    assert!(
+        cache
+            .find(DiagramTheme::high_contrast(0, 0xffffff, 0x00ffff), fence)
+            .is_none()
+    );
+    assert!(cache.find(normal, fence).is_some());
 }

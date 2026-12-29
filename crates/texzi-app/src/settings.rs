@@ -151,7 +151,7 @@ pub fn definition(id: &str) -> &'static Value {
                 },
                 MERMAID_PREVIEW: {
                     "id": MERMAID_PREVIEW, "category": "Markdown", "name": "Mermaid 图表预览",
-                    "description": "在富文本的 Mermaid 代码块下离线显示图表。关闭后只显示源码。",
+                    "description": "在富文本中离线预览流程图、时序图、思维导图、类图、状态图、甘特图、饼图、旅程图和 C4 图。关闭后只显示源码。",
                     "type": "boolean", "options": [{"label":"on","value":true},{"label":"off","value":false}],
                     "default": true, "apply":"立即生效", "scope":["user"]
                 },

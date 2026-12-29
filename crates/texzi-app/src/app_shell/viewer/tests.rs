@@ -441,6 +441,28 @@ fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
 }
 
 #[test]
+fn all_nine_documented_fences_mount_offline_without_changing_source() {
+    let root = sample_dir();
+    let path = root.join("examples.md");
+    let guide = include_str!("../../../../../docs/MERMAID.md").replace("\r\n", "\n");
+    let mut seen = 0;
+    for part in guide.split("```mermaid\n").skip(1) {
+        let (body, _) = part.split_once("\n```").unwrap();
+        let source = format!("```mermaid\n{body}\n```");
+        fs::write(&path, &source).unwrap();
+        mounted(path.clone(), true, seen % 2 == 1, |core, s, _| {
+            until_picture(core);
+            inspect(core, move || {
+                assert_eq!(s.current().unwrap().source.text().unwrap(), source)
+            });
+        });
+        seen += 1;
+    }
+    assert_eq!(seen, 9);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pending_diagram_is_retired_by_an_edit_and_unsupported_syntax_stays_editable() {
     use nsh_base::editor::ExternalSelections;
     let root = sample_dir();
@@ -453,7 +475,7 @@ fn pending_diagram_is_retired_by_an_edit_and_unsupported_syntax_stays_editable()
         // polling it again. It must not present the old graph.
         let doc = inspect(core, move || s.current().unwrap());
         let d = doc.clone();
-        let replacement = "~~~mermaid\npie\n  \"A\" : 1\n~~~";
+        let replacement = "~~~mermaid\nerDiagram\n A ||--|| B : relates\n~~~";
         inspect(core, move || {
             let source = d.source.sibling_source().unwrap();
             let before = source.snapshot().unwrap();
@@ -473,7 +495,9 @@ fn pending_diagram_is_retired_by_an_edit_and_unsupported_syntax_stays_editable()
         });
         let start = Instant::now();
         let mut unsupported = false;
-        let message = inspect(core, || tr("viewer.unsupported"));
+        let message = inspect(core, || {
+            crate::i18n::format("viewer.unsupportedType", &[("kind", &"erDiagram")])
+        });
         while !unsupported && start.elapsed() < Duration::from_secs(5) {
             settle_layout(core, |item| match item {
                 MountItem::Text { text, .. } if text.text == message => unsupported = true,
