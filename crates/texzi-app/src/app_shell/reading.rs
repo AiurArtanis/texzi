@@ -215,6 +215,7 @@ struct Request {
     anchor: Anchor,
     saved: Option<Saved>,
     resolved: bool,
+    split_caret: bool,
     snapshot: (u64, u64),
     top: Option<f32>,
 }
@@ -234,6 +235,7 @@ impl State {
                 anchor,
                 saved,
                 resolved: false,
+                split_caret: false,
                 snapshot: (s.revision, s.view_epoch),
                 top: None,
             }));
@@ -296,6 +298,66 @@ pub(super) fn restore_mode(doc: &Document, location: Option<(u64, usize, f32)>) 
         doc.source.snapshot().is_ok_and(|s| s.revision == revision)
             && project(doc, byte, offset).is_some_and(|a| a.restore(doc))
     })
+}
+
+/// A split creates new source viewports at different widths. Carry a
+/// document byte and an inset, never the retiring editor's scroll distance.
+pub(super) struct SplitLocation {
+    revision: u64,
+    byte: usize,
+    inset: f32,
+    caret: bool,
+}
+
+impl SplitLocation {
+    pub(super) fn capture(doc: &Document) -> Option<Self> {
+        if let Some(inset) = doc.viewport_caret_top() {
+            let snap = doc.gate.selection_view().snapshot().ok()?;
+            let byte = snap.selections.ranges.get(snap.selections.primary)?.1;
+            return Some(Self {
+                revision: snap.revision,
+                byte,
+                inset,
+                caret: true,
+            });
+        }
+        let (revision, byte, inset) = capture_mode(doc)?;
+        Some(Self {
+            revision,
+            byte,
+            inset,
+            caret: false,
+        })
+    }
+
+    pub(super) fn queue(&self, doc: &Document) {
+        let Ok(snap) = doc.source.snapshot() else {
+            return;
+        };
+        if snap.revision != self.revision || doc.displayed_rich() {
+            return;
+        }
+        let Some(anchor) = project(doc, self.byte, self.inset) else {
+            return;
+        };
+        doc.retained_scroll.set(None);
+        doc.source_anchor.set(None);
+        doc.reading.pending.replace(Some(Request {
+            anchor,
+            saved: None,
+            resolved: true,
+            split_caret: self.caret
+                && snap
+                    .selections
+                    .ranges
+                    .get(snap.selections.primary)
+                    .is_some_and(|range| range.1 == self.byte),
+            snapshot: (snap.revision, snap.view_epoch),
+            // Both newly mounted editors start at zero. A different first
+            // observation means someone has already moved this view.
+            top: Some(0.),
+        }));
+    }
 }
 
 /// One anchor per mounted view. A changed scroll, a changed selection, or
@@ -427,6 +489,13 @@ pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
             .is_some_and(|previous| (top - previous).abs() > 0.5)
         {
             return false;
+        }
+        if request.split_caret
+            && let Some(api) = doc.reference.api::<EditorApi>()
+        {
+            // A lower pane can be shorter than the old caret inset.
+            api.reveal_primary_caret(Some(y(&anchor)));
+            return true;
         }
         if anchor.restore(doc) {
             doc.retained_scroll.set(None);

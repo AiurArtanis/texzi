@@ -3571,6 +3571,10 @@ impl Shell {
         let Some(doc) = self.current() else {
             return;
         };
+        // The projection belongs to the retiring rich view. Capture the
+        // model location before to_source transfers the selection.
+        let remount = doc.displayed_rich() || self.split_down.get_untracked() != down;
+        let location = reading::SplitLocation::capture(&doc);
         if doc.gate.rich_mode.get() {
             doc.gate.to_source();
             if doc.gate.rich_mode.get() {
@@ -3578,7 +3582,14 @@ impl Shell {
                 return;
             }
         }
-        if self.mount_split(&doc, down).is_some() {
+        if let Some(second) = self.mount_split(&doc, down) {
+            if let Some(location) = location {
+                // An existing source editor already handles its own reflow.
+                if remount {
+                    location.queue(&doc);
+                }
+                location.queue(&second);
+            }
             self.recovery_split.borrow_mut().take();
             self.second_active.set(true);
             self.notice.set(SAME_DOCUMENT_SPLIT_NOTICE.into());
