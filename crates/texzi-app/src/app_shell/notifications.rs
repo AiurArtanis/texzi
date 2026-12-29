@@ -115,13 +115,14 @@ struct Entry {
 
 #[derive(Clone, Default, PartialEq)]
 struct Presentation {
+    single_reading: bool,
     visible: Vec<u64>,
     layout: Vec<u64>,
     overflow: usize,
     collapsed: bool,
     all: usize,
     detail: Vec<(u64, u32, bool)>,
-    file_timers: Vec<(u64, Option<Instant>, Option<Duration>)>,
+    countdowns: Vec<(u64, Option<Instant>, Option<Duration>)>,
 }
 
 #[derive(Default)]
@@ -246,6 +247,7 @@ impl Queue {
         let page = &self.entries[self.visible_range()];
         let layout: Vec<_> = page.iter().map(|entry| entry.id).collect();
         Presentation {
+            single_reading: self.entries.len() == 1 && self.entries[0].notice.key == READING,
             visible: if self.obscured {
                 Vec::new()
             } else {
@@ -255,7 +257,7 @@ impl Queue {
             overflow: self.entries.len() - page.len(),
             collapsed: self.obscured || self.limit == 0,
             all: self.entries.len(),
-            file_timers: page
+            countdowns: page
                 .iter()
                 .filter(|e| matches!(e.notice.key, FILE_ERROR | READING))
                 .map(|e| (e.id, e.deadline, e.remaining))
@@ -302,8 +304,8 @@ impl Center {
                 key: READING,
                 scope: None,
                 severity: Severity::Warning,
-                title: crate::i18n::text("reading.approximateTitle").into(),
-                body: crate::i18n::text(READING).into(),
+                title: crate::i18n::Message::Resource("reading.approximateTitle"),
+                body: crate::i18n::Message::Resource(READING),
                 action: None,
             });
         });
@@ -674,7 +676,7 @@ fn card(
     let countdown = (file_error || reading).then(|| {
         let display = center.display;
         let clock =
-            computed(move || display.with(|p| p.file_timers.iter().find(|t| t.0 == id).copied()));
+            computed(move || display.with(|p| p.countdowns.iter().find(|t| t.0 == id).copied()));
         effect(move || {
             if nsh_core::element::reduce_motion() {
                 return;
@@ -706,7 +708,13 @@ fn card(
             .left(px(0.))
             .bottom(px(0.))
             .h(px(2.5))
-            .w(move || relative(fraction.get()))
+            .w(move || {
+                relative(if reading && nsh_core::element::reduce_motion() {
+                    0.
+                } else {
+                    fraction.get()
+                })
+            })
             .bg(move || color(if reading { "warning-fg" } else { "error-fg" }))
             .pointer_events(PointerEvents::None)
             .accessible(false)
@@ -844,9 +852,11 @@ fn card(
                 .child(reading.then(|| {
                     text(move || {
                         let paused = display
-                            .with(|p| p.file_timers.iter().any(|t| t.0 == id && t.1.is_none()));
+                            .with(|p| p.countdowns.iter().any(|t| t.0 == id && t.1.is_none()));
                         if paused {
                             crate::i18n::text("reading.paused").to_owned()
+                        } else if nsh_core::element::reduce_motion() {
+                            crate::i18n::text("reading.automatic").to_owned()
                         } else {
                             let seconds = (fraction.get() * ttl.as_secs_f32()).ceil() as u32;
                             crate::i18n::format("reading.countdown", &[("seconds", &seconds)])
@@ -990,7 +1000,13 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
         .test_id("texzi.notifications.stack")
         .absolute()
         .right(px(EDGE))
-        .bottom(px(metric("status") + EDGE))
+        .bottom(move || {
+            px(if display.with(|p| p.single_reading) {
+                36_f32.max(metric("status"))
+            } else {
+                metric("status") + EDGE
+            })
+        })
         .w(move || px(lane_width(client.get().0)))
         .max_h(move || px((client.get().1 - metric("status") - EDGE * 2.0).max(0.0)))
         .z_index(8)
@@ -1218,6 +1234,26 @@ mod tests {
     }
 
     #[test]
+    fn queued_reading_hint_follows_the_current_language_without_reposting() {
+        use crate::i18n::{Language, text};
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let locale = global::<Language>();
+        let center = Center::new();
+        center.reading_hint();
+        let id = center.queue.borrow().entries[0].id;
+        let notice = center.notice(id).unwrap();
+        let original = notice.title.render();
+        locale.set(Language::English);
+        assert_ne!(notice.title.render(), original);
+        assert_eq!(notice.title.render(), text("reading.approximateTitle"));
+        assert_eq!(notice.body.render(), text(READING));
+        assert_eq!(center.queue.borrow().entries[0].id, id);
+        locale.set(Language::Chinese);
+        assert_eq!(notice.title.render(), original);
+    }
+
+    #[test]
     fn reading_hint_pauses_and_stale_close_cannot_remove_a_new_hint() {
         let start = now();
         let at = |sec| start + Duration::from_secs(sec);
@@ -1231,6 +1267,7 @@ mod tests {
             n
         };
         q.insert(hint());
+        assert!(q.state().single_reading);
         q.restore_deadlines(start);
         assert_eq!(q.next_deadline(), Some(at(5)));
         q.entries[0].hovered = true;
@@ -1248,6 +1285,9 @@ mod tests {
         assert_eq!(q.next_deadline(), Some(at(19)));
         q.expire(at(19));
         assert!(q.entries.is_empty());
+        q.insert(hint());
+        q.insert(notice(Severity::Error, "saved", "detail", None));
+        assert!(!q.state().single_reading);
     }
 
     #[test]

@@ -792,8 +792,24 @@ fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
     inspect(&mut core, |s| {
         assert_eq!(reading::hint(&s), crate::i18n::text("reading.approximate"));
         assert!(!s.current().unwrap().needs_close_confirmation());
+        assert_eq!(
+            s.notifications.reading_body(),
+            crate::i18n::text("reading.approximate")
+        );
+        assert_ne!(
+            workbench_status(&s).0,
+            crate::i18n::text("reading.approximate")
+        );
         s.activate_primary(fixture_document(&s, FIRST).id);
         assert_ne!(reading::hint(&s), crate::i18n::text("reading.approximate"));
+    });
+    mounts.pump(&mut core);
+    inspect(&mut core, |s| {
+        assert!(s.reading_notice.get().is_none());
+        assert!(
+            s.notifications.reading_body().is_empty(),
+            "the inactive hint must leave the actual queue"
+        );
     });
     TEST_SHELL.set(None);
 }
