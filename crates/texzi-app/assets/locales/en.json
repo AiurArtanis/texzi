@@ -294,7 +294,7 @@
   "command.texzi.navigation.forward": "Go Forward",
   "command.texzi.navigation.gotoLine": "Go to Line or Column",
   "command.texzi.navigation.quickOpen": "Quick Open File",
-  "command.texzi.navigation.spotlight": "Open Command Palette (Spotlight)",
+  "command.texzi.navigation.spotlight": "Open Command Palette",
   "command.texzi.navigation.toggleOutline": "Toggle Outline or Minimap",
   "command.texzi.performance.reassessDocument": "Reassess Document Mode",
   "command.texzi.recovery.open": "Open Recovery Center",
