@@ -149,17 +149,32 @@ impl Drop for Mounted {
 }
 impl Mounted {
     fn start(disk: &str, rt: Rc<tokio::runtime::Runtime>) -> Self {
-        let file = wiki_picture_tests::paths().map(|p| p.0).unwrap_or_else(|| {
-            std::env::temp_dir().join(format!(
-                "texzi-fold-{}-{}.md",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ))
-        });
-        fs::write(&file, disk).unwrap();
+        let file = if let Some((file, _)) = wiki_picture_tests::paths() {
+            fs::write(&file, disk).unwrap();
+            file
+        } else {
+            use std::{
+                io::Write,
+                sync::atomic::{AtomicU64, Ordering},
+            };
+            // Multiple mounted fixtures can observe the same Windows clock tick.
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let file = std::env::temp_dir().join(format!(
+                    "texzi-fold-{}-{}.md",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed),
+                ));
+                match fs::File::create_new(&file) {
+                    Ok(mut output) => {
+                        output.write_all(disk.as_bytes()).unwrap();
+                        break file;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create fold fixture: {error}"),
+                }
+            }
+        };
         let receipt = std::env::var_os("TEXZI_OUTLINE_RECEIPTS").map(|root| {
             let thread = std::thread::current();
             let case = thread.name().unwrap().rsplit("::").next().unwrap();
