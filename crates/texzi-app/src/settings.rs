@@ -764,6 +764,29 @@ mod tests {
     }
 
     #[test]
+    fn automatic_child_obeys_explicit_opt_out_and_keeps_malformed_settings_intact() {
+        let path = std::env::temp_dir().join(format!(
+            "texzi-auto-settings-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let original = b"{invalid";
+        fs::write(&path, original).unwrap();
+        assert!(restore_enabled_at(&path));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        for enabled in [false, true] {
+            let bytes = serde_json::to_vec(&json!({"user":{(RESTORE): enabled}})).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(restore_enabled_at(&path), enabled);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn legacy_quiet_layout_falls_back_without_changing_existing_settings() {
         let legacy = json!({
             "version": 1,
@@ -1409,16 +1432,17 @@ impl PendingWrite {
     }
 }
 
-pub(crate) fn automatic_restore_enabled() -> io::Result<bool> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return Ok(false);
-    };
-    Ok(effective(
-        &read(&PathBuf::from(base).join("texzi").join("settings.json"))?,
-        RESTORE,
-        None,
-    )
-    .0 == true)
+pub(crate) fn automatic_restore_enabled() -> bool {
+    std::env::var_os("LOCALAPPDATA").is_some_and(|base| {
+        restore_enabled_at(&PathBuf::from(base).join("texzi").join("settings.json"))
+    })
+}
+
+fn restore_enabled_at(path: &Path) -> bool {
+    // Match a fresh Settings instance. Its refresh reports a read error
+    // without replacing the initial defaults or modifying the broken file.
+    let data = read(path).unwrap_or_else(|_| empty());
+    effective(&data, RESTORE, None).0 == true
 }
 
 impl Settings {

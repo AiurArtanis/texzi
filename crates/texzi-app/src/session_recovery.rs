@@ -937,9 +937,24 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
+    fn restart_mode(mode: StartupMode, replaced: Option<u32>) -> StartupMode {
+        match (mode, replaced) {
+            (StartupMode::Automatic(_), Some(_)) => StartupMode::RestoreAll,
+            (mode, _) => mode,
+        }
+    }
+
     pub(crate) fn prepare(mode: StartupMode) -> io::Result<Option<Self>> {
+        Self::prepare_for(mode, nsh_core::restart::wait_for_pid())
+    }
+
+    fn prepare_for(mode: StartupMode, replaced: Option<u32>) -> io::Result<Option<Self>> {
+        // NSH replays the original argv before the platform waits for the
+        // replaced process. A queued child request is only valid on its first
+        // launch. Re-select after the wait, when the previous lease is gone.
+        let mode = Self::restart_mode(mode, replaced);
         let prepared = if let StartupMode::Automatic(child) = &mode {
-            if !settings::automatic_restore_enabled()? {
+            if !settings::automatic_restore_enabled() {
                 return Ok(None);
             }
             let Some(directory) = recovery_directory() else {
@@ -2246,6 +2261,39 @@ mod tests {
 
     fn queued_draft(dir: &Path, id: &str) -> Option<RecoveryStartup> {
         claim_child(dir, &RecoveryChild::Draft(id.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn native_replacement_defers_automatic_children_until_the_platform_wait() {
+        use crate::workspace::parse_gui_args;
+        for child in [
+            RecoveryChild::Draft("301".into()),
+            RecoveryChild::Recent("302".into()),
+        ] {
+            let parsed = parse_gui_args([child.argument().into()]).unwrap();
+            assert_eq!(
+                Launch::restart_mode(parsed.clone(), None),
+                StartupMode::Automatic(child)
+            );
+            let launch = Launch::prepare_for(parsed, Some(123))
+                .unwrap()
+                .expect("must reach platform wait");
+            assert_eq!(launch.mode, StartupMode::RestoreAll);
+            assert!(launch.prepared.lock().unwrap().is_none());
+        }
+        for args in [
+            vec!["--texzi-restore-window=301"],
+            vec!["--texzi-restore-window=draft:301", "notes.md"],
+            vec![NEW_WINDOW],
+            vec!["--workspace", "folder"],
+        ] {
+            let parsed = parse_gui_args(args.into_iter().map(OsString::from)).unwrap();
+            let launch = Launch::prepare_for(parsed.clone(), Some(123))
+                .unwrap()
+                .unwrap();
+            assert_eq!(launch.mode, parsed);
+            assert!(launch.prepared.lock().unwrap().is_none());
+        }
     }
 
     #[test]
