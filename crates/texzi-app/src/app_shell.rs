@@ -7750,12 +7750,6 @@ fn localized_status(message: &str) -> &str {
 fn workbench_status(document: &Shell) -> (String, &'static str) {
     let mut message = document.notice.get();
     let current = document.current();
-    if message.is_empty()
-        && let Some(notice) = document.reading_notice.get()
-        && current.as_ref().is_some_and(|d| notice.matches(d))
-    {
-        message = crate::i18n::text("reading.approximate").into();
-    }
     if message == text_transform_panel::UNDO_NOTICE
         && !current.as_ref().is_some_and(|doc| {
             document

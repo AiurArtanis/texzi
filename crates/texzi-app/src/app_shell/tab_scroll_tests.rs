@@ -708,10 +708,7 @@ fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
             d.reading.queue(&d, anchor, Some(saved.clone()));
             assert!(d.reference.api::<EditorApi>().is_none());
             assert!(!reading::resume(&s, &d));
-            assert_ne!(
-                workbench_status(&s).0,
-                crate::i18n::text("reading.approximate")
-            );
+            assert_ne!(reading::hint(&s), crate::i18n::text("reading.approximate"));
             (saved, selection)
         }
     });
@@ -751,10 +748,7 @@ fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
         );
         assert!(!reading::resume(&s, &bad));
         assert!(bad.reading.waiting(&bad).is_none());
-        assert_eq!(
-            workbench_status(&s).0,
-            crate::i18n::text("reading.approximate")
-        );
+        assert_eq!(reading::hint(&s), crate::i18n::text("reading.approximate"));
         bad.reading.queue(
             &bad,
             Anchor::Source {
@@ -766,10 +760,7 @@ fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
         );
         assert!(!reading::resume(&s, &bad));
         assert!(bad.reading.waiting(&bad).is_some());
-        assert_ne!(
-            workbench_status(&s).0,
-            crate::i18n::text("reading.approximate")
-        );
+        assert_ne!(reading::hint(&s), crate::i18n::text("reading.approximate"));
         bad.source.go_to_line_column(2, 1).unwrap();
         assert!(!reading::resume(&s, &bad));
         assert!(bad.reading.waiting(&bad).is_none());
@@ -791,10 +782,7 @@ fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
         );
         assert!(!reading::resume(&s, &rich));
         assert!(rich.reading.waiting(&rich).is_none());
-        assert_eq!(
-            workbench_status(&s).0,
-            crate::i18n::text("reading.approximate")
-        );
+        assert_eq!(reading::hint(&s), crate::i18n::text("reading.approximate"));
         let changed = body.replace("段落100 中间🙂\n", "");
         let next = s.add_with_mode(NativeView::fixture(&changed), None, Some(false));
         next.reading.queue(&next, anchor, Some(saved));
@@ -802,16 +790,10 @@ fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
     });
     mounts.pump(&mut core);
     inspect(&mut core, |s| {
-        assert_eq!(
-            workbench_status(&s).0,
-            crate::i18n::text("reading.approximate")
-        );
+        assert_eq!(reading::hint(&s), crate::i18n::text("reading.approximate"));
         assert!(!s.current().unwrap().needs_close_confirmation());
         s.activate_primary(fixture_document(&s, FIRST).id);
-        assert_ne!(
-            workbench_status(&s).0,
-            crate::i18n::text("reading.approximate")
-        );
+        assert_ne!(reading::hint(&s), crate::i18n::text("reading.approximate"));
     });
     TEST_SHELL.set(None);
 }

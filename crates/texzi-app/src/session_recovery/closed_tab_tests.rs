@@ -1224,9 +1224,7 @@ fn failed_real_recovery_write_keeps_the_two_live_drafts_and_neighbour_untouched(
 
 #[test]
 fn reading_restore_never_overwrites_other_status_or_carries_a_failure_to_another_tab() {
-    use crate::app_shell::{
-        reading, workbench_status, workspace_motion::PortableReadingAnchor as Anchor,
-    };
+    use crate::app_shell::{reading, workspace_motion::PortableReadingAnchor as Anchor};
     let mut workbench = Workbench::new();
     workbench.in_shell(|shell| {
         let current = tab(shell, B);
@@ -1251,12 +1249,12 @@ fn reading_restore_never_overwrites_other_status_or_carries_a_failure_to_another
         shell.notice.set(String::new());
         failed();
         assert_eq!(
-            workbench_status(shell).0,
+            reading::hint(shell),
             crate::i18n::text("reading.approximate")
         );
         shell.activate_primary(other.id);
         assert_ne!(
-            workbench_status(shell).0,
+            reading::hint(shell),
             crate::i18n::text("reading.approximate")
         );
         assert_eq!(tabs(shell), before);

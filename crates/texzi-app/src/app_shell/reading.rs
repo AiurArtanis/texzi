@@ -278,6 +278,9 @@ pub(super) fn watch_notice(shell: &Rc<Shell>) {
                 previous.matches(&d)
             })
         {
+            shell
+                .notifications
+                .dismiss_source(super::notifications::READING);
             shell.reading_notice.set(None);
         }
     });
@@ -354,6 +357,9 @@ pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
             .as_ref()
             .is_some_and(|notice| std::ptr::eq(notice.owner.as_ptr(), doc))
     }) {
+        shell
+            .notifications
+            .dismiss_source(super::notifications::READING);
         shell.reading_notice.set(None);
     }
     if doc.source.is_composing()
@@ -376,6 +382,7 @@ pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
             if let Some(active) = shell.current().filter(|d| std::ptr::eq(d.as_ref(), doc))
                 && shell.notice.with(String::is_empty)
             {
+                shell.notifications.reading_hint();
                 shell.reading_notice.set(Some(Notice {
                     owner: Rc::downgrade(&active),
                     snapshot: request.snapshot,
@@ -642,5 +649,18 @@ mod tests {
         assert!(!stored.contains("段落"));
         assert_eq!(place, serde_json::from_str(&stored).unwrap());
         assert!(Place::at(&body(original), at - 1, &entries(original), true).is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn hint(shell: &Shell) -> String {
+    if shell
+        .reading_notice
+        .get()
+        .is_some_and(|n| shell.current().is_some_and(|d| n.matches(&d)))
+    {
+        shell.notifications.reading_body()
+    } else {
+        String::new()
     }
 }

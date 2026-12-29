@@ -19,6 +19,8 @@ use std::{
 
 const FILE_ERROR: &str = "workbench.file-error";
 const FILE_TTL: Duration = Duration::from_secs(6);
+pub(super) const READING: &str = "reading.approximate";
+const READING_TTL: Duration = Duration::from_secs(5);
 const EDGE: f32 = 12.0;
 const CARET_CLEARANCE: f32 = 96.0;
 const REOPEN_CLEARANCE: f32 = 8.0;
@@ -170,6 +172,8 @@ impl Queue {
             focused: false,
             remaining: if notice.key == FILE_ERROR {
                 Some(FILE_TTL)
+            } else if notice.key == READING {
+                Some(READING_TTL)
             } else {
                 notice.severity.lifetime(notice.action.is_some())
             },
@@ -253,7 +257,7 @@ impl Queue {
             all: self.entries.len(),
             file_timers: page
                 .iter()
-                .filter(|e| e.notice.key == FILE_ERROR)
+                .filter(|e| matches!(e.notice.key, FILE_ERROR | READING))
                 .map(|e| (e.id, e.deadline, e.remaining))
                 .collect(),
             detail: page
@@ -287,6 +291,33 @@ impl Center {
             scheduled: Cell::new(None),
             generation: Cell::new(0),
         })
+    }
+
+    // Never append a reading hint to notification history. Queue IDs isolate
+    // close events and timers from a later restore, even on the same document.
+    pub(super) fn reading_hint(self: &Rc<Self>) {
+        self.change(|q| {
+            q.entries.retain(|e| e.notice.key != READING);
+            q.insert(Notice {
+                key: READING,
+                scope: None,
+                severity: Severity::Warning,
+                title: crate::i18n::text("reading.approximateTitle").into(),
+                body: crate::i18n::text(READING).into(),
+                action: None,
+            });
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn reading_body(&self) -> String {
+        self.queue
+            .borrow()
+            .entries
+            .iter()
+            .find(|e| e.notice.key == READING)
+            .map(|e| e.notice.body.render())
+            .unwrap_or_default()
     }
 
     pub(super) fn file_error(self: &Rc<Self>, title: &str, message: &str) {
@@ -637,8 +668,10 @@ fn card(
                     }),
             )
     });
-    let countdown = file_error.then(|| {
-        let fraction = signal(1.0);
+    let reading = notice.key == READING;
+    let ttl = if reading { READING_TTL } else { FILE_TTL };
+    let fraction = signal(1.0);
+    let countdown = (file_error || reading).then(|| {
         let display = center.display;
         let clock =
             computed(move || display.with(|p| p.file_timers.iter().find(|t| t.0 == id).copied()));
@@ -650,7 +683,7 @@ fn card(
                 return;
             };
             let Some(end) = deadline else {
-                fraction.set(remaining.unwrap_or_default().as_secs_f32() / FILE_TTL.as_secs_f32());
+                fraction.set(remaining.unwrap_or_default().as_secs_f32() / ttl.as_secs_f32());
                 return;
             };
             spawn(async move {
@@ -660,8 +693,7 @@ fn card(
                         break;
                     }
                     let left = end.saturating_duration_since(now());
-                    if !fraction
-                        .try_set((left.as_secs_f32() / FILE_TTL.as_secs_f32()).clamp(0., 1.))
+                    if !fraction.try_set((left.as_secs_f32() / ttl.as_secs_f32()).clamp(0., 1.))
                         || left.is_zero()
                     {
                         break;
@@ -675,7 +707,7 @@ fn card(
             .bottom(px(0.))
             .h(px(2.5))
             .w(move || relative(fraction.get()))
-            .bg(|| color("error-fg"))
+            .bg(move || color(if reading { "warning-fg" } else { "error-fg" }))
             .pointer_events(PointerEvents::None)
             .accessible(false)
     });
@@ -790,11 +822,16 @@ fn card(
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    view()
-                        .text_color(move || color(severity.tone()))
-                        .child(crate::origami_icons::glyph(severity.icon(), 14.0)),
-                )
+                .child(view().text_color(move || color(severity.tone())).child(
+                    crate::origami_icons::glyph(
+                        if reading {
+                            "info-help"
+                        } else {
+                            severity.icon()
+                        },
+                        if reading { 16. } else { 14. },
+                    ),
+                ))
                 .child(
                     text(title.clone())
                         .font_weight(FontWeight::SEMIBOLD)
@@ -802,8 +839,23 @@ fn card(
                         .text_overflow(EllipsizeMode::Tail)
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_color(|| color("ink-1")),
+                        .text_color(move || color(if reading { "warning-fg" } else { "ink-1" })),
                 )
+                .child(reading.then(|| {
+                    text(move || {
+                        let paused = display
+                            .with(|p| p.file_timers.iter().any(|t| t.0 == id && t.1.is_none()));
+                        if paused {
+                            crate::i18n::text("reading.paused").to_owned()
+                        } else {
+                            let seconds = (fraction.get() * ttl.as_secs_f32()).ceil() as u32;
+                            crate::i18n::format("reading.countdown", &[("seconds", &seconds)])
+                        }
+                    })
+                    .text_size(px(10.5))
+                    .number_of_lines(1)
+                    .text_color(|| color("muted-readable"))
+                }))
                 .child(when(
                     move || details.get().0 > 1,
                     move || {
@@ -1163,6 +1215,39 @@ mod tests {
         assert_eq!(queue.state().visible, expanded.visible);
         assert_eq!(queue.state().detail, expanded.detail);
         assert_eq!(queue.next_deadline(), Some(at(13500)));
+    }
+
+    #[test]
+    fn reading_hint_pauses_and_stale_close_cannot_remove_a_new_hint() {
+        let start = now();
+        let at = |sec| start + Duration::from_secs(sec);
+        let mut q = Queue {
+            limit: 3,
+            ..Default::default()
+        };
+        let hint = || {
+            let mut n = notice(Severity::Warning, "reading", "detail", None);
+            n.key = READING;
+            n
+        };
+        q.insert(hint());
+        q.restore_deadlines(start);
+        assert_eq!(q.next_deadline(), Some(at(5)));
+        q.entries[0].hovered = true;
+        q.restore_deadlines(at(2));
+        q.expire(at(12));
+        q.entries[0].hovered = false;
+        q.restore_deadlines(at(12));
+        assert_eq!(q.next_deadline(), Some(at(15)));
+        let old = q.entries[0].id;
+        q.remove(old);
+        q.insert(hint());
+        q.restore_deadlines(at(14));
+        q.remove(old);
+        q.expire(at(15));
+        assert_eq!(q.next_deadline(), Some(at(19)));
+        q.expire(at(19));
+        assert!(q.entries.is_empty());
     }
 
     #[test]
