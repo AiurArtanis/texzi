@@ -371,11 +371,30 @@ pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
     {
         return false;
     }
-    let anchor = match if request.resolved {
+    let resolved = if request.resolved {
         Ok(request.anchor.clone())
     } else {
         resolve(doc, &request)
-    } {
+    };
+    let anchor = match resolved.and_then(|anchor| {
+        // Old records can predate the current file contents. A block atom
+        // cannot start inside a textblock, even when its lines are culled.
+        if let Anchor::Rich {
+            position,
+            downstream: None,
+            ..
+        } = &anchor
+            && let Some(api) = doc.rich_reference.api::<RichEditorApi>()
+            && api
+                .selection_state()
+                .doc()
+                .resolve(*position)
+                .is_ok_and(|p| p.parent().is_textblock())
+        {
+            return Err(Failure::InvalidPosition);
+        }
+        Ok(anchor)
+    }) {
         Ok(a) => a,
         Err(reason) => {
             log::debug!("reading recovery: {reason:?}");

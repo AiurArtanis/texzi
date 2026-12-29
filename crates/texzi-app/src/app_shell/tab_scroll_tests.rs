@@ -898,12 +898,37 @@ thread_local! {
 #[component]
 fn RichRecoveryWorkbench() -> impl IntoElement {
     let shell = Shell::new();
+    if RECOVERY_ROWS.get() == 0 {
+        let old = shell.add_with_mode(NativeView::fixture("first"), Some(FIRST.into()), Some(true));
+        let d = shell.add_with_mode(
+            NativeView::fixture("# Heading\n\nrestored paragraph\n"),
+            Some(SECOND.into()),
+            Some(true),
+        );
+        shell.activate_primary(old.id);
+        d.reading.queue(
+            &d,
+            workspace_motion::PortableReadingAnchor::Rich {
+                position: 1,
+                downstream: None,
+                offset: 3.,
+            },
+            None,
+        );
+        shell.activate_primary(d.id);
+        TEST_SHELL.set(Some(shell.clone()));
+        return render_shell(shell);
+    }
     let body = (0..RECOVERY_ROWS.get())
         .map(|i| format!("Anchor {i:03} 资料位置核对🧭"))
         .collect::<Vec<_>>()
         .join("\n\n");
     let anchor = workspace_motion::PortableReadingAnchor::Rich {
-        position: 1576,
+        position: if RECOVERY_ROWS.get() == 420 {
+            21 * 350 + 1
+        } else {
+            1576
+        },
         downstream: Some(true),
         offset: 0.,
     };
@@ -927,6 +952,11 @@ fn projected_rich_paragraph_reaches_the_viewport_with_selection_at_start() {
 #[test]
 fn projected_rich_paragraph_in_a_windowed_document() {
     check_projection(420);
+}
+
+#[test]
+fn legacy_atom_on_a_heading_is_not_a_late_layout() {
+    check_projection(0);
 }
 
 fn check_projection(rows: usize) {
@@ -980,7 +1010,17 @@ fn check_projection(rows: usize) {
             }),
             api.reading_anchor().map(|a| a.position())
         );
-        assert_eq!(api.reading_anchor().unwrap().position(), 1582);
+        if rows == 0 {
+            assert_eq!(
+                reading::hint(&shell),
+                crate::i18n::text("reading.approximate")
+            );
+            return;
+        }
+        assert_eq!(
+            api.reading_anchor().unwrap().position(),
+            if rows == 420 { 21 * 350 + 7 } else { 1582 }
+        );
     });
     TEST_SHELL.set(None);
 }
