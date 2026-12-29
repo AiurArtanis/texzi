@@ -736,6 +736,7 @@ struct Shell {
     toolbox_width: Signal<Option<f32>>,
     compact_drawer: Signal<bool>,
     notice: Signal<String>,
+    reading_notice: Signal<Option<reading::Notice>>,
     notifications: Rc<notifications::Center>,
     panel: Signal<String>,
     line_endings_target: Cell<Option<(u64, bool)>>,
@@ -1301,6 +1302,7 @@ impl Shell {
             compact_drawer: signal(false),
             toolbox_width: signal(None),
             notice: signal(String::new()),
+            reading_notice: signal_with(None, SignalEquals::Never),
             notifications: notifications::Center::new(),
             panel: signal(String::new()),
             line_endings_target: Cell::new(None),
@@ -1425,6 +1427,7 @@ impl Shell {
             );
         effect(move || set_color_scheme(theme.get()));
         auto_save::install(&s);
+        reading::watch_notice(&s);
         s.watch_draft_close_focus();
         let split = s.split.clone();
         let notice = s.notice.clone();
@@ -7742,6 +7745,12 @@ fn localized_status(message: &str) -> &str {
 fn workbench_status(document: &Shell) -> (String, &'static str) {
     let mut message = document.notice.get();
     let current = document.current();
+    if message.is_empty()
+        && let Some(notice) = document.reading_notice.get()
+        && current.as_ref().is_some_and(|d| notice.matches(d))
+    {
+        message = crate::i18n::text("reading.approximate").into();
+    }
     if message == text_transform_panel::UNDO_NOTICE
         && !current.as_ref().is_some_and(|doc| {
             document

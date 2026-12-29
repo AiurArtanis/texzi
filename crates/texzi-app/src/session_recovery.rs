@@ -67,18 +67,26 @@ impl EditorView {
         let displayed = doc.displayed_rich();
         let rich = doc.pending_mode.get().unwrap_or(displayed)
             && doc.source.disk_len() <= super::large_file::SOURCE_ONLY_BYTES;
-        let reading_anchor = (!doc.restoring_rich.get() || displayed == rich)
-            .then(|| super::workspace_motion::PortableReadingAnchor::capture_for_recovery(doc))
-            .flatten();
+        let (reading_anchor, reading_place) = if let Some((anchor, saved)) =
+            doc.reading.waiting(doc).filter(|_| displayed == rich)
+        {
+            (Some(anchor), saved)
+        } else {
+            let reading_anchor = (!doc.restoring_rich.get() || displayed == rich)
+                .then(|| super::workspace_motion::PortableReadingAnchor::capture_for_recovery(doc))
+                .flatten();
+            let place = reading_anchor
+                .as_ref()
+                .and_then(|a| super::reading::Saved::capture(doc, a));
+            (reading_anchor, place)
+        };
         Self {
             rich,
             wrap: doc.wrap.get(),
             tabs: doc.tab_size.get(),
             selection: doc.gate.recovery_selection().map(|s| (s.ranges, s.primary)),
             zoom_percent: (doc.page_zoom.percent() != 100).then(|| doc.page_zoom.percent()),
-            reading_place: reading_anchor
-                .as_ref()
-                .and_then(|a| super::reading::Saved::capture(doc, a)),
+            reading_place,
             reading_anchor,
             scroll: (displayed == rich)
                 .then(|| recovery_scroll_position(doc))
@@ -141,7 +149,7 @@ impl EditorView {
         if rich == self.rich
             && let Some(anchor) = self.reading_anchor.clone()
         {
-            doc.reading.queue(anchor, self.reading_place.clone());
+            doc.reading.queue(doc, anchor, self.reading_place.clone());
         }
         doc.wrap.set(self.wrap);
         doc.tab_size

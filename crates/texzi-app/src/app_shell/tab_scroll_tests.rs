@@ -664,3 +664,154 @@ fn existing_receiver_preserves_source_viewport_after_first_layout() {
         assert_eq!(inspect(&mut to, sample), before);
     }
 }
+
+#[test]
+fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
+    use workspace_motion::PortableReadingAnchor as Anchor;
+    TEST_RICH.set(false);
+    TEST_SPLIT.set(None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(800.), px(560.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<TabScrollWorkbench>(|| ()));
+    let mut mounts = Mounts {
+        apply_initial: true,
+        ..Default::default()
+    };
+    mounts.pump(&mut core);
+    let body = (0..200)
+        .map(|i| format!("段落{i} 中间🙂"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let anchor = Anchor::Source {
+        line: 100,
+        column: 0,
+        offset: 0.,
+    };
+    let (saved, selection) = inspect(&mut core, {
+        let body = body.clone();
+        let anchor = anchor.clone();
+        move |s| {
+            let d = s.add_with_mode(NativeView::fixture(&body), None, Some(false));
+            s.activate_primary(d.id);
+            let saved = reading::Saved::capture(&d, &anchor).unwrap();
+            let selection = d.gate.recovery_selection().unwrap();
+            d.reading.queue(&d, anchor, Some(saved.clone()));
+            assert!(d.reference.api::<EditorApi>().is_none());
+            assert!(!reading::resume(&s, &d));
+            assert_ne!(
+                workbench_status(&s).0,
+                crate::i18n::text("reading.approximate")
+            );
+            (saved, selection)
+        }
+    });
+    mounts.pump(&mut core);
+    for &(id, offset) in &mounts.scrolls {
+        if offset.y > px(0.) {
+            acknowledge_scroll(&mut core, id, offset);
+        }
+    }
+    mounts.pump(&mut core);
+    inspect(&mut core, move |s| {
+        let d = s.current().unwrap();
+        let api = d.reference.api::<EditorApi>().unwrap();
+        assert!(
+            api.viewport_row_top(nsh_base::editor::EditorPosition::new(100, 0))
+                .unwrap()
+                .abs()
+                < 1.
+        );
+        assert_eq!(
+            d.gate.recovery_selection().unwrap().ranges,
+            selection.ranges
+        );
+        assert!(!d.needs_close_confirmation());
+        assert!(d.reading.waiting(&d).is_none());
+        // A column is relative to one logical line, never an offset into its successor.
+        let bad = s.add_with_mode(NativeView::fixture("a\nbc"), None, Some(false));
+        s.activate_primary(bad.id);
+        bad.reading.queue(
+            &bad,
+            Anchor::Source {
+                line: 0,
+                column: 3,
+                offset: 0.,
+            },
+            None,
+        );
+        assert!(!reading::resume(&s, &bad));
+        assert!(bad.reading.waiting(&bad).is_none());
+        assert_eq!(
+            workbench_status(&s).0,
+            crate::i18n::text("reading.approximate")
+        );
+        bad.reading.queue(
+            &bad,
+            Anchor::Source {
+                line: 0,
+                column: 1,
+                offset: 0.,
+            },
+            None,
+        );
+        assert!(!reading::resume(&s, &bad));
+        assert!(bad.reading.waiting(&bad).is_some());
+        assert_ne!(
+            workbench_status(&s).0,
+            crate::i18n::text("reading.approximate")
+        );
+        bad.source.go_to_line_column(2, 1).unwrap();
+        assert!(!reading::resume(&s, &bad));
+        assert!(bad.reading.waiting(&bad).is_none());
+        let rich = s.add_with_mode(
+            NativeView::fixture("# abc\n"),
+            Some("range.md".into()),
+            Some(true),
+        );
+        s.activate_primary(rich.id);
+        assert!(rich.displayed_rich());
+        rich.reading.queue(
+            &rich,
+            Anchor::Rich {
+                position: usize::MAX,
+                downstream: None,
+                offset: 0.,
+            },
+            None,
+        );
+        assert!(!reading::resume(&s, &rich));
+        assert!(rich.reading.waiting(&rich).is_none());
+        assert_eq!(
+            workbench_status(&s).0,
+            crate::i18n::text("reading.approximate")
+        );
+        let changed = body.replace("段落100 中间🙂\n", "");
+        let next = s.add_with_mode(NativeView::fixture(&changed), None, Some(false));
+        next.reading.queue(&next, anchor, Some(saved));
+        s.activate_primary(next.id);
+    });
+    mounts.pump(&mut core);
+    inspect(&mut core, |s| {
+        assert_eq!(
+            workbench_status(&s).0,
+            crate::i18n::text("reading.approximate")
+        );
+        assert!(!s.current().unwrap().needs_close_confirmation());
+        s.activate_primary(fixture_document(&s, FIRST).id);
+        assert_ne!(
+            workbench_status(&s).0,
+            crate::i18n::text("reading.approximate")
+        );
+    });
+    TEST_SHELL.set(None);
+}
