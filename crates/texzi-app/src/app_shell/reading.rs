@@ -504,6 +504,11 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
         let Some(top) = api.observe_reading_top(doc.reading.pending.borrow().is_some()) else {
             return;
         };
+        // Initial scroll is settled. Freeze the observed top before yielding
+        // to the layout frame, not after a user could already have scrolled.
+        if let Some(request) = doc.reading.pending.borrow_mut().as_mut() {
+            request.top.get_or_insert(top);
+        }
         if top <= 0.5 && doc.reading.pending.borrow().is_none() {
             previous.take();
             return;

@@ -815,3 +815,45 @@ fn reading_recovery_middle_waits_for_layout_and_deleted_paragraph_is_scoped() {
     });
     TEST_SHELL.set(None);
 }
+
+#[test]
+fn rich_scroll_before_deferred_restore_wins_over_the_old_anchor() {
+    TEST_RICH.set(true);
+    TEST_SPLIT.set(None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(800.), px(560.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<TabScrollWorkbench>(|| ()));
+    let mut mounts = Mounts::default();
+    mounts.pump(&mut core);
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        let anchor = workspace_motion::PortableReadingAnchor::capture_for_recovery(&d).unwrap();
+        d.reading.queue(&d, anchor, None);
+        api.set_scroll_top(120.);
+    });
+    // The layout effect observed this offset. No next_frame task has been pumped.
+    inspect(&mut core, |shell| {
+        let d = shell.current().unwrap();
+        let api = d.rich_reference.api::<RichEditorApi>().unwrap();
+        assert_eq!(api.scroll_top(), 120.);
+        assert!(d.reading.waiting(&d).is_some());
+        api.set_scroll_top(240.);
+        assert!(!reading::resume(&shell, &d));
+        assert_eq!(api.scroll_top(), 240.);
+        assert!(d.reading.waiting(&d).is_none());
+    });
+    mounts.pump(&mut core);
+    TEST_SHELL.set(None);
+    TEST_RICH.set(false);
+}
