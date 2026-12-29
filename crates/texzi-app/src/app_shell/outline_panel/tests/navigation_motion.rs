@@ -551,6 +551,21 @@ fn split_from_source_preserves_the_existing_view_and_seeds_the_other() {
 }
 
 #[test]
+fn split_right_keeps_a_visible_source_heading_after_rewrap() {
+    split_at_heading(false, SplitOrigin::Wrapped);
+}
+
+#[test]
+fn split_rewrap_yields_to_scrolling_the_retained_pane_before_the_frame() {
+    split_at_heading(false, SplitOrigin::ManualScroll);
+}
+
+#[test]
+fn closing_the_split_before_rewrap_retires_the_caret_request() {
+    split_at_heading(false, SplitOrigin::Closed);
+}
+
+#[test]
 fn split_yields_to_a_new_selection_before_the_second_view_lays_out() {
     split_at_heading(false, SplitOrigin::InterveningSelection);
 }
@@ -560,12 +575,19 @@ enum SplitOrigin {
     Heading,
     Scrolled,
     Source,
+    Wrapped,
+    ManualScroll,
+    Closed,
     InterveningSelection,
 }
 
 fn split_at_heading(down: bool, origin: SplitOrigin) {
     let scrolled = origin == SplitOrigin::Scrolled;
-    let from_source = origin == SplitOrigin::Source;
+    let wrapped = matches!(
+        origin,
+        SplitOrigin::Wrapped | SplitOrigin::ManualScroll | SplitOrigin::Closed
+    );
+    let from_source = origin == SplitOrigin::Source || wrapped;
     let interrupted = origin == SplitOrigin::InterveningSelection;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -576,6 +598,8 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
     for n in 1..=150 {
         if n == 75 {
             source.push_str("## Target\n\n");
+        } else if wrapped && (65..75).contains(&n) {
+            source.push_str(&format!("Paragraph {n:03} {}\n\n", "long words ".repeat(7)));
         } else {
             source.push_str(&format!("Paragraph {n:03}\n\n"));
         }
@@ -604,35 +628,36 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
     }));
     if from_source {
         let d = left.clone();
-        inspect(&mut core, move || d.gate.to_source());
+        inspect(&mut core, move || {
+            if wrapped {
+                d.wrap.set(Some(true));
+            }
+            d.gate.to_source()
+        });
         mounted.settle(&mut core);
         let d = left.clone();
         inspect(&mut core, move || {
             d.reference
                 .api::<EditorApi>()
                 .unwrap()
-                .reveal_primary_caret(Some(if down { 270. } else { 18. }))
+                .reveal_primary_caret(Some(if down || wrapped { 270. } else { 18. }))
         });
         mounted.settle(&mut core);
     }
     if scrolled {
         mounted.scroll_prose(&mut core, prose, px(y - 750.));
     }
-    let (old_top, old_anchor) = inspect(&mut core, {
+    let old_top = inspect(&mut core, {
         let doc = left.clone();
-        move || {
-            (
-                doc.viewport_caret_top(),
-                reading::capture_mode(&doc).unwrap(),
-            )
-        }
+        move || doc.viewport_caret_top()
     });
     assert_eq!(old_top.is_none(), scrolled);
     let expected = if scrolled {
-        source[..old_anchor.1].matches('\n').count() as u32
+        106 // Paragraph 053 in this fixture, one-based line 107.
     } else {
         150
     };
+    let groups = shell.clone();
     let right = inspect(&mut core, move || {
         shell.split_editor(down);
         let right = shell.visible_split().unwrap();
@@ -644,7 +669,29 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
         }
         right
     });
+    if matches!(origin, SplitOrigin::ManualScroll | SplitOrigin::Closed) {
+        core.run_component_tasks();
+        let d = left.clone();
+        inspect(&mut core, move || {
+            assert!(d.reading.waiting(&d).is_some());
+            if origin == SplitOrigin::Closed {
+                groups.leave_second_group();
+            } else {
+                d.reference
+                    .api::<EditorApi>()
+                    .unwrap()
+                    .set_scroll_offset(point(px(0.), px(0.)));
+            }
+        });
+    }
     mounted.settle(&mut core);
+    if origin == SplitOrigin::Closed {
+        inspect(&mut core, move || {
+            assert!(left.reading.waiting(&left).is_none());
+            assert_eq!(left.viewport_caret_top(), old_top);
+        });
+        return;
+    }
     let (first, second) = inspect(&mut core, {
         let left = left.clone();
         let right = right.clone();
@@ -694,6 +741,11 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
     eprintln!(
         "split down={down} origin={origin:?} before={old_top:?} expected={expected} left={l:?} right={r:?}"
     );
+    if origin == SplitOrigin::ManualScroll {
+        assert_eq!(l, (0, None, 0.));
+        assert_eq!(r.1, old_top);
+        return;
+    }
     if interrupted {
         assert_eq!(r.0, 0);
         assert!(l.1.is_some());
@@ -704,6 +756,10 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
         if scrolled {
             assert_eq!(line, expected);
             assert!(caret.is_none());
+        } else if wrapped {
+            assert!(old_top.unwrap() >= 250.);
+            assert_eq!(caret, old_top, "the heading moved after wrapping");
+            assert_eq!(line, 142, "the narrower viewport must wrap preceding rows");
         } else if from_source && down {
             assert!(caret.unwrap() < old_top.unwrap());
         } else {

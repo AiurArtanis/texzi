@@ -3584,11 +3584,10 @@ impl Shell {
         }
         if let Some(second) = self.mount_split(&doc, down) {
             if let Some(location) = location {
-                // An existing source editor already handles its own reflow.
-                if remount {
-                    location.queue(&doc);
+                if remount || self.source_wrap(&doc) {
+                    location.queue(&doc, &second, !remount);
                 }
-                location.queue(&second);
+                location.queue(&second, &second, false);
             }
             self.recovery_split.borrow_mut().take();
             self.second_active.set(true);

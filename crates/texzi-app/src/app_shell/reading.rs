@@ -211,11 +211,17 @@ pub(super) struct State {
     pending: RefCell<Option<Request>>,
 }
 
+struct SplitCaret {
+    second: Weak<Document>,
+    retained_row: Option<Anchor>,
+    queued: Cell<bool>,
+}
+
 struct Request {
     anchor: Anchor,
     saved: Option<Saved>,
     resolved: bool,
-    split_caret: bool,
+    split_caret: Option<SplitCaret>,
     snapshot: (u64, u64),
     top: Option<f32>,
 }
@@ -235,7 +241,7 @@ impl State {
                 anchor,
                 saved,
                 resolved: false,
-                split_caret: false,
+                split_caret: None,
                 snapshot: (s.revision, s.view_epoch),
                 top: None,
             }));
@@ -330,7 +336,17 @@ impl SplitLocation {
         })
     }
 
-    pub(super) fn queue(&self, doc: &Document) {
+    pub(super) fn queue(&self, doc: &Document, second: &Rc<Document>, retained: bool) {
+        // The retained editor protects its first row during reflow. Only
+        // intervene if a previously visible caret must also stay in view.
+        let retained_row = if retained {
+            let Some(row) = Anchor::capture_for_recovery(doc).filter(|_| self.caret) else {
+                return;
+            };
+            Some(row)
+        } else {
+            None
+        };
         let Ok(snap) = doc.source.snapshot() else {
             return;
         };
@@ -346,16 +362,21 @@ impl SplitLocation {
             anchor,
             saved: None,
             resolved: true,
-            split_caret: self.caret
+            split_caret: (self.caret
                 && snap
                     .selections
                     .ranges
                     .get(snap.selections.primary)
-                    .is_some_and(|range| range.1 == self.byte),
+                    .is_some_and(|range| range.1 == self.byte))
+            .then(|| SplitCaret {
+                second: Rc::downgrade(second),
+                retained_row,
+                queued: Cell::new(false),
+            }),
             snapshot: (snap.revision, snap.view_epoch),
-            // Both newly mounted editors start at zero. A different first
-            // observation means someone has already moved this view.
-            top: Some(0.),
+            // Newly mounted editors start at zero. In a retained pane the
+            // same row can acquire a different absolute scroll offset.
+            top: (!retained).then_some(0.),
         }));
     }
 }
@@ -490,9 +511,19 @@ pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
         {
             return false;
         }
-        if request.split_caret
-            && let Some(api) = doc.reference.api::<EditorApi>()
-        {
+        if let Some(caret) = request.split_caret {
+            if !shell
+                .visible_split()
+                .is_some_and(|d| std::ptr::eq(Rc::as_ptr(&d), caret.second.as_ptr()))
+                || caret
+                    .retained_row
+                    .is_some_and(|old| Anchor::capture_for_recovery(doc) != Some(old))
+            {
+                return false;
+            }
+            let Some(api) = doc.reference.api::<EditorApi>() else {
+                return false;
+            };
             // A lower pane can be shorter than the old caret inset.
             api.reveal_primary_caret(Some(y(&anchor)));
             return true;
@@ -582,6 +613,56 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
                 // Subscribe only while restoring; ordinary scrolling stays cheap.
                 && (doc.reading.pending.borrow().is_none() || api.paragraph_viewport().is_some())
             {
+                // The retained pane has no mount signal, and at scroll zero
+                // it need not observe text revisions. Wake on split changes
+                // and track the text width only for this pending reflow.
+                let split = shell.split.get();
+                let pending = doc.reading.pending.borrow();
+                if let Some(caret) = pending.as_ref().and_then(|r| r.split_caret.as_ref()) {
+                    source.take();
+                    let Some(second) =
+                        split.filter(|d| std::ptr::eq(Rc::as_ptr(d), caret.second.as_ptr()))
+                    else {
+                        drop(pending);
+                        doc.reading.pending.take();
+                        return;
+                    };
+                    // Width may stay capped. The new pane's layout, not a
+                    // particular width delta, marks this split's first frame.
+                    if !second.source_editor_laid_out.get()
+                        || api.text_viewport_span().is_none()
+                        || caret.queued.replace(true)
+                    {
+                        return;
+                    }
+                    let second = caret.second.clone();
+                    let doc = doc.clone();
+                    owner.run(|| {
+                        spawn(async move {
+                            let _ = next_frame().await;
+                            if !doc
+                                .reading
+                                .pending
+                                .borrow()
+                                .as_ref()
+                                .and_then(|r| r.split_caret.as_ref())
+                                .is_some_and(|c| c.second.ptr_eq(&second))
+                            {
+                                return;
+                            }
+                            if doc.gate.busy()
+                                || doc.pending_mode.get().is_some()
+                                || shell.handoff_pending.get()
+                            {
+                                doc.reading.pending.take();
+                                return;
+                            }
+                            resume(&shell, &doc);
+                        })
+                    });
+                    return;
+                }
+                drop(pending);
                 untracked(|| follow_source(&shell, &doc, &api, &source, top));
             }
             return;
