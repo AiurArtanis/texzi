@@ -99,7 +99,7 @@ def file_id(p):
     return st.st_dev,st.st_ino
 
 
-def checkpoint():
+def checkpoint(pair=None):
     # Only exact, single-tab history documents from this initially absent root.
     folder=plain(prefs.parent/"recovery")
     result={}
@@ -107,11 +107,16 @@ def checkpoint():
         require(re.fullmatch(r"[0-9-]{1,68}\.json",p.name) and plain(p).stat().st_nlink==1
                 and p.stat().st_size<65536, "unexpected-checkpoint")
         data=json.loads(p.read_bytes())
-        require(data["version"]==1 and len(data["tabs"])==1 and data.get("split") is None, "window-record")
+        require(data["version"]==1 and len(data["tabs"])==1, "window-record")
         tab,=data["tabs"]
         require(data["active"]==tab["id"] and tab.get("draft") is None and tab.get("blank") is None, "not-clean")
         allowed=[q for q in [doc,history()] if tab.get("path")==list(map(ord,"\\\\?\\"+str(q)))]
         require(len(allowed)==1 and allowed[0] not in result, "record-source")
+        split=data.get("split")
+        if split is not None:
+            require(pair is not None and not pair and allowed[0]==doc and split["id"]==tab["id"]
+                    and split["down"] is False and split["active"] is True, "unexpected-split")
+            pair.append(split["view"])
         result[allowed[0]]=(p.name,tab["view"])
     return result
 
@@ -165,6 +170,97 @@ def sample(target, tag, data, deleted=False):
     raise Stop(tag+"-unconfirmed")
 
 
+SPLIT_RIGHT = "向右拆分编辑组"
+
+
+def pair_tabs(tree, settings=False):
+    names = [f"编辑组 {i}：{doc}（已保存）" for i in (1, 2)]
+    tabs = [e for e in tree["elements"] if e["role"] == "Button"
+            and (e.get("label") or "").endswith(("（已保存）", "（未保存）", "（未落盘）"))]
+    return ([e["label"] for e in tabs] == names and all(in_frame(tree, n) for n in names)
+            and not tabs[0].get("selected") and bool(tabs[1].get("selected")) == (not settings)
+            and not any("未保存）" in s for s in labels(tree))
+            and not any(e.get("is_password") or e["role"] in ("Menu", "Dialog") for e in tree["elements"]))
+
+
+def pair_ui(t):
+    editors = [e for e in t["elements"] if e["role"] == "Edit"]
+    flags = dict(groups=pair_tabs(t), clean=t.get("window_title") == "proof.md — texzi",
+                 noSettings="关闭设置标签" not in labels(t), noFallback=NOTICE not in labels(t),
+                 caret=in_frame(t, "转到行与列，当前第 151 行第 4 列，快捷键 Ctrl+G"),
+                 two=len(editors) == 2, bodies=False, horizontal=False)
+    if flags["two"]:
+        def full(e):
+            text = {e[k] for k in ("label", "value") if e.get(k)}
+            return (text == {FIXTURE} and e.get("enabled") is True and not e.get("offscreen")
+                    and not e.get("is_password"))
+        flags["bodies"] = all(full(e) for e in editors)
+        w = t["window_bounds"]
+        a, b = sorted((e.get("frame") or {} for e in editors), key=lambda f: f.get("x", 0))
+        flags["horizontal"] = (all(f.get("w", 0) > 0 and f.get("h", 0) > 0
+                               and w["y"] <= f["y"] and f["y"]+f["h"] <= w["y"]+w["height"]
+                               for f in (a, b)) and w["x"] <= a["x"] and a["x"]+a["w"] <= b["x"]
+                               and b["x"]+b["w"] <= w["x"]+w["width"])
+    return flags
+
+
+def source_position(v):
+    # The viewport starts above the caret. Check each pane against its own saved row.
+    anchor = (v.get("reading_anchor") or {}).get("Source", {})
+    saved = v.get("reading_place") or {}
+    p = saved.get("place") or {}
+    n, col = anchor.get("line"), anchor.get("column")
+    lines = FIXTURE.encode().split(b"\n")
+    return (v.get("rich") is False and v.get("selection") == [[[MID, MID]], 0]
+            and saved.get("identity") is not None and type(n) is int and 0 <= n <= 150
+            and type(col) is int and 0 <= col <= len(lines[n]) and (n != 150 or col <= 3)
+            and (p.get("line"), p.get("within"), p.get("bytes")) == (n, col, len(FIXTURE.encode()))
+            and p.get("byte") == sum(len(x)+1 for x in lines[:n])+col
+            and p.get("line_hash") == list(hashlib.sha256(lines[n]).digest())
+            and v.get("scroll") is not None and v["scroll"][1] >= 0)
+
+
+def pair_disk():
+    check_files(FIXTURE)
+    pair = []
+    records = checkpoint(pair)
+    require(set(records) == set(history_ids) and all(records[p][0] == history_ids[p] for p in records),
+            "split-history")
+    require(records[history()][1] == closed_peer, "changed-peer")
+    if not pair:  # The last unsplit checkpoint can still be on disk during first layout.
+        return None
+    return records[doc][1], pair[0], records[history()][1]
+
+
+def pair_sample(target, tag, expected_pair=None):
+    end = time.monotonic()+12
+    previous = None
+    while time.monotonic() < end:
+        tree = state(target)
+        flags = pair_ui(tree)
+        observed = pair_disk()
+        flags.update(left=False, right=False, middle=False, same=False)
+        if observed:
+            left, right, peer = observed
+            flags.update(left=source_position(left), right=source_position(right),
+                         same=expected_pair is None or observed == expected_pair)
+            if flags["left"] and flags["right"]:
+                flags["middle"] = (right["scroll"][1] > 0 and right["reading_anchor"]["Source"]["line"] >= 75
+                                   and right["reading_place"]["identity"] == left["reading_place"]["identity"])
+        report.setdefault(tag+"_first", flags)
+        report[tag+"_last"] = flags
+        if all(flags.values()):
+            if previous == observed:
+                require(process_ids() == [target[0]] and window(*target[:2]) == target[2], "split-instance")
+                stage(tag+"-stable")
+                return tree, observed
+            previous = observed
+        else:
+            previous = None
+        time.sleep(.25)
+    raise Stop(tag+"-unconfirmed")
+
+
 def peer_ready(tree, phase):
     rows = tree["elements"]
     words = labels(tree)
@@ -203,12 +299,14 @@ def wait_peer(peer):
 
 def close_own(target, tag):
     tree=state(target)
-    require(clear_tab(tree,tag=="close-peer"), "not-own-clean")
-    if tag=="close-peer":
+    if tag=="close-upgraded":
+        require(all(pair_ui(tree).values()) and pair_disk()==frozen_pair, "split-before-close")
+    elif tag=="close-peer":
+        require(clear_tab(tree,True), "not-own-clean")
         require(peer_ready(tree, "peer_close"), "peer-identity")
         check_files(FIXTURE)
     else:
-        require(all(view_flags(tree).values()),"not-ready-to-close")
+        raise Stop("unexpected-close")
     invoke(target,tree,tag,caption(tree))
     require(kernel.WaitForSingleObject(P(target[1]),20000)==0,"close-timeout")
     code=c.c_ulong()
@@ -216,7 +314,7 @@ def close_own(target, tag):
 
 
 def create_history(target):
-    global history_ids
+    global history_ids, closed_peer
     stage("other-clean-window")
     check_files(FIXTURE)
     require(process_ids()==[target[0]] and clear_tab(state(target)) and sha(plain(gui).read_bytes())==PINS[A]["pe"]["gui"])
@@ -232,6 +330,7 @@ def create_history(target):
     now=checkpoint()
     require(set(now)=={doc,history()}, "two-histories")
     history_ids={p:v[0] for p,v in now.items()}
+    closed_peer = now[history()][1]
     report["checks"].append("real-clean-history-exited")
     stage("before-outline")
     t=state(target)
@@ -885,7 +984,9 @@ def token(tree, label):
     require(len(rows) == 1, "not-unique")
     row = rows[0]
     require(row.get("enabled") is True and not row.get("offscreen") and not row.get("is_password"))
-    require(row["actions"] == ["invoke"] and row["element_token"].startswith(tree["snapshot_id"] + ":"))
+    # Only this exact split control also exposes Expand. Use its default Invoke once.
+    actions = ["invoke", "expand"] if label == SPLIT_RIGHT else ["invoke"]
+    require(row["actions"] == actions and row["element_token"].startswith(tree["snapshot_id"] + ":"))
     require(row["element_token"] == tree["snapshot_id"] + ":" + str(row["element_index"])
             and sum(e.get("element_token") == row["element_token"] for e in tree["elements"]) == 1, "token-mismatch")
     return row["element_token"]
@@ -1012,11 +1113,10 @@ def await_choice(target, defer, saved=False):
                 return
             require(saved and not defer,"unarmed")
             check_files(FIXTURE)
-            records=checkpoint()
-            require(set(records)==set(history_ids) and all(records[p][0]==history_ids[p] for p in records) and exact_view(records[doc][1]),"source-checkpoint-lost")
+            require(pair_disk() == frozen_pair, "split-checkpoint-lost")
             check=state(target)
             require(native_offer(labels(check)),"no-longer-ready")
-            require("proof.md（已保存）" in labels(check) and "proof.md（未保存）" not in labels(check)
+            require(pair_tabs(check, settings=True)
                     and {"关闭设置标签", "关于与更新"} <= labels(check), "missing-clean-tab")
             require(sha(plain(gui).read_bytes()) == PINS[A]["pe"]["gui"] and
                     window(*target[:2]) == target[2] and process_ids() == [target[0]], "source-changed")
@@ -1139,6 +1239,11 @@ def reopen(old, first, until, checked):
     stage("reopened-document-and-fresh-check")
     tree = create_history(target)
     require(clear_tab(tree) and all(view_flags(tree).values()),"lost-source")
+    global frozen_pair
+    check_files(FIXTURE)
+    require(in_frame(tree, SPLIT_RIGHT) and process_ids() == [target[0]], "split-control")
+    invoke(target, tree, "split-right", SPLIT_RIGHT)
+    tree, frozen_pair = pair_sample(target, "old-split")
     invoke(target, tree, "settings", "设置")
     tree = until_state(target, lambda w: "关闭设置标签" in w and "关于与更新" in w)
     invoke(target, tree, "about", "关于与更新")
@@ -1204,7 +1309,13 @@ def handoff(old, since):
     else:
         raise TimeoutError()
     inventory(B)
-    delete_case(target)
+    # Dedicated split scene. The earlier deletion/reopen scene is not repeated.
+    pair_sample(target, "new-split", frozen_pair)
+    close_own(target, "close-upgraded")
+    require(not process_ids() and not live(target[1]), "not-closed")
+    require(pair_disk() == frozen_pair, "split-final-checkpoint")
+    report["checks"].append("same-split-views-and-closed-history-after-exit")
+    stage("closed-exact-split")
 
 
 def exercise():
@@ -1246,9 +1357,9 @@ def exercise():
     second = reopen(target, *previous)
     since = await_choice(second, False, saved=True)
     handoff(second, since)
-    require(report["actions"] == {**{k:"medium" for k in ("setup","app","reopen","peer","after-delete","reopen-unchanged")},
-              **{k:"uia-invoke" for k in ("view","later","close-settings","close","close-peer","jump",
-                                          "settings","about","manual","upgrade","close-upgraded","close-after-delete")}})
+    require(report["actions"] == {**{k:"medium" for k in ("setup","app","reopen","peer")},
+              **{k:"uia-invoke" for k in ("view","later","close-settings","close","close-peer","jump","split-right",
+                                          "settings","about","manual","upgrade","close-upgraded")}})
     report["passed"] = True
     stage("verified")
 
@@ -1310,7 +1421,7 @@ if __name__ == "__main__":
     root.mkdir()
     receipt = root / "result.json"
     start = time.monotonic_ns()
-    report.update(scene="long",head=os.environ["GITHUB_SHA"], run=int(os.environ["GITHUB_RUN_ID"]), attempt=1,
+    report.update(scene="long-split",head=os.environ["GITHUB_SHA"], run=int(os.environ["GITHUB_RUN_ID"]), attempt=1,
                   releases=[PINS[v]["release"] for v in (A, B)], pins=sha((HERE/"releases.json").read_bytes()
                       .replace(b"\r\n", b"\n")), assisted=False)
     stage("start")
