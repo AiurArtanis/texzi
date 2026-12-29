@@ -1,6 +1,6 @@
 {
   "setting.markdown.mermaidPreview.name": "Mermaid diagrams",
-  "setting.markdown.mermaidPreview.description": "Preview flowcharts, sequence diagrams, mind maps, class, state, Gantt, pie, journey and C4 diagrams offline in rich text. Turn off to show only the source.",
+  "setting.markdown.mermaidPreview.description": "Preview flowcharts, sequence diagrams, mind maps, class, state, Gantt, pie, journey and C4 diagrams offline in rich text. Safe classDef colors and line styles adapt for readability. System high contrast overrides them. Turn off to show only the source.",
   "viewer.close": "Close preview",
   "viewer.full": "Full screen",
   "viewer.exit": "Exit full screen",
