@@ -42,6 +42,43 @@ pub(super) fn preflight(body: &str) -> Result<&str, Diagnostic> {
             if statement.is_empty() {
                 continue;
             }
+            // Do not pass active CSS or author font metrics into limu layout.
+            // Unknown paint properties are discarded from the typed scene.
+            if statement.split_whitespace().next().is_some_and(|name| {
+                [
+                    "classDef",
+                    "style",
+                    "linkStyle",
+                    "updateElementStyle",
+                    "updateRelStyle",
+                ]
+                .iter()
+                .any(|k| name.eq_ignore_ascii_case(k))
+            }) {
+                let css = statement.to_ascii_lowercase();
+                if [
+                    "@import",
+                    "javascript:",
+                    "<script",
+                    "<image",
+                    "font-size",
+                    "font-family",
+                    "font-weight",
+                    "font-style",
+                    "/*",
+                    "image-set",
+                    "expression(",
+                ]
+                .iter()
+                .any(|v| css.contains(v))
+                    || css
+                        .split("url")
+                        .skip(1)
+                        .any(|rest| rest.trim_start().starts_with('('))
+                {
+                    return Err(Diagnostic::Unsafe);
+                }
+            }
             statements += 1;
             if flowchart
                 && statement.strip_prefix("subgraph").is_some_and(|rest| {

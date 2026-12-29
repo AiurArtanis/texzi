@@ -148,13 +148,22 @@ pub(super) fn scene_budget(family: DiagramType, scene: &Scene) -> Result<usize, 
             && (item.role.as_str() != pie::SLICE || item.id.is_some())
         })
         .count();
-    if scene.width.ceil() * scene.height.ceil() > MAX_NATURAL_AREA || count > MAX_STATEMENTS {
+    area_budget(scene)?;
+    if count > MAX_STATEMENTS {
         return Err(Diagnostic::TooLarge);
     }
     if count == 0 {
         return Err(Diagnostic::Invalid);
     }
     Ok(count)
+}
+
+pub(super) fn area_budget(scene: &Scene) -> Result<(), Diagnostic> {
+    if scene.width.ceil() * scene.height.ceil() > MAX_NATURAL_AREA {
+        Err(Diagnostic::TooLarge)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "mermaid-offline"))]

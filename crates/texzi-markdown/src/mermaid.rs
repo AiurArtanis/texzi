@@ -13,6 +13,7 @@ use std::{
 
 mod budget;
 mod offline;
+mod presentation;
 mod theme;
 pub use theme::DiagramTheme;
 mod static_svg;
@@ -278,13 +279,19 @@ impl Request {
         {
             return Err(Diagnostic::Unsupported);
         }
-        let scene = layout(&model)?;
+        let mut scene = layout(&model)?;
         let count = if family.is_some() {
             offline::scene_budget(ty, &scene)?
         } else {
             0
         };
-        let svg = self.static_markup(&scene)?;
+        let theme = self.theme.colors();
+        presentation::apply(&mut scene, &theme, self.theme.forced(), body)?;
+        check_size(&scene)?;
+        if family.is_some() {
+            offline::area_budget(&scene)?;
+        }
+        let svg = self.static_markup(&scene, theme)?;
         Ok((scene, svg, count))
     }
 
@@ -298,15 +305,16 @@ impl Request {
             .unwrap_or(Err(Diagnostic::Invalid))
     }
 
-    fn static_markup(&self, scene: &limu::scene::Scene) -> Result<String, Diagnostic> {
-        let theme = self.theme.colors();
+    fn static_markup(
+        &self,
+        scene: &limu::scene::Scene,
+        theme: limu::scene::style::Theme,
+    ) -> Result<String, Diagnostic> {
         let markup = svg::render(
             scene,
             &svg::Options {
-                look: Look {
-                    theme_only: true,
-                    ..Look::new(theme)
-                },
+                // All styles are now typed theme paints or checked opaque colors.
+                look: Look::new(theme),
                 literal: true,
                 image_schemes: Some(vec![]),
                 link_schemes: Some(vec![]),
@@ -377,6 +385,11 @@ fn layout(model: &limu::Diagram) -> Result<limu::scene::Scene, Diagnostic> {
     if scene.items.is_empty() {
         return Err(Diagnostic::Invalid);
     }
+    check_size(&scene)?;
+    Ok(scene)
+}
+
+fn check_size(scene: &limu::scene::Scene) -> Result<(), Diagnostic> {
     if scene.items.len() > 2048
         || ![scene.width, scene.height]
             .iter()
@@ -384,7 +397,7 @@ fn layout(model: &limu::Diagram) -> Result<limu::scene::Scene, Diagnostic> {
     {
         return Err(Diagnostic::TooLarge);
     }
-    Ok(scene)
+    Ok(())
 }
 
 fn reason(error: limu::Error) -> Diagnostic {

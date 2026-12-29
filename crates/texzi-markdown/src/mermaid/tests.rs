@@ -104,7 +104,7 @@ fn three_languages_use_literal_themes_and_reject_active_and_oversized_inputs() {
             )
             .unwrap()
         };
-        assert!(colored("123abc").svg == colored("fed421").svg);
+        assert!(colored("123abc").svg != colored("fed421").svg);
     }
     assert_eq!(
         render(&"中".repeat(6000), false).unwrap_err(),

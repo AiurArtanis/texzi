@@ -42,6 +42,10 @@ impl DiagramTheme {
         })
     }
 
+    pub(super) fn forced(self) -> bool {
+        matches!(self.0, Mode::System { .. })
+    }
+
     pub(super) fn colors(self) -> Theme {
         let (index, system) = match self.0 {
             Mode::Palette(i) => (i, None),
