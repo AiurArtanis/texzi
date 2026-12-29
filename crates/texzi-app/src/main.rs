@@ -246,12 +246,13 @@ mod app {
             // large titles. Small titles use the same hue as outline text.
             let (large, small) = crate::origami::heading_tokens(level);
             let ink = if size * scale >= 21.0 { large } else { small };
+            let weight = if level <= 2 { "font-bold " } else { "" };
             nodes.insert(
                 format!("heading[level={level}]"),
                 typography(
                     size,
                     leading,
-                    &format!("text-(--{ink}) {}", margins(top, bottom)),
+                    &format!("{weight}text-(--{ink}) {}", margins(top, bottom)),
                 ),
             );
         }

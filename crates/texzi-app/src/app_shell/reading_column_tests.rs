@@ -541,6 +541,61 @@ fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_care
 }
 
 #[test]
+fn mounted_heading_weights_follow_level_across_font_changes() {
+    MOUNTED.with(|fixture| fixture.take());
+    let size = Size::new(px(960.0), px(1280.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<VerticalRhythmFixture>(|| ()));
+    let mut prefs = None::<Rc<Shell>>;
+    let mut results = Vec::new();
+    for size in [None, Some(10), Some(24)] {
+        if let (Some(shell), Some(size)) = (prefs.clone(), size) {
+            inspect(&mut core, move || {
+                assert!(
+                    shell
+                        .settings
+                        .apply(settings::FONT_SIZE, None, Some(size.into()))
+                );
+            });
+        }
+        let mut markers = HashMap::new();
+        settle_layout(&mut core, |item| {
+            if let MountItem::Text { text, .. } = item
+                && text.text.starts_with("Rhythm ")
+            {
+                let span = &text.span_at(0).unwrap().style;
+                markers.insert(text.text.to_string(), (span.font_size.0, span.font_weight));
+            }
+        });
+        if prefs.is_none() {
+            prefs = Some(MOUNTED.with(|fixture| fixture.take().unwrap().0));
+        }
+        let headings = ["first", "child", "three", "four", "five", "six"]
+            .map(|name| markers[&format!("Rhythm {name}")]);
+        eprintln!("headings {size:?}: {headings:?}");
+        results.push(headings);
+    }
+    for row in &results {
+        assert_eq!(row.map(|(_, w)| w), [700, 700, 600, 600, 600, 600]);
+    }
+    for level in 0..6 {
+        assert!(
+            results[1][level].0 < results[0][level].0 && results[0][level].0 < results[2][level].0
+        );
+    }
+}
+
+#[test]
 fn rich_vertical_rhythm_uses_the_first_and_adjacent_blocks_without_changing_source() {
     MOUNTED.with(|fixture| fixture.take());
     let size = Size::new(px(960.0), px(720.0));
@@ -1005,6 +1060,8 @@ fn partial_heading_selection_restores_the_original_ink_on_collapse() {
                 && text.text == "正文"
                 && text.spans[0].style.font_size.0 > 22.
             {
+                assert_eq!(text.span_at(0).unwrap().style.font_weight, 700);
+                assert_eq!(text.span_at(1).unwrap().style.font_weight, 700);
                 ink = Some((
                     text.span_at(0).unwrap().style.color,
                     text.span_at(1).unwrap().style.color,
