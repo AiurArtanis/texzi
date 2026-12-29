@@ -144,7 +144,8 @@ const ALIASES: &[(&str, &str)] = &[
 ];
 
 // The outline swatch always uses the prose hue. At label size only
-// light H1/H2 require a different ink. H7 remains display-only.
+// light H1/H2 require a different ink. H6 ends the palette. The legacy
+// display-only H7 token keeps the same endpoint.
 pub(super) fn heading_tokens(level: u8) -> (&'static str, &'static str) {
     match level {
         1 => ("syn-h1", "outline-h1"),
@@ -1171,11 +1172,19 @@ mod tests {
             palette_sample(ribbon, "syn-h1"),
             AdaptiveColor::rgb(0xcf7450, 0xf5cbb6)
         );
-        assert_eq!(
-            palette_sample(ribbon, "syn-h7"),
-            AdaptiveColor::rgb(0x3d4c85, 0xafc5f0)
-        );
-        for id in PaletteId::ALL {
+        for (id, light, dark) in [
+            (PaletteId::SoftRibbon, 0x3d4c85, 0xafc5f0),
+            (PaletteId::IndigoSea, 0x28336b, 0xbcc7eb),
+            (PaletteId::AutumnGlow, 0x3a4e48, 0xb6c8be),
+            (PaletteId::BurgundyAmber, 0x4a2a52, 0xccb8da),
+            (PaletteId::MistWhite, 0x3a3f48, 0xd4dbe4),
+        ] {
+            let endpoint = AdaptiveColor::rgb(light, dark);
+            for level in [6, 7] {
+                let (swatch, label) = heading_tokens(level);
+                assert_eq!(palette_sample(id, swatch), endpoint);
+                assert_eq!(palette_sample(id, label), endpoint);
+            }
             for dark in [false, true] {
                 let get = |name| {
                     let pair = palette_sample(id, name);
@@ -1186,7 +1195,7 @@ mod tests {
                 let over = get("pill-hover");
                 let current = get("paper-active-line");
                 let mut seen = std::collections::HashSet::new();
-                for level in 1..=7 {
+                for level in 1..=6 {
                     let (swatch, label) = heading_tokens(level);
                     let ink = get(swatch);
                     let text = get(label);
@@ -1194,6 +1203,16 @@ mod tests {
                     let highlight = bg.blend(get("primary").opacity(0.22));
                     let pair = palette_sample(id, &format!("rich-selected-h{level}"));
                     let selected_ink = if dark { pair.dark } else { pair.light };
+                    if level == 6 {
+                        eprintln!(
+                            "{id:?} dark={dark} H6 paper={:.3} line={:.3} selection={:.3} hover={:.3} active={:.3}",
+                            ink.contrast_ratio(bg),
+                            ink.contrast_ratio(bg.blend(current)),
+                            selected_ink.contrast_ratio(highlight),
+                            text.contrast_ratio(bg.blend(over)),
+                            text.contrast_ratio(bg.blend(active)),
+                        );
+                    }
                     assert!(selected_ink.contrast_ratio(highlight) >= 4.5);
                     if ink.contrast_ratio(highlight) >= 4.5 {
                         assert_eq!(selected_ink, ink);
@@ -1506,6 +1525,7 @@ mod tests {
                 "syn-h6",
                 "syn-h7",
                 "rich-selected-h1",
+                "rich-selected-h6",
                 "rich-selected-h7",
                 "outline-h1",
                 "outline-h2",
