@@ -1,8 +1,8 @@
 use super::*;
 use crate::app_shell::reading_column_tests::{inspect, settle_layout};
 use nsh_core::{
-    ApproxTextEngine, Command, Core, MountItem, NodeId, PointerType, ROOT_ID, TouchEvent,
-    TouchPhase, TouchPoint,
+    ApproxTextEngine, Command, Core, MountItem, PointerType, ROOT_ID, TouchEvent, TouchPhase,
+    TouchPoint,
     element::{Environment, Root},
     platform::{Idiom, InputModality, Os},
     tailwind::state::FOCUSED,
@@ -325,9 +325,12 @@ fn exercise_directory_row(create: bool) {
     let (mut ids, plus, child_mounted, focus) = observe(&mut core);
     let directory = core.measure(ids[1]).unwrap();
     let create_button = core.measure(ids[2]).unwrap();
-    let neighbor = core.measure(ids[3]).unwrap();
+    let neighbor_button = core.measure(ids[3]).unwrap();
     near(directory.frame.size.height.0, 24.);
-    near((neighbor.page.y.0 - create_button.page.y.0).abs(), 25.);
+    near(
+        (neighbor_button.page.y.0 - create_button.page.y.0).abs(),
+        25.,
+    );
     assert_eq!(plus, [0.0, 0.0]);
     assert!(!child_mounted);
     let [(editor, Command::Focus)] = focus.as_slice() else {
