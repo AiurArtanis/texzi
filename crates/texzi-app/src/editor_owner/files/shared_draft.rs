@@ -215,7 +215,7 @@ impl Slot {
         &self,
         state: State,
         previous: Option<&RecordImage>,
-        verify_target: impl FnOnce() -> io::Result<bool>,
+        verify_target: impl Fn() -> io::Result<bool>,
     ) -> io::Result<RecordImage> {
         let bytes = serde_json::to_vec(&Record {
             version: VERSION,
@@ -257,31 +257,47 @@ impl Slot {
             }
             Ok(())
         };
-        let result = publish().or_else(|error| {
-            // Windows can deny replacement while a reader has claim.json open.
-            // Stay under the draft lock on the save worker. Only the private
-            // rename gets a second chance, never the document write.
-            let Some(old) = previous.filter(|_| error.raw_os_error() == Some(5)) else {
+        let result = publish().or_else(|mut error| {
+            // A reader can still deny the second MoveFileExW. Keep both waits
+            // under one deadline on the save worker, with the draft lock held.
+            // Only retry this private rename, never the document write.
+            let Some(old) = previous else {
                 return Err(error);
             };
             let started = Instant::now();
-            #[cfg(test)]
-            AFTER_DENIAL.with(|hook| {
-                if let Some(run) = hook.take() {
-                    run(&path, &staging);
+            let limit = Duration::from_millis(100);
+            for delay in [Duration::from_millis(15), Duration::from_millis(25)] {
+                if error.raw_os_error() != Some(5) || started.elapsed() >= limit {
+                    break;
                 }
-            });
-            std::thread::sleep(Duration::from_millis(15));
-            if !verify_target()?
-                || RecordImage::read(&path)? != *old
-                || RecordImage::read(&staging)? != staged
-            {
-                return Err(uncertain());
+                #[cfg(test)]
+                AFTER_DENIAL.with(|hook| {
+                    if let Some(run) = hook.take() {
+                        run(&path, &staging);
+                    }
+                });
+                if started.elapsed() + delay >= limit {
+                    break;
+                }
+                std::thread::sleep(delay);
+                if started.elapsed() >= limit {
+                    break;
+                }
+                if !verify_target()?
+                    || RecordImage::read(&path)? != *old
+                    || RecordImage::read(&staging)? != staged
+                {
+                    return Err(uncertain());
+                }
+                if started.elapsed() >= limit {
+                    break;
+                }
+                match publish() {
+                    Ok(()) => return Ok(()),
+                    Err(next) => error = next,
+                }
             }
-            if started.elapsed() > Duration::from_millis(100) {
-                return Err(error);
-            }
-            publish()
+            Err(error)
         });
         if result.is_err() && RecordImage::read(&staging).is_ok_and(|image| image == staged) {
             let _ = fs::remove_file(staging);
@@ -647,6 +663,64 @@ mod tests {
             profile.claim(&id, &alias).err().unwrap().kind(),
             ErrorKind::AlreadyExists
         );
+    }
+
+    #[test]
+    fn binding_after_two_denials_requires_a_fresh_witness() {
+        for intervening_edit in [false, true] {
+            let profile = TestProfile::new();
+            let id = profile.register();
+            let record = record_path(&profile, &id);
+            let dest = profile.0.join("saved.md");
+            let claim = profile.claim(&id, &dest).unwrap();
+            let pending = fs::read(&record).unwrap();
+            fs::write(&dest, b"once").unwrap();
+            let identity = target_identity(&dest).unwrap().unwrap();
+            let other = dest.clone();
+            hold_until_denied(&record, move |path, stage| {
+                let first = RecordImage::read(stage).unwrap();
+                hold_until_denied(path, move |_, stage| {
+                    assert!(RecordImage::read(stage).unwrap() == first);
+                    if intervening_edit {
+                        fs::write(other, b"edit").unwrap();
+                    }
+                });
+            });
+            let result = claim.finish(identity, b"once");
+            AFTER_DENIAL.with(|hook| assert!(hook.take().is_none()));
+            assert_eq!(target_identity(&dest).unwrap(), Some(identity));
+            if intervening_edit {
+                assert!(result.is_err());
+                assert_eq!(fs::read(&record).unwrap(), pending);
+                assert_eq!(fs::read(&dest).unwrap(), b"edit");
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(&dest).unwrap(), b"once");
+                assert_eq!(
+                    profile.claim(&id, &dest).err().unwrap().kind(),
+                    ErrorKind::AlreadyExists
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn late_release_after_second_denial_cannot_restart_the_deadline() {
+        let profile = TestProfile::new();
+        let id = profile.register();
+        let record = record_path(&profile, &id);
+        let dest = profile.0.join("saved.md");
+        let old = fs::read(&record).unwrap();
+        hold_until_denied(&record, |path, _| {
+            hold_until_denied(path, |_, _| std::thread::sleep(Duration::from_millis(105)));
+        });
+        assert_eq!(
+            profile.claim(&id, &dest).err().unwrap().raw_os_error(),
+            Some(5)
+        );
+        AFTER_DENIAL.with(|hook| assert!(hook.take().is_none()));
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&record).unwrap(), old);
     }
 
     #[test]
