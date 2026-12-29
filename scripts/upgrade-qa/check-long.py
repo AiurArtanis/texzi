@@ -165,11 +165,48 @@ def sample(target, tag, data, deleted=False):
     raise Stop(tag+"-unconfirmed")
 
 
+def peer_ready(tree, phase):
+    rows = tree["elements"]
+    words = labels(tree)
+    name = "history.md（已保存）"
+    panes = [e for e in rows if e["role"] == "Pane" and e.get("label") == "rich-editor-document-scroll"]
+    pane = panes[0] if len(panes) == 1 else {}
+    index = pane.get("element_index")
+    unique = type(index) is int and sum(e.get("element_index") == index for e in rows) == 1
+    bodies = [e for e in rows if unique and e["role"] == "Button" and e.get("parent_index") == index]
+    body = bodies[0] if len(bodies) == 1 else {}
+    label = body.get("label")
+    exact = label == PEER
+    numbered = label == PEER + " 源码第 1 行"
+    tabs = [e.get("label") for e in rows if e["role"] == "Button"
+            and (e.get("label") or "").endswith(("（已保存）", "（未保存）"))]
+    flags = dict(clean=clear_tab(tree, True), title=tree.get("window_title") == "history.md — texzi",
+                 tab=name in words, only_tab=tabs == [name], tab_visible=in_frame(tree, name, True),
+                 no_main="proof.md（已保存）" not in words,
+                 pane=unique and pane.get("enabled") is True and not pane.get("offscreen"),
+                 child=len(bodies) == 1, body_visible=(exact or numbered) and in_frame(tree, label))
+    sample = dict(flags, standalone=exact, source_line_one=numbered)
+    report.setdefault("peer_first", sample)
+    report[phase] = sample
+    return all(flags.values())
+
+
+def wait_peer(peer):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        tree = state(peer)
+        if peer_ready(tree, "peer_last"):
+            return tree
+        time.sleep(.15)
+    raise Stop("peer-unconfirmed")
+
+
 def close_own(target, tag):
     tree=state(target)
     require(clear_tab(tree,tag=="close-peer"), "not-own-clean")
     if tag=="close-peer":
-        require(PEER in labels(tree) and "proof.md（已保存）" not in labels(tree),"peer-identity")
+        require(peer_ready(tree, "peer_close"), "peer-identity")
+        check_files(FIXTURE)
     else:
         require(all(view_flags(tree).values()),"not-ready-to-close")
     invoke(target,tree,tag,caption(tree))
@@ -186,7 +223,7 @@ def create_history(target):
     peer=first_window(*launch("peer",gui,[str(history())]))
     require(peer[0]!=target[0] and peer[2]!=target[2] and
             sorted(process_ids())==sorted([target[0],peer[0]]),"peer-generation")
-    other=until_state(peer,lambda w: PEER in w and "history.md（已保存）" in w)
+    other=wait_peer(peer)
     require(clear_tab(other,True) and clear_tab(state(target)), "two-clean-windows")
     check_files(FIXTURE)
     close_own(peer,"close-peer")
