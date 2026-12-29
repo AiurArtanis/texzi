@@ -1383,6 +1383,19 @@ fn outline_row(
     frame: Signal<Option<Bounds<Points>>>,
     fold: Rc<dyn Fn(usize, bool)>,
 ) -> impl IntoElement {
+    let (swatch, label) = crate::origami::heading_tokens(entry.level);
+    let selected = move || active.get() == Some(index);
+    let ink = |token: &str, highlighted: bool| {
+        color(
+            if highlighted
+                && nsh_core::element::tokens().number("workbench-high-contrast") == Some(1.0)
+            {
+                "selected-text"
+            } else {
+                token
+            },
+        )
+    };
     let level = format!("H{}", entry.level);
     let title = if entry.title.is_empty() {
         crate::i18n::text("outline.untitledHeading").into()
@@ -1401,24 +1414,24 @@ fn outline_row(
         .min_w(px(0.0))
         .items_start()
         .pl(px(4.0 + entry.depth.min(6) as f32 * 8.0))
-        .style_when(
-            move || active.get() == Some(index),
-            |v| v.bg(|| color("selected-bg")).rounded(px(6.0)),
-        )
-        .child(when(
-            move || active.get() == Some(index),
-            || {
-                view()
-                    .absolute()
-                    .left_0()
-                    .top(px(5.0))
-                    .bottom(px(5.0))
-                    .w(px(2.5))
-                    .rounded(px(2.0))
-                    .bg(|| color("iris"))
-                    .pointer_events(PointerEvents::None)
-            },
-        ))
+        .rounded(px(6.0))
+        .text_color(move || ink(label, selected()))
+        .style_when(selected, |v| v.bg(|| color("selected-bg")))
+        .hover(move |style| {
+            style
+                .text_color(move || ink(label, true))
+                .bg(move || color(if selected() { "selected-bg" } else { "pill-hover" }))
+        })
+        .child(when(selected, || {
+            crate::origami::ribbon(view())
+                .absolute()
+                .left_0()
+                .top(px(4.0))
+                .bottom(px(4.0))
+                .w(px(3.0))
+                .rounded_full()
+                .pointer_events(PointerEvents::None)
+        }))
         .child(when(
             move || entry.branch,
             move || {
@@ -1485,18 +1498,20 @@ fn outline_row(
                 .gap(px(4.0))
                 .pr(px(4.0))
                 .rounded(px(6.0))
-                .app_class(CONTROL_STATES)
+                .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
                 .focusable(true)
-                .text_color(move || {
-                    color(if active.get() == Some(index) {
-                        "selected-text"
-                    } else {
-                        "ink-2"
-                    })
-                })
+                .child(
+                    view()
+                        .w(px(2.5))
+                        .h(px(11.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(move || ink(swatch, selected()))
+                        .pointer_events(PointerEvents::None),
+                )
                 .child(
                     text(level)
-                        .text_size(px(10.5))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex_shrink_0(),
                 )
@@ -2370,6 +2385,24 @@ mod tests {
         }
     }
 
+    fn check_level_swatch(core: &Core<ApproxTextEngine>, mounted: &Mounted) {
+        let (&button, _) = mounted
+            .labels
+            .iter()
+            .find(|(_, label)| label.as_str() == "H1 第一章")
+            .unwrap();
+        let swatches = mounted
+            .parents
+            .iter()
+            .filter(|&(_, &parent)| parent == button)
+            .filter_map(|(&child, _)| core.measure(child))
+            .filter(|m| {
+                (m.frame.size.width.0 - 2.5).abs() <= 0.5 && m.frame.size.height == px(11.0)
+            })
+            .count();
+        assert_eq!(swatches, 1);
+    }
+
     #[test]
     fn floating_outline_fits_short_content_and_uses_a_non_reflowing_ruler_when_narrow() {
         const GROUP: &str = "texzi.editor.accessory.group";
@@ -2416,6 +2449,7 @@ mod tests {
             );
             assert!(mounted.labels.values().any(|name| name == "H5 五"));
         }
+        check_level_swatch(&core, &mounted);
         let group = core.measure(mounted.anchor(GROUP)).unwrap();
         let panel = core.measure(mounted.anchor(SURFACE)).unwrap();
         let scroller = mounted.anchor(SCROLL);
@@ -2469,6 +2503,7 @@ mod tests {
         mounted.settle(&mut core);
         assert_eq!(mounted.count(SURFACE), 1);
         assert_eq!(mounted.count(RESIZE), 0);
+        check_level_swatch(&core, &mounted);
         assert_eq!(
             mounted.widths(&core, "texzi.editor.reading-column"),
             reading

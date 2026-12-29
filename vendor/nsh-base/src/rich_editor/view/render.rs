@@ -1903,6 +1903,18 @@ fn inline_of(
     out
 }
 
+fn selected_heading_ink(
+    node: &Node,
+    highlighted: bool,
+    resolve: impl FnOnce(&str) -> Option<AdaptiveColor>,
+) -> Option<AdaptiveColor> {
+    if !highlighted || node.ty().name() != "heading" {
+        return None;
+    }
+    let level = node.attrs().get("level")?.as_u64()?;
+    resolve(&format!("rich-selected-h{level}"))
+}
+
 /// A textblock's text, its lines and frame reported to the geometry
 /// (`owner`: the box its frame is in).
 fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
@@ -2032,9 +2044,10 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
     } else {
         make_text().into_element()
     };
+    let rects = sel_rv.watch_selection_rects(id);
     let body = view()
         .relative()
-        .child(selection_rects(sel_rv.clone(), id))
+        .child(selection_rects(sel_rv.clone(), rects))
         .child(text)
         .child(dynamic(move || {
             let current = sel_rv.external_outline.get();
@@ -2072,7 +2085,19 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
         }));
     let body = if block.node.ty().name() == "heading" && !crate::terminal::is_terminal() {
         let classes = rv.props.classes;
-        body.style_when(
+        // Use the existing highlight geometry, never just the caret or
+        // focus. Other themes keep the inherited foreground by default.
+        body.style_with(move |style| {
+            let highlighted = rects.with(|boxes| !boxes.is_empty());
+            let ink = item.with(|it| {
+                selected_heading_ink(&it.node, highlighted, |token| theme().color(token))
+            });
+            match ink {
+                Some(ink) => style.text_color(ink),
+                None => style,
+            }
+        })
+        .style_when(
             move || classes.with(|classes| classes.heading_numbers.is_some()),
             |style| style.flex_1().min_w(px(0.)),
         )
@@ -2535,12 +2560,11 @@ fn slot(
         .into_element()
 }
 
-/// The selection's boxes in textblock `id`, in its text's box. Drawn in
+/// The selection rectangles in a text block's own box. Drawn in
 /// the block, under its text and over its background: a block with a
 /// background of its own (a code block) would hide boxes drawn under all
 /// the blocks.
-fn selection_rects(rv: Rv, id: u64) -> impl IntoElement {
-    let rects = rv.watch_selection_rects(id);
+fn selection_rects(rv: Rv, rects: ReadSignal<Vec<Bounds<Points>>>) -> impl IntoElement {
     dynamic(move || {
         rects
             .get()
@@ -3040,6 +3064,22 @@ mod tests {
         assert_eq!(image_box(Some(100.0), None, None), (100.0, 0.0));
         assert_eq!(image_box(None, None, None), (0.0, 0.0));
         assert_eq!(image_box(None, None, Some((0.0, 10.0))), (0.0, 0.0));
+    }
+
+    #[test]
+    fn selected_heading_ink_requires_a_highlight_and_an_opted_in_theme() {
+        let doc = starter::schema()
+            .node_from_json(&json!({"type":"doc", "content":[
+                {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Heading"}]},
+                {"type":"paragraph","content":[{"type":"text","text":"Body"}]}
+            ]}))
+            .unwrap();
+        let ink = AdaptiveColor::rgb(0x111111, 0xeeeeee);
+        let theme = |key: &str| (key == "rich-selected-h2").then_some(ink);
+        assert_eq!(selected_heading_ink(doc.child(0), true, theme), Some(ink));
+        assert_eq!(selected_heading_ink(doc.child(0), false, theme), None);
+        assert_eq!(selected_heading_ink(doc.child(0), true, |_| None), None);
+        assert_eq!(selected_heading_ink(doc.child(1), true, theme), None);
     }
 
     #[test]

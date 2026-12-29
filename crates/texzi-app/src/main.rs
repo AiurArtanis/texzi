@@ -242,12 +242,16 @@ mod app {
             (5, 15.0, 23.0, 12.0, 4.0),
             (6, 14.0, 22.0, 12.0, 4.0),
         ] {
+            // The workbench design reserves the lighter prose inks for
+            // large titles. Small titles use the same hue as outline text.
+            let (large, small) = crate::origami::heading_tokens(level);
+            let ink = if size * scale >= 21.0 { large } else { small };
             nodes.insert(
                 format!("heading[level={level}]"),
                 typography(
                     size,
                     leading,
-                    &format!("text-(--syn-h{level}) {}", margins(top, bottom)),
+                    &format!("text-(--{ink}) {}", margins(top, bottom)),
                 ),
             );
         }
