@@ -160,7 +160,7 @@ const TITLE_MENU_WIDTH: f32 = 50.0;
 const TITLE_SEARCH_GAP: f32 = 10.0;
 const TITLE_DRAG_MIN: f32 = 18.0;
 const SPOTLIGHT_PANEL: &str = "spotlight";
-const SPOTLIGHT_LABEL: &str = "命令面板（Spotlight）";
+const SPOTLIGHT_LABEL: &str = "命令面板";
 const NO_PAGED_PREVIEW: &str = "当前文档没有可用的只读分页入口。";
 
 struct QuickFocusOrigin {
