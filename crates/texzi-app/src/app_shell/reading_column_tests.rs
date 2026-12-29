@@ -979,3 +979,56 @@ fn inline_code_paper_reaches_the_rich_leaf_but_not_the_fence() {
     );
     assert!(pairs.iter().any(|(c, _)| *c == paper.color));
 }
+
+#[test]
+fn partial_heading_selection_restores_the_original_ink_on_collapse() {
+    use nsh_base::rich_editor::state::TextSelection;
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    START_RICH.set(true);
+    core.mount_root(&Root::new::<ReadingColumnFixture>(|| ()));
+    let mut ink = None;
+    let mut collect = |core: &mut Core<ApproxTextEngine>| {
+        settle_layout(core, |item| {
+            if let MountItem::Text { text, .. } = item
+                && text.text == "正文"
+                && text.spans[0].style.font_size.0 > 22.
+            {
+                ink = Some((
+                    text.span_at(0).unwrap().style.color,
+                    text.span_at(1).unwrap().style.color,
+                ));
+            }
+        });
+        ink.expect("rich title")
+    };
+    let before = collect(&mut core);
+    let (_shell, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+    let select = |core: &mut Core<ApproxTextEngine>, head| {
+        let doc = doc.clone();
+        inspect(core, move || {
+            let session = doc.gate.session();
+            let state = session.state();
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::create(state.doc(), 1, Some(head)));
+            session.dispatch(tr).unwrap();
+        });
+    };
+    select(&mut core, 2);
+    let partial = collect(&mut core);
+    assert_ne!(partial.0, before.0);
+    assert_eq!(partial.0, partial.1);
+    select(&mut core, 1);
+    assert_eq!(collect(&mut core), before);
+}
