@@ -275,3 +275,119 @@ fn label_backing_clears_class_diamonds_and_fork_size_does_not_depend_on_zoom() {
         assert_eq!(rect.w.min(rect.h), 6.);
     }
 }
+
+#[test]
+fn selectors_do_not_enable_css_and_comments_do_not_select_a_member_type() {
+    for name in ["image-set", "font-size", "font-family"] {
+        let graph = format!("flowchart LR\n A[甲]:::{name}\n classDef {name} fill:#123abc");
+        assert!(preview(&graph, false).1.contains("#123abc"));
+        assert_eq!(
+            budget::preflight(&format!("{graph},stroke:url(http://example.invalid/image)")),
+            Err(Diagnostic::Unsafe)
+        );
+    }
+    let body = "classDiagram\n %% Map~String, List<RenderItem~>\n class A {\n #cache: Map~String, List~RenderItem~~\n }\n class B {\n #cache: Map~String, List<RenderItem~>\n }";
+    let (scene, _) = preview(body, true);
+    let member = role(&scene, class::ATTRIBUTE)
+        .find(|i| i.id.as_deref() == Some("A"))
+        .unwrap();
+    assert_eq!(words(member), "#cache: Map<String, List<RenderItem>>");
+}
+
+#[test]
+fn dynamic_ordinal_uses_the_same_header_as_the_parser() {
+    for prefix in ["", "\u{feff}", "\u{feff}%% details\r"] {
+        for eol in ["\r", "\n", "\r\n"] {
+            let body = format!(
+                "{prefix}C4Dynamic{eol} Component(a, \"甲\"){eol} Component(b, \"乙\"){eol} Rel(a,b,\"1. 推送\")"
+            );
+            let (scene, _) = preview(&body, false);
+            assert_eq!(
+                words(role(&scene, c4::REL_LABEL).next().unwrap()),
+                "1. 推送"
+            );
+        }
+    }
+}
+
+#[test]
+fn forced_pie_still_uses_canvas_between_slices_and_keeps_tiny_values() {
+    for theme in [
+        DiagramTheme::high_contrast(0, 0xffffff, 0x1aebff),
+        DiagramTheme::high_contrast(0xffffff, 0, 0x00009f),
+    ] {
+        let th = theme.colors();
+        let (scene, _) = preview(
+            "pie showData\n \"甲\":70\n \"乙\":24\n \"丙\":5\n \"丁\":1",
+            theme,
+        );
+        assert_eq!(role(&scene, pie::SLICE).count(), 4);
+        for part in role(&scene, pie::SLICE) {
+            assert_eq!(part.style.stroke_width, Some(1.8));
+            assert_eq!(part.style.stroke, Some(Paint::BG));
+            assert!(contrast(part.style.fill.unwrap().color(&th), th.bg) >= 3.);
+        }
+        for (prefix, name) in [
+            ("title 分布 {A}", "少量 {B}"),
+            ("%% {A}", "少量 {B}"),
+            ("accDescr {\n \"少量\" : 77\n }", "少量"),
+        ] {
+            let body = format!("pie\n {prefix}\n \"主要\":1000\n \"{name}\":1\n \"{name}\":2");
+            let (scene, _) = preview(&body, theme);
+            assert!(role(&scene, pie::LEGEND).any(|i| words(i) == format!("{name} [1]")));
+        }
+        // The first closing brace ends accDescr, even within this apparent
+        // pseudo-entry. The remaining text must still fail the real parser.
+        let malformed = "pie\n accDescr {\n \"少量 {B}\" : 77\n }\n \"主要\":1000\n \"少量 {B}\":1";
+        assert_eq!(
+            crate::mermaid::parse(malformed).err(),
+            Some(Diagnostic::Invalid)
+        );
+    }
+}
+
+#[test]
+fn c4_callouts_do_not_cover_unrelated_routes_or_each_other() {
+    let src = "C4Container\n System_Boundary(b1, \"本地进程\") {\n Container(ui, \"编辑器\", \"NSH\")\n Container(md, \"渲染\", \"limu\")\n ContainerDb(fs, \"存储\", \"磁盘\")\n ContainerQueue(q, \"队列\", \"异步\")\n }\n Rel(ui,q,\"投递围栏\",\"消息\")\n Rel(q,ui,\"调度布局\",\"工作线程\")\n Rel(ui,fs,\"原子写盘\",\"File I/O\")";
+    let (scene, _) = preview(src, false);
+    let labels: Vec<_> = role(&scene, c4::REL_LABEL).collect();
+    assert_eq!(labels.len(), 3);
+    for (i, l) in labels.iter().enumerate() {
+        let b = l.bounds;
+        assert!(b.x >= 0. && b.x + b.w <= scene.width && b.y >= 0. && b.y + b.h <= scene.height);
+        for other in &labels[..i] {
+            let a = other.bounds;
+            assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+        }
+        for path in role(&scene, c4::REL).filter(|p| p.id != l.id) {
+            let route = &path.edge().unwrap().route;
+            for pair in route.windows(2) {
+                let (a, z) = (pair[0], pair[1]);
+                if a.y == z.y && a.y >= b.y && a.y <= b.y + b.h {
+                    assert!(
+                        a.x.max(z.x) <= b.x || a.x.min(z.x) >= b.x + b.w,
+                        "{} crosses {}",
+                        path.id.as_ref().unwrap(),
+                        words(l)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn saturated_labels_gain_callout_space_rather_than_obscuring_the_title() {
+    let src = "flowchart LR\n A -->|显示| B";
+    let mut scene = crate::mermaid::layout(&crate::mermaid::parse(src).unwrap()).unwrap();
+    let mut occupied = Item::new(Kind::Node, "test.occupied");
+    let original_height = scene.height;
+    occupied.bounds = Rect::new(0., 0., scene.width, scene.height);
+    scene.items.push(occupied);
+    connectors::position(&mut scene);
+    let label = role(&scene, flowchart::EDGE_LABEL).next().unwrap();
+    assert!(label.bounds.y > original_height);
+    assert!(label.bounds.y + label.bounds.h <= scene.height);
+    assert_eq!(words(label), "显示");
+    assert_eq!(role(&scene, "label.leader").count(), 1);
+}

@@ -12,6 +12,7 @@ use limu::{
     },
 };
 
+mod connectors;
 mod generics;
 mod labels;
 mod series;
@@ -22,6 +23,7 @@ pub(super) fn apply(
     scene: &mut Scene,
     th: &Theme,
     forced: bool,
+    header: &str,
     body: &str,
 ) -> Result<(), Diagnostic> {
     // Rebuild casings with the *final* stroke widths. An upstream casing can
@@ -105,7 +107,7 @@ pub(super) fn apply(
     }
     scene.items = result;
     series::adapt(scene, th, forced, body)?;
-    labels::position(scene, forced, body)?;
+    labels::position(scene, forced, header.starts_with("C4Dynamic"), body)?;
     let mut paper = Item::new(Kind::Mark, "canvas");
     paper.bounds = Rect::new(0., 0., scene.width, scene.height);
     paper

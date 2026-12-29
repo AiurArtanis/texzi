@@ -286,7 +286,7 @@ impl Request {
             0
         };
         let theme = self.theme.colors();
-        presentation::apply(&mut scene, &theme, self.theme.forced(), body)?;
+        presentation::apply(&mut scene, &theme, self.theme.forced(), header, body)?;
         check_size(&scene)?;
         if family.is_some() {
             offline::area_budget(&scene)?;

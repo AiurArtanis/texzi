@@ -80,22 +80,33 @@ fn key(role: &'static str, n: usize, at: Point, ink: Paint) -> Item {
 }
 
 // Retain literal numeric suffixes when showData is absent. Only pair a
-// simple quoted line with its exact, unique, already parsed legend ID.
-fn values(body: &str) -> HashMap<&str, Option<&str>> {
+// simple quoted line with its parsed legend ID. Match limu's first value rule.
+fn values(body: &str) -> HashMap<&str, &str> {
     let mut values = HashMap::new();
-    if body.contains('{') {
-        return values;
-    }
+    let mut in_description = false;
     for l in body.split(['\n', '\r']) {
-        if let Some((name, v)) = l.trim().strip_prefix('"').and_then(|s| s.split_once('"'))
-            && let Some(value) = v.trim().strip_prefix(':').map(str::trim)
+        let l = l.trim();
+        if in_description {
+            in_description = !l.contains('}');
+            continue;
+        }
+        if l.get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("accDescr"))
+            && l[8..].trim_start().starts_with('{')
+        {
+            in_description = !l.contains('}');
+            continue;
+        }
+        if let Some((name, v)) = l.strip_prefix('"').and_then(|s| s.split_once('"'))
+            && let Some(value) = v
+                .split("%%")
+                .next()
+                .and_then(|v| v.trim().strip_prefix(':'))
+                .map(str::trim)
             && value.bytes().all(|c| c.is_ascii_digit() || c == b'.')
             && value.parse::<f64>().is_ok_and(f64::is_finite)
         {
-            values
-                .entry(name)
-                .and_modify(|prev| *prev = None)
-                .or_insert(Some(value));
+            values.entry(name).or_insert(value);
         }
     }
     values
@@ -144,7 +155,7 @@ pub(super) fn apply(scene: &mut Scene, th: &Theme, body: &str) -> Result<(), Dia
             pie::LEGEND => {
                 let n = legend.len();
                 let name = item.id.clone().ok_or(Diagnostic::Invalid)?;
-                if let Some(Some(value)) = values.get(name.as_str())
+                if let Some(value) = values.get(name.as_str())
                     && item.label.as_ref().is_some_and(|p| p.label.text() == name)
                 {
                     labels::badge(item, &format!(" [{value}]"));
@@ -178,6 +189,7 @@ pub(super) fn apply(scene: &mut Scene, th: &Theme, body: &str) -> Result<(), Dia
             continue;
         }
         item.style.stroke_width = Some(1.8);
+        item.style.stroke = Some(Paint::BG);
         let Some(&n) = item.id.as_ref().and_then(|id| legend.get(id)) else {
             continue;
         };

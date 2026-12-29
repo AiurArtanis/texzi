@@ -205,7 +205,9 @@ fn class_rows(scene: &mut Scene, body: &str) {
             if let [line] = p.label.lines.as_mut_slice()
                 && let [span] = line.as_mut_slice()
             {
-                generics::restore(span, body);
+                if let Some(owner) = &i.id {
+                    generics::restore(span, body, owner);
+                }
             }
             let extra = wrap_member(p);
             if extra > 0. {
@@ -264,129 +266,12 @@ fn class_rows(scene: &mut Scene, body: &str) {
     scene.height = shifted(scene.height);
 }
 
-fn intersects(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.w && a.y < b.y + b.h && b.x < a.x + a.w && b.y < a.y + a.h
-}
-fn padded(b: Rect, x: f64, y: f64) -> Rect {
-    Rect::new(b.x - x, b.y - y, b.w + x * 2., b.h + y * 2.)
-}
-
-fn connectors(scene: &mut Scene) {
-    let mut taken = Vec::new();
-    for item in &scene.items {
-        if let Some(edge) = item.edge() {
-            for m in edge.ends.iter().flatten() {
-                let reach = if item.role.as_str() == class::RELATION {
-                    16.
-                } else {
-                    8.
-                };
-                let (dx, dy) = (m.dx * reach, m.dy * reach);
-                taken.push(padded(
-                    Rect::new(m.at.x - dx.max(0.), m.at.y - dy.max(0.), dx.abs(), dy.abs()),
-                    8.,
-                    8.,
-                ));
-            }
-        } else if matches!(item.kind, Kind::Node) {
-            taken.push(item.bounds);
-        } else if matches!(
-            item.role.as_str(),
-            c4::BOUNDARY_LABEL
-                | c4::BOUNDARY_TYPE
-                | c4::BOUNDARY_DESCR
-                | class::NAMESPACE_TITLE
-                | flowchart::CLUSTER_TITLE
-        ) || matches!(item.kind, Kind::Group) && item.label.is_some()
-        {
-            taken.push(item.label_bounds());
-        }
-    }
-    for index in 0..scene.items.len() {
-        let item = &scene.items[index];
-        let r = item.role.as_str();
-        if !matches!(
-            r,
-            flowchart::EDGE_LABEL
-                | "mindmap.branch-key"
-                | class::EDGE_LABEL
-                | class::CARDINALITY
-                | state::EDGE_LABEL
-                | sequence::MESSAGE_LABEL
-                | c4::REL_LABEL
-                | gantt::VERT_LABEL
-        ) {
-            continue;
-        }
-        let adjacent = if r == c4::REL_LABEL {
-            scene
-                .items
-                .get(index + 1)
-                .filter(|n| n.role.as_str() == c4::REL_TECHN && n.id == item.id)
-        } else {
-            None
-        };
-        let mut b = padded(item.label_bounds(), 5., 2.);
-        if let Some(second) = adjacent {
-            let next = padded(second.label_bounds(), 5., 2.);
-            let right = (b.x + b.w).max(next.x + next.w);
-            b.x = b.x.min(next.x);
-            b.w = right - b.x;
-            b.h = next.y + next.h - b.y;
-        }
-        let clear = |a: Rect| {
-            a.x >= 1.
-                && a.y >= 1.
-                && a.x + a.w < scene.width
-                && a.y + a.h < scene.height
-                && !taken.iter().any(|&other| intersects(a, other))
-        };
-        let mut pos = b;
-        if !clear(b) {
-            'search: for distance in [4., 8., 12., 16., 24., 32., 40., 48., 64.] {
-                for (x, y) in [
-                    (1., 0.),
-                    (-1., 0.),
-                    (0., 1.),
-                    (0., -1.),
-                    (1., 1.),
-                    (-1., 1.),
-                    (1., -1.),
-                    (-1., -1.),
-                ] {
-                    let candidate = b.moved(x * distance, y * distance);
-                    if clear(candidate) {
-                        pos = candidate;
-                        break 'search;
-                    }
-                }
-            }
-        }
-        let twin = adjacent.is_some();
-        taken.push(pos);
-        for i in &mut scene.items[index..=index + usize::from(twin)] {
-            if let Some(label) = &mut i.label {
-                label.at.x += pos.x - b.x;
-                label.at.y += pos.y - b.y;
-            }
-        }
-        let i = &mut scene.items[index];
-        i.bounds = pos;
-        i.parts = vec![Part::rect(pos, true, Painting::FillOnly)];
-        i.style.fill = Some(Paint::BG);
-        i.style.radius = Some(4.);
-        i.style.fill_opacity = None;
-        i.style.text.get_or_insert(Paint::FG);
-    }
-}
-
-pub(super) fn position(scene: &mut Scene, forced: bool, body: &str) -> Result<(), Diagnostic> {
-    let dynamic = scene.diagram == "c4"
-        && body
-            .lines()
-            .map(str::trim)
-            .find(|s| !s.is_empty() && !s.starts_with("%%"))
-            == Some("C4Dynamic");
+pub(super) fn position(
+    scene: &mut Scene,
+    forced: bool,
+    dynamic: bool,
+    body: &str,
+) -> Result<(), Diagnostic> {
     let mut headers = Vec::new();
     let mut boundaries = Vec::new();
     for i in &mut scene.items {
@@ -419,7 +304,7 @@ pub(super) fn position(scene: &mut Scene, forced: bool, body: &str) -> Result<()
     if scene.diagram == "class" {
         class_rows(scene, body);
     }
-    connectors(scene);
+    super::connectors::position(scene);
     // C4 emits boundary headers before relations. Paint them last on a
     // clean halo so even a line crossing a nested group cannot eat its title.
     if scene.diagram == "c4" {

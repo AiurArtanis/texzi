@@ -44,18 +44,8 @@ pub(super) fn preflight(body: &str) -> Result<&str, Diagnostic> {
             }
             // Do not pass active CSS or author font metrics into limu layout.
             // Unknown paint properties are discarded from the typed scene.
-            if statement.split_whitespace().next().is_some_and(|name| {
-                [
-                    "classDef",
-                    "style",
-                    "linkStyle",
-                    "updateElementStyle",
-                    "updateRelStyle",
-                ]
-                .iter()
-                .any(|k| name.eq_ignore_ascii_case(k))
-            }) {
-                let css = statement.to_ascii_lowercase();
+            if let Some(css) = declarations(statement) {
+                let css = css.to_ascii_lowercase();
                 if [
                     "@import",
                     "javascript:",
@@ -96,6 +86,34 @@ pub(super) fn preflight(body: &str) -> Result<&str, Diagnostic> {
         return Err(Diagnostic::Invalid);
     }
     header.ok_or(Diagnostic::Invalid)
+}
+
+// A selector names a shape, not a CSS property or function. Only skip
+// plain selectors; uncommon syntax still gets the full resource check.
+fn declarations(statement: &str) -> Option<&str> {
+    let call = statement.split(['(', ' ', '\t']).next()?;
+    if ["updateElementStyle", "updateRelStyle"]
+        .iter()
+        .any(|s| call.eq_ignore_ascii_case(s))
+    {
+        return Some(statement);
+    }
+    let (kind, rest) = statement.split_once(char::is_whitespace)?;
+    if ["classDef", "style", "linkStyle"]
+        .iter()
+        .any(|s| kind.eq_ignore_ascii_case(s))
+    {
+        let rest = rest.trim_start();
+        if let Some((selector, declarations)) = rest.split_once(char::is_whitespace)
+            && selector
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ','))
+        {
+            return Some(declarations);
+        }
+        return Some(rest);
+    }
+    None
 }
 
 #[cfg(test)]

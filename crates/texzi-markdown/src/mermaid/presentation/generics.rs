@@ -35,11 +35,53 @@ fn type_end(s: &str, level: usize, out: &mut String) -> Option<usize> {
     Some(s.len() - rest.len())
 }
 
-pub(super) fn restore(run: &mut Span, body: &str) {
+// The parsed ClassDb is private to limu. Match the placed member against
+// its own declaration. Never use a note, a comment, or a different class
+// as evidence for the spelling of this member. Skip ambiguous overloads.
+fn declaration<'a>(body: &'a str, owner: &str, member: &str) -> Option<&'a str> {
+    let key = member.split(['(', ':']).next()?.trim();
+    let mut current = None;
+    let mut found = None;
+    for line in body.split(['\r', '\n']).map(str::trim) {
+        if line.starts_with("%%") || line.is_empty() {
+            continue;
+        }
+        if let Some(class) = line
+            .strip_prefix("class ")
+            .and_then(|l| l.strip_suffix('{'))
+        {
+            current = Some(class.trim().split('~').next()?);
+            continue;
+        }
+        if line.starts_with('}') {
+            current = None;
+            continue;
+        }
+        let candidate = if current == Some(owner) {
+            line
+        } else if current.is_none()
+            && let Some((name, value)) = line.split_once(':')
+            && name.trim() == owner
+        {
+            value.trim()
+        } else {
+            continue;
+        };
+        if candidate.split(['(', ':']).next()?.trim() == key && found.replace(candidate).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+pub(super) fn restore(run: &mut Span, body: &str, owner: &str) {
     if run.icon.is_some() || !run.text.contains('~') {
         return;
     }
     let input = run.text.as_str();
+    let Some(member) = declaration(body, owner, input) else {
+        return;
+    };
     // Only consider an annotated type (including a method's normalized
     // return type). A package visibility '~' belongs to the member name.
     let mut fixed = String::new();
@@ -56,8 +98,8 @@ pub(super) fn restore(run: &mut Span, body: &str) {
         if !part.contains('~')
             || replacement.matches('<').count() < 2
             || !tail.is_empty() && !tail.starts_with([',', ')'])
-            || body.contains(part) && part.contains(['<', '>'])
-            || !body.contains(&part.replace(['<', '>'], "~"))
+            || member.contains(part) && part.contains(['<', '>'])
+            || !member.contains(&part.replace(['<', '>'], "~"))
         {
             continue;
         }
