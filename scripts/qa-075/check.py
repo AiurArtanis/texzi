@@ -403,8 +403,8 @@ DX, DY = -40, -40
 prefs = ROOT / "LOCALAPPDATA/texzi/settings.json"
 guard = FIX / "chart.md"
 seen = set()
-SOURCE = "Before317\r\n\r\n~~~mermaid\r\ngraph LR\r\nA-->B\r\n~~~\r\n\r\n尾行 🧭 KEEP  \r\n".encode()
-SOURCE_SHA = "d424e5da9ea03d2b252e6577664f52d648891998842d7b874efb0672857488ea"
+SOURCE = "~~~mermaid\r\ngraph LR\r\nA-->B\r\n~~~\r\n\r\n尾行 🧭 KEEP  \r\n".encode()
+SOURCE_SHA = "649b7d85022c9fac7540749c68733815859a262bd51354044e819e6394f16d63"
 
 
 def fixture():
@@ -416,7 +416,8 @@ def fixture():
     recovery.mkdir(parents=True)
     prefs.write_text(json.dumps(dict(version=1, folders={}, appShortcuts={}, user={
         "updates.checkOnStartup": False, "blitz.globalShortcut": "",
-        "appearance.theme": "dark", "appearance.uiLanguage": "zh-CN",
+        "appearance.theme": "light", "appearance.palette": "soft-ribbon", "appearance.uiLanguage": "zh-CN",
+        "markdown.mermaidPreview": True, "markdown.outlineRange": [1, 6], "workbench.taskbarHistory": False,
         "files.autoSave": "off", "workbench.layout": "modern"})), encoding="ascii")
     require(str(guard).isascii())
     tab = dict(id=1, path=list(map(ord, str(guard))), draft=None, blank=None,
@@ -454,19 +455,21 @@ def geometry(tree, row):
 def document(tree):
     require(one(tree, {"Button"}, {"chart.md（已保存）"}).get("selected") is True)
     require(one(tree, {"RadioButton"}, {"富文本模式"}).get("selected") is True)
-    one(tree, {"Button"}, {"转到行与列，当前第 1 行第 1 列，快捷键 Ctrl+G"})
+    one(tree, {"Button"}, {"转到行与列，当前第 2 行第 1 列，快捷键 Ctrl+G"})
     one(tree, {"Button"}, {"转换换行符（当前：CRLF）"})
-    doc, = [r for r in tree["elements"] if r["role"] == "Button" and re.fullmatch(
-        r"Before317 mermaid Mermaid(?: [1-9][0-9]{0,2}\.[0-9]%)? 尾行 🧭 KEEP 源码第 1 行 源码第 3 行 源码第 8 行",
+    docs = [r for r in tree["elements"] if r["role"] == "Button" and re.fullmatch(
+        r"mermaid Mermaid [1-9][0-9]{0,2}\.[0-9]% 尾行 🧭 KEEP 源码第 1 行 源码第 6 行",
         r.get("label", ""))]
+    require(len(docs) == 1, "document-label")
+    doc = docs[0]
     require(not doc.get("offscreen") and doc.get("enabled") is True)
     pane = one(tree, {"Pane"}, {"rich-editor-document-scroll"})
     require(doc["parent_index"] == pane["element_index"])
     code = one(tree, {"Pane"}, {"rich-editor-code-scroll"})
     require(code["parent_index"] == doc["element_index"])
-    source, = [r for r in tree.get("observations", []) if r.get("parent_index") == code["element_index"]
-               and r.get("role") == "Text"]
-    require(source["label"] == "graph LR\nA-->B", "source-changed")
+    text = [r.get("label") for r in tree.get("observations", []) if r.get("parent_index") == code["element_index"]
+            and r.get("role") == "Text"]
+    require(text == ["graph LR\nA-->B"], "source-changed")
     return doc
 
 
@@ -488,16 +491,19 @@ def origin(tree):
     require(tree["window_title"]=="chart.md — workspace — texzi", "not-chart")
     require("退出全屏" not in strings(tree))
     doc = document(tree)
-    edit,hint,fit,full=[one(tree,{"Button"},{name}) for name in ("编辑源码",HINT,"适应窗口","全屏")]
-    require(all(n["parent_index"]==doc["element_index"] and n["actions"]==["invoke"] for n in (edit,hint,fit,full)),
+    controls=[one(tree,{"Button"},{name}) for name in ("编辑源码",HINT,"缩小","放大","适应窗口","全屏")]
+    require(all(n["parent_index"]==doc["element_index"] and n["actions"]==["invoke"] for n in controls),
             "not-chart-actions")
-    ex,ey,ew,eh=geometry(tree,edit)
-    x,y,w,h=geometry(tree,hint)
-    tx,ty,tw,th=geometry(tree,fit)
-    fx,fy,fw,fh=geometry(tree,full)
-    require(x<=ex<ex+ew<=x+w+1 and ey+eh<=y and y+h<=ty==fy and x<=tx<tx+tw<=fx<fx+fw<=x+w,
+    pane=one(tree,{"Pane"},{"rich-editor-document-scroll"})["screenshot_frame"]
+    boxes=[geometry(tree,n) for n in controls]
+    require(all(pane["x"]<=x and x+w<=pane["x"]+pane["w"] and pane["y"]<=y and y+h<=pane["y"]+pane["h"]
+                for x,y,w,h in boxes),"clipped-in-document")
+    (ex,ey,ew,eh),(x,y,w,h),*bar=boxes
+    require(x<=ex<ex+ew<=x+w+1 and ey+eh<=y and y+h<=bar[0][1] and
+            x<=bar[0][0] and bar[-1][0]+bar[-1][2]<=x+w and
+            all(a[1]==b[1] and a[0]+a[2]<=b[0] for a,b in zip(bar,bar[1:])),
             "toolbar-order")
-    return full
+    return controls[-1]
 
 
 def canvas(tree, full):
@@ -596,8 +602,7 @@ def png(rows):
 
 
 def marker(rows):
-    # Infer the two solid rectangles from this snapshot. Verify two labels and
-    # a horizontal connector separately. Neither text nor fill uses a fixed RGB.
+    # Infer two labelled rectangles and a link without a hard-coded theme RGB.
     from collections import Counter
     w, h = len(rows[0]) // 3, len(rows)
     counts = Counter(m[0] for row in rows for m in re.finditer(rb"(?s)...", row))
@@ -614,8 +619,44 @@ def marker(rows):
             matches.append(nodes(rows, w, h, fill))
         except Rejected:
             continue
+    if not matches:
+        return outlined(rows, w, h, paper)
     require(len(matches) == 1, "ambiguous-node-fill")
     return matches[0]
+
+
+def outlined(rows, w, h, paper):
+    # Transparent nodes share the canvas background. Require four tall rails,
+    # two horizontal edges per node, interior ink and an aligned connector.
+    tables = [bytes(int(abs(n-value)>32) for n in range(256)) for value in paper]
+    mask = [bytes(map(max, *(row[i::3].translate(t) for i,t in enumerate(tables)))) for row in rows]
+
+    def edges(counts, n):
+        threshold = max(12, .58*max(counts))
+        rails = [m.span() for m in re.finditer("1+", "".join("1" if v>=threshold else "0" for v in counts))]
+        require(len(rails)==n, "outline-count")
+        return rails
+
+    cols = list(map(sum, zip(*mask)))
+    rails = edges(cols, 4)
+    out = [w, h]
+    for a, b in (rails[:2], rails[2:]):
+        left, right = a[0], b[1]
+        width = right-left
+        counts = [line.count(1, left, right) for line in mask]
+        u, d = edges(counts, 2)
+        top, end = u[0], d[1]
+        height = end-top
+        require(min(left,w-right,top,h-end)>=5 and min(width,height)>=24 and
+                max(j-i for i,j in (a,b,u,d))<=.16*min(width,height), "outline-box")
+        require(all(max(sum(mask[y][x] for y in range(top,end)) for x in range(*pair))>=.60*height
+                    for pair in (a,b)) and all(max(counts[i:j])>=.60*width for i,j in (u,d)),
+                "broken-outline")
+        ink = sum(contrast(rows[y],x,paper)>64 for y in range(top+height//5,end-height//5)
+                  for x in range(left+width//5,right-width//5))
+        require(.004*width*height<ink<.38*width*height,"node-ink")
+        out.extend((left,top,width,height,ink))
+    return connected(rows,out)
 
 
 def nodes(rows, w, h, fill):
@@ -638,7 +679,11 @@ def nodes(rows, w, h, fill):
                   for i in range(left+4, right-4))
         require(.004*area < ink < .38*area, "node-ink")
         out.extend((left, top, right-left, end-top, ink))
-    gap0, gap1 = bands[0][1]+6, bands[1][0]-6
+    return connected(rows,out)
+
+
+def connected(rows,out):
+    gap0, gap1 = out[2]+out[4]+6, out[7]-6
     require(gap1-gap0 >= 8, "node-gap")
     center = out[3]+out[5]//2
     require(abs(2*center-2*out[8]-out[10]) <= 3, "not-collinear")
@@ -986,7 +1031,8 @@ def sample(tag):
             bounds = tuple(tree["window_bounds"][k] for k in ("x", "y", "width", "height"))
             require(frame == base_client and outer() == base_outer and bounds == base_bounds, "surface-moved")
         box = geometry(tree, canvas(tree, full))
-        key = geometry(tree, one(tree, {"Button"}, {"退出全屏" if full else "全屏"}))
+        key = (geometry(tree, one(tree, {"Button"}, {"退出全屏"})) if full else
+               tuple(geometry(tree, one(tree, {"Button"}, {name})) for name in ("适应窗口", "全屏")))
         if not full and tag != "inline":
             require(original_view[:2] == (box, key), "anchor-moved")
         dims = tree["screenshot_width"], tree["screenshot_height"]
@@ -1042,7 +1088,7 @@ def plan(tag,tree,frame):
     if tag=="fit":
         button=one(tree,{"Button"},{"适应窗口"})
         bx,by,bw,bh=geometry(tree,button)
-        require((bx,by,bw,bh)==original_view[1])
+        require((bx,by,bw,bh)==original_view[1][0])
         return button,[(bx+bw//2,by+bh//2)],dict(element_token=button["element_token"])
     px,py=offset(before)
     require(before[2]+6<px<before[2]+before[4]-6 and before[3]+6<py<before[3]+before[5]-6,"not-inside")
