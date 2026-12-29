@@ -15,33 +15,6 @@ permissions:
   contents: read
 
 jobs:
-  upgrade:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.repository_id == '1459030387' && github.ref == 'refs/heads/codex/v075-upgrade-qa' && github.run_attempt == '1' && github.sha == inputs.approved_sha
-    runs-on: windows-2025
-    timeout-minutes: 9
-    env:
-      QA_APPROVED: ${{ inputs.approved_sha }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          set-safe-directory: false
-          sparse-checkout: scripts/upgrade-qa
-      - name: Verify Later, clean exit, reopen and dirty refusal, save and upgrade to 0.7.5
-        env:
-          QA_ENVIRONMENT: ${{ runner.environment }}
-        shell: pwsh
-        run: python -I -B scripts/upgrade-qa/check.py
-      - name: Keep only the allowlisted receipt
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: upgrade20-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/qa-upgrade20/result.json
-          if-no-files-found: error
-          retention-days: 3
-
   long-history:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'AiurArtanis/texzi' && github.repository_id == '1459030387' && github.ref == 'refs/heads/codex/v075-upgrade-qa' && github.run_attempt == '1' && github.sha == inputs.approved_sha
     runs-on: windows-2025

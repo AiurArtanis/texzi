@@ -437,10 +437,10 @@ class Redirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def read(url, ceiling):
+def read(url, ceiling, timeout=60):
     require(valid_url(url))
     req = urllib.request.Request(url, headers={"User-Agent": "texzi-qa-adjacent-20"})
-    with urllib.request.build_opener(Redirect).open(req, timeout=60) as reply:
+    with urllib.request.build_opener(Redirect).open(req, timeout=timeout) as reply:
         require(reply.status == 200 and valid_url(reply.geturl()))
         content = reply.read(ceiling + 1)
         require(len(content) <= ceiling and int(reply.headers.get("Content-Length", len(content))) == len(content))
@@ -452,14 +452,48 @@ def api(path):
 
 
 def first_dispatch(data, sha_id, run_id):
-    # Distinct manual invocations can both report attempt 1. Serialize QA jobs
-    # and also require this to be the sole public dispatch on this exact SHA.
-    require(data["total_count"] == len(data["workflow_runs"]) == 1, "not-single-dispatch")
-    row, = data["workflow_runs"]
-    require(row["id"] == run_id and row["run_attempt"] == 1 and row["head_sha"] == sha_id)
-    require(row["event"] == "workflow_dispatch" and row["head_branch"] == "codex/v075-upgrade-qa")
-    require(row["repository"]["full_name"] == REPO and row["head_repository"]["full_name"] == REPO)
-    require(row["path"] == ".github/workflows/tx00.yml" and row["status"] == "in_progress")
+    # Validate the full identity again for each observation, even when queued.
+    require(type(data) is dict, "dispatch-response")
+    rows = data.get("workflow_runs")
+    require(type(data.get("total_count")) is int and data["total_count"] == 1
+            and type(rows) is list and len(rows) == 1, "not-single-dispatch")
+    row, = rows
+    require(type(row) is dict, "dispatch-row")
+    require(row.get("path") == ".github/workflows/tx00.yml", "dispatch-path")
+    require(row.get("workflow_id") == 419658612, "dispatch-workflow")
+    require(row.get("id") == run_id, "dispatch-run")
+    require(type(row.get("run_attempt")) is int and row["run_attempt"] == 1, "dispatch-attempt")
+    require(row.get("head_sha") == sha_id, "dispatch-head")
+    require(row.get("event") == "workflow_dispatch", "dispatch-event")
+    require(row.get("head_branch") == "codex/v075-upgrade-qa", "dispatch-branch")
+    for key, reason in (("repository", "dispatch-repo"), ("head_repository", "dispatch-source")):
+        repo = row.get(key)
+        require(type(repo) is dict and repo.get("full_name") == REPO and repo.get("id") == 1459030387, reason)
+    status = row.get("status")
+    require(status in ("queued", "pending", "in_progress"), "dispatch-status")
+    return status
+
+
+def await_dispatch(query):
+    # No app, artifact download or user action before an in-progress response.
+    deadline = time.monotonic() + 20
+    samples = report["dispatch_states"] = []
+    for i in range(6):
+        if i:
+            time.sleep(1)
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "dispatch-timeout")
+        try:
+            data = json.loads(read(API + "actions/workflows/tx00.yml/runs?" + query,
+                                   1 << 20, timeout=min(remaining, 8)))
+        except (OSError, ValueError, Stop):
+            raise Stop("dispatch-read") from None
+        status = first_dispatch(data, report["head"], report["run"])
+        samples.append(status)
+        require(time.monotonic() < deadline, "dispatch-timeout")
+        if status == "in_progress":
+            return
+    raise Stop("dispatch-not-started")
 
 
 def release(v, data):
@@ -541,7 +575,7 @@ def prepare():
     stage("single-dispatch")
     query = urllib.parse.urlencode(dict(event="workflow_dispatch", head_sha=report["head"],
                                         branch="codex/v075-upgrade-qa", per_page=2))
-    first_dispatch(api("actions/workflows/tx00.yml/runs?" + query), report["head"], report["run"])
+    await_dispatch(query)
     stage("stable-channel")
     release(B, api("releases/latest"))
     expected = {}
