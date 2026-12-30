@@ -1,0 +1,253 @@
+//! Structural Markdown editing on the source itself.
+//!
+//! Commands read one logical source (LF line endings) and answer with ordered
+//! source edits. They never serialize a document: bytes outside the edits stay
+//! as authored. Each command states the structure it intends; a candidate is
+//! used only if an independent parse of the edited source has exactly that
+//! structure, for this editor and for plain GFM readers.
+use std::ops::Range;
+
+mod boundary;
+mod item;
+mod rows;
+mod split;
+#[cfg(test)]
+mod tests;
+pub mod tree;
+
+use tree::{Dialect, Document, Kind, Spot};
+
+/// A directed selection in UTF-8 byte offsets of the logical source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caret {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Caret {
+    pub fn at(at: usize) -> Self {
+        Self {
+            anchor: at,
+            head: at,
+        }
+    }
+
+    pub fn empty(self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn range(self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// The user's Tab width. New nesting uses at least this many columns and
+    /// never fewer than Markdown needs for the parent marker.
+    pub tab_width: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { tab_width: 2 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// A new paragraph or list item, or the exit from an empty item.
+    Enter,
+    /// A line break inside the current paragraph.
+    SoftBreak,
+    /// At a structural start only; characters are ordinary text edits.
+    Backspace,
+    /// At a structural end only.
+    Delete,
+    Indent,
+    Outdent,
+}
+
+/// Ordered, disjoint edits of the original source and the caret after them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub edits: Vec<(Range<usize>, String)>,
+    pub caret: Caret,
+}
+
+impl Plan {
+    pub fn apply(&self, source: &str) -> String {
+        splice(source, &self.edits)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Edit(Plan),
+    /// The key selects a structure; the text is unchanged.
+    Select(Caret),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decline {
+    /// No structural rule applies here.
+    NotMine,
+    /// A rule applies, but this source has no edit that keeps the rest of the
+    /// document intact. The text explains why and is shown to the user.
+    Refused(&'static str),
+}
+
+pub type Reply = Result<Outcome, Decline>;
+
+pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> Reply {
+    let range = caret.range();
+    if source.get(range.clone()).is_none() {
+        return Err(Decline::NotMine);
+    }
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    match command {
+        Command::Indent => return item::indent(&doc, caret, settings),
+        Command::Outdent => return item::outdent(&doc, caret),
+        _ if !caret.empty() => return Err(Decline::NotMine),
+        _ => {}
+    }
+    match (doc.spot(range.start).ok_or(Decline::NotMine)?, command) {
+        (Spot::Leaf(leaf), Command::Enter | Command::SoftBreak)
+            if doc.blocks[leaf].kind == Kind::Paragraph =>
+        {
+            split::run(&doc, leaf, range.start, command)
+        }
+        (Spot::Leaf(leaf), Command::Backspace) => boundary::backspace(&doc, leaf, range.start),
+        (Spot::Leaf(leaf), Command::Delete) => boundary::delete(&doc, leaf, range.start),
+        (Spot::EmptyItem(item), Command::Enter) => item::leave_empty(&doc, item, true),
+        (Spot::EmptyItem(item), Command::Backspace) => item::leave_empty(&doc, item, false),
+        _ => Err(Decline::NotMine),
+    }
+}
+
+fn splice(source: &str, edits: &[(Range<usize>, String)]) -> String {
+    let mut text = String::with_capacity(source.len() + 16);
+    let mut at = 0;
+    for (range, new) in edits {
+        text.push_str(&source[at..range.start]);
+        text.push_str(new);
+        at = range.end;
+    }
+    text.push_str(&source[at..]);
+    text
+}
+
+/// Where a caret lands once a draft is applied.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// An original position. `after` puts it behind text inserted there.
+    Kept { at: usize, after: bool },
+    /// Inside the replacement of the numbered edit.
+    Written { edit: usize, offset: usize },
+}
+
+/// One candidate edit. Edits are added in source order.
+#[derive(Clone, Debug)]
+struct Draft {
+    edits: Vec<(Range<usize>, String)>,
+    anchor: Place,
+    head: Place,
+}
+
+impl Draft {
+    fn new(place: Place) -> Self {
+        Self {
+            edits: Vec::new(),
+            anchor: place,
+            head: place,
+        }
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: impl Into<String>) {
+        debug_assert!(self.edits.last().is_none_or(|(r, _)| r.end <= range.start));
+        self.edits.push((range, text.into()));
+    }
+
+    fn resolve(&self, place: Place) -> usize {
+        match place {
+            Place::Written { edit, offset } => self.edits[..edit]
+                .iter()
+                .fold(self.edits[edit].0.start + offset, |at, (range, text)| {
+                    at + text.len() - range.len()
+                }),
+            Place::Kept { at, after } => {
+                let mut shift = 0isize;
+                for (range, text) in &self.edits {
+                    if at < range.start || at == range.start && !range.is_empty() && !after {
+                        break;
+                    }
+                    if range.is_empty() && at == range.start {
+                        if after {
+                            shift += text.len() as isize;
+                        }
+                        continue;
+                    }
+                    if at < range.end {
+                        // The position was replaced; its text now starts here.
+                        return (range.start as isize + shift) as usize
+                            + if after { text.len() } else { 0 };
+                    }
+                    shift += text.len() as isize - range.len() as isize;
+                }
+                (at as isize + shift) as usize
+            }
+        }
+    }
+
+    fn finish(self, source: &str) -> Plan {
+        let caret = Caret {
+            anchor: self.resolve(self.anchor),
+            head: self.resolve(self.head),
+        };
+        // Name only the bytes that change. The Store keeps the authored line
+        // ending and history origin of everything else.
+        let edits = self
+            .edits
+            .into_iter()
+            .filter_map(|(range, text)| {
+                let old = &source[range.clone()];
+                let head = common(old.chars(), text.chars());
+                let tail = common(old[head..].chars().rev(), text[head..].chars().rev());
+                (head + tail < old.len().max(text.len())).then(|| {
+                    (
+                        range.start + head..range.end - tail,
+                        text[head..text.len() - tail].to_owned(),
+                    )
+                })
+            })
+            .collect();
+        Plan { edits, caret }
+    }
+}
+
+fn common(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+    a.zip(b)
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum()
+}
+
+/// The first draft whose edited source has the intended structure. Without a
+/// reason, another handler may still know a way.
+fn settle(
+    doc: &Document,
+    expected: &[rows::Row],
+    drafts: impl IntoIterator<Item = Draft>,
+    reason: Option<&'static str>,
+) -> Reply {
+    let strict = rows::readers_agree(doc);
+    for draft in drafts {
+        if draft.edits.is_empty() {
+            continue;
+        }
+        if rows::holds(&splice(doc.source, &draft.edits), expected, strict) {
+            return Ok(Outcome::Edit(draft.finish(doc.source)));
+        }
+    }
+    Err(reason.map_or(Decline::NotMine, Decline::Refused))
+}
