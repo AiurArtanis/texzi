@@ -2,7 +2,11 @@
 use super::{Block, Projection, SourceEdit, local_patch, table_structures::SourceRow};
 use markdown::mdast;
 use nsh_base::rich_editor::{model::Node, transform::ReplaceStep};
-use std::{borrow::Cow, ops::Range};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 #[cfg(test)]
 thread_local! {
@@ -13,7 +17,9 @@ thread_local! {
 fn parse_table_input(raw: &str) -> Option<mdast::Node> {
     #[cfg(test)]
     TABLE_PARSES.set(TABLE_PARSES.get() + 1);
-    super::parse_import_gfm(raw).ok()
+    let mut ast = super::parse_import_gfm(raw).ok()?;
+    super::keep_shown_cells(&mut ast);
+    Some(ast)
 }
 
 struct CellSource {
@@ -222,6 +228,27 @@ fn empty_cells<'a>(block: &'a Block, source: &'a str) -> impl Iterator<Item = Em
         cell.source += base;
         cell
     })
+}
+
+/// The empty cells of a block after the positions in `old` were replaced by
+/// `added` new ones, which have positions of their own.
+pub(super) fn moved_cells(
+    block: &Block,
+    source: &str,
+    old: &Range<usize>,
+    added: usize,
+) -> OnceLock<Arc<[EmptyCell]>> {
+    let cells = empty_cells(block, source)
+        .filter(|cell| !(old.start..=old.end).contains(&cell.rich))
+        .map(|mut cell| {
+            if cell.rich > old.end {
+                cell.rich = cell.rich - old.len() + added;
+            }
+            cell.source -= block.source.start;
+            cell
+        })
+        .collect::<Vec<_>>();
+    OnceLock::from(Arc::from(cells))
 }
 
 fn collect_empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {

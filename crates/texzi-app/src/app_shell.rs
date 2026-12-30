@@ -43,6 +43,7 @@ mod rich_form_tests;
 mod rich_slash;
 mod rich_slash_insert;
 mod rich_toolbar;
+mod row_source_offer;
 mod save_overwrite;
 mod save_status;
 #[cfg(test)]
@@ -5244,6 +5245,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     escape.clone(), focus_doc.clone(), second, slash.clone(),
                 );
                 wiki_navigation::bind(&escape, &focus_doc, second);
+                row_source_offer::bind(&escape, &focus_doc);
                 let paste_gate = focus_doc.gate.clone();
                 let image_document_path = focus_doc.path;
                 let rich_escape = table.clone();

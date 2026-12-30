@@ -7,7 +7,10 @@ use super::{
     mode_selection, parallel, slash,
     structure::{before_blanks, behind_blanks, shown, whole_blocks},
 };
-use crate::rich_projection::focus::{Outside, Place};
+use crate::rich_projection::{
+    equations,
+    focus::{Outside, Place},
+};
 use nsh_base::rich_editor::{
     model::{Mark, Schema},
     state::KeyEvent,
@@ -21,7 +24,10 @@ use std::{
     ops::Range,
 };
 use texzi_document::{InputKind, StateToken};
-use texzi_markdown::edit::{self, Caret, Command, Decline, Outcome, Plan, tree::Kind};
+use texzi_markdown::edit::{
+    self, Caret, Command, Decline, Outcome, Plan,
+    tree::{Kind, line_end, line_start},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The display state of one view. Nothing here is saved or undone.
@@ -40,6 +46,8 @@ pub(super) struct Live {
     busy: Cell<bool>,
     /// The visible caret is only the closest place to the Store's own.
     lent: Cell<bool>,
+    /// The table row that is open as source, by where it starts.
+    row: Cell<Option<usize>>,
     /// Which blank lines had a row, for undo and redo to the same state.
     rows: RefCell<HashMap<StateToken, Vec<usize>>>,
 }
@@ -193,10 +201,26 @@ impl RichOwner {
             return false;
         }
         if !shown {
+            self.live.row.set(None);
             projection.unfocus();
         }
+        let mut selections = current.selections;
+        // At either end of a leaf the caret comes in outside its markup.
+        let end = place.and_then(|_| end_of_text(&state));
+        if shown
+            && let Some(end) = end
+            && let Some(at) = projection.beyond_markup(selections.ranges[0].1, end)
+        {
+            let beyond = ExternalSelections {
+                ranges: vec![(at, at)],
+                ..selections.clone()
+            };
+            if self.select_exactly(&beyond).is_ok() {
+                selections = beyond;
+            }
+        }
         drop(projection);
-        self.redraw(&state, &current.selections, outside.as_ref());
+        self.redraw(&state, &selections, outside.as_ref());
         true
     }
 
@@ -219,8 +243,21 @@ impl RichOwner {
         rows: &[usize],
     ) -> bool {
         if !self.live.engaged.get() {
-            false
-        } else if self.live.source.get() {
+            return false;
+        }
+        if let Some(start) = self.live.row.get() {
+            if p.show_row_at(anchor, head, start) {
+                return true;
+            }
+            // With another number of bars than the line below it, a header row
+            // is a paragraph for a while. It opens again with its last bar.
+            let after = line_end(&p.source, start.min(p.source.len())) + 1;
+            let line = line_start(&p.source, head);
+            if line != start && line != after {
+                self.live.row.set(None);
+            }
+        }
+        if self.live.source.get() {
             p.show_source_at(anchor, head, rows)
         } else {
             anchor == head && p.show_blank_line_at(head, rows)
@@ -450,6 +487,9 @@ impl RichOwner {
         if self.projection.borrow().focused().is_none() {
             return false;
         }
+        if !modified && self.leave(event) {
+            return true;
+        }
         let command = match (event.key.as_str(), event.shift) {
             ("Enter", false) => Some(Command::Enter),
             ("Enter", true) => Some(Command::SoftBreak),
@@ -478,6 +518,36 @@ impl RichOwner {
         false
     }
 
+    /// Escape shows the caret's block as the others are shown, until the next
+    /// input. In a row that is open as source, Enter goes back to the cell.
+    fn leave(&self, event: &KeyEvent) -> bool {
+        let row = self.in_row();
+        match event.key.as_str() {
+            "Enter" if row && !event.shift => {}
+            "Escape" if self.slash.get_untracked().is_none() => {
+                let marked = self.projection.borrow().focused().is_some_and(|focus| {
+                    row || !focus.syntax.is_empty() || !focus.prefix.is_empty()
+                });
+                if !marked {
+                    return false;
+                }
+                self.live.engaged.set(row);
+            }
+            _ => return false,
+        }
+        self.live.row.set(None);
+        self.plain();
+        true
+    }
+
+    /// Whether a table row is shown with its bars.
+    pub(super) fn in_row(&self) -> bool {
+        matches!(
+            self.projection.borrow().focused().map(|focus| &focus.place),
+            Some(Place::Row { .. })
+        )
+    }
+
     /// A structural key, or the deletion of shown source text.
     fn edit_source(&self, command: Command, word: bool) -> Result<bool, String> {
         let Some(current) = self.current() else {
@@ -487,7 +557,8 @@ impl RichOwner {
             return Ok(false);
         };
         let caret = Caret { anchor, head };
-        if !word {
+        let row = self.in_row();
+        if !word && !row {
             let outcome = {
                 let p = self.projection.borrow();
                 let rows = p.rows_around(head);
@@ -522,8 +593,11 @@ impl RichOwner {
             erased(&p, caret, backward, word)
         };
         let Some(range) = range else {
-            return Ok(false);
+            return Ok(row);
         };
+        if row && self.projection.borrow().source[range.clone()].contains('\n') {
+            return Err(crate::i18n::text("table.headerKeepsItsAlignmentLine").into());
+        }
         let plan = Plan {
             caret: Caret::at(range.start),
             edits: vec![(range, String::new())],
@@ -560,6 +634,15 @@ impl RichOwner {
                         type_behind(&p.source, head, &written, behind)
                     }
                 }
+                // The bars are in view here, and mean what they are.
+                Some(Place::Row { .. }) => {
+                    if p.source[caret.range()].contains('\n') {
+                        let reason = crate::i18n::text("table.headerKeepsItsAlignmentLine");
+                        Err(Decline::Refused(reason))
+                    } else {
+                        Ok(typed_in_leaf(&p.source, &Kind::Html, caret, text))
+                    }
+                }
                 Some(Place::Leaf { kind, .. }) => {
                     let opened = if caret.empty() && matches!(kind, Kind::Paragraph) {
                         edit::open_block(&p.source, head, text)
@@ -585,17 +668,22 @@ impl RichOwner {
                 }
                 None if caret.empty() => {
                     let state = self.session.state();
-                    let at = if behind_blanks(&p, &state, head) {
-                        Some(head)
+                    let beside = beside_object(&state).filter(|_| self.live.source.get());
+                    if let Some(kind) = beside {
+                        Ok(typed_in_leaf(&p.source, &kind, caret, text))
                     } else {
-                        before_blanks(&p, &state, head, text)
-                    };
-                    at.ok_or(Decline::NotMine).map(|at| {
-                        Outcome::Edit(Plan {
-                            caret: Caret::at(at + text.len()),
-                            edits: vec![(at..at, text.to_owned())],
+                        let at = if behind_blanks(&p, &state, head) {
+                            Some(head)
+                        } else {
+                            before_blanks(&p, &state, head, text)
+                        };
+                        at.ok_or(Decline::NotMine).map(|at| {
+                            Outcome::Edit(Plan {
+                                caret: Caret::at(at + text.len()),
+                                edits: vec![(at..at, text.to_owned())],
+                            })
                         })
-                    })
+                    }
                 }
                 _ => Err(Decline::NotMine),
             }
@@ -679,7 +767,75 @@ impl ModeGate {
         owner.begin_command()?;
         owner.live.busy.set(false);
         owner.live.engaged.set(false);
+        owner.live.row.set(None);
         Ok(())
+    }
+
+    /// Shows the table row at the caret as source, with its bars. The header
+    /// row comes with the line of the alignments. It stays open until the
+    /// caret leaves the row, or until Enter or Escape. Writes nothing.
+    pub(crate) fn edit_row_source(&self) -> Result<(), String> {
+        const STALE: &str = "table.tablePositionExpired";
+        if self.busy() {
+            return Err(crate::i18n::text("table.finishOrCancelCompositionBeforeATable").into());
+        }
+        let owner = self.active.borrow().as_ref().cloned();
+        let owner = owner
+            .filter(|_| self.rich_mode.get_untracked())
+            .ok_or(crate::i18n::text("paragraph.switchToRichTextFirst"))?;
+        let current = owner.current().ok_or(crate::i18n::text(STALE))?;
+        let (anchor, head) = current.selections.ranges[current.selections.primary];
+        let row = owner.projection.borrow().table_row_at(head);
+        let (_, lines) = row.ok_or(crate::i18n::text("table.placeTheCaretInACellFirst"))?;
+        let start = lines[0].start;
+        let inside = start..=lines[lines.len() - 1].end;
+        owner.live.busy.set(false);
+        owner.live.pressed.set(false);
+        owner.live.engaged.set(true);
+        owner.live.row.set(None);
+        owner.plain();
+        if current.selections.ranges.len() > 1 || !inside.contains(&anchor) {
+            owner.select_source(&current, Caret::at(head))?;
+        }
+        owner.live.row.set(Some(start));
+        owner.settle();
+        if !owner.in_row() {
+            return Err(crate::i18n::text(STALE).into());
+        }
+        self.status.set(String::new());
+        Ok(())
+    }
+
+    /// Whether `edit_row_source` has a row at this place.
+    pub(crate) fn row_source_ready(p: &Projection, head: usize) -> bool {
+        p.table_row_at(head).is_some()
+    }
+
+    /// The revision that a paste into a cell left behind, if it wrote bars as
+    /// text. Read once by the shell, which then offers the row's source.
+    pub(crate) fn take_escaped_paste(&self) -> Option<u64> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        let owner = self.active.borrow().as_ref()?.clone();
+        let revision = owner.escaped_paste.get()?;
+        owner.escaped_paste.set(None);
+        (owner.revision.get_untracked() == revision).then_some(revision)
+    }
+
+    /// Takes that paste back and opens its row as source. Refused after any
+    /// other change, since undo would take back the wrong one.
+    pub(crate) fn undo_into_row_source(&self, revision: u64) -> Result<(), String> {
+        let current = self
+            .active
+            .borrow()
+            .as_ref()
+            .and_then(|owner| owner.current());
+        if current.is_none_or(|current| current.revision != revision) {
+            return Err(crate::i18n::text("table.changedSinceThePaste").into());
+        }
+        self.shell_history(true)?;
+        self.edit_row_source()
     }
 
     /// The state and projection that a command would work on.
@@ -754,6 +910,31 @@ impl RichOwner {
             self.settle();
         }
     }
+}
+
+/// Whether a caret is at the end of the text of its block, or at its start.
+fn end_of_text(state: &EditorState) -> Option<bool> {
+    let selection = state.selection();
+    let head = selection.resolved_head();
+    let size = head.parent().content().size();
+    let edge = head.parent().is_textblock() && size > 0 && selection.empty();
+    match head.parent_offset {
+        0 if edge => Some(false),
+        offset if edge && offset == size => Some(true),
+        _ => None,
+    }
+}
+
+/// The kind of leaf around a caret beside an image or a formula that has the
+/// leaf for itself. It is shown as an object, and text beside it ends that.
+fn beside_object(state: &EditorState) -> Option<Kind> {
+    let head = state.selection().resolved_head();
+    let text = head.parent();
+    let alone = text.is_textblock()
+        && text.child_count() == 1
+        && matches!(text.child(0).ty().name(), "image" | equations::NODE);
+    let cell = (0..head.depth).any(|depth| head.node(depth).ty().name().starts_with("table"));
+    alone.then_some(if cell { Kind::Table } else { Kind::Paragraph })
 }
 
 /// A selection of nodes keeps its nodes when only the place changed.
@@ -848,7 +1029,7 @@ fn carried(tr: &Transaction, plain: &EditorState, mut outside: Outside) -> Optio
 /// character, or a word. Between two lines it removes the break, together
 /// with the container markers of the second line.
 fn erased(p: &Projection, caret: Caret, backward: bool, word: bool) -> Option<Range<usize>> {
-    let Place::Leaf { lines, .. } = &p.focused()?.place else {
+    let (Place::Leaf { lines, .. } | Place::Row { lines }) = &p.focused()?.place else {
         return None;
     };
     if !caret.empty() {

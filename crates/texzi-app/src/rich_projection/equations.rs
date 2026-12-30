@@ -123,9 +123,16 @@ pub(super) fn standalone_display(schema: &Schema, raw: &str, ast: &mdast::Node) 
     let mdast::Node::Paragraph(p) = ast else {
         return None;
     };
-    let [mdast::Node::InlineMath(math)] = p.children.as_slice() else {
+    let (mdast::Node::InlineMath(math), rest) = p.children.split_first()? else {
         return None;
     };
+    // Blanks behind the closing pair are the line's, not the formula's.
+    if !rest.iter().all(
+        |node| matches!(node, mdast::Node::Text(text) if text.value.trim_matches([' ', '\t']).is_empty()),
+    ) {
+        return None;
+    }
+    let raw = raw.trim_end_matches([' ', '\t']);
     if !raw.starts_with("$$") || raw.starts_with("$$$") || !raw.ends_with("$$") {
         return None;
     }

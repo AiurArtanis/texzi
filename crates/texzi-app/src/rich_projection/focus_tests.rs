@@ -87,3 +87,20 @@ fn rows_of_a_gap_stay_while_the_caret_moves_among_them() {
     assert!(!p.show_blank_line_at(3, &[7]));
     assert_eq!(p.doc.child_count(), 4);
 }
+
+#[test]
+fn a_row_with_more_cells_than_the_header_keeps_the_table_editable() {
+    let source = "| a | b |\n|---|---|\n| c | d | e |\n| f | g |\n";
+    let mut p = projection(source);
+    let at = |text: &str| source.find(text).unwrap();
+    for text in ["a", "b", "c", "d", "f", "g"] {
+        assert!(p.rich_position(at(text)).is_some(), "{text}");
+    }
+    assert_eq!(p.rich_position(at("e")), None);
+    let row = at("| c");
+    assert!(p.show_row_at(at("e"), at("e"), row));
+    assert!(text_of(&p).contains("| c | d | e |"));
+    assert!(p.rich_position(at("e")).is_some());
+    // The row below starts where it did in the source.
+    assert!(p.rich_position(at("f")).is_some());
+}

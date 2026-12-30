@@ -57,7 +57,10 @@ const COMMAND_IDS: &[&str] = &[
     "texzi.markdown.table.insertColumn",
     "texzi.markdown.table.deleteColumn",
     "texzi.markdown.table.alignColumn",
+    EDIT_ROW_SOURCE,
 ];
+/// The table row at the caret with its bars, for one edit of the whole row.
+pub(crate) const EDIT_ROW_SOURCE: &str = "texzi.markdown.table.editRowSource";
 pub(crate) fn handles(id: &str) -> bool {
     COMMAND_IDS.contains(&id)
 }
@@ -210,6 +213,17 @@ fn check_context(
     } else if id == "texzi.markdown.table.alignColumn" {
         crate::rich_projection::table_alignment::columns(state)
             .ok_or(crate::i18n::text("richCommand.selectATableColumnFirst"))?;
+    } else if id == EDIT_ROW_SOURCE {
+        // A caret in a cell that its row leaves out has no source of its own.
+        let head = state.selection().head();
+        let ready = crate::table_controls::active_table_cell(state).is_some()
+            && projection
+                .source_position(head)
+                .or_else(|| projection.implicit_table_boundary(head))
+                .is_some_and(|byte| ModeGate::row_source_ready(projection, byte));
+        if !ready {
+            return Err(crate::i18n::text("table.placeTheCaretInACellFirst").into());
+        }
     } else if id.starts_with("texzi.markdown.table.") {
         table_target(state)?;
     } else if id == "texzi.markdown.exitCodeBlock" || id == "texzi.markdown.setCodeLanguage" {
@@ -525,6 +539,14 @@ fn execute(
         if let Some(body_changed) = gate.move_items(outdent)? {
             return Ok(Outcome::Applied { body_changed });
         }
+    }
+    if id == EDIT_ROW_SOURCE && args.is_none() && gate.owns_source_view(source) {
+        // Only what this view shows changes; the row opens in it.
+        current_state(gate, writable)?;
+        gate.edit_row_source()?;
+        return Ok(Outcome::Applied {
+            body_changed: false,
+        });
     }
     gate.command(|| execute_plain(gate, source, id, args, writable))
 }

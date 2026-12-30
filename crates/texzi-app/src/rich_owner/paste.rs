@@ -8,8 +8,9 @@ use nsh_base::rich_editor::{
     model::{Attrs, Fragment, ResolvedPos},
     tables::CellSelection,
 };
+use nsh_core::prelude::*;
 use texzi_document::InputKind;
-use texzi_markdown::edit::{self, Caret, Outcome};
+use texzi_markdown::edit::{self, Caret, Outcome, Plan};
 
 #[cfg(all(test, windows))]
 mod tests;
@@ -91,19 +92,41 @@ impl RichOwner {
                 return false;
             }
         }
-        let Some(markdown) = incoming(&state, text, html) else {
+        let row = self.in_row();
+        let Some(markdown) = incoming(&state, text, html, row) else {
             return false;
         };
-        let outcome = edit::paste(
-            &self.projection.borrow().source,
-            Caret { anchor, head },
-            &markdown,
-        );
+        let caret = Caret { anchor, head };
+        if row {
+            let text = markdown.strip_suffix('\n').unwrap_or(&markdown);
+            let covered = caret.range();
+            if text.contains('\n') || self.projection.borrow().source[covered].contains('\n') {
+                self.status
+                    .set(crate::i18n::text("table.rowSourceTakesOneLine").into());
+                return true;
+            }
+            let plan = Plan {
+                caret: Caret::at(caret.range().start + text.len()),
+                edits: vec![(caret.range(), text.to_owned())],
+            };
+            if let Err(error) = self.commit_plan(&current, plan, InputKind::Paste) {
+                self.status.set(error);
+            }
+            return true;
+        }
+        let outcome = edit::paste(&self.projection.borrow().source, caret, &markdown);
         let Ok(Outcome::Edit(plan)) = outcome else {
             return false;
         };
+        let bars = in_cell(state.selection().resolved_from())
+            && edit::escape_bars("", &markdown) != markdown;
         match self.commit_plan(&current, plan, InputKind::Paste) {
-            Ok(()) => true,
+            Ok(()) => {
+                if bars {
+                    self.escaped_paste.set(Some(self.revision.get_untracked()));
+                }
+                true
+            }
             Err(error) => {
                 // Nothing was written; the fitted paste may still work.
                 log::info!("source paste passed on: {error}");
@@ -134,12 +157,12 @@ fn in_cell(pos: &ResolvedPos) -> bool {
 }
 
 /// The Markdown to insert, or `None` if another way knows better.
-fn incoming(state: &EditorState, text: &str, html: &str) -> Option<String> {
+fn incoming(state: &EditorState, text: &str, html: &str, row: bool) -> Option<String> {
     let selection = state.selection();
     if selection.resolved_from().parent().ty().spec().code {
         return (!text.is_empty()).then(|| lines(text));
     }
-    let cell = in_cell(selection.resolved_from()) || in_cell(selection.resolved_to());
+    let cell = !row && (in_cell(selection.resolved_from()) || in_cell(selection.resolved_to()));
     if let Some(own) = stamped(html) {
         return (!own.is_empty() && !(cell && own.contains('\n'))).then_some(own);
     }

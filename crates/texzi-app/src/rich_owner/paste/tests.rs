@@ -1,6 +1,12 @@
 //! What the clipboard brings is written the way it is spelled. Each case is
 //! saved, undone, redone and opened again by the replay.
-use crate::quiet_input_tests::{copied, run_case};
+use crate::{
+    editor_owner::NativeView,
+    quiet_input_tests::{copied, run_case},
+    rich_owner::ModeGate,
+};
+use nsh_base::editor::ExternalDocument;
+use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
 const URL: &str = "https://a.test/file";
@@ -85,6 +91,66 @@ fn issue_245_a_pasted_address_becomes_a_link_and_keeps_the_blanks_behind_it() {
         }
         paste("245", source, &plain(URL), &expected, BOTH);
     }
+}
+
+#[test]
+fn a_bar_pasted_into_a_cell_is_text_and_the_row_is_offered_as_source() {
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let raw = "| a | b |\n|---|---|\n| c | d |\n";
+    let source = NativeView::fixture(raw);
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.set_live_source(true);
+    let caret = |byte: usize| nsh_base::editor::ExternalSelections {
+        primary: 0,
+        ranges: vec![(byte, byte)],
+    };
+    let at = source.snapshot().unwrap();
+    let cell = raw.find("c ").unwrap() + 1;
+    source
+        .select(at.revision, at.view_epoch, caret(cell))
+        .unwrap();
+    gate.to_rich();
+    let paste = |text: &str| {
+        let owner = gate.active.borrow().as_ref().unwrap().clone();
+        assert!(owner.paste(text, ""));
+    };
+    let body = || source.snapshot().unwrap().rope.to_string();
+    paste("x");
+    assert_eq!(gate.take_escaped_paste(), None);
+    paste("1|2");
+    assert_eq!(body(), raw.replacen("c ", "cx1\\|2 ", 1));
+    let revision = gate.take_escaped_paste().expect("one offer");
+    assert_eq!(gate.take_escaped_paste(), None);
+    gate.undo_into_row_source(revision).unwrap();
+    assert_eq!(body(), raw.replacen("c ", "cx ", 1));
+    let shown = gate
+        .session()
+        .state()
+        .selection()
+        .resolved_head()
+        .parent()
+        .text_content();
+    assert_eq!(shown, "| cx | d |");
+    // In the row a bar is what it is, and a second line has no place.
+    paste("|y");
+    assert_eq!(
+        body(),
+        raw.replacen("c ", "cx|y ", 1),
+        "{}",
+        gate.status.get()
+    );
+    paste("p\nq");
+    assert!(
+        gate.status.get().contains("一行文字"),
+        "{}",
+        gate.status.get()
+    );
+    assert_eq!(body(), raw.replacen("c ", "cx|y ", 1));
+    assert_eq!(gate.take_escaped_paste(), None);
+    // After another change undo would take back the wrong one.
+    assert!(gate.undo_into_row_source(revision).is_err());
+    assert_eq!(body(), raw.replacen("c ", "cx|y ", 1));
 }
 
 #[test]

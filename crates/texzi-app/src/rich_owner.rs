@@ -88,6 +88,8 @@ pub struct RichOwner {
     auto_cjk_spacing: Cell<bool>,
     tab_width: Cell<usize>,
     live: live::Live,
+    /// The revision after a paste that wrote bars as text into a cell.
+    escaped_paste: Signal<Option<u64>>,
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
@@ -273,6 +275,7 @@ impl RichOwner {
             auto_cjk_spacing: Cell::new(false),
             tab_width: Cell::new(2),
             live: live::Live::default(),
+            escaped_paste: signal(None),
             slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),
@@ -1108,21 +1111,8 @@ impl RichOwner {
     }
     fn history(&self, undo: bool) {
         self.reset_slash();
-        let state = self.session.state();
-        let p = self.projection.borrow();
-        let current = match self.native.snapshot() {
-            Ok(s) => s,
-            Err(e) => {
-                self.status.set(e);
-                return;
-            }
-        };
-        drop(p);
-        if !self.shows(&state, &current.selections) {
-            self.status
-                .set("当前选区尚未同步到原文，请切换到纯文本后撤销或重做".into());
-            return;
-        }
+        // The Store keeps the text and its carets. A caret that this display
+        // can only draw nearby never holds up undo.
         match self.native.clone().request_history(
             self.revision.get_untracked(),
             self.epoch.get(),
@@ -1177,19 +1167,15 @@ impl RichOwner {
                         // Source history can restore a fence-syntax position.
                         // Also synchronize this logical view to the nearest
                         // visible position already chosen for its projection.
-                        let selection = if self.shows(&self.session.state(), &u.snapshot.selections)
+                        // Without one the Store keeps its caret, and the visible
+                        // one stands for it.
+                        if !self.shows(&self.session.state(), &u.snapshot.selections)
+                            && self.activate().is_err()
                         {
-                            Ok(())
-                        } else {
-                            self.activate()
-                        };
-                        self.native.notify();
-                        match selection {
-                            Ok(()) => self.status.set(String::new()),
-                            Err(error) => self.status.set(format!(
-                                "撤销/重做已完成；无法恢复视图位置，请在纯文本视图继续编辑：{error}"
-                            )),
+                            self.lend_caret(&self.session.state(), &u.snapshot.selections);
                         }
+                        self.native.notify();
+                        self.status.set(String::new());
                     }),
                     Err(e) => {
                         self.status.set(e.clone());

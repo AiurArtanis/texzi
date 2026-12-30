@@ -1,7 +1,7 @@
 //! One place shown as its own source: the leaf at the caret, or the blank
 //! line it is on. Every other block keeps its ordinary display, and leaving
 //! puts back the exact earlier nodes. Text in focus maps one to one to bytes.
-use super::{Block, Projection, equations, text_map::TextMap, text_map::Unit};
+use super::{Block, Projection, equations, table_rows, text_map::TextMap, text_map::Unit};
 use nsh_base::rich_editor::model::{Fragment, Mark, Node};
 use std::ops::Range;
 use texzi_markdown::edit::{
@@ -17,6 +17,9 @@ pub(crate) enum Place {
         kind: Kind,
         lines: Vec<Range<usize>>,
     },
+    /// A table row with its bars. The header row comes with the line that
+    /// gives the alignments.
+    Row { lines: Vec<Range<usize>> },
     /// One line without content.
     Blank { line: Range<usize> },
 }
@@ -85,7 +88,7 @@ impl Place {
     /// Source bytes this place stands for. A caret in here keeps it.
     pub(crate) fn extent(&self) -> Range<usize> {
         match self {
-            Self::Leaf { lines, .. } => {
+            Self::Leaf { lines, .. } | Self::Row { lines } => {
                 lines.first().map_or(0, |line| line.start)..lines.last().map_or(0, |line| line.end)
             }
             Self::Blank { line } => line.clone(),
@@ -115,6 +118,18 @@ impl Projection {
                 _ => stays(anchor) && stays(head),
             }
         })
+    }
+
+    /// Where the markup ends that touches a position in the shown text, on the
+    /// side away from the text.
+    pub(crate) fn beyond_markup(&self, at: usize, end: bool) -> Option<usize> {
+        let focus = self.focused()?;
+        let rich = self.rich_position(at)?;
+        let beyond = focus.syntax.iter().find_map(|range| match end {
+            true => (range.start == rich).then_some(range.end),
+            false => (range.end == rich).then_some(range.start),
+        })?;
+        self.source_position(beyond)
     }
 
     /// The blank lines with a row around a position on one of them.
@@ -282,6 +297,52 @@ impl Projection {
                 .flatten()
         });
         self.show(display)
+    }
+
+    /// Shows a table row with its bars, in one cell over all columns. False
+    /// if the selection is not in the row that begins at `start`.
+    pub(crate) fn show_row_at(&mut self, anchor: usize, head: usize, start: usize) -> bool {
+        self.unfocus();
+        let (low, high) = (anchor.min(head), anchor.max(head));
+        let display = self
+            .table_row_at(low)
+            .filter(|(_, lines)| {
+                lines.first().is_some_and(|line| line.start == start)
+                    && lines.last().is_some_and(|line| high <= line.end)
+            })
+            .and_then(|(at, lines)| self.row_display(at, lines));
+        self.show(display)
+    }
+
+    /// The block and the lines of the table row at a position.
+    pub(crate) fn table_row_at(&self, at: usize) -> Option<(usize, Vec<Range<usize>>)> {
+        let source = self.source.as_str();
+        let end = line_end(source, source.get(..at)?.len());
+        let index = self
+            .blocks
+            .partition_point(|block| block.source.start <= end)
+            .checked_sub(1)?;
+        let block = &self.blocks[index];
+        if block.opaque || block.frontmatter.is_some() || block.source.is_empty() {
+            return None;
+        }
+        let start = line_start(source, block.source.start);
+        let raw = source.get(start..line_end(source, block.source.end))?;
+        let doc = Document::fragment(raw).ok()?;
+        let Spot::Leaf(leaf) = doc.spot(at.checked_sub(start)?)? else {
+            return None;
+        };
+        if !matches!(doc.blocks[leaf].kind, Kind::Table) {
+            return None;
+        }
+        let lines: Vec<_> = doc
+            .region(leaf)
+            .into_iter()
+            .map(|line| start + line.start..start + line.end)
+            .collect();
+        let line = lines.iter().position(|line| at <= line.end)?;
+        let row = if line < 2 { 0..2 } else { line..line + 1 };
+        Some((index, lines.get(row)?.to_vec()))
     }
 
     /// A caret on a blank line that the ordinary display has no place for, or
@@ -519,59 +580,8 @@ impl Projection {
         }
         let (leaf, spelling, syntax) = spelled(source, &lines, old, start, &block.text_map)?;
         let added = leaf.content().size();
-        let shifted = |unit: &Unit| Unit {
-            rich: unit.rich.start - size + added..unit.rich.end - size + added,
-            source: unit.source.clone(),
-        };
-        let mut text = Vec::with_capacity(units.len() + spelling.units.len());
-        let mut objects = Vec::new();
-        for (i, unit) in units.iter().enumerate() {
-            if owned(unit) {
-                continue;
-            }
-            let unit = if unit.rich.start >= start {
-                shifted(unit)
-            } else {
-                unit.clone()
-            };
-            if i < block.text_map.inline_start {
-                text.push(unit);
-            } else {
-                objects.push(unit);
-            }
-        }
-        let place = text.partition_point(|unit| unit.rich.start < start);
-        text.splice(place..place, spelling.units.iter().cloned());
-        let inline_start = text.len();
-        text.extend(objects);
-        let wiki = block
-            .text_map
-            .wiki
-            .iter()
-            .filter_map(|hit| {
-                let mut hit = hit.clone();
-                if hit.rich.start >= start + size {
-                    hit.rich = hit.rich.start - size + added..hit.rich.end - size + added;
-                } else if hit.rich.end > start {
-                    // Its whole spelling is visible here, and all of it opens
-                    // the page.
-                    let link = &hit.link.source;
-                    let units = &spelling.units;
-                    let from = units.partition_point(|unit| unit.source.start < link.start);
-                    let to = units.partition_point(|unit| unit.source.end <= link.end);
-                    let last = units.get(to.checked_sub(1)?)?;
-                    hit.rich = units.get(from)?.rich.start..last.rich.end;
-                }
-                Some(hit)
-            })
-            .collect();
-        let empties = block.list_empty_offsets.as_deref().map(|offsets| {
-            offsets
-                .iter()
-                .filter(|(at, _)| !(start..=start + size).contains(at))
-                .map(|&(at, byte)| (if at > start { at - size + added } else { at }, byte))
-                .collect()
-        });
+        let table = matches!(kind, Kind::Table);
+        let node = with_leaf(&block.node, &path, leaf);
         Some(Display {
             place: Place::Leaf { kind, lines },
             prefix: line_start(source, first.start)..first.start,
@@ -585,17 +595,94 @@ impl Projection {
             rows: Vec::new(),
             at,
             replaced: 1,
-            blocks: vec![Block {
-                node: with_leaf(&block.node, &path, leaf),
-                text_map: TextMap {
-                    units: text.into(),
-                    inline_start,
-                    wiki,
-                },
-                list_empty_offsets: empties,
-                source: block.source.clone(),
-                ..blank(block)
-            }],
+            blocks: vec![respelled(
+                source,
+                block,
+                node,
+                start..start + size,
+                added,
+                &spelling,
+                table,
+            )],
+        })
+    }
+
+    /// The row with these lines as one cell of text.
+    fn row_display(&self, at: usize, lines: Vec<Range<usize>>) -> Option<Display> {
+        let source = self.source.as_str();
+        let block = &self.blocks[at];
+        let first = lines.first()?.clone();
+        let base: usize = self.blocks[..at]
+            .iter()
+            .map(|block| block.node.node_size())
+            .sum();
+        let within =
+            |unit: &&Unit| unit.source.start >= first.start && unit.source.end <= first.end;
+        let position = match block.text_map.units.iter().find(within) {
+            Some(unit) => unit.rich.start,
+            None => (first.start..=first.end)
+                .filter(|&byte| source.is_char_boundary(byte))
+                .find_map(|byte| self.rich_position(byte))?
+                .checked_sub(base)?,
+        };
+        let (text, path) = textblock(&block.node, position)?;
+        let (row_path, cell) = path.split_at(path.len().checked_sub(2)?);
+        let row = row_path.iter().fold(&block.node, |node, &i| node.child(i));
+        if row.ty().name() != "tableRow" {
+            return None;
+        }
+        let cells = row.content();
+        let start = text.checked_sub(2)?
+            - cells
+                .iter()
+                .take(cell[0])
+                .map(Node::node_size)
+                .sum::<usize>();
+        let schema = self.doc.ty().schema();
+        let empty = schema
+            .node("paragraph", None, Fragment::empty(), vec![])
+            .ok()?;
+        let (paragraph, spelling, _) =
+            spelled(source, &lines, &empty, start + 2, &TextMap::default())?;
+        let shown = start + 2..start + 2 + paragraph.content().size();
+        let model = row.maybe_child(0)?;
+        let mut attrs = model.attrs().clone();
+        attrs.insert("colspan".into(), row.child_count().into());
+        attrs.insert("colwidth".into(), serde_json::Value::Null);
+        let cell = schema
+            .node(
+                model.ty().name(),
+                Some(attrs),
+                Fragment::from(vec![paragraph]),
+                vec![],
+            )
+            .ok()?;
+        let (size, added) = (cells.size(), cell.node_size());
+        let node = with_leaf(&block.node, row_path, row.copy(Fragment::from(vec![cell])));
+        let syntax = bars(source, &lines, &spelling);
+        let place = Place::Row { lines };
+        Some(Display {
+            place,
+            prefix: first.start..first.start,
+            text: shown,
+            syntax,
+            outside: Some(Outside {
+                before: start,
+                shown: start + added,
+                plain: start + size,
+            }),
+            rows: Vec::new(),
+            at,
+            replaced: 1,
+            blocks: vec![respelled(
+                source,
+                block,
+                node,
+                start..start + size,
+                added,
+                &spelling,
+                true,
+            )],
         })
     }
 
@@ -1124,6 +1211,105 @@ fn spelled(
         },
         syntax,
     ))
+}
+
+/// A block whose positions in `old` are spelled out as `added` new ones.
+fn respelled(
+    source: &str,
+    block: &Block,
+    node: Node,
+    old: Range<usize>,
+    added: usize,
+    spelling: &TextMap,
+    table: bool,
+) -> Block {
+    let moved = |at: usize| at - old.len() + added;
+    let units = &block.text_map.units;
+    let mut text = Vec::with_capacity(units.len() + spelling.units.len());
+    let mut objects = Vec::new();
+    for (i, unit) in units.iter().enumerate() {
+        if unit.rich.start >= old.start && unit.rich.end <= old.end {
+            continue;
+        }
+        let mut unit = unit.clone();
+        if unit.rich.start >= old.start {
+            unit.rich = moved(unit.rich.start)..moved(unit.rich.end);
+        }
+        if i < block.text_map.inline_start {
+            text.push(unit);
+        } else {
+            objects.push(unit);
+        }
+    }
+    let place = text.partition_point(|unit| unit.rich.start < old.start);
+    text.splice(place..place, spelling.units.iter().cloned());
+    let inline_start = text.len();
+    text.extend(objects);
+    let wiki = block
+        .text_map
+        .wiki
+        .iter()
+        .filter_map(|hit| {
+            let mut hit = hit.clone();
+            if hit.rich.start >= old.end {
+                hit.rich = moved(hit.rich.start)..moved(hit.rich.end);
+            } else if hit.rich.end > old.start {
+                // Its whole spelling is visible here, and all of it opens the
+                // page.
+                let link = &hit.link.source;
+                let units = &spelling.units;
+                let from = units.partition_point(|unit| unit.source.start < link.start);
+                let to = units.partition_point(|unit| unit.source.end <= link.end);
+                let last = units.get(to.checked_sub(1)?)?;
+                hit.rich = units.get(from)?.rich.start..last.rich.end;
+            }
+            Some(hit)
+        })
+        .collect();
+    let empties = block.list_empty_offsets.as_deref().map(|offsets| {
+        offsets
+            .iter()
+            .filter(|(at, _)| !(old.start..=old.end).contains(at))
+            .map(|&(at, byte)| (if at > old.start { moved(at) } else { at }, byte))
+            .collect()
+    });
+    let table_cells = if table {
+        table_rows::moved_cells(block, source, &old, added)
+    } else {
+        Default::default()
+    };
+    Block {
+        node,
+        text_map: TextMap {
+            units: text.into(),
+            inline_start,
+            wiki,
+        },
+        list_empty_offsets: empties,
+        table_cells,
+        source: block.source.clone(),
+        ..blank(block)
+    }
+}
+
+/// The bars of a row that is shown as text, and its line of alignments.
+fn bars(source: &str, lines: &[Range<usize>], spelling: &TextMap) -> Vec<Range<usize>> {
+    let mut syntax: Vec<Range<usize>> = Vec::new();
+    let mut slashes = 0;
+    for unit in spelling.units.iter() {
+        let raw = source.get(unit.source.clone()).unwrap_or_default();
+        let marks = lines
+            .get(1)
+            .is_some_and(|line| unit.source.start >= line.start);
+        if (raw == "|" && slashes % 2 == 0) || marks && !raw.trim().is_empty() {
+            match syntax.last_mut() {
+                Some(last) if last.end == unit.rich.start => last.end = unit.rich.end,
+                _ => syntax.push(unit.rich.clone()),
+            }
+        }
+        slashes = if raw == "\\" { slashes + 1 } else { 0 };
+    }
+    syntax
 }
 
 /// A block marker without anything behind it, while the caret is there.

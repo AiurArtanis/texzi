@@ -240,6 +240,13 @@ fn bundled_commands() -> Vec<Command> {
             keys: vec![],
         },
         Command {
+            id: crate::rich_commands::EDIT_ROW_SOURCE.into(),
+            name: "编辑表格整行源码".into(),
+            group: "Markdown".into(),
+            keywords: vec!["table row source".into(), "表格 竖线 对齐行".into()],
+            keys: vec![],
+        },
+        Command {
             id: crate::rich_links::OPEN_COMMAND.into(),
             name: "打开当前链接".into(),
             group: "富文本".into(),

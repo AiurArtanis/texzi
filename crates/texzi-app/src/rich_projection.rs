@@ -237,6 +237,22 @@ fn import_format() -> MarkdownFormat {
     MarkdownFormat::default().keep_bare_web_urls_as_text()
 }
 
+/// GFM shows no more cells in a row than the header has. The rest of the row
+/// stays in the source, without a place in the view.
+fn keep_shown_cells(node: &mut mdast::Node) {
+    if let mdast::Node::Table(table) = node {
+        let header = table.children.first().and_then(mdast::Node::children);
+        let columns = header.map_or(0, Vec::len);
+        for row in &mut table.children {
+            if let Some(cells) = row.children_mut() {
+                cells.truncate(columns);
+            }
+        }
+    } else if let Some(children) = node.children_mut() {
+        children.iter_mut().for_each(keep_shown_cells);
+    }
+}
+
 fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Message> {
     let mut options = ParseOptions::gfm();
     options.empty_child_marker = true;
@@ -1040,6 +1056,7 @@ impl Projection {
             .parse_mdast(&source, &options)
             .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
+        keep_shown_cells(&mut tree);
         list_items::align_list_families(&mut tree, &source);
         let mut unbound_atoms = Vec::new();
         if source.contains("[^") {

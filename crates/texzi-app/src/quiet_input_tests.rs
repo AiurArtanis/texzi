@@ -2,6 +2,7 @@ use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Pro
 pub(crate) mod clipboard;
 mod feedback;
 mod issues_080;
+mod live_blocks;
 mod parity;
 mod reference_syntax;
 mod replace_paste;
@@ -110,8 +111,10 @@ pub(crate) fn marked(text: &str) -> (String, (usize, usize)) {
             (raw.replace('›', ""), (start, end))
         }
         None => {
-            let at = text.find('|').unwrap();
-            (text.replacen('|', "", 1), (at, at))
+            // Tables have bars of their own.
+            let mark = if text.contains('¦') { '¦' } else { '|' };
+            let at = text.find(mark).unwrap();
+            (text.replacen(mark, "", 1), (at, at))
         }
     }
 }
