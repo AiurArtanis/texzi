@@ -21,9 +21,22 @@ For a focused regression run, filter the Windows workbench tests on `outline_fol
 | Query dialects | [Facade](../../crates/texzi-markdown/src/lib.rs), [outline](../../crates/texzi-markdown/src/outline.rs), [Wiki](../../crates/texzi-markdown/src/wiki.rs) | Both allow GFM, front matter and display math. Wiki also recognizes inline math. Keep outline truncation and limits observable. |
 | Coordinates and presentation | [Mapping](../../crates/texzi-markdown/src/mapping.rs), [rendered text](../../crates/texzi-markdown/src/rendered.rs) | Logical UTF-8 offsets are measured after decoding. UTF-16 offsets in a mapped block are local to that block. The host supplies structural positions and visible leaves. |
 | Authored syntax | [Spelling](../../crates/texzi-markdown/src/spelling.rs), [lists](../../crates/texzi-markdown/src/list.rs), [definitions](../../crates/texzi-markdown/src/references.rs), [splice](../../crates/texzi-markdown/src/splice.rs) | Preserve original tokens and caller-specific key rules. Membership of a selected range and ownership of a paired HTML tag require separate evidence. |
+| Structural editing | [Edit rules](../../crates/texzi-markdown/src/edit/mod.rs) for Enter, soft breaks, Backspace, Delete, indenting, blank lines, paste and copy | Each command reads the source and returns one plan of byte edits with the caret after them, or declines. It never writes a block that the command does not touch. |
+| Typing and clipboard rules | [Line leaders and delimiters](../../crates/texzi-markdown/src/typing.rs), [CJK spacing](../../crates/texzi-markdown/src/spacing.rs), [formulas](../../crates/texzi-markdown/src/formula.rs), [clipboard HTML](../../crates/texzi-markdown/src/html.rs) | A line that was turned into Markdown must read back as the same text and styles. Otherwise the caller keeps its own way. |
+| Source at the caret | [Focus in the projection](../../crates/texzi-app/src/rich_projection/focus.rs), [guard and placement](../../crates/texzi-app/src/rich_owner/live.rs), [marks](../../crates/texzi-app/src/rich_owner/live_marks.rs) | One leaf shows its source and every other block stays rendered. Moving the caret writes nothing and adds no history. |
 | Editing | [NSH adapter](../../crates/texzi-app/src/markdown_adapter.rs), [proposal](../../crates/texzi-markdown/src/change.rs), [submission](../../crates/texzi-app/src/rich_owner/prepared.rs) | Bind proposals to the invoking instance, view, revision and view epoch. Compare the original source, the replacement, and the actual Store receipt. |
 
-The core uses a read-only Rope snapshot and borrowed text. Windows, NSH, Quiet fragment handling, resource access, clipboard, IME, layout and focus remain in the application. The [component compatibility record](component-compatibility.md) documents the retained dependencies and port gates.
+The core uses a read-only Rope snapshot and borrowed text. Windows, NSH, resource access, the system clipboard, IME, layout and focus remain in the application. Since 0.8.0 no part of Quiet.md is built. The [recorded comparison](../../experiments/quiet-input/README.md#replaying-the-historical-quiet-comparison) runs against an external checkout. The [component compatibility record](component-compatibility.md) documents the retained dependencies and port gates.
+
+## The place at the caret
+
+`Projection` holds the rendered document and, while live source is on, one `Focus`: the smallest leaf at the caret. A paragraph, a heading, one list item, one table cell, a code block with its fences, a whole table row on request, or a blank line can be shown this way. The leaf's text is its exact source range, so each shown character maps to its own bytes. Everything outside the leaf keeps its rendered nodes and its mapping.
+
+1. An input guard sees each key, text, paste and pointer event before the rich editor does. It turns the event into a source edit through the rules in `edit`, or lets the editor handle it in the rendered state. After the event it chooses the leaf again.
+2. Typed text in the leaf goes into the source as it is. In a table cell a typed or pasted `|` becomes `\|`. A line leader, a closing pair or an added space is its own history entry, so one Undo takes back only the change that was not typed.
+3. Commands that work on rendered text first put the leaf back, run, and then choose the leaf again. A selection over several blocks has no active leaf.
+4. During composition the leaf stays fixed. The composition is committed once.
+5. A position belongs either to the shown document or to the rendered one. Code that works on rendered positions, such as a list or table command, runs in `ModeGate::plain_context` or reads `Projection::plain_doc`. Do not mix the two.
 
 ## Adding a query
 

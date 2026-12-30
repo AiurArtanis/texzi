@@ -4,9 +4,9 @@
   "workspace": ["texzi-app@0.7.5", "texzi-document@0.0.1", "texzi-markdown@0.0.1", "texzi-search@0.0.1", "texzi-word@0.0.1"],
   "inputs": {
     ".cargo/config.toml": "ba7afbaaabc58a1f5b279c203143b869cb7fa7bb6ee91ea4cd3cbb7c6396cde9",
-    "Cargo.lock": "0ffd0aed003dde4c45497592dd490e9d2094b92ec5f75932a115aa1c1472676e",
-    "Cargo.toml": "052cd37e93fc56e2d1f76d2b722d3ef3d002fb160edb4cb977cbdc24269e1466",
-    "crates/texzi-app/Cargo.toml": "64dd1c9e140722a3827376ebc76f2f837f8375ae5c5dd43a3bb77a3ff40fc496",
+    "Cargo.lock": "92997237cb63358033ba0ee358dff347ab08c249d79f3df375b8c7444d0ba5d2",
+    "Cargo.toml": "ad70b8b4966c069acab77cbd524ab12a3f5ed467675b5c4ede2eee27867720e9",
+    "crates/texzi-app/Cargo.toml": "024f5e9df2d8d278a5a04458e4e292863f0afdd6a62b61ff1854a42f479d77b9",
     "crates/texzi-app/assets/README.md": "30afbcd43d3b44f7698ccfaad214c2a112a48d57258ac8c7e55ce3de02da6dc0",
     "crates/texzi-app/assets/app.ico": "394057449ea52533a08d48040289b9c63ab2756b9e6a191e0cc91145edb5dd0f",
     "crates/texzi-app/assets/origami-icons/LICENSE": "5e34abe5381c1fa264ae2a1c5931ecd9d4d8d0e6ac163e9fd6ea7cb8d45a306b",
@@ -19,7 +19,7 @@
     "crates/texzi-app/assets/theme-badges/soft-ribbon.rgba": "2ac5fc397447c1807cf9dbde5cccf38602c5f60b366e3a658f9a101979e6a45c",
     "crates/texzi-app/assets/v050-palettes.json": "6f1912d551f65b8173062bbc78e244508188f1a515a4ccdfe0145a2412f4dcd7",
     "crates/texzi-document/Cargo.toml": "015bfd2e606df8fc020f81c7c9892891c01b350d08d04aea5240e4aba837bc8d",
-    "crates/texzi-markdown/Cargo.toml": "25b666cb9b05252d46d2abd6c4501d9eb46c67e9642600f4c65300ed9881906e",
+    "crates/texzi-markdown/Cargo.toml": "d8d6842bccd1181101e645ee469d9e2a49867b3cf138379b4eaf2bcd972b51cd",
     "crates/texzi-search/Cargo.toml": "53974b4d4b219a192c71fff62e3dd925f5872ac5b9ca697520d7cc251f7d984c",
     "crates/texzi-search/PCRE2-LICENCE.md": "9cf7ac6976099a1d856826d3ef1b093bd6b84489dc6100628ac79e740cf9885a",
     "crates/texzi-search/SLJIT-LICENSE": "5f216505c0f6ea3273caec89e766eef93cdeb7bbb0c429f9360116d7c938feeb",
@@ -27,9 +27,9 @@
     "docs/design-v1/tools/vendor/marked-LICENSE.md": "8e3a3f82f59a60958f56ca08f445647c32a4733dc7ca6c2c46f6eb898471ab9c",
     "docs/design-v1/tools/vendor/marked.mjs": "0b4487359ce6b85108708e7a532e1242a27f4718241e7b2de109ac6cd307d2dc",
     "docs/t05/LICENSE-SOURCES.json": "5d522bf4ba1f71d5a2e57fc067a2ba574ccfad424b1ff73e02231d54fd288079",
-    "docs/tx00/licenses/SOURCES.md": "155e9848b09ab4910988efaaeb48859af35292c880022bdbd6b0a8c8890b032c",
+    "docs/tx00/licenses/SOURCES.md": "97e0d3de4ae20b51eddaecb4cfbee0738850b06b264be9c82d91632caa01fa1f",
     "rust-toolchain.toml": "a2dfea7019015032a1079c645110c9af3cd9d74083d15643e2f969cb5ebfdc4a",
-    "scripts/package-licenses.ps1": "8e18f383c1ff2272955c1fc895ed1ac6c5015211a682f2d6c4c92fabed12db4d",
+    "scripts/package-licenses.ps1": "ff984ceec8fd937f5dfb4a7c56f050a1f19abd379fe36bcedb20f3e3fd50d91d",
     "vendor/markdown/Cargo.toml": "60b2e9da53b9d5ce9d249cf1909c1d662b3b06f964ac44ff63712a040f892d4a",
     "vendor/markdown/TEXZI-PATCH.md": "e315bb187f313b3f4f506f7c1d47b8d065c8ab4181e5c60e721b92926f83752f",
     "vendor/markdown/license": "e620971c29d750df627f71f4e629618ef8fcbbea134ab95b344fc0c1a757cad1",
@@ -49,14 +49,7 @@
     "vendor/nsh-platform-windows/Cargo.toml": "cad854bd007aee60829fce1d104cd506a563fb696a3540c1ad73b32bfbb7d177",
     "vendor/nsh-platform-windows/LICENSE-APACHE": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
     "vendor/nsh-platform-windows/TEXZI-PATCH.md": "8a47be19cf881a4adfa35525734726761e69e82ffca549c33e40427ad078cb46",
-    "vendor/nsh-platform-windows/UPSTREAM-MANIFEST.json": "0d4bdecb7f4fdd54124e39c103bcf3bb0aa2318320ddab1374cbcfbbeef6514b",
-    "vendor/quiet-core/Cargo.toml": "13c98f9495f1a93ab86dd6bb883fab8b2eea260ce296c1148a972d8b4b6edde3",
-    "vendor/quiet-core/LICENSE": "b8f39925b1c36ca531c5e663aeb7ba427f94a526495785b4d1b2797fae8f2546",
-    "vendor/quiet-core/LICENSE-Emoji-Mart": "9acd87e46fa3c7fb66a4b4e472711fc5ed80e18f537a3ee2937f93f6e0dd968a",
-    "vendor/quiet-core/NOTICE": "2996dcbd0c3ee4433903d55d802a3f3629f8c56013147f40751687b4350a1372",
-    "vendor/quiet-core/TEXZI-PATCH.md": "604b18b8189274dd3dcdc753c849bf901aaa5929781710037d6a9f4fff6936d8",
-    "vendor/quiet-core/src/emoji.rs": "bdae246a1410e8b9319e6f4a1c960229196ba95f82fe9c6a7a02752f2be78b5c",
-    "vendor/quiet-core/src/emoji.tsv": "9f5d4bef42aa534ef125f308e20792ec4efb63f2efe19133850c5905d5a0a14d"
+    "vendor/nsh-platform-windows/UPSTREAM-MANIFEST.json": "0d4bdecb7f4fdd54124e39c103bcf3bb0aa2318320ddab1374cbcfbbeef6514b"
   },
   "workflows": {
     "tx00.yml": ["runs-on: windows-2022", "uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"],
@@ -87,9 +80,6 @@
     ]},
     "anstyle@1.0.14": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rust-cli/anstyle.git", "license": "MIT OR Apache-2.0", "windows": "build", "features": ["std"], "sha256": "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000", "windows_parents": ["annotate-snippets@0.12.18"], "used_by": [
         {"from": "annotate-snippets@0.12.18", "kind": "normal", "req": "^1.0.13", "default_features": false}
-    ]},
-    "anyhow@1.0.104": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/dtolnay/anyhow", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["default", "std"], "sha256": "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470", "windows_parents": ["fdl_core@0.2.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=1.0.104"}
     ]},
     "arc-swap@1.9.5": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/vorner/arc-swap", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5", "windows_parents": ["rust-i18n-support@4.2.4", "triomphe@0.1.17"], "used_by": [
         {"from": "rust-i18n-support@4.2.4", "kind": "normal", "req": "^1.6.0"},
@@ -347,9 +337,6 @@
     "fdeflate@0.3.7": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/image-rs/fdeflate", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c", "windows_parents": ["png@0.18.1"], "used_by": [
         {"from": "png@0.18.1", "kind": "normal", "req": "^0.3.3"}
     ]},
-    "fdl_core@0.2.1": {"source": "path:vendor/quiet-core/Cargo.toml", "repository": "https://github.com/s1dashu/quiet-md", "license": "MIT", "windows": "normal", "features": [], "upstream": "a3a866c4aa0c1e43437369b64827ec8c6ae1c52e", "windows_parents": ["texzi-app@0.7.5"], "used_by": [
-        {"from": "texzi-app@0.7.5", "kind": "normal", "req": "*", "as": "quiet_core"}
-    ]},
     "fiat-crypto@0.2.9": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/mit-plv/fiat-crypto", "license": "MIT OR Apache-2.0 OR BSD-1-Clause", "windows": "other", "features": [], "sha256": "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d", "used_by": [
         {"from": "curve25519-dalek@4.1.3", "kind": "normal", "req": "^0.2.1", "target": "cfg(curve25519_dalek_backend = \"fiat\")", "default_features": false}
     ]},
@@ -452,10 +439,10 @@
     "hashbrown@0.17.1": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rust-lang/hashbrown", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a", "windows_parents": ["indexmap@2.14.2"], "used_by": [
         {"from": "indexmap@2.14.2", "kind": "normal", "req": "^0.17", "default_features": false}
     ]},
-    "html5ever@0.27.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/servo/html5ever", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "c13771afe0e6e846f1e67d038d4cb29998a6779f93c809212e4e9c32efd244d4", "windows_parents": ["fdl_core@0.2.1", "markup5ever_rcdom@0.3.0", "nsh-base@0.7.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=0.27.0"},
+    "html5ever@0.27.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/servo/html5ever", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "c13771afe0e6e846f1e67d038d4cb29998a6779f93c809212e4e9c32efd244d4", "windows_parents": ["markup5ever_rcdom@0.3.0", "nsh-base@0.7.1", "texzi-markdown@0.0.1"], "used_by": [
         {"from": "markup5ever_rcdom@0.3.0", "kind": "normal", "req": "^0.27"},
-        {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^0.27"}
+        {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^0.27"},
+        {"from": "texzi-markdown@0.0.1", "kind": "normal", "req": "=0.27.0"}
     ]},
     "http@1.5.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/hyperium/http", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["std"], "sha256": "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0", "windows_parents": ["ureq-proto@0.7.1"], "used_by": [
         {"from": "ureq-proto@0.7.1", "kind": "normal", "req": "^1.1.0", "default_features": false, "features": ["std"]}
@@ -566,10 +553,8 @@
         {"from": "cc@1.11.2", "kind": "normal", "req": "^0.1.32", "optional": true, "default_features": false}
     ]},
     "js-sys@0.3.107": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys", "license": "MIT OR Apache-2.0", "windows": "other", "features": [], "sha256": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a", "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "^0.3", "target": "cfg(target_family = \"wasm\")"},
         {"from": "getrandom@0.4.3", "kind": "normal", "req": "^0.3.77", "target": "cfg(all(target_family = \"wasm\", any(target_os = \"unknown\", target_os = \"none\"), target_feature = \"atomics\"))", "optional": true, "default_features": false},
-        {"from": "iana-time-zone@0.1.65", "kind": "normal", "req": "^0.3.66", "target": "cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))"},
-        {"from": "web-time@1.1.0", "kind": "normal", "req": "^0.3.20", "target": "cfg(all(target_family = \"wasm\", target_os = \"unknown\"))"}
+        {"from": "iana-time-zone@0.1.65", "kind": "normal", "req": "^0.3.66", "target": "cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))"}
     ]},
     "kurbo@0.13.1": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/linebender/kurbo", "license": "Apache-2.0 OR MIT", "windows": "normal", "features": ["default", "std"], "sha256": "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2", "windows_parents": ["svgtypes@0.16.2", "usvg@0.49.0"], "used_by": [
         {"from": "svgtypes@0.16.2", "kind": "normal", "req": "^0.13", "default_features": false},
@@ -684,21 +669,20 @@
         {"from": "markup5ever_rcdom@0.3.0", "kind": "normal", "req": "^0.12"},
         {"from": "xml5ever@0.18.1", "kind": "normal", "req": "^0.12"}
     ]},
-    "markup5ever_rcdom@0.3.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/servo/html5ever", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "edaa21ab3701bfee5099ade5f7e1f84553fd19228cf332f13cd6e964bf59be18", "windows_parents": ["fdl_core@0.2.1", "nsh-base@0.7.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=0.3.0"},
-        {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^0.3.0"}
+    "markup5ever_rcdom@0.3.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/servo/html5ever", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "edaa21ab3701bfee5099ade5f7e1f84553fd19228cf332f13cd6e964bf59be18", "windows_parents": ["nsh-base@0.7.1", "texzi-markdown@0.0.1"], "used_by": [
+        {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^0.3.0"},
+        {"from": "texzi-markdown@0.0.1", "kind": "normal", "req": "=0.3.0"}
     ]},
     "maybe-owned@0.3.4": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rustonaut/maybe-owned", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4", "windows_parents": ["cap-primitives@4.0.3"], "used_by": [
         {"from": "cap-primitives@4.0.3", "kind": "normal", "req": "^0.3.4"}
     ]},
-    "memchr@2.8.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/BurntSushi/memchr", "license": "Unlicense OR MIT", "windows": "normal", "features": ["alloc", "default", "std"], "sha256": "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98", "windows_parents": ["aho-corasick@1.1.5", "bstr@1.13.1", "ignore@0.4.34", "imara-diff@0.2.0", "quick-xml@0.37.5", "regex-automata@0.4.18", "regex@1.13.1", "roxmltree@0.21.2", "serde_json@1.0.154", "texzi-document@0.0.1", "texzi-search@0.0.1", "zip@9.6.0"], "used_by": [
+    "memchr@2.8.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/BurntSushi/memchr", "license": "Unlicense OR MIT", "windows": "normal", "features": ["alloc", "default", "std"], "sha256": "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98", "windows_parents": ["aho-corasick@1.1.5", "bstr@1.13.1", "ignore@0.4.34", "imara-diff@0.2.0", "regex-automata@0.4.18", "regex@1.13.1", "roxmltree@0.21.2", "serde_json@1.0.154", "texzi-document@0.0.1", "texzi-search@0.0.1", "zip@9.6.0"], "used_by": [
         {"from": "aho-corasick@1.1.5", "kind": "normal", "req": "^2.4.0", "optional": true, "default_features": false},
         {"from": "annotate-snippets@0.12.18", "kind": "normal", "req": "^2.8.0", "optional": true, "default_features": false},
         {"from": "bstr@1.13.1", "kind": "normal", "req": "^2.7.1", "default_features": false},
         {"from": "combine@4.6.9", "kind": "normal", "req": "^2.3", "default_features": false},
         {"from": "ignore@0.4.34", "kind": "normal", "req": "^2.6.3"},
         {"from": "imara-diff@0.2.0", "kind": "normal", "req": "^2.7.4"},
-        {"from": "quick-xml@0.37.5", "kind": "normal", "req": "^2.1"},
         {"from": "regex-automata@0.4.18", "kind": "normal", "req": "^2.6.0", "optional": true, "default_features": false},
         {"from": "regex@1.13.1", "kind": "normal", "req": "^2.6.0", "optional": true, "default_features": false},
         {"from": "roxmltree@0.21.2", "kind": "normal", "req": "^2", "default_features": false},
@@ -899,9 +883,6 @@
     "quick-error@2.0.1": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "http://github.com/tailhook/quick-error", "license": "MIT/Apache-2.0", "windows": "normal", "features": [], "sha256": "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3", "windows_parents": ["image-webp@0.2.4"], "used_by": [
         {"from": "image-webp@0.2.4", "kind": "normal", "req": "^2.0.1"}
     ]},
-    "quick-xml@0.37.5": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/tafia/quick-xml", "license": "MIT", "windows": "normal", "features": ["default"], "sha256": "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb", "windows_parents": ["fdl_core@0.2.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=0.37.5"}
-    ]},
     "quote@1.0.47": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/dtolnay/quote", "license": "MIT OR Apache-2.0", "windows": "build", "features": ["default", "proc-macro"], "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001", "windows_parents": ["bytemuck_derive@1.12.1", "curve25519-dalek-derive@0.1.1", "displaydoc@0.2.7", "html5ever@0.27.0", "nsh-macros@0.7.1", "rust-i18n-macro@4.2.4", "serde_derive@1.0.229", "string_cache_codegen@0.5.4", "syn@2.0.119", "syn@3.0.10", "synstructure@0.14.0", "thiserror-impl@2.0.21", "tokio-macros@2.7.2", "windows-implement@0.60.2", "windows-interface@0.59.3", "yoke-derive@0.8.4", "zerofrom-derive@0.1.8", "zeroize_derive@1.5.0", "zerovec-derive@0.11.7"], "used_by": [
         {"from": "bytemuck_derive@1.12.1", "kind": "normal", "req": "^1"},
         {"from": "curve25519-dalek-derive@0.1.1", "kind": "normal", "req": "^1.0.31"},
@@ -962,8 +943,7 @@
         {"from": "texzi-search@0.0.1", "kind": "normal", "req": "=0.8.11", "default_features": false, "features": ["std", "unicode-case", "unicode-gencat"]},
         {"from": "texzi-word@0.0.1", "kind": "normal", "req": "=0.8.11", "default_features": false, "features": ["std", "unicode-gencat"]}
     ]},
-    "regex@1.13.1": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rust-lang/regex", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["default", "perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"], "sha256": "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d", "windows_parents": ["fdl_core@0.2.1", "nsh-base@0.7.1", "rust-i18n@4.2.4"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=1.13.1"},
+    "regex@1.13.1": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rust-lang/regex", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["default", "perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"], "sha256": "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d", "windows_parents": ["nsh-base@0.7.1", "rust-i18n@4.2.4"], "used_by": [
         {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^1"},
         {"from": "rust-i18n@4.2.4", "kind": "build", "req": "^1"}
     ]},
@@ -1001,8 +981,7 @@
     "rust-i18n@4.2.4": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/longbridge/rust-i18n", "license": "MIT", "windows": "normal", "features": [], "sha256": "8502e73e6461c738659455c5d2cf95bc132760a6f203c717e66ee72b78906d7f", "windows_parents": ["nsh-core@0.7.1"], "used_by": [
         {"from": "nsh-core@0.7.1", "kind": "normal", "req": "^4.2.4"}
     ]},
-    "rustc-hash@2.1.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rust-lang/rustc-hash", "license": "Apache-2.0 OR MIT", "windows": "normal", "features": ["default", "std"], "sha256": "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d", "windows_parents": ["fdl_core@0.2.1", "nsh-base@0.7.1", "nsh-core@0.7.1", "nsh-engine@0.7.1", "nsh-platform-windows@0.7.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=2.1.3"},
+    "rustc-hash@2.1.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rust-lang/rustc-hash", "license": "Apache-2.0 OR MIT", "windows": "normal", "features": ["default", "std"], "sha256": "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d", "windows_parents": ["nsh-base@0.7.1", "nsh-core@0.7.1", "nsh-engine@0.7.1", "nsh-platform-windows@0.7.1"], "used_by": [
         {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^2.1"},
         {"from": "nsh-core@0.7.1", "kind": "normal", "req": "^2.1"},
         {"from": "nsh-engine@0.7.1", "kind": "normal", "req": "^2.1"},
@@ -1118,8 +1097,7 @@
         {"from": "syntect@5.3.0", "kind": "normal", "req": "^1.0"},
         {"from": "two-face@0.4.5", "kind": "normal", "req": "^1.0.228"}
     ]},
-    "serde_json@1.0.154": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/serde-rs/json", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["default", "std"], "sha256": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6", "windows_parents": ["fdl_core@0.2.1", "nsh-base@0.7.1", "nsh-core@0.7.1", "nsh-engine@0.7.1", "nsh-platform-windows@0.7.1", "nsh-updater@0.7.1", "rust-i18n-macro@4.2.4", "rust-i18n-support@4.2.4", "texzi-app@0.7.5", "texzi-search@0.0.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=1.0.154"},
+    "serde_json@1.0.154": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/serde-rs/json", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["default", "std"], "sha256": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6", "windows_parents": ["nsh-base@0.7.1", "nsh-core@0.7.1", "nsh-engine@0.7.1", "nsh-platform-windows@0.7.1", "nsh-updater@0.7.1", "rust-i18n-macro@4.2.4", "rust-i18n-support@4.2.4", "texzi-app@0.7.5", "texzi-search@0.0.1"], "used_by": [
         {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^1"},
         {"from": "nsh-core@0.7.1", "kind": "normal", "req": "^1"},
         {"from": "nsh-engine@0.7.1", "kind": "normal", "req": "^1"},
@@ -1378,8 +1356,7 @@
         {"from": "texzi-app@0.7.5", "kind": "normal", "req": "=0.5.9", "target": "cfg(windows)"},
         {"from": "usvg@0.49.0", "kind": "normal", "req": "^0.5", "optional": true}
     ]},
-    "unicode-segmentation@1.13.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/unicode-rs/unicode-segmentation", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8", "windows_parents": ["fdl_core@0.2.1", "nsh-base@0.7.1", "texzi-app@0.7.5", "texzi-document@0.0.1", "texzi-search@0.0.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=1.13.3"},
+    "unicode-segmentation@1.13.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/unicode-rs/unicode-segmentation", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8", "windows_parents": ["nsh-base@0.7.1", "texzi-app@0.7.5", "texzi-document@0.0.1", "texzi-search@0.0.1"], "used_by": [
         {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^1.13"},
         {"from": "texzi-app@0.7.5", "kind": "normal", "req": "=1.13.3"},
         {"from": "texzi-document@0.0.1", "kind": "normal", "req": "=1.13.3"},
@@ -1388,9 +1365,8 @@
     "unicode-vo@0.1.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/RazrFalcon/unicode-vo", "license": "MIT/Apache-2.0", "windows": "normal", "features": [], "sha256": "b1d386ff53b415b7fe27b50bb44679e2cc4660272694b7b6f3326d8480823a94", "windows_parents": ["usvg@0.49.0"], "used_by": [
         {"from": "usvg@0.49.0", "kind": "normal", "req": "^0.1", "optional": true}
     ]},
-    "unicode-width@0.2.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/unicode-rs/unicode-width", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["cjk", "default"], "sha256": "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557", "windows_parents": ["annotate-snippets@0.12.18", "fdl_core@0.2.1", "nsh-base@0.7.1"], "used_by": [
+    "unicode-width@0.2.3": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/unicode-rs/unicode-width", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["cjk", "default"], "sha256": "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557", "windows_parents": ["annotate-snippets@0.12.18", "nsh-base@0.7.1"], "used_by": [
         {"from": "annotate-snippets@0.12.18", "kind": "normal", "req": "^0.2.2"},
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=0.2.3"},
         {"from": "nsh-base@0.7.1", "kind": "normal", "req": "^0.2.2"}
     ]},
     "untrusted@0.9.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/briansmith/untrusted", "license": "ISC", "windows": "normal", "features": [], "sha256": "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1", "windows_parents": ["ring@0.17.14", "rustls-webpki@0.103.17"], "used_by": [
@@ -1456,11 +1432,7 @@
     "wasm-bindgen@0.2.130": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/wasm-bindgen/wasm-bindgen", "license": "MIT OR Apache-2.0", "windows": "other", "features": [], "sha256": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c", "used_by": [
         {"from": "getrandom@0.4.3", "kind": "normal", "req": "^0.2.98", "target": "cfg(all(target_family = \"wasm\", any(target_os = \"unknown\", target_os = \"none\")))", "optional": true, "default_features": false},
         {"from": "iana-time-zone@0.1.65", "kind": "normal", "req": "^0.2.89", "target": "cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))"},
-        {"from": "js-sys@0.3.107", "kind": "normal", "req": "=0.2.130", "default_features": false},
-        {"from": "web-time@1.1.0", "kind": "normal", "req": "^0.2.70", "target": "cfg(all(target_family = \"wasm\", target_os = \"unknown\"))", "default_features": false}
-    ]},
-    "web-time@1.1.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/daxpedda/web-time", "license": "MIT OR Apache-2.0", "windows": "normal", "features": [], "sha256": "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb", "windows_parents": ["fdl_core@0.2.1"], "used_by": [
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=1.1.0"}
+        {"from": "js-sys@0.3.107", "kind": "normal", "req": "=0.2.130", "default_features": false}
     ]},
     "webpki-root-certs@1.0.12": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/rustls/webpki-roots", "license": "CDLA-Permissive-2.0", "windows": "other", "features": [], "sha256": "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585", "used_by": [
         {"from": "rustls-platform-verifier@0.7.1", "kind": "normal", "req": "^1", "target": "cfg(target_arch = \"wasm32\")"}
@@ -1529,10 +1501,9 @@
     "windows-sys@0.60.2": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/microsoft/windows-rs", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["Win32", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_System", "Win32_System_Console", "default"], "sha256": "f2f500e4d28234f72040990ec9d39e3a6b950f9f22d3dba18416c35882612bcb", "windows_parents": ["io-extras@0.19.0"], "used_by": [
         {"from": "io-extras@0.19.0", "kind": "normal", "req": ">=0.52, <=0.60", "target": "cfg(windows)", "features": ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Console"]}
     ]},
-    "windows-sys@0.61.2": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/microsoft/windows-rs", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Wdk_System", "Wdk_System_IO", "Win32", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_Storage_Packaging", "Win32_Storage_Packaging_Appx", "Win32_System", "Win32_System_Console", "Win32_System_Diagnostics", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Controls", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "default"], "sha256": "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc", "windows_parents": ["cap-primitives@4.0.3", "fdl_core@0.2.1", "mio@1.2.5", "normpath@1.5.2", "nsh-core@0.7.1", "nsh-engine@0.7.1", "rustls-platform-verifier@0.7.1", "socket2@0.6.5", "texzi-app@0.7.5", "texzi-document@0.0.1", "texzi-search@0.0.1", "tokio@1.54.1", "winapi-util@0.1.11", "zip@9.6.0"], "used_by": [
+    "windows-sys@0.61.2": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/microsoft/windows-rs", "license": "MIT OR Apache-2.0", "windows": "normal", "features": ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Wdk_System", "Wdk_System_IO", "Win32", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_Storage_Packaging", "Win32_Storage_Packaging_Appx", "Win32_System", "Win32_System_Console", "Win32_System_Diagnostics", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Controls", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "default"], "sha256": "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc", "windows_parents": ["cap-primitives@4.0.3", "mio@1.2.5", "normpath@1.5.2", "nsh-core@0.7.1", "nsh-engine@0.7.1", "rustls-platform-verifier@0.7.1", "socket2@0.6.5", "texzi-app@0.7.5", "texzi-document@0.0.1", "texzi-search@0.0.1", "tokio@1.54.1", "winapi-util@0.1.11", "zip@9.6.0"], "used_by": [
         {"from": "cap-primitives@4.0.3", "kind": "normal", "req": ">=0.60, <0.62", "target": "cfg(windows)", "features": ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_WindowsProgramming"]},
         {"from": "errno@0.3.15", "kind": "normal", "req": ">=0.52, <0.62", "target": "cfg(windows)", "features": ["Win32_Foundation", "Win32_System_Diagnostics_Debug"]},
-        {"from": "fdl_core@0.2.1", "kind": "normal", "req": "=0.61.2", "target": "cfg(windows)", "features": ["Win32_System_SystemServices", "Win32_System_Time"]},
         {"from": "mio@1.2.5", "kind": "normal", "req": "^0.61", "target": "cfg(windows)", "features": ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_WindowsProgramming"]},
         {"from": "normpath@1.5.2", "kind": "normal", "req": "^0.61", "target": "cfg(windows)", "features": ["Win32_Storage_FileSystem"]},
         {"from": "nsh-core@0.7.1", "kind": "normal", "req": "^0.61", "target": "cfg(windows)", "features": ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"]},

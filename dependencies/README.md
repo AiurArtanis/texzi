@@ -5,7 +5,7 @@
 | 要查的内容 | 从这里开始 |
 |---|---|
 | 工作台、原生窗口、输入、字体与更新 | [应用与 NSH](inventory.md#app) |
-| Markdown、Quiet.md、Mermaid、SVG 与图片 | [编辑与图表](inventory.md#editing) |
+| Markdown、剪贴板 HTML、Mermaid、SVG 与图片 | [编辑与图表](inventory.md#editing) |
 | 文件、搜索、编码、Unicode 与正则 | [文档和搜索](inventory.md#text) |
 | 本地补丁、插件、图标、数据、SDK、CI、许可证 | [资源](inventory.md#assets) · [构建与分发](inventory.md#tools) |
 | 某个 Cargo 包的精确版本、上游、许可、别名、约束、直接依赖方及启用特性 | [按包名排序的 resolved.json](resolved.json) · [反查脚本](generate.py) |
@@ -18,7 +18,7 @@
 ```powershell
 python dependencies/generate.py --check
 python dependencies/generate.py --explain usvg
-python dependencies/generate.py --explain fdl_core
+python dependencies/generate.py --explain html5ever
 python dependencies/generate.py --explain syn@2.0.119
 cargo tree --locked --target x86_64-pc-windows-msvc -p texzi-app -e normal,build -d
 ```
