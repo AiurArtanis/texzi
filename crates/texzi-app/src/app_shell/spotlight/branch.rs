@@ -1,6 +1,18 @@
 use super::*;
+use crate::toolbox_catalog::{Tool, tool_by_id};
 use crate::{i18n::text as tr, origami::PaletteId};
 use tab_actions::Target;
+
+/// A command and what selecting its result does.
+type Runnable = (&'static Tool, Rc<dyn Fn()>);
+
+/// Marks a shortcut recording that this page started.
+const RECORDER: (u8, u16) = (u8::MAX, 0);
+
+/// A text toolbox command, which can also be pinned or given a shortcut here.
+pub(super) fn tool(id: &str) -> Option<&'static Tool> {
+    tool_by_id(id.strip_prefix("action:").unwrap_or(id))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Control {
@@ -87,6 +99,7 @@ impl Control {
                 return Some(Page {
                     heading: settings_view::setting_name(key).into(),
                     file: None,
+                    command: None,
                     setting: Some((key, scope)),
                     current: rows.iter().position(|o| o["value"] == value),
                     rows: rows.iter().map(|o| ("", label(key, o))).collect(),
@@ -102,10 +115,33 @@ pub(super) struct Page {
     heading: String,
     file: Option<(PathBuf, Option<Target>, Option<PathBuf>)>,
     setting: Option<(&'static str, Option<PathBuf>)>,
+    command: Option<Runnable>,
     pub(super) current: Option<usize>,
     rows: Vec<(&'static str, &'static str)>,
 }
 impl Page {
+    pub(super) fn command(shell: &Shell, tool: &'static Tool, run: Rc<dyn Fn()>) -> Self {
+        let pinned = shell.settings.toolbox_pins().contains(&tool.id);
+        Self {
+            heading: tool.title().into(),
+            file: None,
+            setting: None,
+            command: Some((tool, run)),
+            current: None,
+            rows: vec![
+                ("run", tr("toolbox.run")),
+                ("shortcut", tr("toolbox.setShortcut")),
+                (
+                    "pin",
+                    tr(if pinned {
+                        "toolbox.unpin"
+                    } else {
+                        "toolbox.pin"
+                    }),
+                ),
+            ],
+        }
+    }
     pub(super) fn file(shell: &Shell, id: &str, path: PathBuf) -> Self {
         let root = shell.root.get();
         let tab = id
@@ -150,6 +186,7 @@ impl Page {
             heading: display_path(&path),
             current: None,
             setting: None,
+            command: None,
             file: Some((path, tab, root)),
             rows,
         }
@@ -259,6 +296,28 @@ impl State {
     pub(super) fn active(self) -> bool {
         self.page.with(Option::is_some)
     }
+    fn execute(self, s: &Rc<Shell>, page: &Page, index: usize) {
+        let Some((tool, run)) = &page.command else {
+            return page.execute(s, index);
+        };
+        match page.rows[index].0 {
+            "run" => {
+                self.page.set(None);
+                run();
+            }
+            "shortcut" => s.settings_view.record_at(tool.id, RECORDER),
+            _ => {
+                s.settings.edit_toolbox_pins(|pins| {
+                    if let Some(at) = pins.iter().position(|id| *id == tool.id) {
+                        pins.remove(at);
+                    } else {
+                        pins.push(tool.id);
+                    }
+                });
+                self.page.set(Some(Page::command(s, tool, run.clone())));
+            }
+        }
+    }
     pub(super) fn back(self, s: &Shell) {
         self.page.set(None);
         if let Some(api) = s.quick_command.api::<nsh_base::CommandApi>() {
@@ -273,7 +332,7 @@ impl State {
         let i = self.index.get_untracked();
         match key {
             "left" => self.back(s),
-            "enter" => page.execute(s, i),
+            "enter" => self.execute(s, &page, i),
             "up" | "down" => {
                 let next = (i + if key == "up" { n - 1 } else { 1 }) % n;
                 self.index.set(next);
@@ -290,6 +349,17 @@ impl State {
             self.page.get().map(|page| {
                 let back = s.clone();
                 let current = page.current;
+                let command = page.command.as_ref().map(|(tool, _)| *tool);
+                if command.is_some() {
+                    let recorder = s.settings_view.clone();
+                    cleanup(move || {
+                        if untracked(|| recorder.recording_at())
+                            .is_some_and(|(_, slot)| slot == RECORDER)
+                        {
+                            recorder.cancel_recording();
+                        }
+                    });
+                }
                 view()
                     .test_id("texzi.spotlight.branch")
                     .p(px(8.))
@@ -333,7 +403,9 @@ impl State {
                                     page.rows
                                         .iter()
                                         .enumerate()
-                                        .map(|(i, &(_, label))| {
+                                        .map(|(i, &(key, label))| {
+                                            let settings = s.settings.clone();
+                                            let keys = command.filter(|_| key == "shortcut");
                                             let run = s.clone();
                                             let action = page.clone();
                                             center_action(nsh_base::button())
@@ -369,12 +441,34 @@ impl State {
                                                     ),
                                                 )
                                                 .child(text(label))
-                                                .on_press(move |_: &()| action.execute(&run, i))
+                                                .child(keys.map(|tool| {
+                                                    text(move || {
+                                                        settings
+                                                            .shortcut_hint(tool.id)
+                                                            .unwrap_or_default()
+                                                    })
+                                                    .text_size(px(font_size("meta")))
+                                                    .text_color(secondary_foreground)
+                                                }))
+                                                .on_press(move |_: &()| {
+                                                    self.execute(&run, &action, i)
+                                                })
                                         })
                                         .collect::<Vec<_>>(),
                                 ),
                             ),
                     )
+                    .child(command.map(|tool| {
+                        let shell = s.clone();
+                        dynamic(move || {
+                            let view = shell.settings_view.clone();
+                            (view.recording_at() == Some((tool.id, RECORDER))).then(|| {
+                                nsh_core::element::view()
+                                    .p(px(8.))
+                                    .child(view.recorder_prompt(&shell.settings, tool.id))
+                            })
+                        })
+                    }))
             })
         })
     }

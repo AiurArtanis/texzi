@@ -8,6 +8,7 @@ mod live_material;
 mod native_mode_checks;
 mod rich_origin;
 mod selection_commands;
+mod toolbox_commands;
 mod wiki_link;
 
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};

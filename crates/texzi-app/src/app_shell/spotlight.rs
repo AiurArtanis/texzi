@@ -419,6 +419,86 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
     let nested = branch::State::new();
     let expand = s.clone();
     let navigate = s.clone();
+    let select: Rc<dyn Fn(&SharedString)> = Rc::new(move |id: &SharedString| {
+        if composing.get() || nested.active() {
+            return;
+        }
+        if let Some(action) = id.strip_prefix("template:") {
+            return templates::run(&run, action);
+        }
+        if let Some(action) = id.strip_prefix("reading:") {
+            return bookmarks::run(&run, action);
+        }
+        let command = id.strip_prefix("action:").unwrap_or(id);
+        if spotlight
+            && matches!(command, "texzi.edit.selectAll" | "texzi.selection.line")
+            && (run
+                .quick_focus_origin
+                .borrow()
+                .as_ref()
+                .is_some_and(|origin| origin.rich)
+                || run.current().is_some_and(|doc| doc.displayed_rich()))
+        {
+            return run.run_spotlight_origin_command(
+                command,
+                crate::i18n::text("spotlight.selectionTargetChanged"),
+            );
+        }
+        if spotlight && command == crate::rich_links::OPEN_COMMAND {
+            return run.run_spotlight_origin_command(
+                command,
+                crate::i18n::text("spotlight.theEditorForThisLinkChanged"),
+            );
+        }
+        if spotlight
+            && crate::rich_commands::list_indent_direction(command).is_some()
+            && (run
+                .quick_focus_origin
+                .borrow()
+                .as_ref()
+                .is_some_and(|origin| origin.rich)
+                || run.current().is_some_and(|doc| doc.displayed_rich()))
+        {
+            return run.run_spotlight_origin_command(
+                command,
+                crate::i18n::text("spotlight.theEditorForThisListChanged"),
+            );
+        }
+        if spotlight && command == "texzi.find.openResultsAsDocument" {
+            run.hide_quick();
+            return results::open_remembered(&run);
+        }
+        let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
+        run.hide_quick();
+        if let Some(id) = id.strip_prefix("file:").and_then(|s| s.parse::<u64>().ok()) {
+            if !run.focus_open_document(id) {
+                run.restore_editor_focus();
+            }
+        } else if let Some(path) = selected_path {
+            run.open(&path);
+            run.restore_editor_focus();
+        } else if let Some(setting) = id.strip_prefix("setting:") {
+            if let Some(setting) = settings::ENABLED
+                .iter()
+                .copied()
+                .find(|item| *item == setting)
+            {
+                run.run_checked("texzi.navigation.quickOpen", |shell| {
+                    shell.settings_view.locate(setting);
+                    shell.open_settings(true);
+                });
+            }
+        } else {
+            run.run(command);
+            if run.panel.get().is_empty()
+                && !run.modal.get()
+                && !run.current().is_some_and(|d| d.controls.open())
+            {
+                run.restore_editor_focus();
+            }
+        }
+    });
+    let choose = select.clone();
     let content = view()
         .rounded(radius)
         .overflow_hidden()
@@ -428,6 +508,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                 .component_ref(&command)
                 .horizontal(move || spotlight && nested.row.with(|row| row.as_ref().is_some_and(|id| {
                     branch::control(id).is_some()
+                        || branch::tool(id).is_some()
                         || file_candidates.with(|(_, _, paths)| paths.contains_key(id))
                 })))
                 .child_active(move||nested.active())
@@ -438,6 +519,10 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     let page=if let Some(control) = branch::control(id) {
                         let Some(page) = control.expand(&expand) else { return; };
                         page
+                    }
+                    else if let Some(tool) = branch::tool(id) {
+                        let (select, id) = (select.clone(), id.clone());
+                        branch::Page::command(&expand, tool, Rc::new(move || select(&id)))
                     }
                     else if let Some(path)=file_candidates.with_untracked(|(_,_,paths)|paths.get(id).cloned()){
                         branch::Page::file(&expand,id,path)
@@ -584,7 +669,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                                 view().rounded_full().bg(|| color("iris-soft")).px(px(7.))
                                     .child(text(move || control.caption(&owner)))
                             ),
-                            _ if current.is_some() || file_candidates.with_untracked(|(_, _, paths)| paths.contains_key(&entry.id)) => Some(
+                            _ if current.is_some() || branch::tool(&entry.id).is_some() || file_candidates.with_untracked(|(_, _, paths)| paths.contains_key(&entry.id)) => Some(
                                 view().flex_row().gap(px(4.)).items_center()
                                     .child(current.map(|control| text(move || control.caption(&owner))
                                         .text_size(px(font_size("meta"))).number_of_lines(1)
@@ -606,7 +691,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     } else if is_file {
                         FILES_ICON
                     } else {
-                        crate::origami_icons::command_icon(command).unwrap_or("command")
+                        crate::origami_icons::command_icon(command)
+                            .or_else(|| branch::tool(command).map(|tool| tool.icon))
+                            .unwrap_or("command")
                     };
                     let icon = if command == "texzi.sidebar.toggle" {
                         let shell = icon_shell.clone();
@@ -704,63 +791,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                         query.set(q.to_string());
                     }
                 })
-                .on_select(move |id: &SharedString| {
-                    if composing.get() || nested.active() {
-                        return;
-                    }
-                    if let Some(action)=id.strip_prefix("template:"){
-                        return templates::run(&run,action);
-                    }
-                    if let Some(action)=id.strip_prefix("reading:"){
-                        return bookmarks::run(&run,action);
-                    }
-                    let command = id.strip_prefix("action:").unwrap_or(id);
-                    if spotlight && matches!(command, "texzi.edit.selectAll" | "texzi.selection.line")
-                        && (run.quick_focus_origin.borrow().as_ref().is_some_and(|origin| origin.rich)
-                            || run.current().is_some_and(|doc| doc.displayed_rich()))
-                    {
-                        return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.selectionTargetChanged"));
-                    }
-                    if spotlight && command == crate::rich_links::OPEN_COMMAND {
-                        return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.theEditorForThisLinkChanged"));
-                    }
-                    if spotlight
-                        && crate::rich_commands::list_indent_direction(command).is_some()
-                        && (run.quick_focus_origin.borrow().as_ref().is_some_and(|origin| origin.rich)
-                            || run.current().is_some_and(|doc| doc.displayed_rich()))
-                    {
-                        return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.theEditorForThisListChanged"));
-                    }
-                    if spotlight && command=="texzi.find.openResultsAsDocument" {
-                        run.hide_quick();
-                        return results::open_remembered(&run);
-                    }
-                    let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
-                    run.hide_quick();
-                    if let Some(id) = id.strip_prefix("file:").and_then(|s| s.parse::<u64>().ok()) {
-                        if !run.focus_open_document(id) {
-                            run.restore_editor_focus();
-                        }
-                    } else if let Some(path) = selected_path {
-                        run.open(&path);
-                        run.restore_editor_focus();
-                    } else if let Some(setting) = id.strip_prefix("setting:") {
-                        if let Some(setting) = settings::ENABLED.iter().copied().find(|item| *item == setting) {
-                            run.run_checked("texzi.navigation.quickOpen", |shell| {
-                                shell.settings_view.locate(setting);
-                                shell.open_settings(true);
-                            });
-                        }
-                    } else {
-                        run.run(command);
-                        if run.panel.get().is_empty()
-                            && !run.modal.get()
-                            && !run.current().is_some_and(|d| d.controls.open())
-                        {
-                            run.restore_editor_focus();
-                        }
-                    }
-                })
+                .on_select(move |id: &SharedString| choose(id))
                 .on_cancel(move |_: &()| if nested.active(){nested.back(&cancel)}else{cancel.close_panel()}),
         )
         .child(spotlight.then(|| spotlight_scopes(scope, composing, command)))
