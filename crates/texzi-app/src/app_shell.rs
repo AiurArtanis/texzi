@@ -5663,7 +5663,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                 move || shelf.get(),
                                 |v| {
                                     v.left(move || {
-                                        px((paper_size.get().width.0 - 72.0).max(0.0)
+                                        px((paper_size.get().width.0 - 16.0 - mode_switch::SLOT)
+                                            .max(0.0)
                                             * (1.0 - shelf_progress.get()))
                                     })
                                     .overflow_hidden()
@@ -5691,10 +5692,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, reveal)
                     .absolute()
                     .right(move || {
+                        let edge = 8. + mode_switch::WING;
                         px(if shelf.get() {
-                            8.
+                            edge
                         } else {
-                            8. + 30. * in_path.get()
+                            edge + 30. * in_path.get()
                         })
                     })
                     .top(move || {
@@ -5737,7 +5739,7 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
             || {
                 view()
                     .test_id("texzi.path.mode-slot")
-                    .w(px(mode_switch::WIDTH))
+                    .w(px(mode_switch::SLOT))
                     .flex_shrink_0()
             },
         ))

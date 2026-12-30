@@ -373,15 +373,15 @@ fn toolbar_uses_pane_width_for_pinned_actions_and_reserves_both_mode_slots() {
     let _entered = rt.enter();
     for (width, expected) in [
         (160., 0),
-        (235., 0),
-        (236., 4),
+        (283., 0),
+        (284., 4),
         (335., 4),
-        (359., 4),
-        (360., 7),
-        (419., 7),
-        (420., 9),
-        (479., 9),
-        (480., 11),
+        (407., 4),
+        (408., 7),
+        (467., 7),
+        (468., 9),
+        (527., 9),
+        (528., 11),
         (960., 11),
     ] {
         let size = Size::new(px(width), px(100.0));
@@ -455,6 +455,6 @@ fn toolbar_uses_pane_width_for_pinned_actions_and_reserves_both_mode_slots() {
             );
             right = left + w;
         }
-        assert!(right <= width - 8.0 - mode_switch::WIDTH);
+        assert!(right <= width - 8.0 - mode_switch::SLOT);
     }
 }

@@ -353,7 +353,7 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
             let split = (!shelf).then(|| id_for(&m, workbench_chrome::OMNIBAR_SPLIT_ID));
             let before = split.map(|id| bounds(&core, id));
             if let Some((x, y, _, _)) = before {
-                assert_eq!(x - start.0 - start.2, 6.);
+                assert_eq!(x - start.0 - start.2, 6. + mode_switch::WING);
                 assert!((y - start.1).abs() <= 1.);
             }
             let document = inspect(&mut core, |s| s.current().unwrap());
@@ -363,19 +363,17 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
             assert_eq!((thumb_start.0 - start.0, thumb_start.2), (28., 28.));
             for event in [EventKind::MouseEnter, EventKind::MouseLeave] {
                 core.component_event(
-                    control,
+                    id_for(&m, "texzi.editor.mode-pill"),
                     event,
                     &EventPayload::Mouse(nsh_core::MouseEvent::default()),
                 );
                 m.pump(&mut core);
-                assert_eq!(
-                    bounds(&core, control).0 + bounds(&core, control).2,
-                    start.0 + start.2
-                );
+                assert_eq!(bounds(&core, control), start, "the anchor never moves");
                 let pill = bounds(&core, id_for(&m, "texzi.editor.mode-pill"));
-                assert_eq!(pill.0 + pill.2, start.0 + 56.);
+                assert_eq!(pill.0 + pill.2 * 0.5, start.0 + 28., "fixed seam");
+                assert!(pill.0 >= 0. && pill.0 + pill.2 <= width);
                 let thumb_now = bounds(&core, thumb);
-                assert_eq!(thumb_now.0 + thumb_now.2, start.0 + 56.);
+                assert_eq!(thumb_now.0, start.0 + 28.);
                 assert_eq!(thumb_now.2, pill.2 * 0.5);
                 assert_eq!(
                     pill.2,
@@ -407,7 +405,8 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                     core.set_states(node, nsh_core::tailwind::state::FOCUSED);
                     core.component_event(node, EventKind::Focus, &EventPayload::None);
                     m.pump(&mut core);
-                    assert_eq!(bounds(&core, control).2, 152., "focus within");
+                    let pill = bounds(&core, id_for(&m, "texzi.editor.mode-pill"));
+                    assert_eq!(pill.2, 152., "focus within");
                     let stroke = nsh_core::keymap::Keystroke::parse_with(key, false).unwrap();
                     let command = m
                         .keys
@@ -473,18 +472,18 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
                     let before_body = bounds(&core, body);
                     for event in [EventKind::MouseEnter, EventKind::MouseLeave] {
                         assert!(core.component_event(
-                            control,
+                            id_for(&m, "texzi.editor.mode-pill"),
                             event,
                             &EventPayload::Mouse(nsh_core::MouseEvent::default())
                         ));
                         m.pump(&mut core);
-                        let b = bounds(&core, control);
+                        let b = bounds(&core, id_for(&m, "texzi.editor.mode-pill"));
                         let menu = bounds(&core, more);
                         let thumb_now = bounds(&core, thumb);
                         eprintln!(
                             "rich shelf={shelf} width={width} more={menu:?} mode={b:?} active={thumb_now:?}"
                         );
-                        assert_eq!(b.0 + b.2, end.0 + end.2);
+                        assert_eq!(b.0 + b.2 * 0.5, end.0 + 28.);
                         assert_eq!(b.0 - (menu.0 + menu.2), 4.);
                         assert!(menu.0 >= 0.);
                         assert_eq!((thumb_now.0, thumb_now.2), (b.0, b.2 * 0.5));
@@ -514,7 +513,7 @@ fn mode_picker_keeps_fixed_icon_slots_and_tracks_the_active_mode_in_both_layouts
 }
 
 #[test]
-fn mode_picker_keeps_the_right_edge_and_both_targets_through_hover() {
+fn mode_picker_keeps_its_seam_and_both_icons_still_through_hover() {
     use nsh_core::time::{Clock, now};
     use std::time::{Duration, SystemTime};
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -544,11 +543,12 @@ fn mode_picker_keeps_the_right_edge_and_both_targets_through_hover() {
         let left = label("Switch to Rich Text");
         let right = label("Plain Text Mode");
         let initial = core.measure(group).unwrap();
-        let edge = initial.page.x.0 + 56.;
+        let seam = initial.page.x.0 + 28.;
+        let pill = id("texzi.editor.mode-pill");
         let body = core.measure(column).unwrap();
         let check = |core: &Core<ApproxTextEngine>, phase: &str| {
             let (g, l, r) = (
-                core.measure(group).unwrap(),
+                core.measure(pill).unwrap(),
                 core.measure(left).unwrap(),
                 core.measure(right).unwrap(),
             );
@@ -563,9 +563,11 @@ fn mode_picker_keeps_the_right_edge_and_both_targets_through_hover() {
                 pane.page
             );
             assert_eq!(
-                (end(&g), l.page.x.0, end(&l), end(&r)),
-                (edge, g.page.x.0, r.page.x.0, edge)
+                (l.page.x.0, end(&l), r.page.x.0, end(&r)),
+                (g.page.x.0, seam, seam, end(&g))
             );
+            assert_eq!(seam - g.page.x.0, end(&g) - seam, "equal wings");
+            assert_eq!(core.measure(group).unwrap().page, initial.page);
             assert!((l.frame.size.width.0 - r.frame.size.width.0).abs() <= 1.);
             assert_eq!((l.frame.size.height.0, r.frame.size.height.0), (24., 24.));
             g.frame.size.width.0
@@ -576,7 +578,7 @@ fn mode_picker_keeps_the_right_edge_and_both_targets_through_hover() {
             (EventKind::MouseLeave, "close", 56.),
         ] {
             assert!(core.component_event(
-                group,
+                pill,
                 event,
                 &EventPayload::Mouse(nsh_core::MouseEvent::default())
             ));
@@ -626,7 +628,7 @@ fn mode_picker_each_split_owns_its_reveal() {
         let groups: Vec<_> = m
             .ids
             .iter()
-            .filter(|(_, v)| v.as_str() == "texzi.editor.mode-toggle")
+            .filter(|(_, v)| v.as_str() == "texzi.editor.mode-pill")
             .map(|(&id, _)| (id, core.measure(id).unwrap()))
             .collect();
         assert_eq!(groups.len(), 2);
@@ -643,8 +645,8 @@ fn mode_picker_each_split_owns_its_reveal() {
                 m.pump(&mut core);
                 let g = core.measure(*id).unwrap();
                 assert_eq!(
-                    g.page.x + g.frame.size.width,
-                    start.page.x + start.frame.size.width
+                    g.page.x.0 + g.frame.size.width.0 * 0.5,
+                    start.page.x.0 + 28.
                 );
                 assert_eq!(g.frame.size.width.0, if open { 152. } else { 56. });
                 let (other, prev) = groups.iter().find(|(n, _)| n != id).unwrap();

@@ -1097,7 +1097,7 @@ mod tests {
                     }
                     let right = if let Some(mode) = mode {
                         assert!(
-                            (mode.frame.size.width.0 - mode_switch::WIDTH).abs() * pixel_ratio
+                            (mode.frame.size.width.0 - mode_switch::SLOT).abs() * pixel_ratio
                                 < 0.01
                         );
                         let gap = (mode.page.x.0 - path_right) * pixel_ratio;

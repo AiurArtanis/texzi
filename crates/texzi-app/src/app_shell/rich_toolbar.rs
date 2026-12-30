@@ -38,13 +38,13 @@ const TOOLS: [Tool; 4] = [
 ];
 const LINK_GLYPH: &str = "link";
 const SECONDARY: [(f32, Tool); 7] = [
-    (360.0, slot(4, "heading")),
-    (360.0, slot(5, "list-unordered")),
-    (360.0, slot(6, LINK_GLYPH)),
-    (420.0, slot(7, "image")),
-    (420.0, slot(8, "table-grid")),
-    (480.0, slot(11, "indent-increase")),
-    (480.0, slot(12, "indent-decrease")),
+    (408.0, slot(4, "heading")),
+    (408.0, slot(5, "list-unordered")),
+    (408.0, slot(6, LINK_GLYPH)),
+    (468.0, slot(7, "image")),
+    (468.0, slot(8, "table-grid")),
+    (528.0, slot(11, "indent-increase")),
+    (528.0, slot(12, "indent-decrease")),
 ];
 
 impl Tool {
@@ -102,8 +102,8 @@ pub(super) fn toolbar(
                 .h(px(HEIGHT))
                 .px(px(8.0))
                 .on_layout(move |bounds: &Bounds<Points>| {
-                    let show = bounds.size.width.0 >= 236.0;
-                    let available = [480.0, 420.0, 360.0]
+                    let show = bounds.size.width.0 >= 284.0;
+                    let available = [528.0, 468.0, 408.0]
                         .into_iter()
                         .find(|&limit| bounds.size.width.0 >= limit)
                         .unwrap_or(0.0);
@@ -137,11 +137,11 @@ pub(super) fn toolbar(
                         let availability = computed(move || {
                             let mut ids: Vec<_> =
                                 TOOLS.into_iter().filter_map(Tool::command).collect();
-                            if width.get() >= 360.0 {
+                            if width.get() >= 408.0 {
                                 ids.push("texzi.markdown.insertLink");
                             }
                             const EXIT_CODE: &str = "texzi.markdown.exitCodeBlock";
-                            if width.get() >= 480.0 {
+                            if width.get() >= 528.0 {
                                 ids.extend([
                                     crate::rich_commands::INDENT_LIST,
                                     crate::rich_commands::OUTDENT_LIST,
@@ -255,7 +255,7 @@ pub(super) fn toolbar(
                             ))
                     },
                 ))
-                .child(view().w(px(mode_switch::WIDTH)).flex_shrink_0())
+                .child(view().w(px(mode_switch::SLOT)).flex_shrink_0())
         },
     )
 }
