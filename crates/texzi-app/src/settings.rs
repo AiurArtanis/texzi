@@ -1797,7 +1797,7 @@ impl Settings {
             if crate::shortcuts::Shortcuts::read(data) != *before {
                 return Err(io::Error::other(crate::i18n::text("shortcuts.stale")));
             }
-            data["appShortcuts"] = next.overrides();
+            next.write(data);
             if crate::shortcuts::Shortcuts::read(data) != *next {
                 return Err(io::Error::other(crate::i18n::text(
                     "shortcuts.invalidBinding",

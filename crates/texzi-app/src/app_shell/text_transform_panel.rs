@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     rc::{Rc, Weak},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -149,6 +149,7 @@ impl Stamp {
 struct Target {
     document: Weak<Document>,
     name: String,
+    /// Set for the commands that parse, and so rewrite, the whole document.
     format: Option<Format>,
     tool: Option<&'static Tool>,
     second: bool,
@@ -396,11 +397,10 @@ fn open_with(shell: &Rc<Shell>, format: Option<Format>, tool: Option<&'static To
     let selection_only = tool.is_some_and(|tool| {
         tool.needs == Needs::Selection || matches!(tool.id, tools::SNIPPETS | tools::REFLOW)
     });
-    let selected_only = if format.is_some() {
-        Some(false)
-    } else {
-        (selection_only || stamp.has_selection()).then_some(true)
-    };
+    // The whole document is never preselected, not even for a formatter that
+    // cannot work on less.
+    let selected_only =
+        (format.is_none() && (selection_only || stamp.has_selection())).then_some(true);
     let target = Rc::new(Target {
         document: Rc::downgrade(&doc),
         name: doc.name(),
@@ -449,6 +449,22 @@ pub(super) fn escape(shell: &Rc<Shell>) {
     if let Some(target) = shell.text_transform.target.get_untracked() {
         close(shell, &target);
     }
+}
+
+/// The chosen scope, and whether a preview was started for it.
+#[cfg(test)]
+pub(super) fn chosen(shell: &Rc<Shell>, choose: Option<bool>) -> (Option<bool>, bool) {
+    let state = &shell.text_transform;
+    if choose.is_some() {
+        state.form.update(|form| form.selected_only = choose);
+    }
+    let target = state.target.get_untracked().expect("open tool");
+    refresh(shell, &target);
+    let started = state.busy.get_untracked() || state.display.with_untracked(Option::is_some);
+    (
+        state.form.with_untracked(|form| form.selected_only),
+        started,
+    )
 }
 
 fn close(shell: &Rc<Shell>, target: &Rc<Target>) {
@@ -580,9 +596,10 @@ fn begin(shell: &Rc<Shell>, target: &Rc<Target>, limit: usize) {
     shell.owner.run(|| {
         spawn(async move {
             let result = blocking(move || {
-                let _guard = serial.lock().map_err(|_| None)?;
+                // The lock only orders the jobs, so an earlier panic must not
+                // stop every later preview.
+                let _guard = serial.lock().unwrap_or_else(PoisonError::into_inner);
                 text_transforms::preview(snapshot, scope, operation, limit, worker_cancel)
-                    .map_err(Some)
             })
             .await;
             let Some(shell) = weak.upgrade() else { return };
@@ -614,13 +631,12 @@ fn begin(shell: &Rc<Shell>, target: &Rc<Target>, limit: usize) {
                             limit,
                         })));
                     }
-                    Ok(Err(Some(error))) => state
+                    Ok(Err(error)) => state
                         .error
                         .set(Some(super::find_panel::display_status(error.to_string()))),
-                    Ok(Err(None)) => state.error.set(Some(
+                    Err(_) => state.error.set(Some(
                         crate::i18n::text("transform.theTextPreviewWorkerStopped").to_owned(),
                     )),
-                    Err(error) => state.error.set(Some(error.to_string())),
                 }
             });
         })
@@ -641,7 +657,12 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
         return crate::i18n::registry_text("transform.expired", STALE).into();
     };
     let Some(scope) = stamp.scope_for(form, &snapshot) else {
-        return crate::i18n::text("transform.chooseScope").into();
+        return crate::i18n::text(if target.format.is_some() {
+            "transform.wholeOnly"
+        } else {
+            "transform.chooseScope"
+        })
+        .into();
     };
     if scope == Scope::Document {
         return crate::i18n::format(
@@ -1311,7 +1332,8 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                     |f| f.kind = Kind::Regex,
                 ))
         }))
-        .child((target.format.is_none() && !selection_only).then(|| {
+        .child((!selection_only).then(|| {
+            let whole_only = target.format.is_some();
             let label = if paragraph && !stamp.with(Stamp::has_selection) {
                 "transform.paragraph"
             } else {
@@ -1325,7 +1347,7 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                     |f| f.selected_only == Some(false),
                     |f| f.selected_only = Some(false),
                 ))
-                .child(
+                .child((!whole_only).then(|| {
                     option(
                         &shell,
                         &target,
@@ -1333,8 +1355,8 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                         |f| f.selected_only == Some(true),
                         |f| f.selected_only = Some(true),
                     )
-                    .disabled(move || !paragraph && !stamp.with(Stamp::has_selection)),
-                )
+                    .disabled(move || !paragraph && !stamp.with(Stamp::has_selection))
+                }))
         }))
         .child(when(
             move || form.with(|f| f.selected_only == Some(true) && f.covers_lines()),

@@ -417,6 +417,12 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
     };
     let radius = px(if spotlight { CARD_RADIUS } else { 15.0 });
     let nested = branch::State::new();
+    // One read of the document serves every query until its text, selection or
+    // view changes.
+    let tools = computed({
+        let shell = s.clone();
+        move || text_tools::Context::read(&shell)
+    });
     let expand = s.clone();
     let navigate = s.clone();
     let select: Rc<dyn Fn(&SharedString)> = Rc::new(move |id: &SharedString| {
@@ -560,7 +566,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     command_shell.settings.app_shortcuts().apply(&mut registry);
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
-                        let mut items=palette_commands(&command_shell, &registry, &folded, false);
+                        let mut items=palette_commands(&command_shell, &registry, &folded, false, tools);
                         items.extend(templates::items(&command_shell));
                         items.extend(query.with(|q|bookmarks::items(&command_shell,q)));
                         return items;
@@ -573,7 +579,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                         return file_candidates.with(|(_, history, _)| history.clone());
                     }
                     let folded = query.with(|query| query.trim().to_lowercase());
-                    let commands = palette_commands(&command_shell, &registry, &folded, true);
+                    let commands = palette_commands(&command_shell, &registry, &folded, true, tools);
                     let mut items = Vec::new();
                     if active == QuickScope::All {
                         for id in QUICK_ACTIONS {
@@ -775,6 +781,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                         composing.set(false);
                     }
                 })
+                // Right moves the query caret again until the user returns to
+                // the results.
+                .on_query_caret(move |_: &()| nested.row.set(None))
                 .on_query_composition(move |active: &bool| {
                     composing.set(*active);
                 })

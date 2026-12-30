@@ -561,6 +561,9 @@ pub enum CommandEvent {
     /// The search input gained or lost keyboard focus.
     #[args(focused)]
     QueryFocus(bool),
+    /// The user pressed the search bar or moved its caret, so the arrow keys
+    /// belong to the text again. Not sent while a nested sheet is active.
+    QueryCaret,
     /// The search input began or ended IME composition.
     #[args(composing)]
     QueryComposition(bool),
@@ -1224,10 +1227,17 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         count: Rc::new(move || shown.with_untracked(|s| s.items.len() as u32)),
     });
 
+    let query_caret = move || {
+        if !props.child_active.get_untracked() {
+            cx.emit(CommandEvent::QueryCaret);
+        }
+    };
     let search = when(
         move || props.searchable.get(),
         move || {
             view()
+                // A press at the present caret position moves no selection.
+                .on_mouse_up(move |_: &MouseEvent| query_caret())
                 .app_class(props.search_bar_class)
                 .inline_style(props.search_bar_style)
                 .child(props.search_prefix.place(|e| e))
@@ -1273,6 +1283,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                             cx.emit(CommandEvent::QueryComposition(event.composing));
                         })
                         .on_change(move |text: &str| edited(text))
+                        .on_selection_change(move |_: &Selection| query_caret())
                         .on_submit(move |_: &str| {
                             if !composing.get_untracked() && !props.child_active.get_untracked() {
                                 palette.accept();

@@ -2,6 +2,7 @@
 //! change, so untouched line separators keep their own EOL and provenance.
 use super::*;
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+use std::ops::ControlFlow;
 use texzi_search::Literal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,20 +402,25 @@ impl Plan {
             return Err(Error::EmptySeparator);
         }
         let text = contents(&self.body, range.clone()).into_owned();
+        let blank = separator.chars().all(horizontal_space);
         let mut floor = 0;
-        for (at, _) in text.match_indices(separator) {
+        let mut found = text.match_indices(separator).map(|(at, _)| at).peekable();
+        while let Some(at) = found.next() {
             check(&self.cancel)?;
+            // Trimming after one blank separator takes in the blanks that
+            // follow, so a run of them is one break, not a row of empty lines.
+            let Some(before) = text.get(floor..at) else {
+                continue;
+            };
             let (mut from, mut to) = (at, at + separator.len());
             if trim {
-                let before = &text[floor..at];
                 from = floor + before.trim_end_matches(horizontal_space).len();
                 let after = &text[to..];
                 to += after.len() - after.trim_start_matches(horizontal_space).len();
-            }
-            // Trimming after one separator can already reach the next one when
-            // the separator is itself whitespace.
-            if at < floor {
-                continue;
+                // Any other separator still counts when it begins with a blank.
+                if !blank && let Some(&next) = found.peek() {
+                    to = to.min(next);
+                }
             }
             floor = to;
             let range = range.start + from..range.start + to;
@@ -527,11 +533,12 @@ impl Plan {
         Ok(())
     }
 
-    fn matches(
+    /// Scans once and keeps only which lines were touched.
+    fn matched_lines(
         &mut self,
         ranges: &[Range<usize>],
         filter: &Filter,
-    ) -> Result<Vec<Range<usize>>, Error> {
+    ) -> Result<MatchedLines, Error> {
         if filter.pattern.is_empty() {
             return Err(Error::EmptyPattern);
         }
@@ -540,47 +547,52 @@ impl Plan {
             case_sensitive: filter.case_sensitive,
             whole_word: false,
         };
-        let cancel = self.cancel.clone();
-        let mut hits = Vec::new();
+        let (body, cancel) = (self.body.clone(), self.cancel.clone());
+        let mut lines = MatchedLines::new(MAX_LINE_RUNS);
+        let mut add = |hit| {
+            check(&cancel)?;
+            lines.add(&body, hit)
+        };
         if filter.regex {
             let budget = Budget::new(&cancel);
-            let subject = RegexSubject::stage(self.body.source(), &budget).map_err(Error::Regex)?;
+            let subject = RegexSubject::stage(body.source(), &budget).map_err(Error::Regex)?;
             let query = RegexQuery {
                 pattern: &filter.pattern,
                 options,
                 scope: &scope,
             };
             subject
-                .replacements(query, "", None, &budget, |range, _| {
-                    hits.push(range);
-                    Ok::<_, Error>(())
-                })
+                .replacements(query, "", None, &budget, |hit, _| add(hit))
                 .map_err(regex_error)?;
         } else {
             let stopped = || cancel.load(AtomicOrdering::Acquire);
             let literal = Literal::try_new(&filter.pattern, options, stopped)
                 .map_err(|_| texzi_document::Error::Cancelled)?
                 .ok_or(Error::EmptyPattern)?;
-            let _ = literal
-                .scan(self.body.source(), 0, &scope, stopped, |range| {
-                    hits.push(range);
-                    std::ops::ControlFlow::<()>::Continue(())
+            let scan = literal
+                .scan(body.source(), 0, &scope, stopped, |hit| match add(hit) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(error) => ControlFlow::Break(error),
                 })
                 .map_err(|_| texzi_document::Error::Cancelled)?;
+            if let ControlFlow::Break(error) = scan {
+                return Err(error);
+            }
         }
-        self.stats.matches = hits.len() as u64;
-        Ok(hits)
+        self.stats.matches = lines.matches;
+        Ok(lines)
     }
 
     fn filter(&mut self, ranges: &[Range<usize>], options: &Filter) -> Result<(), Error> {
-        let mut matched = HashSet::new();
-        for hit in self.matches(ranges, options)? {
-            let first = line_at(&self.body, hit.start);
-            let last = line_at(&self.body, hit.end.saturating_sub(1).max(hit.start));
-            matched.extend((first..=last).map(|line| line_bytes(&self.body, line).start));
-        }
+        let matched = self.matched_lines(ranges, options)?;
+        let mut runs = matched.runs.iter().peekable();
         for range in ranges.iter().filter(|range| !range.is_empty()) {
-            self.delete_lines(range, |line| matched.contains(&line.start) == options.drop)?;
+            // Ranges, lines and runs all ascend, so one pass meets them all.
+            self.delete_lines(range, |index, _| {
+                while runs.next_if(|run| run.end <= index).is_some() {}
+                let hit = runs.peek().is_some_and(|run| run.start <= index);
+                hit == options.drop
+            })?;
         }
         Ok(())
     }
@@ -606,7 +618,11 @@ impl Plan {
                 },
                 scope: &scope,
             };
-            let mut written = None;
+            let mut output = Extraction {
+                at: range.start,
+                started: false,
+                held: Vec::new(),
+            };
             let found = subject
                 .replacements(
                     query,
@@ -614,40 +630,131 @@ impl Plan {
                     None,
                     &budget,
                     |hit, replacement| {
-                        if hit.is_empty() {
-                            return Ok(());
-                        }
                         let pieces = replacement.pieces().map(|piece| match piece {
                             Piece::Text(text) => BulkPart::Literal(text),
                             Piece::Source(range) => BulkPart::Original(range),
                         });
-                        self.extracted(range.start, &mut written, hit, pieces)
+                        self.extracted(&mut output, hit.end, pieces)
                     },
                 )
                 .map_err(regex_error)?;
             self.stats.matches += found;
             // Without a match the text stays, so a mistyped pattern is harmless.
-            if let Some(written) = written.filter(|&at| at < end) {
-                self.plan_replacement(written..end, [])?;
+            if output.started {
+                self.finish_extraction(output, end)?;
             }
         }
         Ok(())
     }
 
-    /// Replaces the text up to the end of a match with its expansion.
+    /// Adds one line of output for a match and replaces the source up to its
+    /// end. A zero-width match can end where the last one did. Its line then
+    /// waits for the next edit, because one place takes a single replacement.
     fn extracted<'a>(
         &mut self,
-        start: usize,
-        written: &mut Option<usize>,
-        hit: Range<usize>,
+        output: &mut Extraction,
+        end: usize,
         pieces: impl Iterator<Item = BulkPart<'a>>,
     ) -> Result<(), Error> {
-        let from = written.replace(hit.end);
-        let separator = from.map(|_| BulkPart::Literal("\n"));
-        self.plan_replacement(
-            from.unwrap_or(start)..hit.end,
-            separator.into_iter().chain(pieces),
-        )
+        let separator = std::mem::replace(&mut output.started, true);
+        let pieces = separator
+            .then_some(BulkPart::Literal("\n"))
+            .into_iter()
+            .chain(pieces);
+        if end <= output.at {
+            output.held.extend(pieces.map(Held::new));
+            return Ok(());
+        }
+        let source = std::mem::replace(&mut output.at, end)..end;
+        let held = std::mem::take(&mut output.held);
+        let mut parts: Vec<BulkPart<'_>> = held.iter().map(Held::part).collect();
+        for piece in pieces {
+            parts.push(piece);
+        }
+        self.plan_replacement(source, parts)
+    }
+
+    fn finish_extraction(&mut self, output: Extraction, end: usize) -> Result<(), Error> {
+        if output.at < end || !output.held.is_empty() {
+            let held = output.held.iter().map(Held::part);
+            self.plan_replacement(output.at..end, held)?;
+        }
+        Ok(())
+    }
+}
+
+/// The hard limit on separate places one filter can touch. It caps the scan
+/// at 32 MiB and the plan at as many deletions.
+const MAX_LINE_RUNS: usize = 2_000_000;
+
+/// Lines with a match, as runs of neighboring line indices. Matches arrive in
+/// order, so a dense result needs one run per gap, not one entry per match.
+struct MatchedLines {
+    runs: Vec<Range<usize>>,
+    limit: usize,
+    /// End of the last run, in bytes.
+    covered: usize,
+    matches: u64,
+}
+
+impl MatchedLines {
+    fn new(limit: usize) -> Self {
+        Self {
+            runs: Vec::new(),
+            limit,
+            covered: 0,
+            matches: 0,
+        }
+    }
+
+    fn add(&mut self, body: &Body, hit: Range<usize>) -> Result<(), Error> {
+        self.matches += 1;
+        if hit.start < self.covered && hit.end <= self.covered {
+            return Ok(());
+        }
+        let first = line_at(body, hit.start);
+        let last = line_at(body, hit.end.saturating_sub(1).max(hit.start));
+        if let Some(run) = self.runs.last_mut()
+            && first <= run.end
+        {
+            run.end = run.end.max(last + 1);
+        } else if self.runs.len() < self.limit {
+            self.runs.push(first..last + 1);
+        } else {
+            return Err(Error::PlanLimit);
+        }
+        self.covered = self.covered.max(line_bytes(body, last).end);
+        Ok(())
+    }
+}
+
+/// Where the extraction of one range stands.
+struct Extraction {
+    /// Source before this is already replaced.
+    at: usize,
+    started: bool,
+    /// Output that no edit carries yet.
+    held: Vec<Held>,
+}
+
+enum Held {
+    Text(String),
+    Source(Range<usize>),
+}
+
+impl Held {
+    fn new(part: BulkPart<'_>) -> Self {
+        match part {
+            BulkPart::Literal(text) => Self::Text(text.to_owned()),
+            BulkPart::Original(range) => Self::Source(range),
+        }
+    }
+
+    fn part(&self) -> BulkPart<'_> {
+        match self {
+            Self::Text(text) => BulkPart::Literal(text),
+            Self::Source(range) => BulkPart::Original(range.clone()),
+        }
     }
 }
 

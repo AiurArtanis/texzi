@@ -5,7 +5,9 @@ use super::{case, inserted, joins_words};
 use crate::editor_owner::enclosed;
 use crate::rich_owner::RichBlockAction;
 use crate::text_transforms::{Case, convert_case};
+use crate::toolbox_catalog::{Tool, View};
 use nsh_base::rich_editor::{
+    model::{Node, ResolvedPos},
     state::{EditorState, NodeSelection, TextSelection, Transaction, TransactionOrigin},
     view::{RichEditorApi, RichEditorBlockMenu},
 };
@@ -14,11 +16,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Shape {
-    Paragraph {
-        lines: bool,
-    },
+    Paragraph,
     Heading,
-    List(RichBlockAction),
+    /// `nested` lists cannot become plain text in one step: taking the item
+    /// out only moves it one level up.
+    List {
+        action: RichBlockAction,
+        nested: bool,
+    },
     Quote,
     #[default]
     Other,
@@ -52,49 +57,86 @@ impl Block {
         let parent = from.parent();
         let shape = match parent.ty().name() {
             "heading" => Shape::Heading,
-            "paragraph" if from.depth == 1 => Shape::Paragraph {
-                lines: (0..parent.child_count()).any(|index| {
-                    let child = parent.child(index);
-                    child.ty().name() == "hardBreak"
-                        || child.text().is_some_and(|text| text.contains('\n'))
-                }),
-            },
-            "paragraph" => (1..from.depth)
-                .rev()
-                .find_map(|depth| match from.node(depth).ty().name() {
-                    "bulletList" => Some(Shape::List(RichBlockAction::Bullet)),
-                    "orderedList" => Some(Shape::List(RichBlockAction::Ordered)),
-                    "taskList" => Some(Shape::List(RichBlockAction::Todo)),
-                    "blockquote" => Some(Shape::Quote),
-                    "tableCell" | "tableHeader" => Some(Shape::Other),
-                    _ => None,
-                })
-                .unwrap_or_default(),
+            "paragraph" if from.depth == 1 => Shape::Paragraph,
+            "paragraph" => container(from),
             _ => Shape::Other,
         };
         Self {
             single: true,
-            mixed: Text::read(state).is_some_and(|text| text.runs.len() > 1),
+            mixed: selected_runs(parent, from.parent_offset, to.parent_offset) > 1,
             shape,
         }
     }
 }
 
-/// Refusals of the list and block commands, checked against the projection
-/// that is already mounted.
-pub(super) fn structure(doc: &Document) -> Vec<(&'static str, String)> {
-    const IDS: [&str; 4] = [
-        crate::rich_commands::INDENT_LIST,
-        crate::rich_commands::OUTDENT_LIST,
-        "texzi.markdown.moveBlockUp",
-        "texzi.markdown.moveBlockDown",
-    ];
-    crate::rich_commands::availability_all(&doc.gate, &doc.source, true, &IDS)
+fn list(name: &str) -> Option<RichBlockAction> {
+    Some(match name {
+        "bulletList" => RichBlockAction::Bullet,
+        "orderedList" => RichBlockAction::Ordered,
+        "taskList" => RichBlockAction::Todo,
+        _ => return None,
+    })
+}
+
+/// The nearest list, quote or table cell around a paragraph.
+fn container(at: &ResolvedPos) -> Shape {
+    let name = |depth: usize| at.node(depth).ty().name();
+    for depth in (1..at.depth).rev() {
+        match name(depth) {
+            "blockquote" => return Shape::Quote,
+            "tableCell" | "tableHeader" => return Shape::Other,
+            found => {
+                let Some(action) = list(found) else { continue };
+                let item = at.node(depth + 1);
+                let nested = (1..depth).any(|outer| list(name(outer)).is_some())
+                    || (0..item.child_count())
+                        .any(|index| list(item.child(index).ty().name()).is_some());
+                return Shape::List { action, nested };
+            }
+        }
+    }
+    Shape::Other
+}
+
+/// How many text nodes the selection touches, counted up to two. Only the
+/// children up to the end of the selection are visited.
+fn selected_runs(parent: &Node, from: usize, to: usize) -> usize {
+    let (mut at, mut found) = (0, 0);
+    for index in 0..parent.child_count() {
+        if at >= to || found > 1 {
+            break;
+        }
+        let child = parent.child(index);
+        let end = at + child.node_size();
+        found += usize::from(end > from && child.text().is_some());
+        at = end;
+    }
+    found
+}
+
+/// Refusals of the commands that `rich_commands` runs, checked against the
+/// projection that is already mounted. List styles also need to know whether
+/// the item can leave its list.
+pub(super) fn structure(doc: &Document, tools: &[Tool]) -> Vec<(&'static str, String)> {
+    use crate::rich_commands::{OUTDENT_LIST, availability_all, handles};
+    let mut ids: Vec<_> = tools
+        .iter()
+        .filter(|tool| matches!(tool.view, View::Rich | View::Semantic) && handles(tool.id))
+        .map(|tool| tool.id)
+        .collect();
+    if !ids.contains(&OUTDENT_LIST) && tools.iter().any(|tool| style(tool.id).is_some()) {
+        ids.push(OUTDENT_LIST);
+    }
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    availability_all(&doc.gate, &doc.source, true, &ids)
         .into_iter()
         .filter_map(|(id, ready)| Some((id, ready.err()?)))
         .collect()
 }
 
+/// Block styles that no other module runs. Headings belong to `rich_commands`.
 fn style(id: &str) -> Option<RichBlockAction> {
     use RichBlockAction::*;
     Some(match id {
@@ -103,24 +145,31 @@ fn style(id: &str) -> Option<RichBlockAction> {
         "texzi.markdown.orderedList" => Ordered,
         "texzi.markdown.taskList" => Todo,
         "texzi.markdown.blockquote" => Quote,
-        _ => Heading(id.strip_prefix("texzi.markdown.heading")?.parse().ok()?),
+        _ => return None,
     })
 }
 
-/// Why the block cannot take the style, and whether plain text could.
-pub(super) fn style_block(id: &str, block: Block) -> Option<(&'static str, bool)> {
+/// Why the block cannot take the style. `outdent` is the reason why the item
+/// cannot leave its list. No reason offers plain text: these commands do not
+/// exist there, so the switch would only lead to another refusal.
+pub(super) fn style_block(id: &str, block: Block, outdent: Option<&str>) -> Option<String> {
     use RichBlockAction::*;
-    match (style(id)?, block.shape) {
-        (_, Shape::Other) => Some(("tool.placeInParagraph", false)),
-        (Heading(_), Shape::Paragraph { lines: true }) => Some(("tool.oneLineHeading", false)),
-        (Bullet | Ordered | Todo | Quote, Shape::Heading) => Some(("tool.paragraphFirst", false)),
-        (Quote, Shape::Quote) => Some(("tool.quoteInSource", true)),
-        (action, Shape::List(list)) if action != list && action != Paragraph => {
-            Some(("tool.leaveListFirst", false))
+    let key = match (style(id)?, block.shape) {
+        (_, Shape::Other) => "tool.placeInParagraph",
+        (Bullet | Ordered | Todo | Quote, Shape::Heading) => "tool.paragraphFirst",
+        // Removing the marks needs a transaction that keeps every other source
+        // byte, which only `#330` can provide. Never switch the document or
+        // rewrite it here instead.
+        (Quote | Paragraph, Shape::Quote) => "tool.quoteInSource",
+        (_, Shape::Quote) => "tool.placeInParagraph",
+        (action, Shape::List { action: list, .. }) if action != list && action != Paragraph => {
+            "tool.leaveListFirst"
         }
-        (_, Shape::Quote) => Some(("tool.quoteInSource", true)),
-        _ => None,
-    }
+        (_, Shape::List { nested: true, .. }) => "tool.nestedList",
+        (_, Shape::List { .. }) => return outdent.map(str::to_owned),
+        _ => return None,
+    };
+    Some(crate::i18n::text(key).into())
 }
 
 pub(super) fn run(doc: &Rc<Document>, id: &str) -> Result<(), String> {
@@ -286,20 +335,16 @@ fn restyle(doc: &Rc<Document>, action: RichBlockAction) -> Result<(), String> {
     use RichBlockAction::*;
     let state = doc.gate.session().state();
     let block = Block::of(&state);
-    if matches!(block.shape, Shape::List(list) if action == Paragraph || action == list) {
+    if matches!(block.shape, Shape::List { action: list, nested: false } if action == Paragraph || action == list)
+    {
         let id = crate::rich_commands::OUTDENT_LIST;
         return crate::rich_commands::run(&doc.gate, &doc.source, id, true).map(|_| ());
     }
-    let level = match action {
-        Paragraph => Some(None),
-        Heading(level) => Some(Some(level)),
-        _ => None,
-    };
-    if let Some(level) = level {
+    if action == Paragraph && matches!(block.shape, Shape::Paragraph | Shape::Heading) {
         let blocks = &doc.controls.blocks;
         return nsh_core::prelude::batch(|| {
             blocks.begin()?;
-            let result = blocks.apply_level(level);
+            let result = blocks.apply_level(None);
             blocks.cancel();
             result
         });
@@ -307,7 +352,7 @@ fn restyle(doc: &Rc<Document>, action: RichBlockAction) -> Result<(), String> {
     // The block menu converts the paragraph that its grip selected.
     let selection = state.selection();
     let from = selection.resolved_from();
-    if !matches!(block.shape, Shape::Paragraph { .. }) {
+    if !matches!(block.shape, Shape::Paragraph) {
         return Err(crate::i18n::text("tool.placeInParagraph").into());
     }
     let pos = from.before(from.depth);

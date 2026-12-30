@@ -2,7 +2,7 @@
 //! palette and shortcuts share both, so a reason never depends on the entry.
 use super::*;
 use crate::text_transforms::{Case, convert_case, formatter::Format};
-use crate::toolbox_catalog::{Needs, Tool, View as Support, tool_by_id};
+use crate::toolbox_catalog::{Needs, TOOLS, Tool, View as Support, tool_by_id};
 
 pub(super) const PASTE_PLAIN: &str = "texzi.edit.pastePlain";
 
@@ -34,8 +34,21 @@ pub(super) struct Context {
     structure: Vec<(&'static str, String)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CONTEXT_READS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl Context {
+    /// Serves every command. A list of commands reads it once, not per row.
     pub(super) fn read(shell: &Shell) -> Self {
+        Self::read_for(shell, TOOLS)
+    }
+
+    /// Checks the block structure only for the given commands.
+    pub(super) fn read_for(shell: &Shell, tools: &[Tool]) -> Self {
+        #[cfg(test)]
+        CONTEXT_READS.set(CONTEXT_READS.get() + 1);
         let closed = |key| Self {
             closed: Some(crate::i18n::text(key)),
             ..Self::default()
@@ -77,18 +90,23 @@ impl Context {
                 rich::Block::default()
             },
             structure: if rich {
-                rich::structure(&doc)
+                rich::structure(&doc, tools)
             } else {
                 Vec::new()
             },
         }
+    }
+
+    fn refusal(&self, id: &str) -> Option<&str> {
+        let (_, reason) = self.structure.iter().find(|(other, _)| *other == id)?;
+        Some(reason)
     }
 }
 
 /// Commands added by the toolbox. The others keep their existing routes and
 /// checks, including the ones that already switch the view by themselves.
 pub(super) fn handles(id: &str) -> bool {
-    tool_by_id(id).is_some()
+    tool_by_id(id).is_some_and(Tool::registered)
         && source_command(id).is_none()
         && !crate::rich_commands::handles(id)
         && find_panel::Toggle::command(id).is_none()
@@ -104,12 +122,13 @@ pub(super) fn handles(id: &str) -> bool {
 /// First unmet requirement: page, read-only, view, file type, find panel,
 /// selection, then carets.
 pub(super) fn block(tool: &Tool, context: &Context) -> Option<Block> {
-    let plain = |key| {
+    let refused = |reason: &str| {
         Some(Block {
-            reason: crate::i18n::text(key).into(),
+            reason: reason.into(),
             switch: false,
         })
     };
+    let plain = |key| refused(crate::i18n::text(key));
     let switch = |key| {
         Some(Block {
             reason: crate::i18n::text(key).into(),
@@ -117,29 +136,34 @@ pub(super) fn block(tool: &Tool, context: &Context) -> Option<Block> {
         })
     };
     if let Some(reason) = context.closed {
-        return Some(Block {
-            reason: reason.into(),
-            switch: false,
-        });
+        return refused(reason);
     }
+    if !tool.registered() {
+        return plain("shell.thisCommandIsUnavailableYourNotChanged");
+    }
+    // `rich_commands` alone decides about the commands it runs, so the toolbox
+    // and the palette give one reason.
+    let owned = crate::rich_commands::handles(tool.id);
     match (tool.view, context.rich) {
+        (Support::Plain, true) if tool.waits_for_rich_text() => {
+            return switch("tool.waitsForRichText");
+        }
         (Support::Plain, true) => return switch("tool.physicalLines"),
+        (Support::Rich, false) if owned => {
+            return plain("richCommand.switchToRichTextToThisCommand");
+        }
         (Support::Rich, false) if context.markdown => return plain("tool.needsRich"),
         (Support::Rich, false) => return plain("tool.markdownOnly"),
         (Support::Leaf, true) if !context.block.single => return switch("tool.oneBlock"),
-        (Support::Rich | Support::Semantic, true) => {
-            if let Some((_, reason)) = context.structure.iter().find(|(id, _)| *id == tool.id) {
-                return Some(Block {
-                    reason: reason.clone(),
-                    switch: false,
-                });
+        (Support::Rich | Support::Semantic, true) if owned => {
+            if let Some(reason) = context.refusal(tool.id) {
+                return refused(reason);
             }
-            if let Some((reason, source)) = rich::style_block(tool.id, context.block) {
-                return if source {
-                    switch(reason)
-                } else {
-                    plain(reason)
-                };
+        }
+        (Support::Rich | Support::Semantic, true) => {
+            let outdent = context.refusal(crate::rich_commands::OUTDENT_LIST);
+            if let Some(reason) = rich::style_block(tool.id, context.block, outdent) {
+                return refused(&reason);
             }
         }
         _ => {}
@@ -155,6 +179,12 @@ pub(super) fn block(tool: &Tool, context: &Context) -> Option<Block> {
         }
         _ => None,
     }
+}
+
+/// What an available command does beyond its name.
+pub(super) fn note(tool: &Tool, context: &Context) -> Option<&'static str> {
+    (context.rich && tool.id == "texzi.selection.line")
+        .then(|| crate::i18n::text("tool.lineSwitches"))
 }
 
 fn case(id: &str) -> Option<Case> {

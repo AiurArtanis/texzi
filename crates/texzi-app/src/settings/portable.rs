@@ -344,15 +344,7 @@ impl Settings {
                 if json!(next.0) != preview.after[KEYS] {
                     return Err(io::Error::other(INVALID));
                 }
-                let mut overrides = next.overrides();
-                if let Some(old) = data[KEYS].as_object() {
-                    for (id, value) in old {
-                        if !shortcuts::defaults().contains_key(id.as_str()) {
-                            overrides[id] = value.clone();
-                        }
-                    }
-                }
-                data[KEYS] = overrides;
+                next.write_overrides(data);
             }
             data[BACKUP] = preview.before.clone();
             Ok(())

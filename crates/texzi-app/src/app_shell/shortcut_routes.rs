@@ -109,9 +109,11 @@ pub(super) fn install(shell: &Rc<Shell>) {
                 }
                 let changed = *strokes != defaults()[id];
                 let rich = RICH.iter().any(|&(_, owner)| owner == id);
-                let source = body_tool(id).is_some();
+                let source = SOURCE.iter().any(|&(_, owner)| owner == id);
                 let transfer = id == "texzi.selection.line"
                     && target.current().is_some_and(|doc| doc.displayed_rich());
+                // A command with a rich owner keeps that owner's checks.
+                let source = source || (!rich && body_tool(id).is_some());
                 if (rich || source || id == MODE) != body_only
                     || ((rich || source) && !changed && !transfer)
                 {

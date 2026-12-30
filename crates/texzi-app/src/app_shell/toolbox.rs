@@ -34,24 +34,17 @@ enum ToolboxTier {
 }
 
 impl ToolboxTier {
+    /// The held tier gives way 4 DIP below its limit and a wider one takes
+    /// over 4 DIP above it, so a drag along a limit does not flicker.
     fn measure(width: f32, previous: Option<Self>) -> Self {
-        // Do not hold a tier when its rows no longer fit. Re-enter a wider
-        // tier only after another 4 DIP become available.
-        let full = FULL_WIDTH
-            + if matches!(previous, Some(Self::Labels | Self::Tiles)) {
-                HYSTERESIS
-            } else {
-                0.0
-            };
-        let labels = LABEL_WIDTH
-            + if previous == Some(Self::Tiles) {
-                HYSTERESIS
-            } else {
-                0.0
-            };
-        if width >= full {
+        let limit = |limit: f32, wide: &[Self]| match previous {
+            None => limit,
+            Some(tier) if wide.contains(&tier) => limit - HYSTERESIS,
+            Some(_) => limit + HYSTERESIS,
+        };
+        if width >= limit(FULL_WIDTH, &[Self::Full]) {
             Self::Full
-        } else if width >= labels {
+        } else if width >= limit(LABEL_WIDTH, &[Self::Full, Self::Labels]) {
             Self::Labels
         } else {
             Self::Tiles
@@ -781,7 +774,18 @@ fn applicable_table_controls(
         let reason = computed(move || {
             (!more_reason()).then(|| crate::i18n::text("toolbox.tableActionsUnavailable").into())
         });
-        toolbox_grid(tier, false).child(
+        // One row's source cannot be edited alone yet: `#330` has to provide
+        // that transaction. The entry stays and says so. Switching the whole
+        // document to plain text is a different command, never a substitute.
+        let row_source = toolbox_button(
+            crate::i18n::text("toolbox.editRowSource"),
+            "source-mode",
+            None,
+            tier,
+            computed(|| Some(crate::i18n::text("toolbox.rowSourceWaits").into())),
+        )
+        .disabled(true);
+        toolbox_grid(tier, false).child(row_source).child(
             toolbox_button(
                 crate::i18n::text("toolbox.moreTableActions"),
                 "context-menu",

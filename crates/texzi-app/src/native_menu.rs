@@ -243,17 +243,24 @@ fn bundled_commands() -> Vec<Command> {
             keys: vec!["Ctrl+Enter".into()],
         },
     ]);
+    commands
+}
+
+/// Runs after every module has registered its commands, so a command with an
+/// owner only gains search terms here.
+fn with_toolbox(mut commands: Vec<Command>) -> Vec<Command> {
     for tool in crate::toolbox_catalog::TOOLS {
         let keywords = crate::toolbox_catalog::keywords(tool);
         match commands.iter_mut().find(|command| command.id == tool.id) {
             Some(command) => command.keywords.extend(keywords),
-            None => commands.push(Command {
+            None if tool.registered() => commands.push(Command {
                 id: tool.id.into(),
                 name: tool.name.into(),
                 group: "文本处理".into(),
                 keywords,
                 keys: Vec::new(),
             }),
+            None => {}
         }
     }
     commands
@@ -270,7 +277,9 @@ pub fn commands() -> Vec<Command> {
     // Only the bundled templates are process-wide. Localize each request
     // before its caller applies the current window's shortcut overrides.
     static TEMPLATES: std::sync::OnceLock<Vec<Command>> = std::sync::OnceLock::new();
-    let mut commands = TEMPLATES.get_or_init(bundled_commands).clone();
+    let mut commands = TEMPLATES
+        .get_or_init(|| with_toolbox(bundled_commands()))
+        .clone();
     for command in &mut commands {
         match command.id.as_str() {
             "texzi.sidebar.toggle" => command.name = "显示／隐藏侧边栏".into(),

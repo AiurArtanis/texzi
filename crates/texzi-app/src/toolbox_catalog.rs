@@ -23,6 +23,19 @@ impl Group {
         Self::Format,
     ];
 
+    /// Names the group in saved settings.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Selection => "selection",
+            Self::Lines => "lines",
+            Self::Clean => "clean",
+            Self::Characters => "characters",
+            Self::Build => "build",
+            Self::Find => "find",
+            Self::Format => "format",
+        }
+    }
+
     pub(crate) fn title(self) -> &'static str {
         crate::i18n::text(match self {
             Self::Selection => "toolbox.group.selection",
@@ -95,8 +108,42 @@ pub(crate) struct Tool {
 
 impl Tool {
     pub(crate) fn title(&self) -> &'static str {
-        crate::i18n::registry_text(&format!("command.{}", self.id), self.name)
+        // The full names of the heading commands belong to their owner. The
+        // toolbox only has a short label for its narrow rows.
+        let key = if heading(self.id) {
+            format!("toolbox.short.{}", self.id.trim_start_matches("texzi."))
+        } else {
+            format!("command.{}", self.id)
+        };
+        crate::i18n::registry_text(&key, self.name)
     }
+
+    /// Whether some module runs the command. `rich_commands` alone owns the
+    /// heading commands: until it handles them, their rows only explain that
+    /// they are unavailable, and nothing here registers or runs them.
+    pub(crate) fn registered(&self) -> bool {
+        !heading(self.id) || crate::rich_commands::handles(self.id)
+    }
+
+    /// Text commands that rich text could offer once `#330` provides a
+    /// transaction that keeps the source bytes. Until then they run in plain
+    /// text, which the reason says. Do not emulate them on the rich document.
+    pub(crate) fn waits_for_rich_text(&self) -> bool {
+        matches!(
+            self.id,
+            "texzi.selection.expand"
+                | "texzi.selection.shrink"
+                | "texzi.text.sortItems"
+                | "texzi.text.width"
+                | "texzi.text.punct"
+                | "texzi.text.wrap"
+                | "texzi.text.snippets"
+        )
+    }
+}
+
+pub(crate) fn heading(id: &str) -> bool {
+    id.starts_with("texzi.markdown.heading")
 }
 
 const fn tool(
@@ -146,6 +193,8 @@ use View::{Any, Leaf, Plain, Rich, Semantic};
 #[rustfmt::skip]
 pub(crate) const TOOLS: &[Tool] = &[
     tool("texzi.selection.word", "选择当前词", Selection, Core, Nothing, Leaf, "whole-word"),
+    // Rich text has no physical lines. There the command first switches to plain
+    // text and then selects the source line at the caret, and its row says so.
     tool("texzi.selection.line", "选择当前行", Selection, Core, Nothing, Semantic, "select-line"),
     tool("texzi.selection.paragraph", "选择当前段落", Selection, Core, Nothing, Leaf, "select-line"),
     tool("texzi.multicursor.addNext", "选择下一个相同内容", Selection, Core, Nothing, Plain, "match-add-next"),
@@ -436,15 +485,33 @@ mod tests {
     fn every_command_is_registered_supported_and_draws_an_imported_icon() {
         let commands = crate::native_menu::commands();
         for (id, icon) in TOOLS.iter().map(|tool| (tool.id, tool.icon)).chain(BASE) {
-            assert_eq!(commands.iter().filter(|c| c.id == id).count(), 1, "{id}");
-            assert!(crate::app_shell::supported(id), "{id}");
+            let registered = tool_by_id(id).is_none_or(Tool::registered);
+            let found = commands.iter().filter(|c| c.id == id).count();
+            assert_eq!(found, usize::from(registered), "{id}");
+            assert_eq!(crate::app_shell::supported(id), registered, "{id}");
             assert!(crate::origami_icons::exists(icon), "{id}");
         }
+        let bindable = crate::shortcuts::defaults();
         for tool in TOOLS {
+            let id = tool.id;
+            assert_eq!(bindable.contains_key(id), tool.registered(), "{id}");
             if let Some(upstream) = crate::origami_icons::command_icon(tool.id) {
                 assert_eq!(tool.icon, upstream, "{}", tool.id);
             }
         }
+    }
+
+    #[test]
+    fn heading_rows_keep_short_labels_and_leave_the_commands_to_their_owner() {
+        let headings: Vec<_> = TOOLS.iter().filter(|tool| heading(tool.id)).collect();
+        assert_eq!(headings.len(), 6);
+        for tool in headings {
+            assert_eq!(tool.title(), tool.name);
+            assert_eq!(tool.registered(), crate::rich_commands::handles(tool.id));
+        }
+        let waiting = TOOLS.iter().filter(|tool| tool.waits_for_rich_text());
+        assert!(waiting.clone().all(|tool| tool.view == Plain));
+        assert_eq!(waiting.count(), 7);
     }
 
     #[test]

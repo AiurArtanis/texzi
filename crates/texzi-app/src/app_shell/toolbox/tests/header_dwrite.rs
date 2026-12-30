@@ -26,7 +26,7 @@ fn HeaderWorkbench() -> impl IntoElement {
         Some(r"C:\texzi-test\toolbox-heading.md".into()),
         Some(true),
     );
-    shell.sidebar_width.set(START_WIDTH.get());
+    shell.toolbox_width.set(Some(START_WIDTH.get()));
     shell.toolbox_open.set(true);
     let root = element_ref();
     MOUNTED.with(|slot| slot.replace(Some((shell.clone(), root))));

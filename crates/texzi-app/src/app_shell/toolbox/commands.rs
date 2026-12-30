@@ -2,6 +2,7 @@
 use super::*;
 use crate::app_shell::text_tools::{self, Block, Context};
 use crate::native_menu::Command;
+use crate::settings::toolbox::Section;
 use crate::toolbox_catalog::{BASE, Group, TOOLS, Tier, Tool, tool_by_id};
 use nsh_core::{
     ContextMenuEvent,
@@ -19,6 +20,10 @@ pub(super) const BASE_SECTION: u8 = 0;
 const PINNED: u8 = 1;
 const FIRST_GROUP: u8 = 2;
 const RESULTS: u8 = 20;
+
+/// Places in a group: its header, then its commands, then the "more" row.
+const HEADER: u16 = 0;
+const MORE: u16 = u16::MAX;
 
 type Enabled = Rc<dyn Fn() -> bool>;
 
@@ -113,7 +118,7 @@ pub(super) struct Commands {
     context: Memo<Context>,
     /// The unavailable row that currently shows its reason.
     explained: Signal<Option<Slot>>,
-    opened: Signal<Vec<Group>>,
+    expanded: Signal<Vec<Section>>,
     drag: Signal<Option<Drag>>,
 }
 
@@ -126,6 +131,7 @@ struct Drag {
 impl Commands {
     pub(super) fn new(shell: Rc<Shell>, rows: Rows, tier: Signal<ToolboxTier>) -> Self {
         let source = shell.clone();
+        let expanded = signal(untracked(|| shell.settings.toolbox_expanded()));
         Self {
             shell,
             rows,
@@ -133,7 +139,7 @@ impl Commands {
             filter: signal(String::new()),
             context: computed(move || Context::read(&source)),
             explained: signal(None),
-            opened: signal(Vec::new()),
+            expanded,
             drag: signal(None),
         }
     }
@@ -200,8 +206,15 @@ impl Commands {
             .map(str::to_owned);
         let checks = self.clone();
         let block = computed(move || checks.block(tool));
-        let reason =
-            computed(move || block.with(|block| block.as_ref().map(|b| b.reason.clone().into())));
+        let context = self.context;
+        let reason = computed(move || {
+            block
+                .with(|block| block.as_ref().map(|b| b.reason.clone().into()))
+                .or_else(|| {
+                    let note = context.with(|context| text_tools::note(tool, context))?;
+                    Some(note.into())
+                })
+        });
         let (press, menu) = (self.clone(), self.clone());
         let tier = self.tier;
         let mut button =
@@ -442,71 +455,160 @@ impl Commands {
         })
     }
 
-    fn group(&self, group: Group, section: u8, registry: Rc<Vec<Command>>) -> View {
-        let tools = move |tier| {
-            TOOLS
-                .iter()
-                .enumerate()
-                .filter(move |(_, tool)| tool.group == group && tool.tier == tier)
+    /// Shows or hides a section now, then remembers it.
+    fn toggle(&self, section: Section) {
+        self.shell.settings_view.cancel_recording();
+        self.explained.set(None);
+        let open = !self
+            .expanded
+            .with_untracked(|sections| sections.contains(&section));
+        let change = |sections: &mut Vec<Section>| {
+            sections.retain(|other| *other != section);
+            if open {
+                sections.push(section);
+            }
         };
-        let more = tools(Tier::More).count();
-        let core = tools(Tier::Core)
-            .flat_map(|(index, tool)| self.row(tool, (section, index as u16), &registry));
-        let commands = self.clone();
-        let opened = self.opened;
-        let open = computed(move || opened.with(|groups| groups.contains(&group)));
-        toolbox_group(group.title(), group.short(), self.tier)
-            .child(self.grid().children(core))
-            .child(when(
-                move || open.get(),
-                move || {
-                    commands
-                        .grid()
-                        .children(tools(Tier::More).flat_map(|(index, tool)| {
-                            commands.row(tool, (section, index as u16), &registry)
-                        }))
-                },
-            ))
-            .child((more > 0).then(|| {
-                let toggle = element_ref();
-                self.rows.register((section, u16::MAX), toggle, || true);
-                let tier = self.tier;
-                self.grid().child(dynamic(move || {
-                    let label = if open.get() {
-                        crate::i18n::text("toolbox.less").to_owned()
-                    } else {
-                        crate::i18n::format("toolbox.more", &[("count", &more)])
-                    };
-                    command_button(
-                        label.clone(),
+        self.expanded.update(change);
+        self.shell.settings.edit_toolbox_expanded(change);
+    }
+
+    /// The whole header folds the group and keeps the focus while it does.
+    fn header(&self, group: Group, slot: Slot, count: usize, open: Memo<bool>) -> View {
+        let (tier, node, commands) = (self.tier, element_ref(), self.clone());
+        self.rows.register(slot, node, || true);
+        let tiles = move || tier.get() == ToolboxTier::Tiles;
+        view().child(
+            view()
+                .role(AccessibilityRole::Button)
+                .element_ref(&node)
+                .w_full()
+                .h(px(ROW))
+                .px(px(4.0))
+                .rounded(px(5.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .app_class(LIST_ROW_STATES)
+                .label(format!("{} · {count}", group.title()))
+                .focusable(true)
+                .accessibility_state(move || nsh_core::AccessibilityState {
+                    expanded: Some(open.get()),
+                    ..Default::default()
+                })
+                .on_press(move |_: &()| commands.toggle(Section::Group(group)))
+                .child(dynamic(move || {
+                    glyph(
                         if open.get() {
                             "chevron-down"
                         } else {
                             "chevron-right"
                         },
-                        None,
-                        tier,
-                        computed(|| None),
-                        true,
+                        12.0,
                     )
-                    .element_ref(&toggle)
-                    .accessibility_label(format!("{label} · {}", group.title()))
-                    .on_press(move |_: &()| {
-                        opened.update(|groups| {
-                            if let Some(at) = groups.iter().position(|shown| *shown == group) {
-                                groups.remove(at);
-                            } else {
-                                groups.push(group);
-                            }
-                        });
-                        // The label changes with a new row, which takes the focus back.
-                        spawn(async move {
-                            let _ = next_frame().await;
-                            toggle.focus();
-                        });
-                    })
                 }))
-            }))
+                .child(
+                    text(move || {
+                        if tiles() {
+                            group.short()
+                        } else {
+                            group.title()
+                        }
+                    })
+                    .accessible(false)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_color(secondary_foreground)
+                    .text_size(px(font_size("meta"))),
+                )
+                .child(when(
+                    move || !tiles(),
+                    move || {
+                        text(count.to_string())
+                            .accessible(false)
+                            .flex_shrink_0()
+                            .text_color(secondary_foreground)
+                            .text_size(px(10.0))
+                    },
+                )),
+        )
+    }
+
+    fn group(&self, group: Group, section: u8, registry: Rc<Vec<Command>>) -> View {
+        let tools = move |tier| {
+            TOOLS
+                .iter()
+                .zip(HEADER + 1..)
+                .filter(move |(tool, _)| tool.group == group && tool.tier == tier)
+        };
+        let more = tools(Tier::More).count();
+        let count = more + tools(Tier::Core).count();
+        let expanded = self.expanded;
+        let shown =
+            move |section| computed(move || expanded.with(|sections| sections.contains(&section)));
+        let open = shown(Section::Group(group));
+        let commands = self.clone();
+        view()
+            .role(AccessibilityRole::Group)
+            .label(group.title())
+            .gap(px(4.0))
+            .child(self.header(group, (section, HEADER), count, open))
+            .child(when(
+                move || open.get(),
+                move || {
+                    let rows = move |tier, commands: &Self, registry: &[Command]| {
+                        let rows = tools(tier).flat_map(|(tool, place)| {
+                            commands.row(tool, (section, place), registry)
+                        });
+                        commands.grid().children(rows)
+                    };
+                    let all = shown(Section::More(group));
+                    let (nested, registry) = (commands.clone(), registry.clone());
+                    view()
+                        .gap(px(4.0))
+                        .child(rows(Tier::Core, &commands, &registry))
+                        .child(when(
+                            move || all.get(),
+                            move || rows(Tier::More, &nested, &registry),
+                        ))
+                        .child((more > 0).then(|| commands.more(group, (section, MORE), more, all)))
+                },
+            ))
+    }
+
+    fn more(&self, group: Group, slot: Slot, count: usize, open: Memo<bool>) -> View {
+        let (tier, node, commands) = (self.tier, element_ref(), self.clone());
+        self.rows.register(slot, node, || true);
+        self.grid().child(dynamic(move || {
+            let label = if open.get() {
+                crate::i18n::text("toolbox.less").to_owned()
+            } else {
+                crate::i18n::format("toolbox.more", &[("count", &count)])
+            };
+            let commands = commands.clone();
+            command_button(
+                label.clone(),
+                if open.get() {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                None,
+                tier,
+                computed(|| None),
+                true,
+            )
+            .element_ref(&node)
+            .accessibility_label(format!("{label} · {}", group.title()))
+            .on_press(move |_: &()| {
+                commands.toggle(Section::More(group));
+                // The label changes with a new row, which takes the focus back.
+                spawn(async move {
+                    let _ = next_frame().await;
+                    node.focus();
+                });
+            })
+        }))
     }
 
     /// Matches in catalog order, without repeating a pinned command.

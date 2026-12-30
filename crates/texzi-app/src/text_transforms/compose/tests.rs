@@ -153,6 +153,25 @@ fn join_split_and_items_edit_only_the_separators_they_own() {
 }
 
 #[test]
+fn splitting_at_blanks_merges_a_run_and_never_steps_back() {
+    let split = |separator: &str, trim| Compose::Split {
+        separator: text(separator),
+        trim,
+    };
+    // A text without line breaks gets the profile's CRLF.
+    // Trimming reaches past the next match, which starts inside this break.
+    assert_eq!(edited("«a  b»", split(" ", true)), "a\r\nb");
+    assert_eq!(edited("«a \t \t b c»", split(" ", true)), "a\r\nb\r\nc");
+    assert_eq!(edited("«a\t\tb»", split("\t", true)), "a\r\nb");
+    assert_eq!(edited("«甲   乙»", split("  ", true)), "甲\r\n乙");
+    assert_eq!(edited("«a  b»", split(" ", false)), "a\r\n\r\nb");
+    // Visible separators are never merged: each one is a break.
+    assert_eq!(edited("«a,,b»", split(",", true)), "a\r\n\r\nb");
+    assert_eq!(edited("«a , , b»", split(",", true)), "a\r\n\r\nb");
+    assert_eq!(edited("«a x  x b»", split(" x ", true)), "a\r\n\r\nb");
+}
+
+#[test]
 fn reflow_moves_only_breaks_that_are_out_of_place() {
     let reflow = |width| Compose::Reflow { width };
     assert_eq!(
@@ -181,6 +200,60 @@ fn filtering_counts_matches_and_never_eats_a_neighboring_line() {
     );
     assert_eq!(edited("Err 1\r\nok\nerr 2", filter("err", true)), "ok");
     assert_eq!(edited("«err\nok»\nerr", filter("err", true)), "ok\nerr");
+}
+
+fn body(text: &str) -> Arc<Body> {
+    let mut store = Store::new(Default::default());
+    store
+        .open_utf8(text, Profile::default(), true)
+        .unwrap()
+        .body
+        .clone()
+}
+
+#[test]
+fn matched_lines_merge_while_scanning_and_stop_at_the_limit() {
+    let dense = body(&"xx\n".repeat(1000));
+    let mut lines = MatchedLines::new(1);
+    for at in 0..1000 {
+        lines.add(&dense, at * 3..at * 3 + 1).unwrap();
+        lines.add(&dense, at * 3 + 1..at * 3 + 2).unwrap();
+    }
+    assert_eq!((lines.runs.len(), lines.matches), (1, 2000));
+    assert_eq!(lines.runs[0], 0..1000);
+
+    let sparse = body("x\n\nx\n\nx");
+    let mut lines = MatchedLines::new(2);
+    lines.add(&sparse, 0..1).unwrap();
+    lines.add(&sparse, 3..4).unwrap();
+    assert_eq!(lines.add(&sparse, 6..7), Err(Error::PlanLimit));
+    assert_eq!(lines.runs, [0..1, 2..3]);
+}
+
+#[test]
+fn dense_filters_keep_line_ends_and_stop_when_cancelled() {
+    let filter = |drop| {
+        Compose::Filter(Filter {
+            pattern: text("x"),
+            regex: false,
+            case_sensitive: true,
+            drop,
+        })
+    };
+    let dense = format!("{}ok\r\n{}", "xxxx\n".repeat(5000), "xxxx\n".repeat(5000));
+    assert_eq!(edited(&dense, filter(true)), "ok\r\n");
+    assert_eq!(edited(&dense, filter(false)), "xxxx\n".repeat(10_000));
+
+    let mut store = Store::new(Default::default());
+    let snapshot = store.open_utf8(&dense, Profile::default(), true).unwrap();
+    let cancelled = preview(
+        snapshot,
+        Scope::Document,
+        Operation::Compose(filter(true)),
+        20,
+        Arc::new(AtomicBool::new(true)),
+    );
+    assert!(cancelled.is_err());
 }
 
 #[test]

@@ -179,6 +179,41 @@ fn every_added_command_has_an_action_in_each_view_it_offers() {
 }
 
 #[test]
+fn headings_run_only_through_their_owner_and_share_its_reason() {
+    let mut fixture = Fixture::new(RICH, "notes.md", true);
+    fixture.select_rich("plain", true);
+    for tool in TOOLS
+        .iter()
+        .filter(|tool| crate::toolbox_catalog::heading(tool.id))
+    {
+        assert!(!handles(tool.id), "{}", tool.id);
+        let block = fixture.blocked(tool.id);
+        let owner = fixture.with(move |shell, _| shell.blocked(tool.id));
+        assert_eq!(block.as_ref().map(|block| &block.reason), owner.as_ref());
+        assert_eq!(block.is_none(), crate::rich_commands::handles(tool.id));
+        assert!(block.is_none_or(|block| !block.switch));
+    }
+}
+
+#[test]
+fn formatters_wait_for_the_whole_document_to_be_chosen() {
+    let mut fixture = Fixture::new("{\"a\": [1, 2]}", "data.json", false);
+    for id in ["texzi.text.minifyJson", "texzi.tools.formatDocument"] {
+        fixture.with(move |shell, _| shell.run(id));
+        let chosen = |fixture: &mut Fixture, choice| {
+            fixture.with(move |shell, _| text_transform_panel::chosen(shell, choice))
+        };
+        assert_eq!(chosen(&mut fixture, None), (None, false), "{id}");
+        assert_eq!(
+            chosen(&mut fixture, Some(false)),
+            (Some(false), true),
+            "{id}"
+        );
+        fixture.with(|shell, _| shell.close_panel());
+    }
+}
+
+#[test]
 fn rich_case_tools_keep_marks_and_refuse_to_join_across_them() {
     let mut fixture = Fixture::new(RICH, "notes.md", true);
     fixture.with(|_, doc| {
@@ -227,7 +262,6 @@ fn rich_selection_tools_stay_in_the_block() {
 fn rich_block_styles_change_one_block_and_undo_together() {
     let mut fixture = Fixture::new(RICH, "notes.md", true);
     for (id, block) in [
-        ("texzi.markdown.heading2", "## plain words"),
         ("texzi.markdown.bulletList", "- plain words"),
         ("texzi.markdown.orderedList", "1. plain words"),
         ("texzi.markdown.taskList", "- [ ] plain words"),
@@ -252,7 +286,24 @@ fn unmet_requirements_name_a_reason_and_offer_plain_text_only_when_it_helps() {
     let lines = fixture.blocked("texzi.text.sortAsc").unwrap();
     assert!(lines.switch);
     fixture.select_rich("quoted", true);
-    assert!(fixture.blocked("texzi.markdown.blockquote").unwrap().switch);
+    // Leaving a quote is impossible in both views, so nothing is offered.
+    for id in ["texzi.markdown.blockquote", "texzi.markdown.paragraph"] {
+        let quote = fixture.blocked(id).unwrap();
+        assert_eq!(
+            quote.reason,
+            crate::i18n::text("tool.quoteInSource"),
+            "{id}"
+        );
+        assert!(!quote.switch, "{id}");
+    }
+    assert!(!fixture.blocked("texzi.markdown.bulletList").unwrap().switch);
+    for tool in TOOLS.iter().filter(|tool| tool.waits_for_rich_text()) {
+        let waiting = fixture.blocked(tool.id).unwrap();
+        assert_eq!(waiting.reason, crate::i18n::text("tool.waitsForRichText"));
+        assert!(waiting.switch, "{}", tool.id);
+    }
+    let line = tool_by_id("texzi.selection.line").unwrap();
+    assert!(fixture.with(move |shell, _| note(line, &Context::read(shell)).is_some()));
     let json = fixture.blocked("texzi.text.minifyJson").unwrap();
     assert_ne!(json.reason, "");
 
@@ -265,6 +316,29 @@ fn unmet_requirements_name_a_reason_and_offer_plain_text_only_when_it_helps() {
     assert_eq!(selection.reason, crate::i18n::text("tool.selectFirst"));
     let carets = plain.blocked("texzi.multicursor.removeLast").unwrap();
     assert_eq!(carets.reason, crate::i18n::text("tool.oneCaret"));
+}
+
+#[test]
+fn list_items_become_body_text_only_from_a_flat_list() {
+    const LISTS: &str = "- outer\n  - inner\n\ntext\n\n1. alone\n";
+    let mut fixture = Fixture::new(LISTS, "notes.md", true);
+    for (at, same) in [
+        ("outer", "texzi.markdown.bulletList"),
+        ("inner", "texzi.markdown.bulletList"),
+    ] {
+        fixture.select_rich(at, true);
+        for id in [same, "texzi.markdown.paragraph"] {
+            let nested = fixture.blocked(id).unwrap();
+            assert_eq!(nested.reason, crate::i18n::text("tool.nestedList"), "{at}");
+            assert!(!nested.switch);
+            assert!(!fixture.run(id).is_empty(), "{at} {id}");
+        }
+        assert_eq!(fixture.text(), LISTS, "{at}");
+    }
+    fixture.select_rich("alone", true);
+    assert_eq!(fixture.blocked("texzi.markdown.paragraph"), None);
+    assert_eq!(fixture.run("texzi.markdown.paragraph"), "");
+    assert_eq!(fixture.text(), LISTS.replace("1. alone", "alone"));
 }
 
 #[test]

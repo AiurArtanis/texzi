@@ -1117,7 +1117,7 @@ fn toolbox_width_round_trips_while_a_legacy_window_keeps_its_sidebar_width() {
         restore(&reopened, saved.clone());
         assert_eq!(reopened.toolbox_width.get(), Some(120.0));
         assert_eq!(reopened.sidebar_width.get(), 296.0);
-        for (width, expected) in [(80.0, 120.0), (600.0, 560.0)] {
+        for (width, expected) in [(80.0, 120.0), (600.0, 360.0)] {
             let mut record = saved.clone();
             record.toolbox_width = Some(width);
             record.sidebar_width = 600.0;

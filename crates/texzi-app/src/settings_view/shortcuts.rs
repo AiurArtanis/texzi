@@ -30,10 +30,11 @@ pub(super) fn matching(settings: &settings::Settings, term: &str) -> Vec<Row> {
             let scope = if shortcuts::RICH.iter().any(|&(_, command)| command == id) {
                 crate::i18n::text("shortcuts.rich")
             } else if let Some(tool) = shortcuts::body_tool(id) {
-                crate::i18n::text(if tool.view == crate::toolbox_catalog::View::Plain {
-                    "shortcuts.plain"
-                } else {
-                    "shortcuts.body"
+                use crate::toolbox_catalog::View;
+                crate::i18n::text(match tool.view {
+                    View::Plain => "shortcuts.plain",
+                    View::Rich => "shortcuts.rich",
+                    _ => "shortcuts.body",
                 })
             } else if id == shortcuts::MODE {
                 crate::i18n::text("shortcuts.markdown")
@@ -210,6 +211,39 @@ impl SettingsView {
         }
     }
 }
+/// Names each binding that waits for a decision and the command in its way.
+fn conflict_notes(settings: &settings::Settings) -> Vec<String> {
+    let conflicts = settings.app_shortcuts().conflicts();
+    if conflicts.is_empty() {
+        return Vec::new();
+    }
+    let rows = matching(settings, "");
+    let name = |id: &str| {
+        rows.iter()
+            .find(|row| row.id == id)
+            .map_or(id, |row| row.name.as_str())
+            .to_owned()
+    };
+    conflicts
+        .into_iter()
+        .map(|conflict| {
+            let owner = conflict.owner.map(name).unwrap_or_default();
+            crate::i18n::format(
+                match (conflict.owner, conflict.saved) {
+                    (None, _) => "shortcuts.savedInvalid",
+                    (_, true) => "shortcuts.savedTaken",
+                    (_, false) => "shortcuts.defaultTaken",
+                },
+                &[
+                    ("name", &name(conflict.id)),
+                    ("key", &native_menu::shortcut_label(&conflict.key)),
+                    ("owner", &owner),
+                ],
+            )
+        })
+        .collect()
+}
+
 pub(super) fn keycap(bound: bool) -> nsh_base::ButtonElement {
     center_action(nsh_base::button())
         .h(px(26.0))
@@ -274,6 +308,19 @@ pub(super) fn rows(
                 .test_id("texzi.shortcuts.resetAll"),
             ),
     );
+    let notes = conflict_notes(&settings);
+    if !notes.is_empty() {
+        list = list.child(
+            view()
+                .gap(px(3.0))
+                .children(notes.into_iter().map(|note| {
+                    text(note)
+                        .text_size(px(font_size("meta")))
+                        .text_color(|| color("warning-fg"))
+                }))
+                .test_id("texzi.shortcuts.conflicts"),
+        );
+    }
     let status = state.recorder.get();
     for Row {
         id,

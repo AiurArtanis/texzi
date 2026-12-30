@@ -350,8 +350,8 @@ fn mounted_title_workspace_and_modern_tab_strip_follow_visible_sidebar() {
     });
     with_root(600.0, Root::of::<FullSidebarWorkbench>(), |w| {
         w.toolbox();
-        near(w.width(), 196.0, "capped Toolbox");
-        chrome(w, "capped Toolbox", 196.0, false);
+        near(w.width(), 212.0, "capped Toolbox");
+        chrome(w, "capped Toolbox", 212.0, false);
         w.drag_to(120.0);
         near(w.width(), 120.0, "narrow Toolbox");
         chrome(w, "narrow Toolbox", 150.0, false);
@@ -396,8 +396,10 @@ fn same_handle_continuously_crosses_toolbox_tiers_and_minimum() {
         let group = w.labels.one("文字工具箱");
         let inset = w.width() - w.layout(group).frame.size.width.0;
         for (target, expected, name, shortcut) in [
-            (219.0 + inset, 219.0 + inset, true, false),
-            (163.0 + inset, 163.0 + inset, false, false),
+            (217.0 + inset, 217.0 + inset, true, true),
+            (215.0 + inset, 215.0 + inset, true, false),
+            (161.0 + inset, 161.0 + inset, true, false),
+            (159.0 + inset, 159.0 + inset, false, false),
             (140.0, 140.0, false, false),
             (60.0, 120.0, false, false),
             (167.0 + inset, 167.0 + inset, false, false),
@@ -433,7 +435,9 @@ fn explorer_and_folder_search_restore_the_width_before_toolbox_drag() {
         w.drag_to(296.0);
         near(w.width(), 296.0, "explorer manual");
         w.toolbox();
-        near(w.width(), 296.0, "first toolbox inherits explorer");
+        near(w.width(), 252.0, "toolbox has its own default");
+        w.drag_to(500.0);
+        near(w.width(), 360.0, "toolbox maximum");
         w.drag_to(120.0);
         near(w.width(), 120.0, "manual toolbox");
         let close = w.labels.one(CLOSE);
@@ -482,12 +486,12 @@ fn minimum_drag_leaves_two_complete_columns_in_prose_and_table() {
 fn six_hundred_dip_auto_limit_preserves_each_manual_preference() {
     with_workbench(1100.0, |w| {
         w.toolbox();
-        near(w.width(), 232.0, "toolbox default");
+        near(w.width(), 252.0, "toolbox default");
         w.resize(600.0);
-        near(w.width(), 196.0, "automatic 600 DIP limit");
+        near(w.width(), 212.0, "automatic 600 DIP limit");
         assert!(w.labels.renders("剪切"));
         w.resize(1100.0);
-        near(w.width(), 232.0, "passive resize preserved default");
+        near(w.width(), 252.0, "passive resize preserved default");
         w.resize(600.0);
         w.drag_to(140.0);
         near(w.width(), 140.0, "manual 140 from capped visible width");
@@ -589,11 +593,11 @@ fn clipped_right_column_can_be_pressed_after_vertical_scroll_alone() {
 }
 
 #[test]
-fn releasing_without_motion_keeps_inheriting_explorer_preference() {
+fn explorer_and_untouched_toolbox_never_share_a_width() {
     with_workbench(1100.0, |w| {
         w.drag_to(260.0);
         w.toolbox();
-        near(w.width(), 260.0, "inherited toolbox width");
+        near(w.width(), 252.0, "toolbox default beside a wider explorer");
         let drag = w.start();
         w.touch(&drag, TouchPhase::End, drag.width);
         let close = w.labels.one(CLOSE);
@@ -608,8 +612,8 @@ fn releasing_without_motion_keeps_inheriting_explorer_preference() {
         w.toolbox();
         near(
             w.width(),
-            296.0,
-            "unmoved handle did not pin the previous 260 DIP",
+            252.0,
+            "an unmoved handle keeps the toolbox default",
         );
     });
 }

@@ -111,6 +111,8 @@ pub(crate) struct Preview {
 pub(crate) enum Error {
     Format(&'static str, usize, usize),
     FormatLimit,
+    /// The matches touch more separate places than one plan may hold.
+    PlanLimit,
     EmptySelection,
     InvalidSelection,
     EmptyPattern,
@@ -127,6 +129,7 @@ impl fmt::Display for Error {
                 &[("format", name), ("line", line), ("column", column)],
             )),
             Self::FormatLimit => f.write_str(crate::i18n::text("transform.formatLimit")),
+            Self::PlanLimit => f.write_str(crate::i18n::text("transform.planLimit")),
             Self::EmptySelection => f.write_str(crate::i18n::text("transform.empty")),
             Self::InvalidSelection => f.write_str(crate::i18n::text("transform.invalidSelection")),
             Self::EmptyPattern => f.write_str(crate::i18n::text("transform.emptyPattern")),
@@ -483,7 +486,7 @@ impl Plan {
         let body = self.body.clone();
         let mut previous = None;
         let mut seen = HashSet::new();
-        self.delete_lines(range, |line| {
+        self.delete_lines(range, |_, line| {
             let text = contents(&body, line);
             let key = if options.ignore_surrounding_whitespace {
                 match text {
@@ -526,7 +529,7 @@ impl Plan {
             return Ok(());
         }
         let mut previous_blank = false;
-        self.delete_lines(range, |line| {
+        self.delete_lines(range, |_, line| {
             let blank = body.source().byte_slice(line).chars().all(horizontal_space);
             let in_run = std::mem::replace(&mut previous_blank, blank);
             blank && (operation == WhitespaceOperation::RemoveBlankLines || in_run)
@@ -536,7 +539,7 @@ impl Plan {
     fn delete_lines(
         &mut self,
         scope: &Range<usize>,
-        mut delete: impl FnMut(Range<usize>) -> bool,
+        mut delete: impl FnMut(usize, Range<usize>) -> bool,
     ) -> Result<(), Error> {
         let body = self.body.clone();
         let mut pending: Option<Range<usize>> = None;
@@ -545,7 +548,7 @@ impl Plan {
             check(&self.cancel)?;
             let full = line_bytes(&body, index);
             let content = line_text(&body, index);
-            if delete(content.clone()) {
+            if delete(index, content.clone()) {
                 self.row(index, content.clone(), None, index);
                 self.stats.deleted_lines += 1;
                 last_terminated = content.end < full.end;
