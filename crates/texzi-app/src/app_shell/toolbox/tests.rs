@@ -324,9 +324,10 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
     let width = TOOLBOX_WIDTH.take().unwrap();
     let cut = labels.one("剪切");
     let copy = labels.one("复制");
-    let format = labels.one("格式化文档");
-    assert!(labels.button_state(format).disabled);
-    for id in [cut, copy, format] {
+    // Catalog commands stay pressable, so a press can explain the reason.
+    let plain_only = labels.button_state(labels.one("选择上一个相同内容"));
+    assert!(!plain_only.disabled && plain_only.hint.is_some());
+    for id in [cut, copy] {
         let widths = &labels.styles[&id].borders.widths;
         assert_eq!(
             [widths.top, widths.right, widths.bottom, widths.left],
@@ -365,10 +366,10 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
         if !name {
             let a = core.measure(cut).unwrap();
             let b = core.measure(copy).unwrap();
-            assert_eq!(a.frame.size, Size::new(px(32.0), px(32.0)));
+            assert_eq!(a.frame.size, Size::new(px(34.0), px(34.0)));
             assert_eq!(b.frame.size, a.frame.size);
             assert_eq!(a.page.y, b.page.y);
-            assert_eq!(b.page.x - a.page.x, px(38.0));
+            assert_eq!(b.page.x - a.page.x, px(40.0));
             assert!(labels.renders("剪贴"));
         }
     }
@@ -529,6 +530,62 @@ fn mounted_toolbox_and_ring_follow_active_cell_and_keep_the_other_group_unchange
     });
     assert_eq!(bytes(&left), LEFT.as_bytes());
     assert_eq!(bytes(&right), RIGHT.as_bytes());
+}
+
+#[test]
+fn unavailable_rows_explain_themselves_and_search_finds_commands_by_pinyin() {
+    let size = Size::new(px(1280.0), px(720.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<ToolWorkbench>(|| ()));
+    let mut labels = Labels::default();
+    settle(&mut core, &mut labels);
+    let (_, left, _) = PANES.take().unwrap();
+    let press = |core: &mut Core<ApproxTextEngine>, labels: &mut Labels, id| {
+        assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+        settle(core, labels);
+    };
+
+    // Physical lines do not exist in rich text, so the row offers plain text.
+    let reason = crate::i18n::text("tool.physicalLines");
+    let row = labels.one("在上方添加光标");
+    press(&mut core, &mut labels, row);
+    assert!(labels.renders(reason));
+    press(&mut core, &mut labels, row);
+    assert!(!labels.renders(reason));
+    assert_eq!(bytes(&left), LEFT.as_bytes());
+
+    let field = labels.one(crate::i18n::text("toolbox.filter"));
+    let mut search = |text: &str| {
+        core.component_event(
+            field,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: text.into(),
+                count: 1,
+            },
+        );
+        settle(&mut core, &mut labels);
+        let found = |label| !labels.lacks(label);
+        (
+            found("去除行尾空白"),
+            found("剪切"),
+            labels.renders(crate::i18n::text("toolbox.noResults")),
+        )
+    };
+    assert_eq!(search("quchu"), (true, false, false));
+    assert_eq!(search("texzi.edit.cut"), (false, true, false));
+    assert_eq!(search("没有这个命令"), (false, false, true));
+    assert_eq!(search(" "), (true, true, false));
 }
 
 #[test]

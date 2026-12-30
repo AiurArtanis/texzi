@@ -1,6 +1,7 @@
 //! Application shortcuts belong to commands, never translated labels or physical
 //! characters. NSH resolves the same canonical stroke on the active layout.
 use crate::native_menu::{self, SHELL_SHORTCUTS, ZEN_COMMAND};
+use crate::toolbox_catalog::{self, Group, Needs, Tool};
 use nsh_core::{
     keymap::{Key, Keystroke},
     platform::Os,
@@ -29,6 +30,11 @@ pub const SOURCE: &[(&str, &str)] = &[
     ("ctrl+alt+up", "texzi.multicursor.above"),
     ("ctrl+alt+down", "texzi.multicursor.below"),
     ("ctrl+u", "texzi.multicursor.undo"),
+    ("shift+alt+i", "texzi.multicursor.lineEnds"),
+    ("mod+]", "texzi.edit.indent"),
+    ("mod+shift+enter", "texzi.edit.insertLineAbove"),
+    ("mod+enter", "texzi.edit.insertLineBelow"),
+    ("mod+shift+v", "texzi.edit.pastePlain"),
 ];
 pub const FIND: &[(&str, &str)] = &[
     ("alt+enter", "texzi.find.selectAllMatches"),
@@ -39,6 +45,17 @@ pub const FIND: &[(&str, &str)] = &[
     ("mod+shift+1", "texzi.find.replaceOne"),
     ("mod+alt+enter", "texzi.find.replaceAll"),
 ];
+/// Toolbox commands that act on the focused text, so their keys must not fire
+/// while a panel or list has the focus. Find commands and whole-document tools
+/// answer from anywhere in the window.
+pub fn body_tool(id: &str) -> Option<&'static Tool> {
+    toolbox_catalog::tool_by_id(id).filter(|tool| {
+        tool.group != Group::Find
+            && tool.needs != Needs::DataFile
+            && !SHELL_SHORTCUTS.iter().any(|(_, owner)| *owner == id)
+    })
+}
+
 pub const GROUPS: [&str; 8] = [
     "texzi.group.focus1",
     "texzi.group.focus2",
@@ -86,6 +103,9 @@ pub fn defaults() -> &'static Map {
         ] {
             map.entry(id).or_default();
         }
+        for tool in toolbox_catalog::TOOLS {
+            map.entry(tool.id).or_default();
+        }
         map
     })
 }
@@ -101,6 +121,14 @@ pub fn allowed(id: &str, text: &str) -> bool {
     };
     if text == "f11" {
         return id == ZEN_COMMAND;
+    }
+    // Reserved editor strokes stay with the one command that ships with them.
+    if let Some(&(_, owner)) = SOURCE
+        .iter()
+        .find(|(stroke, _)| canonical(stroke).as_deref() == Some(text))
+        && matches!(text, "ctrl+enter" | "ctrl+shift+enter" | "ctrl+shift+v")
+    {
+        return id == owner;
     }
     let m = k.modifiers;
     if k.reserved(Os::Windows).is_some()

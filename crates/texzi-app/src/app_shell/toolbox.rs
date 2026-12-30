@@ -1,24 +1,29 @@
 //! The former Edit menu's commands, scoped to the active workbench editor.
 use super::*;
-use crate::native_menu::{TOOLBOX_GROUPS, displayed_key, role};
+use crate::native_menu::{displayed_key, role};
 use crate::origami_icons::glyph;
 use crate::table_controls::{ActiveTableCell, TableAction, active_table_cell};
 use nsh_base::rich_editor::{tables::find_table, view::RichEditorApi};
 
 #[cfg(test)]
 mod code_scroll_tests;
+mod commands;
 mod header;
 #[cfg(test)]
 mod tests;
 
+use commands::{BASE_SECTION, Commands, Rows};
 pub(super) use header::sidebar_header;
 
 const TOOLBOX_CONTROL_STATES: &str = "border border-(--seam) hover:border-(--seam-strong) active:border-(--iris-border) disabled:border-(--seam) hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
 
+const LIST_ROW_STATES: &str = "border border-transparent hover:border-(--seam) active:border-(--iris-border) hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
+
 const FULL_WIDTH: f32 = 220.0;
 const LABEL_WIDTH: f32 = 164.0;
 const HYSTERESIS: f32 = 4.0;
-const TILE: f32 = 32.0;
+const TILE: f32 = 34.0;
+const BUTTON: f32 = 32.0;
 const COLUMN_GAP: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,20 +56,6 @@ impl ToolboxTier {
         } else {
             Self::Tiles
         }
-    }
-}
-
-fn command_icon(id: &str) -> &'static str {
-    match id {
-        "texzi.edit.undo" => "undo",
-        "texzi.edit.redo" => "redo",
-        "texzi.edit.cut" => "cut",
-        "texzi.edit.copy" => "copy",
-        "texzi.edit.paste" => "paste",
-        "texzi.edit.selectAll" => "select-all",
-        "texzi.tools.formatDocument" => "file-code",
-        "texzi.find.open" => "search",
-        _ => crate::origami_icons::command_icon(id).expect("registered toolbox icon"),
     }
 }
 
@@ -154,7 +145,9 @@ impl Shell {
             self.focus_active_page();
             return;
         }
-        let Some(role) = role(id) else {
+        // The native paste role would keep the clipboard's formatting.
+        let plain = rich && id == text_tools::PASTE_PLAIN;
+        let Some(role) = role(id).filter(|_| !plain) else {
             // The Find/Replace editor owns its own initial focus.
             self.run(id);
             return;
@@ -192,73 +185,28 @@ impl Shell {
 }
 
 pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
-    let registry = shell.settings.app_shortcuts().commands();
-    let focused = signal(None::<usize>);
     let measurement = Cell::new(None::<ToolboxTier>);
     let tier = signal(ToolboxTier::Full);
-    let rows: Rc<Vec<_>> = Rc::new(
-        TOOLBOX_GROUPS
-            .iter()
-            .flat_map(|(_, commands)| commands.iter())
-            .map(|&id| (id, element_ref()))
-            .collect(),
-    );
-    let focus_shell = shell.clone();
-    let focus_rows = rows.clone();
+    let rows = Rows::new();
+    let commands = Commands::new(shell.clone(), rows.clone(), tier);
+    let (focus_shell, focus_rows) = (shell.clone(), rows.clone());
     spawn(async move {
         let _ = next_frame().await;
-        if focus_shell.toolbox_visible()
-            && focus_shell.panel.get_untracked().is_empty()
-            && let Some((_, node)) = focus_rows
-                .iter()
-                .find(|(id, _)| focus_shell.toolbox_blocked(id).is_none())
-        {
-            node.focus();
+        if focus_shell.toolbox_visible() && focus_shell.panel.get_untracked().is_empty() {
+            focus_rows.focus_first();
         }
     });
-    let keys_shell = shell.clone();
-    let keys_rows = rows.clone();
-    effect(move || {
-        let Some(index) = focused.get() else { return };
-        for (key, step) in [("down", 1), ("up", keys_rows.len() - 1)] {
-            let shell = keys_shell.clone();
-            let rows = keys_rows.clone();
-            on_key_with(
-                key,
-                KeyOptions {
-                    when: nsh_core::keymap::When::Always,
-                    ..Default::default()
-                },
-                move |_| {
-                    let len = rows.len();
-                    if let Some((_, node)) = (1..len)
-                        .map(|distance| &rows[(index + distance * step) % len])
-                        .find(|(id, _)| shell.toolbox_blocked(id).is_none())
-                    {
-                        node.focus();
-                    }
-                },
-            );
+    install_keys(&commands);
+    let recorder = shell.settings_view.clone();
+    cleanup(move || {
+        if recorder.recording_at().is_some() {
+            recorder.cancel_recording();
         }
-        let shell = keys_shell.clone();
-        on_key_with(
-            "escape",
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                ..Default::default()
-            },
-            move |_| {
-                if !shell.escape_blocked() {
-                    shell.dismiss_toolbox();
-                }
-            },
-        );
     });
 
-    let caption = shell.clone();
-    let table = shell.clone();
-    let insert = shell.clone();
-    let mut row_index = 0;
+    let filter = commands.filter;
+    let searching = computed(move || filter.with(|query| !query.trim().is_empty()));
+    let results = commands.clone();
     nsh_core::element::scroll()
         .flex_1()
         .min_h(px(0.0))
@@ -278,166 +226,178 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                     }
                 })
                 .child(
-                    text(move || {
-                        caption.current().map_or_else(
-                            || crate::i18n::text("toolbox.noActiveDocument").into(),
-                            |doc| {
-                                let group = if caption.second_active.get() { 2 } else { 1 };
-                                let view = if !doc.editable_body_ready() {
-                                    crate::i18n::text("toolbox.readOnly")
-                                } else if doc.displayed_rich() {
-                                    crate::i18n::text("shell.richText")
-                                } else {
-                                    crate::i18n::text("toolbox.source")
-                                };
-                                crate::i18n::format(
-                                    "toolbox.scope",
-                                    &[("group", &group), ("doc", &doc.name()), ("view", &view)],
-                                )
-                            },
-                        )
-                    })
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(|| color("paper-subtle"))
-                    .text_size(px(font_size("meta"))),
+                    form_input()
+                        .w_full()
+                        .label(crate::i18n::text("toolbox.filter"))
+                        .placeholder(crate::i18n::text("toolbox.filter"))
+                        .value(move || filter.get())
+                        .on_change(move |value: &str| filter.set(value.into())),
                 )
-                .children(
-                    TOOLBOX_GROUPS
-                        .iter()
-                        .zip([
-                            crate::i18n::text("toolbox.edit"),
-                            crate::i18n::text("toolbox.clipboard"),
-                            crate::i18n::text("toolbox.find"),
-                        ])
-                        .map(|((label, ids), short)| {
-                            let two_columns = ids.len() == 4;
-                            toolbox_group(
-                                match *label {
-                                    "撤销与重做" => crate::i18n::text("toolbox.undoRedo"),
-                                    "剪贴板与选区" => {
-                                        crate::i18n::text("toolbox.clipboardSelection")
-                                    }
-                                    "文内查找替换" => {
-                                        crate::i18n::text("toolbox.findReplace")
-                                    }
-                                    _ => *label,
-                                },
-                                short,
-                                tier,
-                            )
-                            .child(
-                                toolbox_grid(tier, two_columns).children(ids.iter().map(|&id| {
-                                    let index = row_index;
-                                    row_index += 1;
-                                    let node = rows[index].1;
-                                    node.on_focus_in(move || focused.set(Some(index)));
-                                    node.on_focus_out(move || {
-                                        if focused.get_untracked() == Some(index) {
-                                            focused.set(None);
-                                        }
-                                    });
-                                    let command = registry
-                                        .iter()
-                                        .find(|c| c.id == id)
-                                        .expect("toolbox registry");
-                                    let hint = shell.clone();
-                                    let run = shell.clone();
-                                    let blocked = computed(move || {
-                                        hint.toolbox_blocked(id).map(SharedString::from)
-                                    });
-                                    let key = displayed_key(command);
-                                    let accelerator = toolbox_accelerator(node, key.map(Arc::from));
-                                    toolbox_button(
-                                        command.name.clone(),
-                                        command_icon(id),
-                                        key,
-                                        tier,
-                                        blocked,
-                                    )
-                                    .element_ref(&node)
-                                    .on_layout(accelerator)
-                                    .disabled(move || blocked.get().is_some())
-                                    .on_press(move |_: &()| run.run_toolbox(id))
-                                })),
-                            )
-                        }),
-                )
-                .child(dynamic(move || {
-                    let doc = insert.current();
-                    let focus = doc
-                        .as_ref()
-                        .map(|doc| {
-                            let pending = doc.pending_mode;
-                            doc.auto_save
-                                .control_focus(move || pending.get_untracked().is_some())
-                        })
-                        .unwrap_or_else(element_ref);
-                    let writable = doc.clone();
-                    let enabled = insert.clone();
-                    let pressed = insert.clone();
-                    let blocked = computed(move || {
-                        let Some(doc) = writable.as_ref() else {
-                            return Some(SharedString::from(crate::i18n::text(
-                                "shell.noActiveDocument",
-                            )));
-                        };
-                        if !table_editable(&enabled, doc) {
-                            return Some(SharedString::from(crate::i18n::text(
-                                "toolbox.theCurrentTextCannotBeBeEdited",
-                            )));
-                        }
-                        current_cell(doc).is_some().then(|| {
-                            SharedString::from(crate::i18n::text(
-                                "toolbox.exitTheCurrentTableFirst",
-                            ))
-                        })
-                    });
-                    toolbox_group(
-                        crate::i18n::text("toolbox.insertIntoDocument"),
-                        crate::i18n::text("toolbox.insert"),
-                        tier,
-                    )
-                    .element_ref(&focus)
-                    .child(
-                        toolbox_grid(tier, false).child(
-                            toolbox_button(
-                                crate::i18n::text("toolbox.insert33Table"),
-                                "table-grid",
-                                None,
-                                tier,
-                                blocked,
-                            )
-                            .disabled(move || blocked.get().is_some())
-                            .on_press(move |_: &()| {
-                                let Some(doc) = &doc else { return };
-                                if pressed
-                                    .current()
-                                    .is_some_and(|shown| Rc::ptr_eq(&shown, doc))
-                                    && table_editable(&pressed, doc)
-                                    && current_cell(doc).is_none()
-                                {
-                                    report_table(&pressed, doc, doc.gate.insert_toolbox_table());
-                                }
-                            }),
-                        ),
-                    )
-                }))
-                .child(dynamic(move || {
-                    let doc = table.current()?;
-                    let second = table.second_active.get();
-                    let active = current_cell(&doc)?;
-                    Some(applicable_table_controls(
-                        table.clone(),
-                        doc,
-                        second,
-                        active,
-                        tier,
-                    ))
-                })),
+                .child(scope_caption(shell))
+                .child(
+                    when(move || searching.get(), move || results.results())
+                        .otherwise(move || sections(&commands)),
+                ),
         )
         .into_element()
+}
+
+fn install_keys(commands: &Commands) {
+    let commands = commands.clone();
+    let focused = commands.rows.focused;
+    effect(move || {
+        let Some(slot) = focused.get() else { return };
+        let options = || KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        };
+        for (key, down) in [("down", true), ("up", false)] {
+            let rows = commands.rows.clone();
+            on_key_with(key, options(), move |_| rows.step(slot, down));
+            let moving = commands.clone();
+            on_key_with(
+                &format!("shift+alt+{key}"),
+                KeyOptions {
+                    over_focused: true,
+                    ..options()
+                },
+                move |_| moving.move_focused(slot, down),
+            );
+        }
+        let shell = commands.shell.clone();
+        on_key_with("escape", options(), move |_| {
+            if !shell.escape_blocked() {
+                shell.dismiss_toolbox();
+            }
+        });
+    });
+}
+
+fn scope_caption(shell: Rc<Shell>) -> impl IntoElement {
+    text(move || {
+        shell.current().map_or_else(
+            || crate::i18n::text("toolbox.noActiveDocument").into(),
+            |doc| {
+                let group = if shell.second_active.get() { 2 } else { 1 };
+                let view = if !doc.editable_body_ready() {
+                    crate::i18n::text("toolbox.readOnly")
+                } else if doc.displayed_rich() {
+                    crate::i18n::text("shell.richText")
+                } else {
+                    crate::i18n::text("toolbox.source")
+                };
+                crate::i18n::format(
+                    "toolbox.scope",
+                    &[("group", &group), ("doc", &doc.name()), ("view", &view)],
+                )
+            },
+        )
+    })
+    .px(px(8.0))
+    .py(px(4.0))
+    .rounded(px(6.0))
+    .bg(|| color("paper-subtle"))
+    .text_size(px(font_size("meta")))
+}
+
+fn sections(commands: &Commands) -> View {
+    let tier = commands.tier;
+    let base = commands.clone();
+    let table = commands.shell.clone();
+    let insert = commands.shell.clone();
+    view()
+        .gap(px(8.0))
+        .child(dynamic(move || {
+            let registry = base.shell.settings.app_shortcuts().commands();
+            let (history, clipboard) = crate::toolbox_catalog::BASE.split_at(2);
+            let group = |title, short, ids: &'static [(&'static str, &'static str)], first: u16| {
+                toolbox_group(crate::i18n::text(title), crate::i18n::text(short), tier).child(
+                    toolbox_grid(tier, true).children(ids.iter().zip(first..).map(
+                        |(&(id, icon), index)| {
+                            base.base(id, icon, (BASE_SECTION, index), &registry)
+                        },
+                    )),
+                )
+            };
+            view()
+                .gap(px(8.0))
+                .child(group("toolbox.undoRedo", "toolbox.edit", history, 0))
+                .child(group(
+                    "toolbox.clipboardSelection",
+                    "toolbox.clipboard",
+                    clipboard,
+                    2,
+                ))
+        }))
+        .child(commands.pinned())
+        .child(dynamic(move || {
+            let doc = table.current()?;
+            let second = table.second_active.get();
+            let active = current_cell(&doc)?;
+            Some(applicable_table_controls(
+                table.clone(),
+                doc,
+                second,
+                active,
+                tier,
+            ))
+        }))
+        .child(commands.groups())
+        .child(dynamic(move || insert_table(&insert, tier)))
+}
+
+fn insert_table(shell: &Rc<Shell>, tier: Signal<ToolboxTier>) -> View {
+    let doc = shell.current();
+    let focus = doc
+        .as_ref()
+        .map(|doc| {
+            let pending = doc.pending_mode;
+            doc.auto_save
+                .control_focus(move || pending.get_untracked().is_some())
+        })
+        .unwrap_or_else(element_ref);
+    let writable = doc.clone();
+    let enabled = shell.clone();
+    let pressed = shell.clone();
+    let blocked = computed(move || {
+        let reason = |key| Some(SharedString::from(crate::i18n::text(key)));
+        let Some(doc) = writable.as_ref() else {
+            return reason("shell.noActiveDocument");
+        };
+        if !table_editable(&enabled, doc) {
+            return reason("toolbox.theCurrentTextCannotBeBeEdited");
+        }
+        current_cell(doc).and_then(|_| reason("toolbox.exitTheCurrentTableFirst"))
+    });
+    toolbox_group(
+        crate::i18n::text("toolbox.insertIntoDocument"),
+        crate::i18n::text("toolbox.insert"),
+        tier,
+    )
+    .element_ref(&focus)
+    .child(
+        toolbox_grid(tier, false).child(
+            toolbox_button(
+                crate::i18n::text("toolbox.insert33Table"),
+                "table-grid",
+                None,
+                tier,
+                blocked,
+            )
+            .disabled(move || blocked.get().is_some())
+            .on_press(move |_: &()| {
+                let Some(doc) = &doc else { return };
+                if pressed
+                    .current()
+                    .is_some_and(|shown| Rc::ptr_eq(&shown, doc))
+                    && table_editable(&pressed, doc)
+                    && current_cell(doc).is_none()
+                {
+                    report_table(&pressed, doc, doc.gate.insert_toolbox_table());
+                }
+            }),
+        ),
+    )
 }
 
 pub(super) fn current_cell(doc: &Document) -> Option<ActiveTableCell> {
@@ -517,7 +477,7 @@ fn toolbox_grid(tier: Signal<ToolboxTier>, two_columns: bool) -> View {
         })
         .grid_template_columns(move || {
             SharedString::from(if tier.get() == ToolboxTier::Tiles {
-                "repeat(2, 32px)"
+                "repeat(2, 34px)"
             } else if two_columns {
                 "repeat(2, minmax(0, 1fr))"
             } else {
@@ -557,6 +517,18 @@ fn toolbox_button(
     tier: Signal<ToolboxTier>,
     blocked: Memo<Option<SharedString>>,
 ) -> nsh_base::ButtonElement {
+    command_button(label, icon, key, tier, blocked, false)
+}
+
+/// `list` rows line their names up and stay flat until hovered.
+fn command_button(
+    label: impl Into<SharedString>,
+    icon: &'static str,
+    key: Option<&str>,
+    tier: Signal<ToolboxTier>,
+    blocked: Memo<Option<SharedString>>,
+    list: bool,
+) -> nsh_base::ButtonElement {
     let label = label.into();
     let button_label = label.clone();
     let key = key.map(|key| SharedString::from(key.to_owned()));
@@ -565,7 +537,13 @@ fn toolbox_button(
     let accessible_key = key.clone();
     nsh_base::button()
         .w_full()
-        .h(px(TILE))
+        .h(move || {
+            px(if tier.get() == ToolboxTier::Tiles {
+                TILE
+            } else {
+                BUTTON
+            })
+        })
         .px(move || match tier.get() {
             ToolboxTier::Full => px(4.0),
             ToolboxTier::Labels => px(2.0),
@@ -575,7 +553,11 @@ fn toolbox_button(
         .flex_row()
         .gap(px(3.0))
         .items_center()
-        .app_class(TOOLBOX_CONTROL_STATES)
+        .app_class(if list {
+            LIST_ROW_STATES
+        } else {
+            TOOLBOX_CONTROL_STATES
+        })
         .accessibility_label(label)
         .child(hints::content(
             hints::Group::Toolbox,
@@ -607,7 +589,10 @@ fn toolbox_button(
                     })
                 })
                 .items_center()
-                .justify_center()
+                .style_when(
+                    move || !list || tier.get() == ToolboxTier::Tiles,
+                    |style| style.justify_center(),
+                )
                 .child(glyph(icon, 14.0))
                 .child(when(
                     move || tier.get() != ToolboxTier::Tiles,

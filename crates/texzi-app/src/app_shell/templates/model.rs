@@ -1,18 +1,9 @@
 //! Literal templates. Never execute, include, or re-parse the substituted values.
-use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
-
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_FIELDS: usize = 24;
 
 pub(super) fn name_ok(s: &str) -> bool {
     !s.is_empty() && s == s.trim() && s.chars().count() <= 80 && !s.chars().any(char::is_control)
-}
-
-pub(super) fn today() -> [u16; 3] {
-    let mut time = SYSTEMTIME::default();
-    // SAFETY: the clock writes a single SYSTEMTIME to our stack.
-    unsafe { GetLocalTime(&mut time) };
-    [time.wYear, time.wMonth, time.wDay]
 }
 
 pub(super) struct Form {

@@ -1104,20 +1104,20 @@ fn toolbox_width_round_trips_while_a_legacy_window_keeps_its_sidebar_width() {
     assert!(json_record(&workbench.disk).get("toolbox_width").is_none());
 
     let (signature, bodies) = workbench.in_shell(|shell| {
-        shell.toolbox_width.set(Some(88.0));
+        shell.toolbox_width.set(Some(120.0));
         collect(shell, false)
     });
     write_snapshot(&workbench.disk, 3, signature.0, bodies, false).unwrap();
     let json = json_record(&workbench.disk);
-    assert_eq!(json["toolbox_width"], 88.0);
+    assert_eq!(json["toolbox_width"], 120.0);
     assert_eq!(json["sidebar_width"], 296.0);
     let saved = workbench.disk.read().unwrap();
     workbench.in_shell(move |_| {
         let reopened = Shell::new();
         restore(&reopened, saved.clone());
-        assert_eq!(reopened.toolbox_width.get(), Some(88.0));
+        assert_eq!(reopened.toolbox_width.get(), Some(120.0));
         assert_eq!(reopened.sidebar_width.get(), 296.0);
-        for (width, expected) in [(80.0, 88.0), (600.0, 560.0)] {
+        for (width, expected) in [(80.0, 120.0), (600.0, 560.0)] {
             let mut record = saved.clone();
             record.toolbox_width = Some(width);
             record.sidebar_width = 600.0;

@@ -7,12 +7,14 @@ use crate::text_transforms::{
     self, DedupOptions, Operation, Preview, RegexOptions, Row, Scope, SortOptions, Stats,
     WhitespaceOperation,
 };
+use crate::toolbox_catalog::{Needs, Tool};
 use nsh_base::editor::{ExternalDocument, ExternalSelections};
 use nsh_core::{
     AccessibilityRole, LiveRegion, PointerEvents, SubmitBehavior, element::scroll, prelude::*,
 };
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
@@ -22,12 +24,15 @@ use std::{
 use texzi_document::{PreparedBulk, Revision, Snapshot};
 
 use crate::text_transforms::formatter::Format;
+
+mod tools;
+
 pub(super) const FORMAT: &str = "texzi.tools.formatDocument";
 pub(super) const COMMAND: &str = "texzi.text.transform";
 pub(super) const PANEL: &str = "text-transform";
 pub(super) const UNDO_NOTICE: &str = "已应用文本处理，可按 Ctrl+Z 一次撤销";
 
-const STALE: &str = "正文、选区或活动文档已变化，当前预览已过期";
+const STALE: &str = "正文已改动，这份预览已过期。";
 const MORE_PREVIEW_ROWS: usize = 2_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,40 +43,52 @@ enum Kind {
     Whitespace,
     Regex,
     Format(Format),
+    /// A toolbox command whose parameters come from [`tools`].
+    Tool(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Form {
     kind: Kind,
-    selected_only: bool,
+    /// Unset until the user chooses, when nothing was selected.
+    selected_only: Option<bool>,
     sort: SortOptions,
     dedup: DedupOptions,
     whitespace: WhitespaceOperation,
     regex: RegexOptions,
+    values: tools::Values,
 }
 
 impl Default for Form {
     fn default() -> Self {
         Self {
             kind: Kind::Sort,
-            selected_only: false,
+            selected_only: None,
             sort: SortOptions::default(),
             dedup: DedupOptions::default(),
             whitespace: WhitespaceOperation::TrimLineEnd,
             regex: RegexOptions::default(),
+            values: BTreeMap::new(),
         }
     }
 }
 
 impl Form {
-    fn operation(&self) -> Operation {
-        match self.kind {
+    fn operation(&self) -> Result<Operation, String> {
+        Ok(match self.kind {
             Kind::Sort => Operation::Sort(self.sort),
             Kind::Deduplicate => Operation::Deduplicate(self.dedup),
             Kind::Whitespace => Operation::Whitespace(self.whitespace),
             Kind::Format(format) => Operation::Format(format),
             Kind::Regex => Operation::Regex(self.regex.clone()),
-        }
+            Kind::Tool(id) => return tools::operation(id, &self.values),
+        })
+    }
+
+    /// Whether the edit reaches past the selection to whole lines.
+    fn covers_lines(&self) -> bool {
+        self.operation()
+            .map_or(true, |operation| !operation.exact())
     }
 }
 
@@ -107,13 +124,25 @@ impl Stamp {
         if !selected_only {
             return Scope::Document;
         }
-        Scope::Selection(
-            self.selections
-                .ranges
-                .iter()
-                .map(|&(a, b)| a.min(b)..a.max(b))
-                .collect(),
-        )
+        let mut ranges: Vec<_> = self
+            .selections
+            .ranges
+            .iter()
+            .map(|&(a, b)| a.min(b)..a.max(b))
+            .collect();
+        ranges.sort_by_key(|range| range.start);
+        Scope::Selection(ranges)
+    }
+
+    /// Reflow without a selection takes the paragraph at the caret.
+    fn scope_for(&self, form: &Form, snapshot: &Snapshot) -> Option<Scope> {
+        let selected_only = form.selected_only?;
+        if selected_only && !self.has_selection() && form.kind == Kind::Tool(tools::REFLOW) {
+            let &(_, caret) = self.selections.ranges.get(self.selections.primary)?;
+            let paragraph = crate::editor_owner::paragraph_at(&snapshot.body, caret);
+            return Some(Scope::Selection(paragraph.into_iter().collect()));
+        }
+        Some(self.scope(selected_only))
     }
 }
 
@@ -121,6 +150,7 @@ struct Target {
     document: Weak<Document>,
     name: String,
     format: Option<Format>,
+    tool: Option<&'static Tool>,
     second: bool,
     split: bool,
     stamp: Signal<Stamp>,
@@ -171,8 +201,7 @@ pub(super) struct State {
     busy: Signal<bool>,
     stale: Signal<bool>,
     error: Signal<Option<String>>,
-    pattern_composing: Signal<bool>,
-    replacement_composing: Signal<bool>,
+    composing: Signal<bool>,
     initial_focus: ElementRef,
 }
 
@@ -189,14 +218,13 @@ impl State {
             busy: signal(false),
             stale: signal(false),
             error: signal(None),
-            pattern_composing: signal(false),
-            replacement_composing: signal(false),
+            composing: signal(false),
             initial_focus: element_ref(),
         }
     }
 
     pub(super) fn composing(&self) -> bool {
-        self.pattern_composing.get() || self.replacement_composing.get()
+        self.composing.get()
     }
 
     pub(super) fn undo_notice_matches(&self, doc: &Rc<Document>, second: bool) -> bool {
@@ -285,8 +313,7 @@ pub(super) fn install(shell: &Rc<Shell>) {
             if state.target.get_untracked().is_some() {
                 state.clear_result();
                 state.target.set(None);
-                state.pattern_composing.set(false);
-                state.replacement_composing.set(false);
+                state.composing.set(false);
             }
             return;
         }
@@ -306,7 +333,7 @@ pub(super) fn install(shell: &Rc<Shell>) {
     });
 }
 
-fn document_format(doc: &Document) -> Option<Format> {
+pub(super) fn document_format(doc: &Document) -> Option<Format> {
     doc.path
         .with(|path| Format::extension(path.as_deref()?.extension()?.to_str()?))
 }
@@ -328,14 +355,32 @@ pub(super) fn open_format(shell: &Rc<Shell>) {
             .set(crate::i18n::text("transform.unsupported").into());
         return;
     };
-    open_with(shell, Some(format))
+    let form = Form {
+        kind: Kind::Format(format),
+        ..Form::default()
+    };
+    open_with(shell, Some(format), None, form)
 }
 
 pub(super) fn open(shell: &Rc<Shell>) {
-    open_with(shell, None)
+    open_with(shell, None, None, Form::default())
 }
 
-fn open_with(shell: &Rc<Shell>, format: Option<Format>) {
+/// Opens the preview with one toolbox command already chosen. Returns false
+/// for a command that runs without parameters.
+pub(super) fn open_tool(shell: &Rc<Shell>, tool: &'static Tool) -> bool {
+    let Some(form) = tools::preset(tool.id) else {
+        return false;
+    };
+    let format = match form.kind {
+        Kind::Format(_) => shell.current().and_then(|doc| document_format(&doc)),
+        _ => None,
+    };
+    open_with(shell, format, Some(tool), form);
+    true
+}
+
+fn open_with(shell: &Rc<Shell>, format: Option<Format>, tool: Option<&'static Tool>, form: Form) {
     if let Some(reason) = command_block_reason(shell) {
         shell.notice.set(reason);
         return;
@@ -348,11 +393,19 @@ fn open_with(shell: &Rc<Shell>, format: Option<Format>) {
             return;
         }
     };
-    let selected_only = format.is_none() && stamp.has_selection();
+    let selection_only = tool.is_some_and(|tool| {
+        tool.needs == Needs::Selection || matches!(tool.id, tools::SNIPPETS | tools::REFLOW)
+    });
+    let selected_only = if format.is_some() {
+        Some(false)
+    } else {
+        (selection_only || stamp.has_selection()).then_some(true)
+    };
     let target = Rc::new(Target {
         document: Rc::downgrade(&doc),
         name: doc.name(),
         format,
+        tool,
         second: shell.second_active.get(),
         split: shell.split.with(Option::is_some),
         stamp: signal(stamp),
@@ -367,11 +420,9 @@ fn open_with(shell: &Rc<Shell>, format: Option<Format>) {
         state.stale.set(false);
         state.form.set(Form {
             selected_only,
-            kind: format.map_or(Kind::Sort, Kind::Format),
-            ..Form::default()
+            ..form
         });
-        state.pattern_composing.set(false);
-        state.replacement_composing.set(false);
+        state.composing.set(false);
         state.target.set(Some(target.clone()));
         shell.panel.set(PANEL.into());
     });
@@ -505,8 +556,17 @@ fn begin(shell: &Rc<Shell>, target: &Rc<Target>, limit: usize) {
         }
     };
     let form = state.form.get_untracked();
-    let scope = stamp.scope(form.selected_only);
-    let operation = form.operation();
+    let Some(scope) = stamp.scope_for(&form, &snapshot) else {
+        return;
+    };
+    let operation = match form.operation() {
+        Ok(operation) => operation,
+        Err(error) => {
+            state.clear_result();
+            state.error.set(Some(error));
+            return;
+        }
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     batch(|| {
         state.clear_result();
@@ -580,14 +640,21 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
     else {
         return crate::i18n::registry_text("transform.expired", STALE).into();
     };
-    if !form.selected_only {
+    let Some(scope) = stamp.scope_for(form, &snapshot) else {
+        return crate::i18n::text("transform.chooseScope").into();
+    };
+    if scope == Scope::Document {
         return crate::i18n::format(
             "transform.whole",
             &[("count", &snapshot.body.logical_line_count())],
         );
     }
-    let scope = stamp.scope(true);
-    let Ok(ranges) = text_transforms::resolved_ranges(&snapshot, &scope, &form.operation()) else {
+    let operation =
+        form.operation()
+            .unwrap_or(Operation::Compose(text_transforms::Compose::Insert(
+                String::new(),
+            )));
+    let Ok(ranges) = text_transforms::resolved_ranges(&snapshot, &scope, &operation) else {
         return crate::i18n::text("transform.selectionOnlySelectTextInEditorFirst").into();
     };
     let mut lines = 0;
@@ -877,6 +944,52 @@ fn option_row() -> View {
     view().flex_row().flex_wrap().gap(px(5.0)).items_center()
 }
 
+fn field(
+    shell: &Rc<Shell>,
+    target: &Rc<Target>,
+    label: &'static str,
+    placeholder: &'static str,
+    multiline: bool,
+    value: impl Fn(&Form) -> String + 'static,
+    change: impl Fn(&mut Form, &str) + 'static,
+) -> View {
+    let form = shell.text_transform.form;
+    let composing = shell.text_transform.composing;
+    let (edit_shell, edit_target) = (shell.clone(), target.clone());
+    let (submit_shell, submit_target) = (shell.clone(), target.clone());
+    let (ime_shell, ime_target) = (shell.clone(), target.clone());
+    let input = form_input()
+        .label(label)
+        .placeholder(placeholder)
+        .value(move || form.with(&value))
+        .on_change(move |value: &str| {
+            update_form(&edit_shell, &edit_target, |form| change(form, value))
+        })
+        .on_composition_change(move |event: &Composition| {
+            if visible(&ime_shell, &ime_target) {
+                composing.set(event.composing);
+            }
+        });
+    let input = if multiline {
+        input.multiline(true).h(px(72.0)).py(px(5.0))
+    } else {
+        input
+            .submit_behavior(SubmitBehavior::Submit)
+            .on_submit(move |_: &str| {
+                begin(&submit_shell, &submit_target, texzi_search::MAX_PREVIEWS)
+            })
+    };
+    view()
+        .gap(px(2.0))
+        .child(
+            text(label)
+                .accessible(false)
+                .text_size(px(11.0))
+                .text_color(|| color("ink-2")),
+        )
+        .child(input)
+}
+
 fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
     let options = match kind {
         Kind::Format(Format::Json(_)) => option_row()
@@ -954,86 +1067,44 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
                 |f| f.whitespace == WhitespaceOperation::CollapseBlankLines,
                 |f| f.whitespace = WhitespaceOperation::CollapseBlankLines,
             )),
-        Kind::Regex => {
-            let state = &shell.text_transform;
-            let form = state.form;
-            let pattern_composing = state.pattern_composing;
-            let replacement_composing = state.replacement_composing;
-            let (pattern_shell, pattern_target) = (shell.clone(), target.clone());
-            let (pattern_submit_shell, pattern_submit_target) = (shell.clone(), target.clone());
-            let (pattern_ime_shell, pattern_ime_target) = (shell.clone(), target.clone());
-            let (replacement_shell, replacement_target) = (shell.clone(), target.clone());
-            let (replacement_submit_shell, replacement_submit_target) =
-                (shell.clone(), target.clone());
-            let (replacement_ime_shell, replacement_ime_target) = (shell.clone(), target.clone());
-            view()
-                .gap(px(5.0))
-                .child(
-                    form_input()
-                        .label(crate::i18n::text("transform.pattern"))
-                        .placeholder(crate::i18n::text("transform.pattern"))
-                        .submit_behavior(SubmitBehavior::Submit)
-                        .value(move || form.with(|f| f.regex.pattern.clone()))
-                        .on_change(move |value: &str| {
-                            update_form(&pattern_shell, &pattern_target, |f| {
-                                f.regex.pattern = value.into()
-                            })
-                        })
-                        .on_submit(move |_: &str| {
-                            begin(
-                                &pattern_submit_shell,
-                                &pattern_submit_target,
-                                texzi_search::MAX_PREVIEWS,
-                            )
-                        })
-                        .on_composition_change(move |event: &Composition| {
-                            if visible(&pattern_ime_shell, &pattern_ime_target) {
-                                pattern_composing.set(event.composing);
-                            }
-                        }),
-                )
-                .child(
-                    form_input()
-                        .label(crate::i18n::text("transform.replacement"))
-                        .placeholder(crate::i18n::text("transform.replaceHint"))
-                        .submit_behavior(SubmitBehavior::Submit)
-                        .value(move || form.with(|f| f.regex.replacement.clone()))
-                        .on_change(move |value: &str| {
-                            update_form(&replacement_shell, &replacement_target, |f| {
-                                f.regex.replacement = value.into()
-                            })
-                        })
-                        .on_submit(move |_: &str| {
-                            begin(
-                                &replacement_submit_shell,
-                                &replacement_submit_target,
-                                texzi_search::MAX_PREVIEWS,
-                            )
-                        })
-                        .on_composition_change(move |event: &Composition| {
-                            if visible(&replacement_ime_shell, &replacement_ime_target) {
-                                replacement_composing.set(event.composing);
-                            }
-                        }),
-                )
-                .child(
-                    option_row()
-                        .child(option(
-                            &shell,
-                            &target,
-                            crate::i18n::text("transform.case"),
-                            |f| f.regex.case_sensitive,
-                            |f| f.regex.case_sensitive = !f.regex.case_sensitive,
-                        ))
-                        .child(option(
-                            &shell,
-                            &target,
-                            crate::i18n::text("transform.wholeWord"),
-                            |f| f.regex.whole_word,
-                            |f| f.regex.whole_word = !f.regex.whole_word,
-                        )),
-                )
-        }
+        Kind::Tool(id) => tools::controls(&shell, &target, id),
+        Kind::Regex => view()
+            .gap(px(5.0))
+            .child(field(
+                &shell,
+                &target,
+                crate::i18n::text("transform.pattern"),
+                crate::i18n::text("transform.pattern"),
+                false,
+                |f| f.regex.pattern.clone(),
+                |f, value| f.regex.pattern = value.into(),
+            ))
+            .child(field(
+                &shell,
+                &target,
+                crate::i18n::text("transform.replacement"),
+                crate::i18n::text("transform.replaceHint"),
+                false,
+                |f| f.regex.replacement.clone(),
+                |f, value| f.regex.replacement = value.into(),
+            ))
+            .child(
+                option_row()
+                    .child(option(
+                        &shell,
+                        &target,
+                        crate::i18n::text("transform.case"),
+                        |f| f.regex.case_sensitive,
+                        |f| f.regex.case_sensitive = !f.regex.case_sensitive,
+                    ))
+                    .child(option(
+                        &shell,
+                        &target,
+                        crate::i18n::text("transform.wholeWord"),
+                        |f| f.regex.whole_word,
+                        |f| f.regex.whole_word = !f.regex.whole_word,
+                    )),
+            ),
     };
     options.into_element()
 }
@@ -1088,6 +1159,15 @@ fn results(shell: &Rc<Shell>, target: &Rc<Target>, display: &Display) -> View {
         } else {
             crate::i18n::format("transform.noChange", &[("count", &stats.matches)])
         }
+    } else if stats.matches > 0 && stats.deleted_lines > 0 {
+        crate::i18n::format(
+            "transform.filtered",
+            &[
+                ("lines", &stats.affected_lines),
+                ("count", &stats.deleted_lines),
+                ("matches", &stats.matches),
+            ],
+        )
     } else if stats.matches > 0 {
         crate::i18n::format(
             "transform.changes",
@@ -1157,7 +1237,11 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
             .element_ref(&state.initial_focus)
             .disabled({
                 let shell = shell.clone();
-                move || busy.get() || shell.text_transform.composing()
+                move || {
+                    busy.get()
+                        || shell.text_transform.composing()
+                        || form.with(|form| form.selected_only.is_none())
+                }
             })
             .on_press(move |_: &()| begin(&shell, &target, texzi_search::MAX_PREVIEWS))
     };
@@ -1178,10 +1262,25 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
             })
             .on_press(move |_: &()| apply(&shell, &target))
     };
+    let stop = {
+        let shell = shell.clone();
+        move |_: &()| {
+            shell.text_transform.clear_result();
+            shell
+                .text_transform
+                .error
+                .set(Some(crate::i18n::text("transform.cancel").into()));
+        }
+    };
+    let stop = Rc::new(stop);
     let stamp = target.stamp;
+    let selection_only = target
+        .tool
+        .is_some_and(|tool| tool.needs == Needs::Selection || tool.id == tools::SNIPPETS);
+    let paragraph = target.tool.is_some_and(|tool| tool.id == tools::REFLOW);
     view()
         .gap(px(7.0))
-        .child(target.format.is_none().then(|| {
+        .child((target.format.is_none() && target.tool.is_none()).then(|| {
             option_row()
                 .child(option(
                     &shell,
@@ -1212,28 +1311,33 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                     |f| f.kind = Kind::Regex,
                 ))
         }))
-        .child(target.format.is_none().then(|| {
+        .child((target.format.is_none() && !selection_only).then(|| {
+            let label = if paragraph && !stamp.with(Stamp::has_selection) {
+                "transform.paragraph"
+            } else {
+                "transform.selection"
+            };
             option_row()
                 .child(option(
                     &shell,
                     &target,
                     crate::i18n::text("transform.entire"),
-                    |f| !f.selected_only,
-                    |f| f.selected_only = false,
+                    |f| f.selected_only == Some(false),
+                    |f| f.selected_only = Some(false),
                 ))
                 .child(
                     option(
                         &shell,
                         &target,
-                        crate::i18n::text("transform.selection"),
-                        |f| f.selected_only,
-                        |f| f.selected_only = true,
+                        crate::i18n::text(label),
+                        |f| f.selected_only == Some(true),
+                        |f| f.selected_only = Some(true),
                     )
-                    .disabled(move || !stamp.with(Stamp::has_selection)),
+                    .disabled(move || !paragraph && !stamp.with(Stamp::has_selection)),
                 )
         }))
         .child(when(
-            move || form.with(|f| f.selected_only) && kind.get() != Kind::Regex,
+            move || form.with(|f| f.selected_only == Some(true) && f.covers_lines()),
             || text(crate::i18n::text("transform.lineScope")).text_size(px(11.0)),
         ))
         .child(
@@ -1247,9 +1351,17 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
         .child(option_row().child(preview).child(accept))
         .child(when(
             move || busy.get(),
-            || {
-                text(crate::i18n::text("transform.preparing"))
-                    .accessibility_live_region(|| LiveRegion::Polite)
+            move || {
+                let stop = stop.clone();
+                option_row()
+                    .child(
+                        text(crate::i18n::text("transform.preparing"))
+                            .accessibility_live_region(|| LiveRegion::Polite),
+                    )
+                    .child(
+                        button(crate::i18n::text("transform.stop"))
+                            .on_press(move |event: &()| stop(event)),
+                    )
             },
         ))
         .child(dynamic(move || {
@@ -1264,6 +1376,9 @@ fn panel(shell: Rc<Shell>, target: Rc<Target>) -> AnyElement {
     let stale = state.stale;
     let error = state.error;
     let rich = target.stamp;
+    let title = target
+        .tool
+        .map_or_else(|| crate::i18n::text("transform.title"), Tool::title);
     let caption = crate::i18n::format(
         "transform.group",
         &[
@@ -1300,10 +1415,7 @@ fn panel(shell: Rc<Shell>, target: Rc<Target>) -> AnyElement {
                             .child(
                                 option_row()
                                     .justify_between()
-                                    .child(
-                                        text(crate::i18n::text("transform.title"))
-                                            .font_weight(FontWeight::SEMIBOLD),
-                                    )
+                                    .child(text(title).font_weight(FontWeight::SEMIBOLD))
                                     .child(button(crate::i18n::text("common.cancel")).on_press(
                                         move |_: &()| close(&cancel_shell, &cancel_target),
                                     )),

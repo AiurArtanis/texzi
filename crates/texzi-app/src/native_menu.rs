@@ -41,22 +41,6 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
 ];
 pub(super) const MENU_KEY: &str = "f10";
 
-pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
-    ("撤销与重做", &["texzi.edit.undo", "texzi.edit.redo"]),
-    (
-        "剪贴板与选区",
-        &[
-            "texzi.edit.cut",
-            "texzi.edit.copy",
-            "texzi.edit.paste",
-            "texzi.edit.selectAll",
-        ],
-    ),
-    (
-        "文内查找替换",
-        &["texzi.find.open", "texzi.tools.formatDocument"],
-    ),
-];
 pub(super) const ZEN_STROKE: &str = "f11";
 pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
 pub(super) const TYPEWRITER_COMMAND: &str = "texzi.view.toggleTypewriter";
@@ -148,6 +132,18 @@ pub struct Command {
     pub group: String,
     pub keywords: Vec<String>,
     pub keys: Vec<String>,
+}
+
+impl Command {
+    /// `query` is already trimmed and lowercase. The palette and the toolbox
+    /// share this so both find the same commands.
+    pub(super) fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || [&self.name, &self.id, &self.group, &self.keys.join(" / ")]
+                .into_iter()
+                .chain(&self.keywords)
+                .any(|text| text.to_lowercase().contains(query))
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +243,19 @@ fn bundled_commands() -> Vec<Command> {
             keys: vec!["Ctrl+Enter".into()],
         },
     ]);
+    for tool in crate::toolbox_catalog::TOOLS {
+        let keywords = crate::toolbox_catalog::keywords(tool);
+        match commands.iter_mut().find(|command| command.id == tool.id) {
+            Some(command) => command.keywords.extend(keywords),
+            None => commands.push(Command {
+                id: tool.id.into(),
+                name: tool.name.into(),
+                group: "文本处理".into(),
+                keywords,
+                keys: Vec::new(),
+            }),
+        }
+    }
     commands
 }
 
@@ -645,22 +654,6 @@ mod tests {
         assert_eq!(keys("texzi.markdown.toggleSource"), ["Ctrl+E"]);
         assert!(keys("texzi.file.saveAll").is_empty());
         assert!(keys("texzi.folder.close").is_empty());
-        assert_eq!(
-            TOOLBOX_GROUPS
-                .iter()
-                .flat_map(|(_, ids)| ids.iter().copied())
-                .collect::<Vec<_>>(),
-            [
-                "texzi.edit.undo",
-                "texzi.edit.redo",
-                "texzi.edit.cut",
-                "texzi.edit.copy",
-                "texzi.edit.paste",
-                "texzi.edit.selectAll",
-                "texzi.find.open",
-                "texzi.tools.formatDocument",
-            ]
-        );
         assert_eq!(keys("texzi.find.open"), ["Ctrl+F"]);
         assert!(!SHELL_SHORTCUTS.iter().any(|(key, _)| *key == "mod+h"));
         for id in [

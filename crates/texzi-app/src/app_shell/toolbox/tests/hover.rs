@@ -188,21 +188,21 @@ fn mounted_toolbox_tile_hover_covers_enabled_and_disabled_button_edges() {
         assert_eq!(state.disabled, reason.is_some(), "{label}");
         assert_eq!(state.hint.as_deref(), hint, "{label}");
         let geometry = workbench.core.measure(button).unwrap();
-        assert_eq!(geometry.frame.size, size(px(32.0), px(32.0)), "{label}");
+        assert_eq!(geometry.frame.size, size(px(34.0), px(34.0)), "{label}");
         assert!(
             !workbench.labels.renders(label),
             "{label} should be an icon"
         );
-        let y = geometry.page.y + px(16.0);
+        let y = geometry.page.y + px(17.0);
         let mut expected = vec![label];
         if let Some((_, keys)) = title.split_once(" (") {
             expected.push(keys.trim_end_matches(')'));
         }
         expected.extend(reason);
         for (site, offset) in [
-            ("center", 16.0),
+            ("center", 17.0),
             ("left-inner-0.5", 0.5),
-            ("right-inner-2", 30.0),
+            ("right-inner-2", 32.0),
         ] {
             workbench.advance(351);
             workbench.pointer_events.clear();
@@ -306,7 +306,7 @@ fn mounted_table_insert_tiles_explain_composition_and_restore_the_same_buttons()
             let disabled = state.disabled;
             let help_text = state.hint.clone();
             let geometry = w.core.measure(button).unwrap();
-            let at = point(geometry.page.x + px(16.0), geometry.page.y + px(16.0));
+            let at = point(geometry.page.x + px(16.0), geometry.page.y + px(17.0));
             w.advance(351);
             w.hover(Some(at));
             w.advance(900);

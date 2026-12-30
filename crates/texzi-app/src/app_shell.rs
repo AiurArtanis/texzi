@@ -65,6 +65,7 @@ mod table_header_fill_tests;
 mod table_hud;
 pub(crate) mod taskbar;
 mod templates;
+mod text_tools;
 mod text_transform_panel;
 mod title_menu;
 mod toolbox;
@@ -2104,6 +2105,11 @@ impl Shell {
         }
         if id == text_transform_panel::COMMAND {
             return text_transform_panel::command_block_reason(self);
+        }
+        if text_tools::handles(id) {
+            let tool = crate::toolbox_catalog::tool_by_id(id)?;
+            return text_tools::block(tool, &text_tools::Context::read(self))
+                .map(|block| block.reason);
         }
         if id == crate::native_menu::OUTLINE_COMMAND && !outline_panel::command_available(self) {
             return Some(crate::i18n::text("shell.openRichMarkdownOrADocumentFirst").into());
@@ -4180,6 +4186,16 @@ impl Shell {
             self.markdown_command(id);
             return;
         }
+        if text_tools::handles(id) {
+            text_tools::run(self, id);
+            return;
+        }
+        if id == text_tools::PASTE_PLAIN
+            && let Some(doc) = self.current().filter(|doc| doc.displayed_rich())
+        {
+            text_tools::paste_plain(self, doc);
+            return;
+        }
         match id {
             "texzi.find.inFolder" => {
                 self.toolbox_open.set(false);
@@ -4687,6 +4703,7 @@ pub(crate) fn supported(id: &str) -> bool {
     find_panel::Toggle::command(id).is_some()
         || crate::rich_commands::handles(id)
         || source_command(id).is_some()
+        || text_tools::handles(id)
         || matches!(
             id,
             "texzi.compare.open" | "texzi.find.openResultsAsDocument"
@@ -4751,6 +4768,7 @@ fn document_action(id: &str) -> bool {
     find_panel::Toggle::command(id).is_some()
         || source_command(id).is_some()
         || crate::rich_commands::handles(id)
+        || text_tools::handles(id)
         || matches!(
             id,
             "texzi.file.save"
@@ -8520,13 +8538,9 @@ fn palette_commands(
         .iter()
         .filter(|command| supported(&command.id))
         .filter_map(|command| {
-            let keys = command.keys.join(" / ");
-            (query.is_empty()
-                || [&command.name, &command.id, &command.group, &keys]
-                    .into_iter()
-                    .chain(&command.keywords)
-                    .any(|text| text.to_lowercase().contains(query)))
-            .then_some((command, keys))
+            command
+                .matches(query)
+                .then(|| (command, command.keys.join(" / ")))
         })
         .collect();
     let rich_ids: Vec<_> = matched

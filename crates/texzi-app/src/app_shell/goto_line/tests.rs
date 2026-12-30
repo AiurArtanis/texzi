@@ -504,7 +504,7 @@ fn toolbox_routes_find_to_the_active_group_without_stealing_focus_when_the_overl
         let carets = mounted.carets();
         mounted.click(OPEN_TOOLBOX);
         assert!(mounted.node("关闭文字工具箱").is_some());
-        for name in ["撤销与重做", "剪贴板与选区", "文内查找替换"] {
+        for name in ["撤销与重做", "剪贴板与选区", "常用"] {
             assert!(mounted.node(name).is_some(), "missing toolbox group {name}");
         }
         let undo = mounted.node("撤销").expect("toolbox undo");

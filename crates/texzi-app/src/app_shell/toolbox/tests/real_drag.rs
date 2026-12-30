@@ -234,10 +234,10 @@ impl Workbench {
         let handle = self.layout(self.handle());
         let left = self.layout(self.labels.one(a));
         let right = self.layout(self.labels.one(b));
-        assert_eq!(left.frame.size, size(px(32.0), px(32.0)), "{a}");
+        assert_eq!(left.frame.size, size(px(34.0), px(34.0)), "{a}");
         assert_eq!(left.frame.size, right.frame.size, "{a}, {b}");
         assert_eq!(left.page.y, right.page.y, "{a}, {b}");
-        near(right.page.x.0 - left.page.x.0, 38.0, "tile pitch");
+        near(right.page.x.0 - left.page.x.0, 40.0, "tile pitch");
         let left_margin = left.page.x.0 - panel.page.x.0;
         let right_edge = right.page.x.0 + right.frame.size.width.0;
         let right_margin = panel.page.x.0 + panel.frame.size.width.0 - right_edge;
@@ -331,7 +331,7 @@ fn mounted_title_workspace_and_modern_tab_strip_follow_visible_sidebar() {
         near(w.width(), 296.0, "wide Explorer");
         chrome(w, "wide Explorer", 296.0, false);
         w.toolbox();
-        for (width, slot) in [(88.0, 150.0), (108.0, 150.0), (176.0, 176.0)] {
+        for (width, slot) in [(120.0, 150.0), (140.0, 150.0), (176.0, 176.0)] {
             w.drag_to(width);
             near(w.width(), width, "wide Toolbox");
             chrome(w, "wide Toolbox", slot, false);
@@ -352,8 +352,8 @@ fn mounted_title_workspace_and_modern_tab_strip_follow_visible_sidebar() {
         w.toolbox();
         near(w.width(), 196.0, "capped Toolbox");
         chrome(w, "capped Toolbox", 196.0, false);
-        w.drag_to(88.0);
-        near(w.width(), 88.0, "narrow Toolbox");
+        w.drag_to(120.0);
+        near(w.width(), 120.0, "narrow Toolbox");
         chrome(w, "narrow Toolbox", 150.0, false);
         press(w, CLOSE);
         w.resize(335.0);
@@ -398,8 +398,8 @@ fn same_handle_continuously_crosses_toolbox_tiers_and_minimum() {
         for (target, expected, name, shortcut) in [
             (219.0 + inset, 219.0 + inset, true, false),
             (163.0 + inset, 163.0 + inset, false, false),
-            (108.0, 108.0, false, false),
-            (60.0, 88.0, false, false),
+            (140.0, 140.0, false, false),
+            (60.0, 120.0, false, false),
             (167.0 + inset, 167.0 + inset, false, false),
             (168.0 + inset, 168.0 + inset, true, false),
             (223.0 + inset, 223.0 + inset, true, false),
@@ -428,14 +428,14 @@ fn same_handle_continuously_crosses_toolbox_tiers_and_minimum() {
 #[test]
 fn explorer_and_folder_search_restore_the_width_before_toolbox_drag() {
     with_workbench(1100.0, |w| {
-        w.drag_to(88.0);
+        w.drag_to(120.0);
         near(w.width(), 160.0, "explorer keeps its own minimum");
         w.drag_to(296.0);
         near(w.width(), 296.0, "explorer manual");
         w.toolbox();
         near(w.width(), 296.0, "first toolbox inherits explorer");
-        w.drag_to(88.0);
-        near(w.width(), 88.0, "manual toolbox");
+        w.drag_to(120.0);
+        near(w.width(), 120.0, "manual toolbox");
         let close = w.labels.one(CLOSE);
         assert!(
             w.core
@@ -454,7 +454,7 @@ fn explorer_and_folder_search_restore_the_width_before_toolbox_drag() {
             "folder"
         );
         w.toolbox();
-        near(w.width(), 88.0, "toolbox restored");
+        near(w.width(), 120.0, "toolbox restored");
     });
 }
 
@@ -463,12 +463,12 @@ fn minimum_drag_leaves_two_complete_columns_in_prose_and_table() {
     with_workbench(1100.0, |w| {
         w.toolbox();
         let drag = w.start();
-        w.touch(&drag, TouchPhase::Move, 108.0);
-        near(w.width(), 108.0, "prototype reference width");
+        w.touch(&drag, TouchPhase::Move, 140.0);
+        near(w.width(), 140.0, "prototype reference width");
         w.two_columns("剪切", "复制");
-        w.touch(&drag, TouchPhase::Move, 88.0);
-        w.touch(&drag, TouchPhase::End, 88.0);
-        near(w.width(), 88.0, "minimum");
+        w.touch(&drag, TouchPhase::Move, 120.0);
+        w.touch(&drag, TouchPhase::End, 120.0);
+        near(w.width(), 120.0, "minimum");
         w.two_columns("剪切", "复制");
         assert!(w.labels.lacks("后插一行"));
         set_cell(&mut w.core, &w.doc, 1, 1, 1);
@@ -489,11 +489,11 @@ fn six_hundred_dip_auto_limit_preserves_each_manual_preference() {
         w.resize(1100.0);
         near(w.width(), 232.0, "passive resize preserved default");
         w.resize(600.0);
-        w.drag_to(108.0);
-        near(w.width(), 108.0, "manual 108 from capped visible width");
+        w.drag_to(140.0);
+        near(w.width(), 140.0, "manual 140 from capped visible width");
         assert!(!w.labels.renders("剪切"));
         w.resize(1100.0);
-        near(w.width(), 108.0, "wide window preserves manual preference");
+        near(w.width(), 140.0, "wide window preserves manual preference");
     });
 }
 
@@ -506,8 +506,8 @@ fn clipped_right_column_can_be_pressed_after_vertical_scroll_alone() {
         w.core.set_environment(env);
         settle(&mut w.core, &mut w.labels);
         w.toolbox();
-        w.drag_to(88.0);
-        near(w.width(), 88.0, "short viewport minimum");
+        w.drag_to(120.0);
+        near(w.width(), 120.0, "short viewport minimum");
         set_cell(&mut w.core, &w.doc, 3, 0, 0);
         settle(&mut w.core, &mut w.labels);
 
@@ -515,13 +515,13 @@ fn clipped_right_column_can_be_pressed_after_vertical_scroll_alone() {
         let scroller = w.labels.parents[&group];
         let viewport = w.layout(scroller);
         let content = w.layout(group);
-        let right = w.labels.one("后插一行");
-        assert!(!w.labels.button_state(right).disabled);
-        let original = w.layout(right);
+        // Rows far below the viewport mount only once they come near it.
+        let heading = w.labels.one("表格操作 [R1 · C1]");
+        let original = w.layout(heading);
         let bottom = viewport.page.y + viewport.frame.size.height;
         assert!(original.page.y >= bottom, "row command starts offscreen");
         let max_y = content.frame.size.height - viewport.frame.size.height;
-        let y = (original.page.y - viewport.page.y) - viewport.frame.size.height * 0.5;
+        let y = (original.page.y - viewport.page.y) - viewport.frame.size.height * 0.25;
         assert!(
             y > px(0.0) && y <= max_y,
             "valid vertical scroll {y:?}/{max_y:?}"
@@ -531,7 +531,7 @@ fn clipped_right_column_can_be_pressed_after_vertical_scroll_alone() {
         w.core
             .set_scroll_offset(scroller, point(px(0.0), y), u32::MAX);
         settle(&mut w.core, &mut w.labels);
-        let revealed = w.layout(right);
+        let revealed = w.layout(heading);
         near(
             original.page.y.0 - revealed.page.y.0,
             y.0,
@@ -541,6 +541,9 @@ fn clipped_right_column_can_be_pressed_after_vertical_scroll_alone() {
             original.page.x, revealed.page.x,
             "no horizontal displacement"
         );
+        let right = w.labels.one("后插一行");
+        assert!(!w.labels.button_state(right).disabled);
+        let revealed = w.layout(right);
         assert!(
             revealed.page.y >= viewport.page.y
                 && revealed.page.y + revealed.frame.size.height <= bottom

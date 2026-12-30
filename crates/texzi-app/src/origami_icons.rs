@@ -20,6 +20,11 @@ pub(crate) fn command_icon(id: &str) -> Option<&'static str> {
         .map(|i| items[i].1)
 }
 
+#[cfg(test)]
+pub(crate) fn exists(icon: &str) -> bool {
+    catalog::ASSETS.iter().any(|(name, _, _)| *name == icon)
+}
+
 pub(super) fn configure(
     tokens: &mut nsh_core::element::Tokens,
     palette: crate::origami::PaletteId,

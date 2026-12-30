@@ -87,6 +87,7 @@ pub(super) struct SettingsView {
     pub search: ElementRef,
     composing_input: Signal<Option<&'static str>>,
     recorder: Signal<Recorder>,
+    recorder_slot: Signal<Option<(u8, u16)>>,
     preferences: Signal<preferences::State>,
 }
 
@@ -130,6 +131,7 @@ impl SettingsView {
             search: element_ref(),
             composing_input: signal(None),
             recorder: signal(Recorder::Idle),
+            recorder_slot: signal(None),
             preferences: signal(preferences::State::Idle),
         }
     }
