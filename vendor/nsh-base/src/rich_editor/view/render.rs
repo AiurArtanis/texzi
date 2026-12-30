@@ -1567,8 +1567,17 @@ fn roman(mut n: u64) -> String {
 fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoElement {
     dynamic(move || {
         rv.doc_rev.get();
+        rv.deco_rev.get();
         let it = item.get();
-        let label = marker_text(&rv, &it, terminal)?;
+        // A node decoration can spell the marker out.
+        let spelled = node_decoration(&rv, &it, "data-marker");
+        let ink = spelled
+            .as_ref()
+            .and(node_decoration(&rv, &it, "data-marker-class"));
+        let label = match spelled {
+            Some(label) => label,
+            None => marker_text(&rv, &it, terminal)?,
+        };
         // The first line's typography (and the space above it), so the
         // marker sits on that line's baseline as a browser's does; the
         // marker's part comes after it.
@@ -1586,6 +1595,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                     .map(str::to_owned)
                     .collect();
                 list.extend(c.part(Part::ListMarker).cloned().map(|s| s.to_string()));
+                list.extend(ink.clone());
                 parts::join(list)
             })
         };
@@ -1660,6 +1670,65 @@ fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
         .collect()
 }
 
+/// A text attribute that a node decoration gives the block.
+fn node_decoration(rv: &Rv, it: &BlockItem, key: &str) -> Option<String> {
+    let decorations = rv.decorations.borrow();
+    if decorations.is_empty() {
+        return None;
+    }
+    let pos = rv.block_pos(it.id)?;
+    let end = pos + it.node.node_size();
+    decorations
+        .iter()
+        .filter(|d| d.from == pos && d.to == end)
+        .find_map(|d| match &d.kind {
+            DecorationKind::Node { attrs } => attrs.get(key)?.as_str().map(str::to_owned),
+            _ => None,
+        })
+}
+
+/// What a node decoration draws in front of a textblock, outside of its text:
+/// a bar for its whole height (`data-bar`, a class) and a label on the first
+/// line (`data-label`). The text does not move, and pointers pass through.
+fn hanging(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
+    dynamic(move || {
+        rv.deco_rev.get();
+        rv.doc_rev.get();
+        let it = item.get();
+        let bar = node_decoration(&rv, &it, "data-bar")?;
+        let label = node_decoration(&rv, &it, "data-label");
+        let class = node_decoration(&rv, &it, "data-label-class");
+        // How far the bar is from the text, or from the label.
+        let gap = node_decoration(&rv, &it, "data-bar-gap")
+            .and_then(|gap| gap.parse().ok())
+            .unwrap_or(5.0);
+        Some(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .right(relative(1.0))
+                .flex_row()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .w(px(2.0))
+                        .mr(px(gap))
+                        .flex_none()
+                        .app_class(Some(SharedString::from(bar))),
+                )
+                .when_some(label, |row, label| {
+                    row.child(
+                        text(label)
+                            .flex_none()
+                            .pe(px(6.0))
+                            .app_class(class.map(SharedString::from)),
+                    )
+                }),
+        )
+    })
+}
+
 fn class_of(attrs: &std::collections::BTreeMap<String, Value>) -> Option<String> {
     attrs
         .get("class")
@@ -1695,6 +1764,8 @@ struct InlineStyle {
     range: Range<usize>,
     class: Option<String>,
     link: Option<DecorationLink>,
+    /// `data-draw`: a character shown in place of each one in the range.
+    draw: Option<String>,
 }
 
 /// A piece of a textblock's text.
@@ -1714,8 +1785,11 @@ enum Piece {
         offset: usize,
         text: Option<String>,
     },
-    /// A widget decoration (its `class`).
-    Widget { class: Option<String> },
+    /// A widget decoration: its `class`, and the `text` it shows.
+    Widget {
+        class: Option<String>,
+        text: Option<String>,
+    },
     /// What an input method is composing at the caret, before the
     /// document holds it: drawn in the line, in its block's typography.
     Composition { text: String },
@@ -1745,8 +1819,9 @@ fn inline_of(
     // Where inline decorations start and end, and widgets sit.
     let mut cuts: Vec<usize> = Vec::new();
     let mut inline = Vec::new();
-    // A widget's class, or the composition's text.
-    let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
+    // A widget's class and text, or the composition's text.
+    type Shown = Result<(Option<String>, Option<String>), String>;
+    let mut widgets: Vec<(usize, i32, Shown)> = Vec::new();
     for d in decorations {
         match &d.kind {
             DecorationKind::Inline { attrs, .. }
@@ -1758,19 +1833,19 @@ fn inline_of(
                     range: a..b,
                     class: class_of(attrs),
                     link: DecorationLink::from_attrs(attrs),
+                    draw: attrs
+                        .get("data-draw")
+                        .and_then(Value::as_str)
+                        .filter(|text| utf16_len(text) == 1)
+                        .map(str::to_owned),
                 });
             }
             DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
                 cuts.push(at);
-                widgets.push((
-                    at,
-                    *side,
-                    Ok(d.spec
-                        .get("class")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)),
-                ));
+                let spec = |key| d.spec.get(key).and_then(Value::as_str).map(str::to_owned);
+                let text = spec("text").filter(|text| !text.is_empty());
+                widgets.push((at, *side, Ok((spec("class"), text))));
             }
             _ => {}
         }
@@ -1795,11 +1870,11 @@ fn inline_of(
         {
             let (at, side, kind) = widgets[emitted].clone();
             let len = match &kind {
-                Ok(_) => 1,
-                Err(text) => utf16_len(text) as u32,
+                Ok((_, None)) => 1,
+                Ok((_, Some(text))) | Err(text) => utf16_len(text) as u32,
             };
             out.pieces.push(match kind {
-                Ok(class) => Piece::Widget { class },
+                Ok((class, text)) => Piece::Widget { class, text },
                 Err(text) => Piece::Composition { text },
             });
             out.map.runs.push(Run {
@@ -1851,6 +1926,11 @@ fn inline_of(
                         Some(link)
                     });
                     let n = (to - from) as u32;
+                    let drawn = inline
+                        .iter()
+                        .filter(|style| style.range.start <= from && style.range.end >= to)
+                        .find_map(|style| style.draw.as_deref());
+                    let piece = drawn.map_or(piece, |text| text.repeat(to - from));
                     out.map.runs.push(Run {
                         doc: from,
                         doc_len: to - from,
@@ -2073,9 +2153,11 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
         make_text().into_element()
     };
     let rects = sel_rv.watch_selection_rects(id);
+    let terminal = crate::terminal::is_terminal();
     let body = view()
         .relative()
         .child(selection_rects(sel_rv.clone(), rects))
+        .child((!terminal).then(|| hanging(sel_rv.clone(), item)))
         .child(text)
         .child(dynamic(move || {
             let current = sel_rv.external_outline.get();
@@ -2279,7 +2361,13 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                 let key = SharedString::from(format!("i{id}.{leaves}"));
                 leaf(rv, node, (id, offset), text, key, image_card && offset == 0)
             }
-            Piece::Widget { class } => view()
+            Piece::Widget { class, text: None } => view()
+                .app_class(class.map(SharedString::from))
+                .into_element(),
+            Piece::Widget {
+                class,
+                text: Some(shown),
+            } => text(shown)
                 .app_class(class.map(SharedString::from))
                 .into_element(),
             Piece::Composition { text: t } => {

@@ -29,7 +29,8 @@ use super::{
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
     session::{
-        EditorSession, NodeViews, ViewGeometry, ViewRequest, parse_paste, paste_transaction,
+        EditorSession, InputEvent, NodeViews, ViewGeometry, ViewRequest, parse_paste,
+        paste_transaction,
     },
     table::{TableGesture, TablePreview},
 };
@@ -1324,6 +1325,13 @@ impl Rv {
         if text.is_empty() || !self.editable() {
             return;
         }
+        if !self.session.guard(InputEvent::Text { text, composed }) {
+            self.insert_typed(text, composed);
+        }
+        self.session.guard(InputEvent::Done);
+    }
+
+    fn insert_typed(&self, text: &str, composed: bool) {
         let state = self.session.state();
         // At a gap cursor, the default textblock comes first (as
         // prosemirror-gapcursor's `beforeinput`), then the text.
@@ -1625,6 +1633,15 @@ impl Rv {
         if self.sink.borrow().composing {
             return;
         }
+        if self.editable() && self.session.guard(InputEvent::Key(event)) {
+            self.after_key(event);
+        } else {
+            self.handle_key(event);
+        }
+        self.session.guard(InputEvent::Done);
+    }
+
+    fn handle_key(&self, event: &KeyEvent) {
         let state = self.session.state();
         if let Some(node) = state.selection().as_node()
             && let Some(view) = self.node_view(node.node().ty().name())
@@ -2303,6 +2320,15 @@ impl Rv {
         if !self.editable() || (text.is_empty() && html.is_empty()) {
             return;
         }
+        if self.session.guard(InputEvent::Paste { text, html }) {
+            self.empty_sink();
+        } else {
+            self.handle_paste(text, html);
+        }
+        self.session.guard(InputEvent::Done);
+    }
+
+    fn handle_paste(&self, text: &str, html: &str) {
         let state = self.session.state();
         if let Some(slice) =
             state.some_prop(|p| p.clipboard_content_parser(&state, text, html, false))
@@ -2472,6 +2498,7 @@ impl Rv {
         await_mouse_release: bool,
     ) {
         self.cancel_completed_click();
+        let kept = self.session.guard(InputEvent::PointerDown { clicks });
         self.focus();
         self.goal_x.set(None);
         // A table's handle or grip: resizing, or selecting and moving a
@@ -2484,6 +2511,11 @@ impl Rv {
             return;
         }
         let Some(hit) = self.hit(at) else { return };
+        // The first click can change what is drawn under a resting pointer.
+        let hit = match (hit, self.session.state().selection().cursor()) {
+            (Hit::Text(_, side), Some(caret)) if kept => Hit::Text(caret.pos, side),
+            _ => hit,
+        };
         let mod_key = if apple_keys() {
             modifiers.cmd
         } else {
@@ -3284,6 +3316,11 @@ impl Rv {
     /// The press ended: a drag that moves the selection drops it where
     /// the drop cursor is, or selects as a press when it never moved.
     pub(crate) fn release(&self) {
+        self.end_pointer_gesture();
+        self.session.guard(InputEvent::PointerUp);
+    }
+
+    fn end_pointer_gesture(&self) {
         self.cancel_completed_click();
         if self.table_dragging() {
             return self.table_release();

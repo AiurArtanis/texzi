@@ -2,6 +2,10 @@
 
 按 Texzi 版本倒序。每条记录保留日期、变更前后身份、选择原因、影响面、核验和回退。每次筹备版本先按[复核流程](README.md)检查上游，再决定是否改锁。
 
+## 0.8.0 开发 · 2026-12-30
+
+- [#149](https://github.com/AiurArtanis/texzi/issues/149)、[#330](https://github.com/AiurArtanis/texzi/issues/330) 仍用 NSH 0.7.1 的同一修订，锁文件和包版本不变。本地补丁新增输入守卫、复制 HTML 钩子、直接导入已解析的 Markdown，以及光标处原文标记的绘制，登记在 [NSH 补丁说明](../vendor/nsh-base/TEXZI-PATCH.md)。守卫未注册时，富文本视图的行为与此前相同。升级 NSH 时按补丁说明逐项核对。回退时一并撤回 `rich_owner/live.rs`、`structure.rs`、`paste.rs` 的接线。
+
 ## 0.7.5 开发 · 2026-12-29
 
 - [#316](https://github.com/AiurArtanis/texzi/issues/316) 沿用 0.7.4 的 limu、limu-scene 0.2.2，修订 `62dec0109df66aa43c5c6ff23c31d83bb3fa8166`。可选 `mermaid-offline` 为六类图增加解析、布局预算与静态 SVG 校验，正式预览仍限流程、时序和思维导图。锁文件和生产依赖图不变。

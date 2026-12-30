@@ -477,6 +477,14 @@ pub trait PluginSpec: Send + Sync {
         slice
     }
 
+    /// Changes the HTML of copied or cut content before it is put on the
+    /// clipboard (each plugin's in turn). `slice` is the content as it was
+    /// selected, before `transform_copied`.
+    fn transform_copied_html(&self, state: &EditorState, slice: &Slice, html: String) -> String {
+        let _ = (state, slice);
+        html
+    }
+
     /// The plain text a copy of `slice` puts on the clipboard; the first
     /// plugin with one wins.
     fn clipboard_text_serializer(&self, state: &EditorState, slice: &Slice) -> Option<String> {

@@ -48,9 +48,9 @@ pub use self::{
     node_view::{MarkView, NodeView, NodeViewCx, NodeViewEvent},
     parts::{PartStyles, RichEditorClasses, RichEditorStyles},
     session::{
-        DispatchTransaction, EditorSession, EventListener, NodeViews, SESSION_TS_TYPE,
-        SessionEvent, SessionEventKind, SessionJs, Subscriber, SubscriptionId, ViewGeometry,
-        ViewRequest, set_session_js,
+        DispatchTransaction, EditorSession, EventListener, InputEvent, InputGuard, NodeViews,
+        SESSION_TS_TYPE, SessionEvent, SessionEventKind, SessionJs, Subscriber, SubscriptionId,
+        ViewGeometry, ViewRequest, set_session_js,
     },
 };
 use crate::rich_editor::state::EditorState;
@@ -347,6 +347,7 @@ pub fn clipboard_item_for_slice(
     mut slice: super::model::Slice,
 ) -> nsh_core::prelude::ClipboardItem {
     use super::formats::{DomSerializer, slice_to_text};
+    let selected = slice.clone();
     for plugin in state.plugins() {
         slice = plugin.transform_copied(state, slice);
     }
@@ -354,7 +355,11 @@ pub fn clipboard_item_for_slice(
     item.text = state
         .some_prop(|p| p.clipboard_text_serializer(state, &slice))
         .unwrap_or_else(|| slice_to_text(&slice));
-    item.html = Some(DomSerializer::from_schema(state.schema()).serialize_for_clipboard(&slice));
+    let mut html = DomSerializer::from_schema(state.schema()).serialize_for_clipboard(&slice);
+    for plugin in state.plugins() {
+        html = plugin.transform_copied_html(state, &selected, html);
+    }
+    item.html = Some(html);
     item
 }
 

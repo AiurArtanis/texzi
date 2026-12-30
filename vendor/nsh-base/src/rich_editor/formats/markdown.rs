@@ -163,6 +163,28 @@ impl MarkdownFormat {
         Ok(ast)
     }
 
+    /// Reads blocks that are parsed already into a document of `schema`.
+    pub fn import_mdast(
+        &self,
+        schema: &Schema,
+        nodes: &[mdast::Node],
+    ) -> Result<Node, FormatError> {
+        let reader = Reader {
+            schema,
+            names: &self.names,
+            depth: Cell::new(0),
+        };
+        let mut blocks = reader.blocks(nodes)?;
+        if blocks.is_empty() {
+            blocks.push(reader.node(&self.names.paragraph, Attrs::new(), Vec::new())?);
+        }
+        let top = schema.top_node_type();
+        let doc = reader.node(top.name(), Attrs::new(), blocks)?;
+        doc.check()
+            .map_err(|e| FormatError::Schema(e.to_string()))?;
+        Ok(doc)
+    }
+
     /// The node and mark types in `doc` that Markdown cannot express, by
     /// name, sorted: what writing `doc` loses besides attributes Markdown
     /// has no syntax for and whitespace it collapses.
@@ -214,20 +236,7 @@ impl DocFormat for MarkdownFormat {
             .parse_mdast(input, &markdown::ParseOptions::gfm())
             .map(Mdast)
             .map_err(|e| FormatError::Markdown(e.to_string()))?;
-        let reader = Reader {
-            schema,
-            names: &self.names,
-            depth: Cell::new(0),
-        };
-        let mut blocks = reader.blocks(root.children().map(Vec::as_slice).unwrap_or(&[]))?;
-        if blocks.is_empty() {
-            blocks.push(reader.node(&self.names.paragraph, Attrs::new(), Vec::new())?);
-        }
-        let top = schema.top_node_type();
-        let doc = reader.node(top.name(), Attrs::new(), blocks)?;
-        doc.check()
-            .map_err(|e| FormatError::Schema(e.to_string()))?;
-        Ok(doc)
+        self.import_mdast(schema, root.children().map(Vec::as_slice).unwrap_or(&[]))
     }
 
     fn serialize(&self, doc: &Node) -> Result<String, FormatError> {

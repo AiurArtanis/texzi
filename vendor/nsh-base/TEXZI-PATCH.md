@@ -354,3 +354,35 @@ scroll offset after the pointer geometry was measured (#309).
 
 Measure the pending rich reading destination in the existing secondary block
 window or a single offscreen text scope without moving the caret (#310).
+
+## Rich editor input guard (#149, #330)
+
+`EditorSession::set_input_guard` lets the application see each key, committed
+text, paste, press and release before the mounted view reads the state for
+it, and `Done` when the input is complete. The guard may change that state or
+take the input. Without a guard nothing changes. A taken second click keeps
+the caret of the first, because the first may have changed what is drawn
+below the pointer. Texzi writes structural keys, text and pastes to its one
+Markdown source there, so no rich document is built and mapped back. Exercise
+`quiet_input_tests` on changes to `Rv::key`, `Rv::text`, `Rv::paste` and
+`Rv::release`.
+
+`PluginSpec::transform_copied_html` runs after the clipboard HTML of a copied
+slice is written. Texzi adds the authored Markdown of the selection, so that
+a paste into another draft keeps its spelling (#326, #328, #334, #335).
+
+## Import of parsed Markdown (#129, #149)
+
+`MarkdownFormat::import_mdast` reads blocks that the application parsed
+already, with the same reader as `parse`. Each block is no longer written out
+and parsed again, which lost the context that decides tab-indented items.
+
+## Source shown at the caret (#330)
+
+Decorations can draw what a Markdown source shows around the caret without
+changing the document: `data-draw` on an inline decoration draws one UTF-16
+unit in place of each character, a widget's spec may have a `text`, and a
+node decoration may carry `data-marker` for a list item and `data-bar`,
+`data-bar-gap` and `data-label` for a textblock. Bar and label are absolute
+and take no pointer events, so the text keeps its place. Offsets in the
+shaped text are mapped by the existing runs. Check `rich_owner::live_marks`.
