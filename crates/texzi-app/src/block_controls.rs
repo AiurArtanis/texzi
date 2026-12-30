@@ -54,24 +54,7 @@ impl BlockControls {
         if &p.doc != state.doc() {
             return Err(crate::i18n::text("paragraph.contentChangedReopenParagraphStyle").into());
         }
-        let from = state.selection().resolved_from();
-        let to = state.selection().resolved_to();
-        if from.depth == 0
-            || !from.same_parent(to)
-            || !matches!(from.parent().ty().name(), "heading" | "paragraph")
-        {
-            return Err(crate::i18n::text("paragraph.placeTheCaretOrSelectionOrHeading").into());
-        }
-        let position = from.before(from.depth);
-        let mut base = 0;
-        let supported = p.blocks.iter().any(|block| {
-            let at = base;
-            base += block.node.node_size();
-            at == position && !block.opaque && &block.node == from.parent()
-        });
-        if !supported {
-            return Err(crate::i18n::text("paragraph.editTheParagraphStyleOfInSource").into());
-        }
+        let position = target(&state, &p)?;
         Ok((snapshot.revision, p, state, position))
     }
     pub fn begin(&self) -> Result<(), String> {
@@ -123,39 +106,6 @@ impl BlockControls {
         self.draft.borrow_mut().take();
         self.open.set(false);
     }
-    fn transaction(
-        state: &EditorState,
-        position: usize,
-        level: Option<u8>,
-    ) -> Result<Transaction, String> {
-        let old = state
-            .doc()
-            .node_at(position)
-            .ok_or(crate::i18n::text("paragraph.theCurrentParagraphChanged"))?;
-        let mut tr = state.tr();
-        if old.ty().name() == "heading" && level.is_some() {
-            tr.set_node_attribute(position, "level", serde_json::json!(level.unwrap()))
-                .map_err(|e| e.to_string())?;
-        } else {
-            let ty = state
-                .schema()
-                .node_type(if level.is_some() {
-                    "heading"
-                } else {
-                    "paragraph"
-                })
-                .ok_or(crate::i18n::text("paragraph.paragraphStylesAreNotEnabled"))?;
-            let mut attrs = old.attrs().clone();
-            attrs.remove("level");
-            if let Some(level) = level {
-                attrs.insert("level".into(), serde_json::json!(level));
-            }
-            tr.set_node_markup(position, Some(ty), Some(attrs), None)
-                .map_err(|e| e.to_string())?;
-        }
-        tr.set_origin(TransactionOrigin::User);
-        Ok(tr)
-    }
     pub fn apply_level(&self, level: Option<u8>) -> Result<(), String> {
         if level.is_some_and(|n| !(1..=6).contains(&n)) {
             return Err(crate::i18n::text("paragraph.chooseAHeadingLevelFromToH6").into());
@@ -187,7 +137,7 @@ impl BlockControls {
         if actual != level {
             // Reject an unrepresentable style before dispatching anything to
             // Owner/Store. Existing source-seam and raw-block guards stay intact.
-            let preview = Self::transaction(&state, position, level)?;
+            let preview = transaction(&state, position, level)?;
             let (next, applied) = state
                 .apply_transaction(preview)
                 .map_err(|e| e.to_string())?;
@@ -204,7 +154,7 @@ impl BlockControls {
             self.gate.status.set(String::new());
             self.gate
                 .session()
-                .dispatch(Self::transaction(&state, position, level)?)
+                .dispatch(transaction(&state, position, level)?)
                 .map_err(|e| e.to_string())?;
             let status = self.gate.status.get();
             if !status.is_empty() {
@@ -221,6 +171,63 @@ impl BlockControls {
             self.gate.status.set(error);
         }
     }
+}
+
+/// The one paragraph or heading that holds the whole selection.
+pub(crate) fn target(state: &EditorState, projection: &Projection) -> Result<usize, String> {
+    let from = state.selection().resolved_from();
+    let to = state.selection().resolved_to();
+    if from.depth == 0
+        || !from.same_parent(to)
+        || !matches!(from.parent().ty().name(), "heading" | "paragraph")
+    {
+        return Err(crate::i18n::text("paragraph.placeTheCaretOrSelectionOrHeading").into());
+    }
+    let position = from.before(from.depth);
+    let mut base = 0;
+    let supported = projection.blocks.iter().any(|block| {
+        let at = base;
+        base += block.node.node_size();
+        at == position && !block.opaque && &block.node == from.parent()
+    });
+    if !supported {
+        return Err(crate::i18n::text("paragraph.editTheParagraphStyleOfInSource").into());
+    }
+    Ok(position)
+}
+
+pub(crate) fn transaction(
+    state: &EditorState,
+    position: usize,
+    level: Option<u8>,
+) -> Result<Transaction, String> {
+    let old = state
+        .doc()
+        .node_at(position)
+        .ok_or(crate::i18n::text("paragraph.theCurrentParagraphChanged"))?;
+    let mut tr = state.tr();
+    if let Some(level) = level.filter(|_| old.ty().name() == "heading") {
+        tr.set_node_attribute(position, "level", serde_json::json!(level))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let ty = state
+            .schema()
+            .node_type(if level.is_some() {
+                "heading"
+            } else {
+                "paragraph"
+            })
+            .ok_or(crate::i18n::text("paragraph.paragraphStylesAreNotEnabled"))?;
+        let mut attrs = old.attrs().clone();
+        attrs.remove("level");
+        if let Some(level) = level {
+            attrs.insert("level".into(), serde_json::json!(level));
+        }
+        tr.set_node_markup(position, Some(ty), Some(attrs), None)
+            .map_err(|e| e.to_string())?;
+    }
+    tr.set_origin(TransactionOrigin::User);
+    Ok(tr)
 }
 
 pub fn dialog(controls: Rc<BlockControls>, focus: Rc<dyn Fn()>) -> impl IntoElement {
@@ -537,7 +544,7 @@ mod tests {
                 );
                 assert_eq!(expected_projection.source_position(rich), Some(byte));
             }
-            let preview = BlockControls::transaction(&state, 0, Some(3)).unwrap();
+            let preview = transaction(&state, 0, Some(3)).unwrap();
             let (preview, _) = state.apply_transaction(preview).unwrap();
             assert_eq!(
                 &expected_projection.doc,

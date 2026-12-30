@@ -143,18 +143,16 @@ const ALIASES: &[(&str, &str)] = &[
     ("editor-syntax-quote", "syn-str"),
 ];
 
-// The outline swatch always uses the prose hue. At label size only
-// light H1/H2 require a different ink. H6 ends the palette. The legacy
-// display-only H7 token keeps the same endpoint.
+// Prose hue and label ink of one heading level. The outline swatch always uses
+// the prose hue. Markdown headings and both ladders end at H6.
 pub(super) fn heading_tokens(level: u8) -> (&'static str, &'static str) {
     match level {
         1 => ("syn-h1", "outline-h1"),
         2 => ("syn-h2", "outline-h2"),
-        3 => ("syn-h3", "syn-h3"),
-        4 => ("syn-h4", "syn-h4"),
-        5 => ("syn-h5", "syn-h5"),
-        6 => ("syn-h6", "syn-h6"),
-        7 => ("syn-h7", "syn-h7"),
+        3 => ("syn-h3", "outline-h3"),
+        4 => ("syn-h4", "outline-h4"),
+        5 => ("syn-h5", "outline-h5"),
+        6 => ("syn-h6", "outline-h6"),
         _ => ("ink-1", "ink-1"),
     }
 }
@@ -290,7 +288,7 @@ fn build_palette(id: PaletteId) -> Tokens {
         .color("selection")
         .unwrap_or_else(|| required(&palette, "primary").opacity(0.22));
     let selected = required(&palette, "selected-text");
-    for level in 1..=7 {
+    for level in 1..=6 {
         let (large, small) = heading_tokens(level);
         let normal = required(&palette, large);
         let calibrated = required(&palette, small);
@@ -884,9 +882,12 @@ impl SystemVisuals {
                         "syn-h4",
                         "syn-h5",
                         "syn-h6",
-                        "syn-h7",
                         "outline-h1",
                         "outline-h2",
+                        "outline-h3",
+                        "outline-h4",
+                        "outline-h5",
+                        "outline-h6",
                         "syn-type",
                         "syn-del",
                         "seam",
@@ -932,7 +933,7 @@ impl SystemVisuals {
                     palette.set_color(name, rgb(color).into());
                 }
             }
-            for level in 1..=7 {
+            for level in 1..=6 {
                 palette.set_color(&format!("rich-selected-h{level}"), rgb(system.text).into());
             }
             for (alias, name) in ALIASES {
@@ -1167,24 +1168,54 @@ mod tests {
 
     #[test]
     fn heading_hues_and_outline_inks_across_themes_and_states() {
-        let ribbon = PaletteId::SoftRibbon;
-        assert_eq!(
-            palette_sample(ribbon, "syn-h1"),
-            AdaptiveColor::rgb(0xcf7450, 0xf5cbb6)
-        );
-        for (id, light, dark) in [
-            (PaletteId::SoftRibbon, 0x3d4c85, 0xafc5f0),
-            (PaletteId::IndigoSea, 0x28336b, 0xbcc7eb),
-            (PaletteId::AutumnGlow, 0x3a4e48, 0xb6c8be),
-            (PaletteId::BurgundyAmber, 0x4a2a52, 0xccb8da),
-            (PaletteId::MistWhite, 0x3a3f48, 0xd4dbe4),
+        // H1 to H6: light prose, dark prose and outline, light outline.
+        for (id, prose, night, outline) in [
+            (
+                PaletteId::SoftRibbon,
+                [0xcf7450, 0xc45c5f, 0xb04972, 0xa44b91, 0x8f51ac, 0x755cc0],
+                [0xf5cbb6, 0xfebfb9, 0xfeb5c9, 0xf5afdf, 0xdfb0f4, 0xc1b4ff],
+                [0xa24b27, 0xa84348, 0xa64069, 0x9c4389, 0x884aa5, 0x6d53b6],
+            ),
+            (
+                PaletteId::IndigoSea,
+                [0x1f8782, 0x1a7698, 0x1a61a8, 0x324ab7, 0x343d91, 0x28336b],
+                [0x78e6dc, 0x7bd5f3, 0x88c0fe, 0x9ea9ff, 0xb4b1f4, 0xbcc7eb],
+                [0x00726e, 0x096e8f, 0x1a61a8, 0x324ab7, 0x343d91, 0x28336b],
+            ),
+            (
+                PaletteId::AutumnGlow,
+                [0xbf6a28, 0x996b1e, 0x71681d, 0x416b35, 0x256357, 0x3a4e48],
+                [0xf7c78e, 0xddd38c, 0xb5d796, 0x91d4ae, 0x89ccc6, 0xb6c8be],
+                [0xa05104, 0x8a5d05, 0x70671c, 0x416b35, 0x256357, 0x3a4e48],
+            ),
+            (
+                PaletteId::BurgundyAmber,
+                [0xbd6818, 0xb3482c, 0xa02c41, 0x861f58, 0x65286e, 0x4a2a52],
+                [0xfaca7d, 0xf9b186, 0xfb9fa4, 0xed98c8, 0xcda4e7, 0xccb8da],
+                [0x9a5001, 0xab4124, 0xa02c41, 0x861f58, 0x65286e, 0x4a2a52],
+            ),
+            (
+                PaletteId::MistWhite,
+                [0x3b7394, 0x3e678d, 0x435a83, 0x495273, 0x4c535f, 0x3a3f48],
+                [0xa4d2ee, 0xa6c6ec, 0xb4bce6, 0xbec4de, 0xc6ced8, 0xd4dbe4],
+                [0x346c8d, 0x3e678d, 0x435a83, 0x495273, 0x4c535f, 0x3a3f48],
+            ),
         ] {
-            let endpoint = AdaptiveColor::rgb(light, dark);
-            for level in [6, 7] {
+            for level in 1..=6 {
                 let (swatch, label) = heading_tokens(level);
-                assert_eq!(palette_sample(id, swatch), endpoint);
-                assert_eq!(palette_sample(id, label), endpoint);
+                let at = level as usize - 1;
+                assert_eq!(
+                    palette_sample(id, swatch),
+                    AdaptiveColor::rgb(prose[at], night[at])
+                );
+                assert_eq!(
+                    palette_sample(id, label),
+                    AdaptiveColor::rgb(outline[at], night[at])
+                );
             }
+            assert_eq!(heading_tokens(7), ("ink-1", "ink-1"));
+            assert!(palette_tokens(id).color("syn-h7").is_none());
+            assert!(palette_tokens(id).color("rich-selected-h7").is_none());
             for dark in [false, true] {
                 let get = |name| {
                     let pair = palette_sample(id, name);
@@ -1217,8 +1248,8 @@ mod tests {
                     if ink.contrast_ratio(highlight) >= 4.5 {
                         assert_eq!(selected_ink, ink);
                     }
-                    assert_eq!(ink == text, dark || level > 2);
-                    for surface in [bg, bg.blend(active), bg.blend(over)] {
+                    assert!(!dark || ink == text);
+                    for surface in [bg, bg.blend(active), bg.blend(over), bg.blend(current)] {
                         assert!(
                             text.contrast_ratio(surface) >= 4.5,
                             "{id:?} H{level} outline dark={dark}"
@@ -1228,12 +1259,11 @@ mod tests {
                         // The approved large-text threshold is on paper only.
                         assert!(ink.contrast_ratio(bg) >= 3.0, "{id:?} H{level}");
                     } else {
-                        for surface in [bg, bg.blend(active), bg.blend(current)] {
-                            assert!(
-                                ink.contrast_ratio(surface) >= 4.5,
-                                "{id:?} H{level} prose dark={dark}"
-                            );
-                        }
+                        // No active-line fill is painted behind prose titles.
+                        assert!(
+                            ink.contrast_ratio(bg) >= 4.5,
+                            "{id:?} H{level} prose dark={dark}"
+                        );
                     }
                 }
             }
@@ -1523,12 +1553,14 @@ mod tests {
                 "syn-h4",
                 "syn-h5",
                 "syn-h6",
-                "syn-h7",
                 "rich-selected-h1",
                 "rich-selected-h6",
-                "rich-selected-h7",
                 "outline-h1",
                 "outline-h2",
+                "outline-h3",
+                "outline-h4",
+                "outline-h5",
+                "outline-h6",
                 "syn-type",
                 "syn-del",
                 "stroke-control",

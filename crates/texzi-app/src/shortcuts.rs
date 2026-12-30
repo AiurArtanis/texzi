@@ -83,7 +83,10 @@ pub fn defaults() -> &'static Map {
             "texzi.help.about",
             "texzi.appearance.light",
             "texzi.appearance.dark",
-        ] {
+        ]
+        .into_iter()
+        .chain(crate::rich_commands::HEADINGS)
+        {
             map.entry(id).or_default();
         }
         map
@@ -240,6 +243,24 @@ impl Shortcuts {
 mod tests {
     use super::*;
     use crate::settings::{BLITZ_SHORTCUT, Settings};
+
+    #[test]
+    fn heading_commands_are_bindable_and_leave_every_default_chord_alone() {
+        for id in crate::rich_commands::HEADINGS {
+            assert!(defaults()[id].is_empty());
+            assert!(allowed(id, "ctrl+alt+1"));
+            let command = native_menu::commands()
+                .into_iter()
+                .find(|command| command.id == id)
+                .unwrap();
+            assert!(command.keys.is_empty());
+        }
+        for (at, group) in GROUPS.iter().enumerate() {
+            assert_eq!(defaults()[group], [format!("ctrl+{}", at + 1)]);
+        }
+        assert!(!defaults().contains_key("texzi.markdown.heading7"));
+    }
+
     #[test]
     fn custom_shortcuts_disk_roundtrip_failure_and_concurrent_settings() {
         let runtime = nsh_core::element::Runtime::default();

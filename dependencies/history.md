@@ -5,6 +5,8 @@
 ## 0.8.0 开发 · 2026-12-30
 
 - [#347](https://github.com/AiurArtanis/texzi/issues/347) 本地 Windows 适配器的打开、文件夹、图片和保存对话框加上 `FOS_NOCHANGEDIR`，进程的工作目录不再停在所选文件夹。[补丁说明](../vendor/nsh-platform-windows/TEXZI-PATCH.md)的 SHA-256 从 `8a47be19cf881a4adfa35525734726761e69e82ffca549c33e40427ad078cb46` 更新为 `b45b61810788312e85d04a42941b8ebf0632cf84cb21fbaa86b4286369319250`，NSH 修订和依赖图不变。回退时同时还原 `file_requests.rs`、`picker.rs` 和补丁说明。
+- [#338](https://github.com/AiurArtanis/texzi/issues/338) 标题色阶改为五套明暗主题各六级，移除 `syn-h7`。`v050-palettes.json` 的 SHA-256 从 `6f1912d551f65b8173062bbc78e244508188f1a515a4ccdfe0145a2412f4dcd7` 更新为 `cbeeaa4bb6ed77689296ab46af462806e995619041752a9a591ea3d525aaab61`。色值由 `origami::` 测试逐项核对，并复核纸面对比度。回退色板时须一并还原标题级数和大纲范围迁移。
+- 离线执行 `--write` 只变更以上两项，再以 `--check` 核验。
 
 ## 0.7.5 开发 · 2026-12-29
 

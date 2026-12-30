@@ -190,7 +190,7 @@ pub fn definition(id: &str) -> &'static Value {
     ) {
         static LISTS: OnceLock<Value> = OnceLock::new();
         return &LISTS.get_or_init(||json!({
-            OUTLINE_RANGE:{"id":OUTLINE_RANGE,"category":"Markdown","type":"range","name":"大纲层级","description":"限定大纲可显示的标题范围。H7 为扩展显示预留，Markdown 标题最高为 H6。","scope":["user"],"default":[1,5]},
+            OUTLINE_RANGE:{"id":OUTLINE_RANGE,"category":"Markdown","type":"range","name":"大纲层级","description":"限定大纲可显示的标题范围。默认显示 H1–H5，最深到 H6。","scope":["user"],"default":[1,5]},
             HEADING_NUMBERS:{"id":HEADING_NUMBERS,"category":"Markdown","type":"boolean","name":"标题编号","description":"按标题树在富文本和大纲中显示编号，不写入原文。","scope":["user"],"default":false,"options":[{"value":false,"label":"off"},{"value":true,"label":"on"}]},
             FIT_TABLES:{"id":FIT_TABLES,"category":"Markdown","type":"boolean","name":"宽表优先折行","description":"在正文宽度内分配列宽，放不下时仅表格可横滚。关闭后按内容分配列宽。","scope":["user"],"default":true,"options":[{"value":false,"label":"off"},{"value":true,"label":"on"}]},
             LIST_SPACING:{"id":LIST_SPACING,"category":"Markdown","type":"enum","name":"富文本间距","description":"调整段落、列表项和列表续行间距，不增删原文空行。","scope":["user"],"default":"moderate","apply":"立即生效","options":[{"value":"moderate","label":"适中（默认）"},{"value":"compact","label":"紧凑"},{"value":"loose","label":"松散"}]},
@@ -322,7 +322,17 @@ pub(super) fn outline_range(value: &Value) -> Option<(u8, u8)> {
         return None;
     };
     let (lo, hi) = (lo.as_u64()?, hi.as_u64()?);
-    (1 <= lo && lo <= hi && hi <= 7).then_some((lo as u8, hi as u8))
+    (1 <= lo && lo <= hi && hi <= 6).then_some((lo as u8, hi as u8))
+}
+
+// Versions before 0.8 stored H7 as the last level. Read those ranges up to H6
+// and leave the file alone until this setting is next changed.
+fn legacy_outline_range(id: &str, value: &Value) -> Option<Value> {
+    let [lo, hi] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let (lo, hi) = (lo.as_u64()?, hi.as_u64()?);
+    (id == OUTLINE_RANGE && 1 <= lo && lo <= hi && hi == 7).then(|| json!([lo.min(6), 6]))
 }
 
 fn validate(id: &str, value: &Value) -> bool {
@@ -485,6 +495,9 @@ fn stored_value(id: &str, value: &Value) -> Option<Value> {
     }
     if id == MARKDOWN_COMMAND_TRIGGER && legacy_command_trigger(value) {
         return Some(json!(DOT_OR_BACKTICK));
+    }
+    if let Some(range) = legacy_outline_range(id, value) {
+        return Some(range);
     }
     (!value.is_null() && validate(id, value)).then(|| value.clone())
 }
@@ -988,6 +1001,44 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_h7_outline_range_reads_as_h6_without_rewriting_the_file() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-outline-migration-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let mut template = empty();
+        change(&mut template, FONT_SIZE, None, Some(json!(18))).unwrap();
+        for (stored, read, origin) in [
+            (json!([1, 5]), json!([1, 5]), "用户"),
+            (json!([2, 7]), json!([2, 6]), "用户"),
+            (json!([6, 7]), json!([6, 6]), "用户"),
+            (json!([7, 7]), json!([6, 6]), "用户"),
+            (json!([5, 2]), json!([1, 5]), "默认"),
+            (json!([0, 7]), json!([1, 5]), "默认"),
+            (json!([2, 8]), json!([1, 5]), "默认"),
+            (json!([1.5, 7]), json!([1, 5]), "默认"),
+            (json!(["2", "7"]), json!([1, 5]), "默认"),
+        ] {
+            let mut data = template.clone();
+            change(&mut data, OUTLINE_RANGE, None, Some(stored.clone())).unwrap();
+            let bytes = serde_json::to_vec(&data).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let prefs = Settings::with_path(Some(path.clone()));
+            assert_eq!(prefs.effective(OUTLINE_RANGE, None), (read, origin));
+            assert_eq!(prefs.effective(FONT_SIZE, None).0, json!(18));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            // Another setting keeps the stored range as it was written.
+            assert!(prefs.apply(FIT_TABLES, None, Some(json!(false))));
+            let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["user"][OUTLINE_RANGE], stored);
+            assert_eq!(saved["user"][FONT_SIZE], json!(18));
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn automatic_markdown_spacing_defaults_off_and_persists_as_a_user_preference() {
         let runtime = nsh_core::element::Runtime::default();
         let _entered = runtime.enter();
@@ -1097,6 +1148,9 @@ mod tests {
         for bad in [
             json!([0, 2]),
             json!([2, 8]),
+            json!([2, 7]),
+            json!([7, 7]),
+            json!([1.5, 4]),
             json!([4, 3]),
             json!([1, 2, 3]),
             json!(1),
@@ -1104,7 +1158,7 @@ mod tests {
         ] {
             assert!(!prefs.apply(OUTLINE_RANGE, None, Some(bad)));
         }
-        assert!(prefs.apply(OUTLINE_RANGE, None, Some(json!([7, 7]))));
+        assert!(prefs.apply(OUTLINE_RANGE, None, Some(json!([6, 6]))));
         assert!(prefs.apply(OUTLINE_RANGE, None, None));
         assert_eq!(prefs.effective(OUTLINE_RANGE, None).0, json!([1, 5]));
         for (id, default, changed) in [

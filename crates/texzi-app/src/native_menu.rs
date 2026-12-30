@@ -247,6 +247,18 @@ fn bundled_commands() -> Vec<Command> {
             keys: vec!["Ctrl+Enter".into()],
         },
     ]);
+    commands.extend(
+        crate::rich_commands::HEADINGS
+            .iter()
+            .zip(1..)
+            .map(|(id, level): (_, u8)| Command {
+                id: (*id).into(),
+                name: format!("设为 H{level} 标题"),
+                group: "Markdown".into(),
+                keywords: vec![format!("H{level} heading{level} 标题{level}")],
+                keys: vec![],
+            }),
+    );
     commands
 }
 

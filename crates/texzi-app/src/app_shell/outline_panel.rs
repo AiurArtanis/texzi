@@ -2407,6 +2407,59 @@ mod tests {
     }
 
     #[test]
+    fn outline_folds_below_600_and_returns_without_overflow_at_335_in_high_contrast() {
+        const GROUP: &str = "texzi.editor.accessory.group";
+        const SURFACE: &str = "texzi.editor.accessory.surface";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        LONG_OUTLINE.set(false);
+        let wide = size(px(1030.0), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, wide);
+        let mut tokens = crate::origami::initial_tokens();
+        tokens.set_number("workbench-high-contrast", 1.0);
+        tokens.set_number("workbench-border", 1.5);
+        tokens.set_number("shell-border", 1.5);
+        core.set_tokens(tokens);
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: wide,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<OutlineLayoutFixture>(|| ()));
+        let mut mounted = Mounted::default();
+        mounted.wait_for_label(&mut core, "H1 第一章");
+        for (width, shown) in [(1030.0, 1), (599.0, 0), (1030.0, 1), (335.0, 0)] {
+            core.set_viewport(size(px(width), px(420.0)));
+            mounted.settle(&mut core);
+            assert_eq!(mounted.count(SURFACE), shown, "window width {width}");
+        }
+        mounted.press(&mut core, "文档大纲");
+        let group = core.measure(mounted.anchor(GROUP)).unwrap();
+        let (left, right) = (group.page.x.0, group.page.x.0 + group.frame.size.width.0);
+        assert!(right <= 335.0);
+        let panel = mounted.anchor(SURFACE);
+        let mut inside = 0;
+        for &id in mounted.parents.keys() {
+            let mut at = Some(id);
+            while at.is_some_and(|id| id != panel) {
+                at = at.and_then(|id| mounted.parents.get(&id).copied());
+            }
+            let Some(rect) = at.and_then(|_| core.measure(id)) else {
+                continue;
+            };
+            inside += 1;
+            let (start, end) = (rect.page.x.0, rect.page.x.0 + rect.frame.size.width.0);
+            assert!(start >= left - 0.5 && end <= right + 0.5, "{rect:?}");
+        }
+        assert!(inside > 10, "measured {inside} nodes");
+        core.set_viewport(wide);
+        mounted.settle(&mut core);
+        assert_eq!(mounted.count(SURFACE), 1);
+    }
+
+    #[test]
     fn floating_outline_fits_short_content_and_uses_a_non_reflowing_ruler_when_narrow() {
         const GROUP: &str = "texzi.editor.accessory.group";
         const SURFACE: &str = "texzi.editor.accessory.surface";

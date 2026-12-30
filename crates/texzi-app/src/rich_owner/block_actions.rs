@@ -130,7 +130,7 @@ fn available(o: &RichOwner, action: Action) -> bool {
     if sel.empty() {
         return match action {
             Action::AddBelow(SlashKind::Text) => false,
-            Action::AddBelow(SlashKind::Heading(level)) => (1..=5).contains(&level),
+            Action::AddBelow(SlashKind::Heading(level)) => (1..=6).contains(&level),
             Action::AddBelow(_) => true,
             _ => false,
         };
@@ -148,13 +148,13 @@ fn available(o: &RichOwner, action: Action) -> bool {
             Action::Copy => true,
             Action::AddBelow(kind) => {
                 sel.resolved_from().depth == 0
-                    && !matches!(kind, SlashKind::Heading(n) if !(1..=5).contains(&n))
+                    && !matches!(kind, SlashKind::Heading(n) if !(1..=6).contains(&n))
             }
             Action::Paragraph => sel.resolved_from().depth == 0 && b.node.ty().name() == "heading",
             Action::Heading(n) => {
                 sel.resolved_from().depth == 0
                     && b.node.ty().name() == "heading"
-                    && (1..=5).contains(&n)
+                    && (1..=6).contains(&n)
                     && b.node.attrs().get("level").and_then(|v| v.as_u64()) != Some(n.into())
             }
             Action::Cut | Action::Delete => {
@@ -165,7 +165,7 @@ fn available(o: &RichOwner, action: Action) -> bool {
     }
     match action {
         Action::Paragraph | Action::Outdent => false,
-        Action::Heading(n) | Action::AddBelow(SlashKind::Heading(n)) => (1..=5).contains(&n),
+        Action::Heading(n) | Action::AddBelow(SlashKind::Heading(n)) => (1..=6).contains(&n),
         Action::Indent => {
             i > 0
                 && projection.blocks.get(i - 1).is_some_and(|p| {
