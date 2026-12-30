@@ -100,6 +100,9 @@ impl Session {
             staged: page.staged,
         }))
     }
+    pub(super) fn release(&self) {
+        self.book.release();
+    }
     fn dirty(&self) -> bool {
         self.source.track();
         self.staged || self.source.is_dirty().unwrap_or(true)

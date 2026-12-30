@@ -2,6 +2,10 @@
 
 按 Texzi 版本倒序。每条记录保留日期、变更前后身份、选择原因、影响面、核验和回退。每次筹备版本先按[复核流程](README.md)检查上游，再决定是否改锁。
 
+## 0.8.0 开发 · 2026-12-30
+
+- [#347](https://github.com/AiurArtanis/texzi/issues/347) 本地 Windows 适配器的打开、文件夹、图片和保存对话框加上 `FOS_NOCHANGEDIR`，进程的工作目录不再停在所选文件夹。[补丁说明](../vendor/nsh-platform-windows/TEXZI-PATCH.md)的 SHA-256 从 `8a47be19cf881a4adfa35525734726761e69e82ffca549c33e40427ad078cb46` 更新为 `b45b61810788312e85d04a42941b8ebf0632cf84cb21fbaa86b4286369319250`，NSH 修订和依赖图不变。回退时同时还原 `file_requests.rs`、`picker.rs` 和补丁说明。
+
 ## 0.7.5 开发 · 2026-12-29
 
 - [#316](https://github.com/AiurArtanis/texzi/issues/316) 沿用 0.7.4 的 limu、limu-scene 0.2.2，修订 `62dec0109df66aa43c5c6ff23c31d83bb3fa8166`。可选 `mermaid-offline` 为六类图增加解析、布局预算与静态 SVG 校验，正式预览仍限流程、时序和思维导图。锁文件和生产依赖图不变。

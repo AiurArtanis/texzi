@@ -754,6 +754,7 @@ struct Shell {
     quick_all_miss: Signal<bool>,
     quick_generation: Cell<u64>,
     link_index_epoch: Cell<u64>,
+    link_scans: RefCell<HashMap<u64, std::sync::Weak<link_completion::Scan>>>,
     quick_focus_origin: RefCell<Option<QuickFocusOrigin>>,
     quick_command: ComponentRef<nsh_base::Command>,
     quick_composing: Signal<bool>,
@@ -791,6 +792,8 @@ struct Shell {
     checking_file_locations: Cell<bool>,
     polling_contents: Cell<bool>,
     disk_checks: RefCell<HashMap<u64, external_change::Check>>,
+    disk_reads: RefCell<HashMap<u64, Arc<external_change::Reading>>>,
+    closed_file_locations: RefCell<HashMap<u64, file_location::ClosedLocation>>,
     writing_modes: writing_modes::State,
     split_down: Signal<bool>,
     preferred_split: Signal<bool>,
@@ -1320,6 +1323,7 @@ impl Shell {
             quick_all_miss: signal(false),
             quick_generation: Cell::new(0),
             link_index_epoch: Cell::new(0),
+            link_scans: RefCell::default(),
             quick_focus_origin: RefCell::new(None),
             quick_command: component_ref(),
             quick_composing: signal(false),
@@ -1357,6 +1361,8 @@ impl Shell {
             checking_file_locations: Cell::new(false),
             polling_contents: Cell::new(false),
             disk_checks: RefCell::default(),
+            disk_reads: RefCell::default(),
+            closed_file_locations: RefCell::default(),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
             preferred_split: signal(false),
@@ -1501,6 +1507,7 @@ impl Shell {
                 if changed {
                     quick.cancel_quick(false);
                     quick.limited_scan.take();
+                    quick.cancel_link_scans(|_| true);
                     quick.quick_files.set(vec![]);
                     quick.quick_notice.set(SearchStatus::default());
                     quick.quick_origin.set(root.clone());
@@ -1520,6 +1527,13 @@ impl Shell {
                     quick.quick_composing.set(false);
                 }
             });
+        });
+        // Tabs also leave through drag handoff and pane changes.
+        let files = Rc::downgrade(&s);
+        effect(move || {
+            let Some(shell) = files.upgrade() else { return };
+            let _ = shell.docs.get();
+            untracked(|| shell.release_closed_files());
         });
         s.add_blank();
         let mut attributes = WindowAttributes::default();
@@ -1956,6 +1970,78 @@ impl Shell {
         self.notice.set(String::new());
     }
 
+    /// Let go of every file that no tab shows any more. Windows blocks a rename
+    /// of any folder above an open file, so the last tab to close must release
+    /// its handles before it returns, not at the next background check.
+    fn release_closed_files(&self) {
+        let is_open = |id: &u64| {
+            self.docs
+                .with_untracked(|docs| docs.iter().any(|doc| doc.id == *id))
+        };
+        let closed = self.closed.borrow();
+        let reopenable = |id: &u64| {
+            closed
+                .iter()
+                .any(|entry| matches!(entry, ClosedTab::Document(doc) if doc.id == *id))
+        };
+        let mut remembered = self.closed_file_locations.borrow_mut();
+        self.tracked_file_locations
+            .borrow_mut()
+            .retain(|id, entry| {
+                if is_open(id) {
+                    return true;
+                }
+                let location = entry.pinned.close(&entry.path);
+                if reopenable(id) {
+                    remembered.insert(*id, location);
+                }
+                false
+            });
+        remembered.retain(|id, _| reopenable(id));
+        for (_, check) in self
+            .disk_checks
+            .borrow_mut()
+            .extract_if(|id, _| !is_open(id))
+        {
+            check.close();
+        }
+        for (_, reading) in self
+            .disk_reads
+            .borrow_mut()
+            .extract_if(|id, _| !is_open(id))
+        {
+            reading.revoke();
+        }
+        self.cancel_link_scans(|id| !is_open(id));
+    }
+
+    fn cancel_link_scans(&self, ended: impl Fn(&u64) -> bool) {
+        for (_, scan) in self.link_scans.borrow_mut().extract_if(|id, _| ended(id)) {
+            if let Some(scan) = scan.upgrade() {
+                scan.cancel();
+            }
+        }
+    }
+
+    /// Bind a reopened tab to its file again. Its folder may have been renamed
+    /// since it closed. Never recreate the old path or adopt another file.
+    fn restore_file_location(self: &Rc<Self>, doc: &Rc<Document>) {
+        let Some(old) = doc.path.get() else { return };
+        let location = self.closed_file_locations.borrow_mut().remove(&doc.id);
+        let path = match location {
+            Some(location) => match location.resolve() {
+                Some(path) => path,
+                None => return,
+            },
+            None => old.clone(),
+        };
+        if path != old {
+            bookmarks::moved(self, &old, &path);
+            self.bind_saved_path(doc, &path);
+        }
+        self.pin_file_location(doc.id, &path);
+    }
+
     fn pin_file_location(&self, id: u64, path: &Path) {
         let mut locations = self.tracked_file_locations.borrow_mut();
         match file_location::FileLocation::pin(path) {
@@ -1998,23 +2084,13 @@ impl Shell {
         {
             return;
         }
-        let docs = self.docs.get();
-        let retained = self.closed.borrow();
-        let mut tracked = self.tracked_file_locations.borrow_mut();
-        let is_open = |id| docs.iter().any(|doc| doc.id == id);
-        tracked.retain(|id, _| {
-            is_open(*id)
-                || retained
-                    .iter()
-                    .any(|entry| matches!(entry, ClosedTab::Document(doc) if doc.id == *id))
-        });
-        let inputs: Vec<_> = tracked
+        self.release_closed_files();
+        let inputs: Vec<_> = self
+            .tracked_file_locations
+            .borrow()
             .iter()
-            .filter(|(id, _)| is_open(**id))
             .map(|(&id, entry)| (id, entry.path.clone(), entry.pinned.clone()))
             .collect();
-        drop(tracked);
-        drop(retained);
         if inputs.is_empty() {
             return;
         }
@@ -3306,12 +3382,8 @@ impl Shell {
                     doc.gate.to_source();
                 }
                 let id = doc.id;
-                if let Some(path) = doc.path.get()
-                    && !self.tracked_file_locations.borrow().contains_key(&id)
-                {
-                    self.pin_file_location(id, &path);
-                }
-                self.docs.update(|docs| docs.push(doc));
+                self.docs.update(|docs| docs.push(doc.clone()));
+                self.restore_file_location(&doc);
                 self.activate_primary(id);
                 self.restore_editor_focus();
             }
@@ -3335,7 +3407,6 @@ impl Shell {
         self.remove_tab(id, CloseHistory::Remember);
     }
     fn remove_tab(&self, id: u64, history: CloseHistory) {
-        let remember_location = matches!(history, CloseHistory::Remember);
         if self
             .recovery_split
             .borrow()
@@ -3375,9 +3446,7 @@ impl Shell {
                 }
             }
         });
-        if !remember_location {
-            self.tracked_file_locations.borrow_mut().remove(&id);
-        }
+        self.release_closed_files();
         if self.active.get() == id {
             self.active
                 .set(self.docs.with(|ds| ds.last().map_or(0, |d| d.id)));

@@ -64,8 +64,8 @@ pub(super) struct Entry {
     pub folder: bool,
     id: FileIdentity,
     // Shared-delete witness prevents an id being recycled while an inline
-    // prompt, pending menu or clipboard entry still names this object.
-    _witness: Arc<File>,
+    // prompt or pending menu still names this object.
+    _witness: Option<Arc<File>>,
 }
 impl PartialEq for Entry {
     fn eq(&self, other: &Self) -> bool {
@@ -94,8 +94,17 @@ impl Entry {
             path: canonical,
             folder,
             id: FileIdentity::of(&f)?,
-            _witness: Arc::new(f),
+            _witness: Some(Arc::new(f)),
         })
+    }
+    /// Keep the object's name and identity but not its handle. A clipboard entry
+    /// can outlive every tab, and an open child blocks a rename of its folders.
+    /// Every use still compares the identity through hold.
+    pub fn unpinned(self) -> Self {
+        Self {
+            _witness: None,
+            ..self
+        }
     }
     fn hold(&self, access: u32) -> io::Result<File> {
         let f = handle(&self.path, self.folder, access, SHARE)?;

@@ -7,9 +7,10 @@ use std::{
     collections::BTreeSet,
     fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom},
+    ops::{Deref, DerefMut},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::SystemTime,
@@ -43,9 +44,20 @@ pub enum Position {
 }
 
 pub struct FileSource {
-    file: Mutex<File>,
-    identity: Handle,
+    file: Mutex<Option<File>>,
+    // same_file keeps its own handle open for as long as the identity lives.
+    identity: Mutex<Option<Arc<Handle>>>,
     pub len: u64,
+    modified: SystemTime,
+}
+
+/// Which file, and which version of it, a reader saw. It keeps no handle, so a
+/// record that outlives its reader does not hold the containing folder.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    identity: super::save::SaveFileIdentity,
+    len: u64,
     modified: SystemTime,
 }
 
@@ -57,6 +69,26 @@ pub struct PagedFile {
     anchors: Mutex<BTreeSet<u64>>,
     calibrated: Mutex<Option<(Position, u64)>>,
     line_spans: Mutex<std::collections::VecDeque<lines::Span>>,
+}
+
+/// The reader's file, locked and known to be open.
+struct OpenFile<'a>(MutexGuard<'a, Option<File>>);
+
+impl Deref for OpenFile<'_> {
+    type Target = File;
+    fn deref(&self) -> &File {
+        self.0.as_ref().expect("checked when locked")
+    }
+}
+
+impl DerefMut for OpenFile<'_> {
+    fn deref_mut(&mut self) -> &mut File {
+        self.0.as_mut().expect("checked when locked")
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "文件已关闭")
 }
 
 fn invalid() -> io::Error {
@@ -89,15 +121,38 @@ impl FileSource {
             return Err(io::Error::other("只能分页查看普通文件"));
         }
         Ok(Self {
-            identity: Handle::from_file(file.try_clone()?)?,
-            file: Mutex::new(file),
+            identity: Mutex::new(Some(Arc::new(Handle::from_file(file.try_clone()?)?))),
+            file: Mutex::new(Some(file)),
             len: metadata.len(),
             modified: metadata.modified()?,
         })
     }
 
+    /// Close both Windows handles now, even while a worker still shares this
+    /// reader. NTFS refuses to rename a folder while any file below it is open,
+    /// whatever sharing the handle allows. Later reads fail.
+    pub fn close(&self) {
+        // Wait for at most the chunk being read, then the next one is refused.
+        self.file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        self.identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+
+    fn identity(&self) -> io::Result<Arc<Handle>> {
+        self.identity
+            .lock()
+            .map_err(|_| io::Error::other("读取已中断"))?
+            .clone()
+            .ok_or_else(closed)
+    }
+
     pub fn is_same_file(&self, other: &Self) -> bool {
-        self.identity == other.identity
+        matches!((self.identity(), other.identity()), (Ok(a), Ok(b)) if a == b)
     }
 
     /// Identify the file already opened by this reader, even if its path has
@@ -109,12 +164,22 @@ impl FileSource {
     }
 
     #[cfg(windows)]
+    pub fn version(&self) -> io::Result<FileVersion> {
+        Ok(FileVersion {
+            identity: self.save_identity()?,
+            len: self.len,
+            modified: self.modified,
+        })
+    }
+
+    #[cfg(windows)]
     pub(super) fn matches_handle(&self, file: &File) -> io::Result<bool> {
-        Ok(Handle::from_file(file.try_clone()?)? == self.identity)
+        Ok(Handle::from_file(file.try_clone()?)? == *self.identity()?)
     }
 
     pub fn verify_path(&self, path: &Path) -> io::Result<()> {
-        if Handle::from_path(path)? != self.identity {
+        let named = Handle::from_path(path)?;
+        if named != *self.identity()? {
             return Err(io::Error::other("该路径已指向另一个文件，请重新打开"));
         }
         self.check(path.metadata()?)
@@ -128,8 +193,15 @@ impl FileSource {
         }
     }
 
-    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
-        self.file.lock().map_err(|_| io::Error::other("读取已中断"))
+    fn lock(&self) -> io::Result<OpenFile<'_>> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("读取已中断"))?;
+        if file.is_none() {
+            return Err(closed());
+        }
+        Ok(OpenFile(file))
     }
 
     pub(super) fn preview_bytes(&self, start: u64) -> io::Result<Vec<u8>> {
@@ -803,6 +875,29 @@ pub(super) mod tests {
         let second = reader.read(Position::Boundary(first.end)).unwrap();
         assert_eq!(second.start, first.end);
         assert!(original.starts_with(&(first.text + &second.text)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_a_shared_reader_releases_its_folder_at_once() {
+        let fixture = Fixture::new(b"body");
+        let folder = fixture.0.with_extension("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("稿.txt");
+        std::fs::write(&path, b"body").unwrap();
+        let source = Arc::new(FileSource::open(&path).unwrap());
+        let worker = source.clone();
+        let moved = fixture.0.with_extension("moved");
+        assert!(std::fs::rename(&folder, &moved).is_err());
+        source.close();
+        std::fs::rename(&folder, &moved).unwrap();
+        assert_eq!(
+            worker.preview_bytes(0).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(!worker.is_same_file(&source));
+        assert!(worker.verify_path(&moved.join("稿.txt")).is_err());
+        std::fs::remove_dir_all(moved).unwrap();
     }
 
     #[test]

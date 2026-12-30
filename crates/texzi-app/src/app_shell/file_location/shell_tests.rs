@@ -87,7 +87,7 @@ fn assert_paper_mounted(doc: &Document) {
 }
 
 #[test]
-fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
+fn shell_keeps_open_file_identity_and_pins_it_again_on_reopen() {
     const ORIGINAL: &str = "甲\r\n第二行\n";
     const REPLACEMENT: &str = "另一个普通文件\r\n";
     let folder = fixture_directory("工作台文件观察");
@@ -143,10 +143,10 @@ fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
         (doc, separate, pinned)
     });
     check_locations(&mut core, &shell, &mut keys);
-    assert!(Arc::ptr_eq(
-        &pinned,
-        &shell.tracked_file_locations.borrow()[&doc.id].pinned
-    ));
+    // The closed tab keeps an identity to reopen by, never an open file.
+    assert!(pinned.current_path().is_err());
+    assert!(!shell.tracked_file_locations.borrow().contains_key(&doc.id));
+    assert!(shell.closed_file_locations.borrow().contains_key(&doc.id));
 
     let key = Keystroke::parse_with("ctrl+shift+t", false).unwrap();
     let binding = keys
@@ -163,10 +163,15 @@ fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
     let reopened = doc.clone();
     let right = in_shell(&mut core, &shell, move |shell| {
         assert!(Rc::ptr_eq(&shell.current().unwrap(), &reopened));
-        assert!(Arc::ptr_eq(
-            &pinned,
-            &shell.tracked_file_locations.borrow()[&reopened.id].pinned
-        ));
+        let again = &shell.tracked_file_locations.borrow()[&reopened.id].pinned;
+        assert_eq!(again.identity, pinned.identity);
+        assert!(again.current_path().is_ok());
+        assert!(
+            !shell
+                .closed_file_locations
+                .borrow()
+                .contains_key(&reopened.id)
+        );
         let right = shell.mount_split(&reopened, false).unwrap();
         shell.focus_group(2);
         assert!(Rc::ptr_eq(&shell.current().unwrap(), &right));
@@ -415,4 +420,231 @@ fn external_change_reparses_the_visible_rich_pane_beside_the_source_pane() {
     drop(shell);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+struct Bench {
+    core: Core<ApproxTextEngine>,
+    shell: Rc<Shell>,
+    keys: Option<Arc<Keymap>>,
+    base: std::path::PathBuf,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Bench {
+    /// `base/上级/工作区` is the folder a test opens files in.
+    fn new(label: &str) -> Self {
+        let base = fixture_directory(label);
+        fs::create_dir_all(base.join("上级").join("工作区")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let size = Size::new(px(1100.0), px(700.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<FileLocationWorkbench>(|| ()));
+        let mut keys = None;
+        pump(&mut core, &mut keys);
+        let shell = MOUNTED.with(|mounted| mounted.take().unwrap());
+        Self {
+            core,
+            shell,
+            keys,
+            base,
+            _runtime: runtime,
+        }
+    }
+
+    fn folder(&self) -> std::path::PathBuf {
+        self.base
+            .join("上级")
+            .join("工作区")
+            .canonicalize()
+            .unwrap()
+    }
+
+    fn act<T: 'static>(&mut self, action: impl FnOnce(&Rc<Shell>) -> T + 'static) -> T {
+        in_shell(&mut self.core, &self.shell, action)
+    }
+
+    fn pump(&mut self) {
+        pump(&mut self.core, &mut self.keys);
+    }
+
+    fn open(&mut self, name: &str, text: &str) -> Rc<Document> {
+        let path = self.folder().join(name);
+        if !path.exists() {
+            fs::write(&path, text).unwrap();
+        }
+        let doc = self.act(move |shell| shell.open_canonical_with_view(path, None).unwrap());
+        self.pump();
+        doc
+    }
+
+    /// One attempt, the way Explorer renames. No retry and no wait.
+    fn rename_parent(&self) -> std::io::Result<()> {
+        fs::rename(self.base.join("上级"), self.base.join("改名"))
+    }
+
+    fn assert_parent_is_free(&self) {
+        self.rename_parent().unwrap();
+        fs::rename(self.base.join("改名"), self.base.join("上级")).unwrap();
+    }
+
+    fn finish(self) {
+        let base = self.base.clone();
+        drop(self);
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[test]
+fn closing_the_last_tab_frees_the_parent_folder_at_once() {
+    let mut bench = Bench::new("rename-after-close");
+    // Reopening the same file repeatedly must not leave a handle behind.
+    for name in ["正文.md", "记录.txt", "正文.md"] {
+        let doc = bench.open(name, "# 标题\n\n正文\n");
+        assert!(bench.rename_parent().is_err(), "an open file is protected");
+        bench.act(move |shell| shell.close_tab(doc.id));
+        bench.assert_parent_is_free();
+    }
+    bench.finish();
+}
+
+#[test]
+fn a_shared_folder_stays_protected_until_its_last_tab_closes() {
+    let mut bench = Bench::new("rename-shared");
+    let second = bench.open("乙.txt", "乙");
+    let first = bench.open("甲.txt", "甲");
+    let split = first.clone();
+    bench.act(move |shell| shell.mount_split(&split, false).unwrap());
+    bench.pump();
+    bench.act(move |shell| shell.close_tab(second.id));
+    assert!(bench.rename_parent().is_err());
+    // Both panes show one document. The first close only ends the split.
+    let id = first.id;
+    bench.act(move |shell| shell.close_tab(id));
+    bench.pump();
+    assert!(bench.act(|shell| shell.visible_split().is_none()));
+    assert!(bench.rename_parent().is_err());
+    bench.act(move |shell| shell.close_tab(id));
+    bench.assert_parent_is_free();
+    bench.finish();
+}
+
+#[test]
+fn a_background_read_does_not_hold_a_closed_file() {
+    let mut bench = Bench::new("rename-during-read");
+    let doc = bench.open("大稿.txt", &"第一行\n".repeat(20_000));
+    let path = bench.folder().join("大稿.txt");
+    fs::write(&path, "第二行\n".repeat(20_000)).unwrap();
+    bench.act(|shell| {
+        shell.poll_external_changes();
+        assert!(shell.polling_contents.get());
+    });
+    bench.act(move |shell| shell.close_tab(doc.id));
+    bench.assert_parent_is_free();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bench.shell.polling_contents.get() {
+        bench.pump();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    bench.assert_parent_is_free();
+    bench.finish();
+}
+
+#[test]
+fn closing_a_workspace_frees_its_parent_folder_at_once() {
+    let mut bench = Bench::new("rename-workspace");
+    for _ in 0..3 {
+        let doc = bench.open("正文.md", "# 标题\n");
+        let root = bench.folder();
+        bench.act(move |shell| shell.load_window_workspace(&root, false));
+        bench.pump();
+        let mut gate = bench
+            .shell
+            .discovery_watch
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .registered
+            .clone();
+        assert!(
+            bench
+                ._runtime
+                .block_on(gate.wait_for(|ready| *ready))
+                .is_ok()
+        );
+        bench.act(move |shell| shell.close_tab(doc.id));
+        assert!(
+            bench.rename_parent().is_err(),
+            "the open workspace is watched"
+        );
+        bench.act(|shell| shell.close_workspace());
+        assert!(bench.shell.discovery_watch.borrow().is_none());
+        bench.assert_parent_is_free();
+    }
+    bench.finish();
+}
+
+#[test]
+fn reopening_after_a_folder_rename_follows_the_file_and_never_its_old_path() {
+    let mut bench = Bench::new("reopen-after-rename");
+    let doc = bench.open("正文.txt", "原文");
+    let old = bench.folder().join("正文.txt");
+    let id = doc.id;
+    bench.act(move |shell| shell.close_tab(id));
+    bench.rename_parent().unwrap();
+    bench.act(|shell| shell.reopen_closed_tab());
+    bench.pump();
+    let reopened = bench.act(|shell| shell.current().unwrap().path.get());
+    let moved = bench.base.join("改名").join("工作区").join("正文.txt");
+    assert_eq!(reopened, Some(moved.canonicalize().unwrap()));
+    assert!(!old.exists() && !bench.base.join("上级").exists());
+    // The reopened tab holds the file again and lets go of it again.
+    assert!(fs::rename(bench.base.join("改名"), bench.base.join("再改")).is_err());
+    bench.act(move |shell| shell.close_tab(id));
+    fs::rename(bench.base.join("改名"), bench.base.join("再改")).unwrap();
+    // A file that is gone stays gone. Its text remains in the reopened tab.
+    fs::remove_dir_all(bench.base.join("再改")).unwrap();
+    bench.act(|shell| shell.reopen_closed_tab());
+    bench.pump();
+    let text = bench.act(|shell| shell.current().unwrap().source.text().unwrap());
+    assert_eq!(text, "原文");
+    assert_eq!(fs::read_dir(&bench.base).unwrap().count(), 0);
+    bench.finish();
+}
+
+#[test]
+fn a_closed_note_with_pictures_frees_the_parent_folder() {
+    let mut bench = Bench::new("rename-pictures");
+    let picture = bench.folder().join("图.svg");
+    fs::write(
+        &picture,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
+    )
+    .unwrap();
+    let doc = bench.open("图文.md", "![[图.svg]]\n\n![说明](图.svg)\n");
+    bench.act({
+        let doc = doc.clone();
+        move |_| {
+            if !doc.displayed_rich() {
+                doc.gate.to_rich();
+            }
+            assert!(doc.displayed_rich());
+        }
+    });
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        bench.pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    bench.act(move |shell| shell.close_tab(doc.id));
+    bench.assert_parent_is_free();
+    bench.finish();
 }

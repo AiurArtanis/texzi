@@ -470,7 +470,9 @@ fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
     match action {
         NewFile | NewFolder | Rename => s.files.naming.set(Some(request)),
         Copy | Cut => {
-            s.files.clipboard.set(Some((request.entry, action == Cut)));
+            s.files
+                .clipboard
+                .set(Some((request.entry.unpinned(), action == Cut)));
             s.notice.set(
                 tr(if action == Cut {
                     "files.cut"
@@ -603,7 +605,7 @@ impl FolderPins {
     fn restore(self, s: &Shell, moved: Option<&Path>) -> bool {
         let mut complete = true;
         for (id, old, suffix, identity) in self.0 {
-            let path = moved.map_or_else(|| old.clone(), |base| base.join(suffix));
+            let path = moved.map_or(old, |base| base.join(suffix));
             let Ok(pin) = file_location::FileLocation::pin(&path) else {
                 complete = false;
                 continue;
@@ -619,16 +621,6 @@ impl FolderPins {
                     pinned: Arc::new(pin),
                 },
             );
-            if moved.is_some() {
-                for closed in s.closed.borrow().iter() {
-                    if let ClosedTab::Document(doc) = closed
-                        && doc.id == id
-                        && doc.path.get().as_ref() == Some(&old)
-                    {
-                        doc.path.set(Some(path.clone()));
-                    }
-                }
-            }
         }
         complete
     }
@@ -636,6 +628,21 @@ impl FolderPins {
 
 fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
     super::bookmarks::moved(s, &old.path, target);
+    // Closed tabs hold no handle, so nothing else reports this move to them.
+    for entry in s.closed.borrow().iter() {
+        if let ClosedTab::Document(doc) = entry
+            && let Some(location) = s.closed_file_locations.borrow_mut().get_mut(&doc.id)
+            && doc.path.get().as_ref() == Some(&location.path)
+            && let Some(suffix) = within(&location.path, old)
+        {
+            location.path = if suffix.as_os_str().is_empty() {
+                target.to_owned()
+            } else {
+                target.join(suffix)
+            };
+            doc.path.set(Some(location.path.clone()));
+        }
+    }
     // A newly opened tab has its own binding, even if it is a hard link
     // to the moved document. Only the original view set follows this move.
     s.recent

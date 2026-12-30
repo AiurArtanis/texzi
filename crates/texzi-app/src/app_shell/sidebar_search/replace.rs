@@ -6,7 +6,10 @@ use std::{
 };
 use texzi_document::{
     Body, Eol, Profile,
-    files::{paged::FileSource, save},
+    files::{
+        paged::{FileSource, FileVersion},
+        save,
+    },
 };
 use texzi_search::pcre::Piece;
 
@@ -159,7 +162,8 @@ struct PreparedFile {
 struct AppliedFile {
     root: PathBuf,
     path: PathBuf,
-    identity: Arc<FileSource>,
+    // A receipt can outlive the search, its tabs and the open folder.
+    stamp: FileVersion,
     original: Vec<u8>,
     written: Vec<u8>,
 }
@@ -210,7 +214,7 @@ struct Confirmed {
     preview: Preview,
 }
 
-type FileClaims = Rc<RefCell<Vec<(PathBuf, Arc<FileSource>)>>>;
+type FileClaims = Rc<RefCell<Vec<(PathBuf, Option<Arc<FileSource>>)>>>;
 
 struct Reservation {
     claims: FileClaims,
@@ -336,7 +340,10 @@ impl Controller {
         identity: Option<&FileSource>,
     ) -> bool {
         self.claims.borrow().iter().any(|(claimed, source)| {
-            same_target(path, claimed) || identity.is_some_and(|file| file.is_same_file(source))
+            same_target(path, claimed)
+                || identity
+                    .zip(source.as_deref())
+                    .is_some_and(|(file, source)| file.is_same_file(source))
         })
     }
 
@@ -368,12 +375,12 @@ impl Controller {
 
     fn claim(
         &self,
-        files: impl IntoIterator<Item = (PathBuf, Arc<FileSource>)>,
+        files: impl IntoIterator<Item = (PathBuf, Option<Arc<FileSource>>)>,
     ) -> Option<Reservation> {
         let files: Vec<_> = files.into_iter().collect();
         if files
             .iter()
-            .any(|(path, identity)| self.reserves(path, Some(identity)))
+            .any(|(path, identity)| self.reserves(path, identity.as_deref()))
         {
             return None;
         }
@@ -748,8 +755,11 @@ impl Controller {
             }) {
                 return;
             }
-            let file = &files[index];
-            let Some(reservation) = self.claim([(file.path.clone(), file.identity.clone())]) else {
+            // Hold the file only while this undo runs. A missing file still
+            // reserves its path and is reported by the restore itself.
+            let path = files[index].path.clone();
+            let current = FileSource::open(&path).ok().map(Arc::new);
+            let Some(reservation) = self.claim([(path, current)]) else {
                 return;
             };
             (files.remove(index), reservation)
@@ -1045,7 +1055,7 @@ impl Controller {
             preview
                 .files
                 .iter()
-                .map(|file| (file.path.clone(), file.identity.clone())),
+                .map(|file| (file.path.clone(), Some(file.identity.clone()))),
         ) else {
             self.update_feedback(&search.root, |feedback| {
                 feedback.apply = Some(
@@ -1558,10 +1568,11 @@ fn write_file(
             .is_ok_and(|bytes| bytes == next)
             && source.verify_path(&path).is_ok()
     });
-    Ok(actual.map(|identity| AppliedFile {
+    let stamp = actual.and_then(|source| source.version().ok());
+    Ok(stamp.map(|stamp| AppliedFile {
         root: root.to_owned(),
         path,
-        identity: Arc::new(identity),
+        stamp,
         original,
         written: next,
     }))
@@ -1571,7 +1582,7 @@ fn restore_file(open: &[PathBuf], file: &AppliedFile) -> Result<(), MutationErro
     let AppliedFile {
         root,
         path,
-        identity,
+        stamp,
         original,
         written,
     } = file;
@@ -1582,7 +1593,7 @@ fn restore_file(open: &[PathBuf], file: &AppliedFile) -> Result<(), MutationErro
     if is_open(path, &fresh, open) {
         return Err(Skip::Open.into());
     }
-    if !fresh.is_same_file(identity) || identity.verify_path(path).is_err() {
+    if fresh.version().ok() != Some(*stamp) || fresh.verify_path(path).is_err() {
         return Err(Skip::Changed.into());
     }
     completed_write(
@@ -1790,7 +1801,7 @@ mod tests {
         let alias_source = FileSource::open(&alias).unwrap();
         let controller = Controller::new();
         let lease = controller
-            .claim([(first.clone(), first_source.clone())])
+            .claim([(first.clone(), Some(first_source.clone()))])
             .unwrap();
         assert!(controller.reserves(&PathBuf::from(display_path(&first)), None));
         assert!(controller.reserves(&alias, Some(&alias_source)));
@@ -1798,7 +1809,7 @@ mod tests {
         assert!(!controller.reserves(&second, Some(&second_source)));
         assert!(
             controller
-                .claim([(alias, Arc::new(alias_source))])
+                .claim([(alias, Some(Arc::new(alias_source)))])
                 .is_none()
         );
         drop(lease);
@@ -1807,7 +1818,7 @@ mod tests {
         let applied = |path: &Path, identity: &Arc<FileSource>, bytes: u8| AppliedFile {
             root: root.clone(),
             path: path.to_owned(),
-            identity: identity.clone(),
+            stamp: identity.version().unwrap(),
             original: vec![bytes],
             written: vec![bytes + 1],
         };
@@ -1900,7 +1911,7 @@ mod tests {
             fs::write(&path, b"after").unwrap();
             AppliedFile {
                 root: root.to_owned(),
-                identity: Arc::new(FileSource::open(&path).unwrap()),
+                stamp: FileSource::open(&path).unwrap().version().unwrap(),
                 path,
                 original: b"before".to_vec(),
                 written: b"after".to_vec(),

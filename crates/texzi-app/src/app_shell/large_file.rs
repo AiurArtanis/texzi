@@ -465,6 +465,11 @@ impl LargeFile {
     }
 
     pub(super) fn close(&self) {
+        // Readers and views can outlive this call. Their files may not.
+        self.source.close();
+        if let Some(session) = self.editing.get_untracked() {
+            session.release();
+        }
         self.editing.set(None);
         self.indexing.set(false);
         self.cancel_import();

@@ -81,6 +81,27 @@ pub enum StartupMode {
     TaskbarBlitz,
 }
 
+impl StartupMode {
+    /// Leave the folder this process was started in. Explorer uses the folder
+    /// of the opened file, and Windows blocks renames of a working directory
+    /// and every folder above it until the process ends. Child processes
+    /// inherit the new directory too.
+    pub fn leave_launch_folder(&mut self, home: &Path) -> std::io::Result<()> {
+        if let Self::Explicit(request) = self {
+            for path in request
+                .workspace
+                .iter_mut()
+                .chain(&mut request.files)
+                .chain(request.goto.iter_mut().map(|goto| &mut goto.path))
+                .filter(|path| !path.is_absolute())
+            {
+                *path = std::path::absolute(&*path)?;
+            }
+        }
+        std::env::set_current_dir(home)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct LaunchError(String);
 
@@ -352,6 +373,46 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<StartupMode, LaunchError> {
         parse_gui_args(args.iter().map(OsString::from))
+    }
+
+    // The working directory belongs to the whole process. This test runs itself
+    // again as a child that starts inside the folder it has to release.
+    #[cfg(windows)]
+    #[test]
+    fn a_launched_window_leaves_the_folder_it_was_started_in() {
+        const BASE: &str = "TEXZI_TEST_LAUNCH_BASE";
+        if let Some(base) = std::env::var_os(BASE) {
+            let folder = std::env::current_dir().unwrap();
+            let mut startup = parse(&["--goto", "正文.md:2", "--", "-附录.md"]).unwrap();
+            let program = std::env::current_exe().unwrap();
+            startup
+                .leave_launch_folder(program.parent().unwrap())
+                .unwrap();
+            let StartupMode::Explicit(request) = startup else {
+                panic!("explicit launch")
+            };
+            assert_eq!(request.goto.unwrap().path, folder.join("正文.md"));
+            assert_eq!(request.files, [folder.join("-附录.md")]);
+            let base = PathBuf::from(base);
+            std::fs::rename(base.join("上级"), base.join("改名")).unwrap();
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("texzi-launch-{}", std::process::id()));
+        let folder = base.join("上级").join("下级");
+        std::fs::create_dir_all(&folder).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workspace::tests::a_launched_window_leaves_the_folder_it_was_started_in",
+            ])
+            .env(BASE, &base)
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        let renamed = base.join("改名").join("下级").is_dir();
+        std::fs::remove_dir_all(base).unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(renamed);
     }
 
     #[test]

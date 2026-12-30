@@ -2,13 +2,53 @@
 //! the displayed bytes and file ID again under the ordinary save lock.
 use super::*;
 use crate::editor_owner::{MAX_EDIT_BYTES, PreparedFile};
-use std::sync::atomic::AtomicBool as Stop;
+use std::sync::{Mutex, atomic::AtomicBool as Stop};
 use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
 
 #[derive(Clone)]
 pub(super) struct Check {
     file: Arc<FileSource>,
     baseline: Arc<[u8]>,
+}
+impl Check {
+    pub(super) fn close(self) {
+        self.file.close();
+    }
+}
+
+/// One background comparison of an open tab with its file. Closing the tab
+/// revokes it, so a queued or running read cannot keep the folder in use.
+#[derive(Default)]
+pub(super) struct Reading {
+    stop: Stop,
+    file: Mutex<Option<Arc<FileSource>>>,
+}
+impl Reading {
+    fn open(&self, path: &Path) -> Option<Arc<FileSource>> {
+        let mut slot = self.file.lock().ok()?;
+        if self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let file = Arc::new(FileSource::open(path).ok()?);
+        *slot = Some(file.clone());
+        drop(slot);
+        // Revocation does not wait for a slow open. It sets stop first, so
+        // either it finds the reader above or this check sees the request.
+        if self.stop.load(Ordering::Acquire) {
+            file.close();
+            return None;
+        }
+        Some(file)
+    }
+
+    pub(super) fn revoke(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.file.try_lock()
+            && let Some(file) = slot.take()
+        {
+            file.close();
+        }
+    }
 }
 pub(super) struct Change {
     source: Rc<NativeView>,
@@ -29,28 +69,28 @@ fn read(
     baseline: &[u8],
     original: Option<SaveFileIdentity>,
     previous: Option<Arc<FileSource>>,
+    reading: &Reading,
 ) -> Option<(Arc<FileSource>, Option<PreparedFile>)> {
     if let Some(old) = previous
         && old.verify_path(path).is_ok()
     {
         return Some((old, None));
     }
-    let file = Arc::new(FileSource::open(path).ok()?);
-    let cancel = Stop::new(false);
+    let file = reading.open(path)?;
     if file.len > MAX_EDIT_BYTES {
         return None;
     }
     let same = Some(file.save_identity().ok()?) == original
         && file.len == baseline.len() as u64
         && file
-            .complete_bytes(MAX_EDIT_BYTES, &cancel)
+            .complete_bytes(MAX_EDIT_BYTES, &reading.stop)
             .ok()?
             .as_slice()
             == baseline;
     let prepared = if same {
         None
     } else {
-        Some(PreparedFile::from_source(&file, MAX_EDIT_BYTES, &cancel, None).ok()?)
+        Some(PreparedFile::from_source(&file, MAX_EDIT_BYTES, &reading.stop, None).ok()?)
     };
     file.verify_path(path).ok()?;
     Some((file, prepared))
@@ -61,9 +101,10 @@ pub(super) async fn comparison(doc: &Document, path: &Path) -> Option<Change> {
     let original = doc.source.save_baseline_identity();
     let baseline = doc.source.recovery_format().1?;
     let target = path.to_owned();
-    let (file, Some(prepared)) = blocking(move || read(&target, &baseline, original, None))
-        .await
-        .ok()??
+    let (file, Some(prepared)) =
+        blocking(move || read(&target, &baseline, original, None, &Reading::default()))
+            .await
+            .ok()??
     else {
         return None;
     };
@@ -180,7 +221,17 @@ impl Shell {
                 .filter(|check| Arc::ptr_eq(&check.baseline, &bytes))
                 .map(|x| x.file.clone());
             let identity = doc.source.save_baseline_identity();
-            pending.push((doc, path, snapshot.revision, bytes, identity, prior));
+            let reading = Arc::new(Reading::default());
+            self.disk_reads.borrow_mut().insert(doc.id, reading.clone());
+            pending.push((
+                doc,
+                path,
+                snapshot.revision,
+                bytes,
+                identity,
+                prior,
+                reading,
+            ));
         }
         if pending.is_empty() {
             return;
@@ -189,11 +240,11 @@ impl Shell {
         let weak = Rc::downgrade(self);
         self.owner.run(|| {
             spawn(async move {
-                for (doc, path, revision, baseline, identity, prior) in pending {
+                for (doc, path, revision, baseline, identity, prior, reading) in pending {
                     let input = baseline.clone();
                     let target = path.clone();
                     let Ok(Some((file, change))) =
-                        blocking(move || read(&target, &input, identity, prior)).await
+                        blocking(move || read(&target, &input, identity, prior, &reading)).await
                     else {
                         continue;
                     };
@@ -227,6 +278,7 @@ impl Shell {
                     }
                 }
                 if let Some(shell) = weak.upgrade() {
+                    shell.disk_reads.borrow_mut().clear();
                     shell.polling_contents.set(false);
                 }
             })

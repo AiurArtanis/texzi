@@ -329,6 +329,10 @@ impl Book {
         Ok(())
     }
 
+    pub fn release(&self) {
+        self.source.close();
+    }
+
     /// A full journal must not trap an additional valid page in the editor.
     /// Overlay it on an ephemeral snapshot just for the create-only copy.
     pub fn export_with_current(&self, path: &Path, n: usize, text: String) -> io::Result<()> {

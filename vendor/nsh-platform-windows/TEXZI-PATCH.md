@@ -489,3 +489,9 @@ For #252 recheck the first matching browser's active view immediately,
 without sleeping or searching the global ShellWindows collection again.
 Both listings, the view HWND, original file and folder, empty selection,
 input, foreground and both existing deadlines remain mandatory.
+
+## File dialogs keep the working directory (#347)
+
+Set FOS_NOCHANGEDIR on the open, folder, image and save dialogs. A dialog
+otherwise moves the process into the chosen folder, and Windows then blocks
+renames of that folder and every folder above it until the process ends.

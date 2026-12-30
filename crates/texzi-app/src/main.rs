@@ -365,7 +365,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let startup = if args.len() == 1 && args[0] == workspace::STARTUP_FAULT {
+        let mut startup = if args.len() == 1 && args[0] == workspace::STARTUP_FAULT {
             if let Err(error) = startup_fault::arm() {
                 log::error!("Cannot arm TX00 startup fixture (not an NSH failure result): {error}");
                 return std::process::ExitCode::FAILURE;
@@ -386,6 +386,11 @@ fn main() -> std::process::ExitCode {
                 }
             }
         };
+        if let Err(error) = std::env::current_exe()
+            .and_then(|program| startup.leave_launch_folder(program.parent().unwrap_or(&program)))
+        {
+            log::warn!("Cannot leave the launch folder: {error}");
+        }
         app::run(startup)
     }
     #[cfg(not(windows))]

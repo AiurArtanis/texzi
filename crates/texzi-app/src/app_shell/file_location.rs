@@ -4,17 +4,25 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{self, ErrorKind},
-    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
-    path::{Path, PathBuf},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED},
+    Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+    },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-        VOLUME_NAME_DOS,
+        BY_HANDLE_FILE_INFORMATION, ExtendedFileIdType, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_128,
+        FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        FileIdType, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OpenFileById, VOLUME_NAME_DOS,
     },
 };
 
@@ -139,7 +147,9 @@ impl FileIdentity {
 }
 
 pub(super) struct FileLocation {
-    open: File,
+    // NTFS refuses to rename any folder above an open file, even one opened
+    // with every sharing mode. Only an open tab may keep this handle.
+    open: Mutex<Option<File>>,
     identity: FileIdentity,
     opened_as: PathBuf,
     opened_at: PathBuf,
@@ -167,7 +177,7 @@ impl FileLocation {
         let identity = FileIdentity::of(&open)?;
         let opened_at = final_path(&open)?;
         Ok(Self {
-            open,
+            open: Mutex::new(Some(open)),
             identity,
             opened_as: path.to_owned(),
             opened_at,
@@ -175,12 +185,36 @@ impl FileLocation {
         })
     }
 
+    /// Close the handle now, even while a background check shares this pin.
+    /// What remains can recognize the file again without holding its folder.
+    pub(super) fn close(&self, path: &Path) -> ClosedLocation {
+        let open = self
+            .open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        ClosedLocation {
+            path: path.to_owned(),
+            identity: self.identity,
+            sole_name: !self.displaced.load(std::sync::atomic::Ordering::Relaxed)
+                && open.is_some_and(|file| link_count(&file).is_ok_and(|names| names == 1)),
+        }
+    }
+
+    fn current_path(&self) -> io::Result<PathBuf> {
+        let open = self
+            .open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        final_path(open.as_ref().ok_or(ErrorKind::NotConnected)?)
+    }
+
     pub(super) fn moved_path(&self, from: &Path) -> io::Result<Option<PathBuf>> {
         use std::sync::atomic::Ordering;
         if self.displaced.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let candidate = final_path(&self.open)?;
+        let candidate = self.current_path()?;
         if same_path(&candidate, from)
             || candidate == self.opened_at && same_path(from, &self.opened_as)
         {
@@ -230,12 +264,110 @@ impl FileLocation {
         // candidate and compare both live handles again before adopting it.
         if FileIdentity::of(&reopened)? != self.identity
             || final_path(&reopened)? != candidate
-            || final_path(&self.open)? != candidate
+            || self.current_path()? != candidate
         {
             return Ok(None);
         }
         Ok(Some(candidate))
     }
+}
+
+/// The file a closed tab showed, recorded without a handle.
+pub(super) struct ClosedLocation {
+    pub(super) path: PathBuf,
+    identity: FileIdentity,
+    // An ID alone cannot tell which of several hard links the tab had open.
+    sole_name: bool,
+}
+
+impl ClosedLocation {
+    pub(super) fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+
+    /// The path that names the same file now, following a rename of the file or
+    /// of any folder above it. None means it was replaced, deleted or recycled.
+    pub(super) fn resolve(&self) -> Option<PathBuf> {
+        match FileIdentity::read(&self.path) {
+            Ok(identity) => return (identity == self.identity).then(|| self.path.clone()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        // A dangling link still owns the old name.
+        if !self.sole_name || std::fs::symlink_metadata(&self.path).is_ok() {
+            return None;
+        }
+        let file = self.open_by_id().ok()?;
+        if link_count(&file).ok()? != 1 {
+            return None;
+        }
+        let path = final_path(&file).ok()?;
+        let recycled = path.components().any(|part| {
+            matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case("$Recycle.Bin"))
+        });
+        (!recycled && FileIdentity::read(&path).ok() == Some(self.identity)).then_some(path)
+    }
+
+    fn open_by_id(&self) -> io::Result<File> {
+        let FileIdentity::Wide { file, .. } = self.identity else {
+            return Err(FileIdentity::unavailable());
+        };
+        // Any directory on the volume serves as its hint. The caller compares
+        // the volume in the full identity before trusting the result.
+        let hint = self
+            .path
+            .ancestors()
+            .skip(1)
+            .find_map(|folder| {
+                File::options()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(folder)
+                    .ok()
+            })
+            .ok_or(ErrorKind::NotFound)?;
+        let (low, high) = file.split_at(8);
+        let (kind, id) = if high == [0; 8] {
+            let id = i64::from_le_bytes(low.try_into().expect("eight bytes"));
+            (FileIdType, FILE_ID_DESCRIPTOR_0 { FileId: id })
+        } else {
+            let id = FILE_ID_128 { Identifier: file };
+            (
+                ExtendedFileIdType,
+                FILE_ID_DESCRIPTOR_0 { ExtendedFileId: id },
+            )
+        };
+        let descriptor = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: kind,
+            Anonymous: id,
+        };
+        // SAFETY: hint and descriptor live across the call. A valid result is a
+        // new handle owned only by the returned File.
+        unsafe {
+            let handle = OpenFileById(
+                hint.as_raw_handle(),
+                &descriptor,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                0,
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(File::from_raw_handle(handle))
+        }
+    }
+}
+
+fn link_count(file: &File) -> io::Result<u32> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open file owns the handle and info is a live out-parameter.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks)
 }
 
 fn open_shared(path: &Path) -> io::Result<File> {
@@ -337,6 +469,43 @@ mod tests {
         drop(pin);
         fs::remove_file(backup).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_closed_location_lets_folders_move_and_still_finds_the_file() {
+        let root = fixture_directory("closed-location");
+        let folder = root.join("原目录");
+        fs::create_dir(&folder).unwrap();
+        let original = folder.join("稿 件.md");
+        fs::write(&original, b"body").unwrap();
+        let moved = root.join("新目录");
+        let pin = FileLocation::pin(&original).unwrap();
+        assert!(fs::rename(&folder, &moved).is_err());
+        let closed = pin.close(&original);
+        assert_eq!(closed.resolve(), Some(original.clone()));
+        fs::rename(&folder, &moved).unwrap();
+        assert_eq!(
+            pin.moved_path(&original).unwrap_err().kind(),
+            ErrorKind::NotConnected
+        );
+        let expected = moved.join("稿 件.md").canonicalize().unwrap();
+        assert_eq!(closed.resolve(), Some(expected.clone()));
+
+        // A new file under the old name is not the one that was closed.
+        fs::create_dir(&folder).unwrap();
+        fs::write(&original, b"other").unwrap();
+        assert_eq!(closed.resolve(), None);
+        fs::remove_file(&original).unwrap();
+        assert_eq!(closed.resolve(), Some(expected.clone()));
+
+        // With a second name the ID cannot say which entry was closed.
+        fs::hard_link(&expected, folder.join("另一名.md")).unwrap();
+        assert_eq!(closed.resolve(), None);
+        fs::remove_file(folder.join("另一名.md")).unwrap();
+        fs::remove_file(&expected).unwrap();
+        assert_eq!(closed.resolve(), None);
+        assert!(!original.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
