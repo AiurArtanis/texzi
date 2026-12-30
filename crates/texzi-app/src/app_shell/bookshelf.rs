@@ -318,6 +318,13 @@ pub(super) fn row_slot(shell: Rc<Shell>, key: tab_actions::Row) -> Option<View> 
     let frame = signal((0., 0.));
     provide_context(RowFrame(frame));
     let strip = shell.tab_drag.strip;
+    let tabs = use_context::<selection_motion::Tabs>();
+    let tab = selection_motion::Tab::Row(key);
+    cleanup(move || {
+        if let Some(tabs) = tabs {
+            tabs.forget(tab);
+        }
+    });
     let active = computed(move || {
         if shell.settings_active() {
             key == Row::Settings
@@ -356,6 +363,9 @@ pub(super) fn row_slot(shell: Rc<Shell>, key: tab_actions::Row) -> Option<View> 
                 if frame.get_untracked() != next {
                     frame.set(next);
                 }
+                if let Some(tabs) = tabs {
+                    tabs.report(tab, next.0, next.1);
+                }
             }),
     )
 }
@@ -386,6 +396,12 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
         compact,
     };
     provide_context(corners);
+    let tabs = selection_motion::Tabs::new();
+    provide_context(tabs);
+    let selection = tabs.indicator(&shell, 4.0, move || {
+        let top = corners.offset.get();
+        Some((top, top + corners.height.get()))
+    });
     let docs = shell.docs;
     let create = shell.clone();
     let close = shell.clone();
@@ -438,7 +454,15 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .gap(px(2.0))
                         .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
                         .child(workbench_tabs(shell.clone(), true))
-                        .child(viewer::tab(shell, true)),
+                        .child(viewer::tab(shell, true))
+                        .child(
+                            selection.vertical(
+                                // The rows start inside the padding.
+                                selection_motion::edge_bar()
+                                    .test_id("texzi.tab.selection")
+                                    .left(px(1.0)),
+                            ),
+                        ),
                 ),
         )
         .child(
@@ -515,6 +539,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
 
 fn library(shell: Rc<Shell>) -> View {
     let root = shell.root;
+    let selection = folder_motion::Selection::new();
     view()
         .test_id("texzi.bookshelf.library")
         .min_h(px(0.0))
@@ -538,22 +563,7 @@ fn library(shell: Rc<Shell>) -> View {
                 )
             }))
         })
-        .child(dynamic(move || folder(shell.clone(), true)))
-}
-
-pub(super) fn selection_accent(selected: impl Fn() -> bool + Clone + 'static) -> View {
-    workbench_switch_motion::tab_accent(
-        view()
-            .absolute()
-            .left(px(0.0))
-            .top(px(4.0))
-            .bottom(px(4.0))
-            .w(px(3.0))
-            .rounded_full()
-            .pointer_events(PointerEvents::None),
-        selected,
-        true,
-    )
+        .child(dynamic(move || folder(shell.clone(), true, selection)))
 }
 
 pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
@@ -615,7 +625,6 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                 }])
             },
         )
-        .child(selection_accent(move || selected.get()))
         .child(
             nsh_base::button()
                 .h_full()

@@ -1040,11 +1040,18 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
     (outline, active_byte)
 }
 
+/// The height of a one-line row and the distance to the next one.
+const ROW_HEIGHT: f32 = 26.0;
+const ROW_PITCH: f32 = 28.0;
+
 #[derive(Clone, Copy)]
 struct OutlineViewport {
     list: ElementRef,
     height: Signal<f32>,
     offset: Signal<f32>,
+    /// They outlive the rows, which every edit makes again.
+    selection: selection_motion::Indicator,
+    selected: Stored<Option<usize>>,
 }
 
 fn reveal_offset(top: f32, height: f32, y: f32, row: f32) -> Option<f32> {
@@ -1078,6 +1085,8 @@ fn document_outline(
         list: focus_scope,
         height: signal(0.),
         offset: signal(0.),
+        selection: selection_motion::Indicator::new(),
+        selected: stored(None),
     };
     let scrollbar = nsh_base::native_overlay_scrollbar(focus_scope);
     nsh_core::element::scroll()
@@ -1202,6 +1211,21 @@ fn outline_rows(
             .collect(),
     );
     let layout = frames.clone();
+    let places = frames.clone();
+    let target = computed(move || {
+        let index = active.get()?;
+        let place = places[index].get().map(|b| {
+            let (at, size) = selection_motion::inset(b.origin.y.0, b.size.height.0, 4.0);
+            selection_motion::Target::new(at, size, ROW_PITCH)
+        });
+        Some((index, place))
+    });
+    viewport
+        .selection
+        .follow_from(viewport.selected, target, move || {
+            let top = viewport.offset.get();
+            Some((top, top + viewport.height.get()))
+        });
     effect(move || {
         let Some(index) = active.get() else { return };
         let Some(b) = layout[index].get() else { return };
@@ -1339,10 +1363,18 @@ fn outline_rows(
         })
         .collect::<Vec<_>>();
     view()
+        .relative()
         .px(px(5.0))
         .py(px(4.0))
-        .gap(px(2.0))
+        .gap(px(ROW_PITCH - ROW_HEIGHT))
         .children(rows)
+        .child(
+            viewport.selection.vertical(
+                selection_motion::edge_bar()
+                    .test_id("texzi.editor.outline.selection")
+                    .left(px(5.0)),
+            ),
+        )
         .child(when(
             move || truncated,
             || description(crate::i18n::text("outline.showingTheFirst512Items")),
@@ -1409,7 +1441,7 @@ fn outline_row(
     view()
         .flex_row()
         .relative()
-        .min_h(px(26.0))
+        .min_h(px(ROW_HEIGHT))
         .on_layout(move |b: &Bounds<Points>| frame.set(Some(*b)))
         .flex_shrink_0()
         .min_w(px(0.0))
@@ -1425,16 +1457,6 @@ fn outline_row(
                 .text_color(move || ink(label, true))
                 .bg(move || color(if selected() { "selected-bg" } else { "pill-hover" }))
         })
-        .child(when(selected, || {
-            crate::origami::ribbon(view())
-                .absolute()
-                .left_0()
-                .top(px(4.0))
-                .bottom(px(4.0))
-                .w(px(3.0))
-                .rounded_full()
-                .pointer_events(PointerEvents::None)
-        }))
         .child(when(
             move || entry.branch,
             move || {
@@ -2736,6 +2758,68 @@ mod tests {
                 .get(id)
                 .is_some_and(|label| label == "H1 第一章")
         }));
+    }
+
+    #[test]
+    fn one_outline_bar_lies_on_the_active_heading() {
+        use nsh_core::time::Clock;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        LONG_OUTLINE.set(true);
+        let mut m = selection_motion::tests::Mounted::new(
+            &Root::new::<OutlineLayoutFixture>(|| ()),
+            &clock,
+            false,
+            "texzi.editor.outline.selection",
+        );
+        let doc = LONG_OUTLINE_DOC.take().unwrap();
+        LONG_OUTLINE.set(false);
+        let find = |m: &selection_motion::tests::Mounted, name: &str| {
+            m.labels
+                .iter()
+                .find_map(|(&id, label)| (label == name).then_some(id))
+        };
+        for _ in 0..400 {
+            m.frame(16);
+            if find(&m, "H1 第一章").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (0..8).for_each(|_| m.frame(16));
+        let first = find(&m, "H1 第一章").expect("the outline is ready");
+        // The row starts 4 DIP into the list, the bar 4 DIP into the row.
+        assert_eq!(m.bar(), (8.0, 1.0));
+        let next = m
+            .labels
+            .iter()
+            .filter(|(id, label)| {
+                label.starts_with("H1 Chapter ") && m.core.measure(**id).is_some()
+            })
+            .min_by_key(|(id, _)| m.core.measure(**id).unwrap().page.y.0 as i32)
+            .map(|(&id, label)| (id, label["H1 ".len()..].to_owned()))
+            .unwrap();
+        let distance =
+            m.core.measure(next.0).unwrap().page.y.0 - m.core.measure(first).unwrap().page.y.0;
+        m.act(move || {
+            let text = doc.source.snapshot().unwrap().rope.to_string();
+            let byte = text.find(&next.1).unwrap();
+            let caret = doc
+                .gate
+                .with_visible_projection(doc.source.snapshot().unwrap().revision, |projection| {
+                    projection.nearest_rich_position(byte)
+                })
+                .flatten()
+                .unwrap();
+            let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+            api.set_selection(caret as u32, caret as u32);
+        });
+        (0..32).for_each(|_| m.frame(16));
+        assert_eq!(m.bar(), (8.0 + distance, 1.0));
     }
 
     #[test]

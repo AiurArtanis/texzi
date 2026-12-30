@@ -1,5 +1,5 @@
 use super::*;
-use nsh_core::element::{Easing, after_render, reduce_motion};
+use nsh_core::element::{Easing, reduce_motion};
 
 #[cfg(test)]
 mod tests;
@@ -63,77 +63,20 @@ pub(super) fn rail_indicator(
             Activity::Settings if height.get() > 0.0 => {
                 height.get() - layout.bottom - slot() + INSET
             }
-            Activity::Settings => return None,
+            Activity::Settings => return Some((activity, None)),
         };
-        Some((activity, top))
+        let bar = selection_motion::Target::new(top, slot() - INSET * 2.0, slot());
+        Some((activity, Some(bar)))
     });
-    let position = animated_value(0.0);
-    let previous = stored(None::<(Activity, f32)>);
-    let motion = position.clone();
-    effect(move || {
-        let next = target.get();
-        let duration = rail_duration();
-        if let Some((activity, top)) = next {
-            let old = previous.replace(next);
-            if duration > 0.0 && old.is_some_and(|(last, _)| last != activity) {
-                // Starting on the same native value replaces its current motion.
-                motion.timing(top, duration, SETTLE);
-            } else if next != old || duration == 0.0 {
-                motion.set(top);
-            }
-        } else if previous.get().is_some() {
-            // Closing one activity and opening its replacement can briefly
-            // leave the rail empty in the same update. Keep the old origin
-            // until the update has settled.
-            let motion = motion.clone();
-            after_render(move || {
-                if target.try_get() == Some(None) && previous.replace(None).is_some() {
-                    motion.stop();
-                }
-            });
-        }
-    });
-    view()
-        .test_id("texzi.activity.selection")
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .w(px(3.0))
-        .h(move || px(slot() - INSET * 2.0))
-        .rounded(px(2.0))
-        .bg(indicator)
-        .accessible(false)
-        .pointer_events(PointerEvents::None)
-        .opacity(move || -> f32 {
-            if target.get().is_some() { 1.0 } else { 0.0 }
-        })
-        .bind_translate_y(&position)
-}
-
-pub(super) fn tab_accent(
-    accent: View,
-    selected: impl Fn() -> bool + Clone + 'static,
-    vertical: bool,
-) -> View {
-    let position = selected.clone();
-    crate::origami::ribbon(
-        accent
-            .test_id("texzi.tab.selection")
-            .accessible(false)
-            .opacity(move || -> f32 {
-                if selected() { 1.0 } else { 0.0 }
-            })
-            .map(move |view| {
-                let offset = move || DefiniteLength::from(px(if position() { 0.0 } else { -3.0 }));
-                if vertical {
-                    view.translate_y(offset)
-                } else {
-                    view.translate_x(offset)
-                }
-            })
-            .transition()
-            .duration(tab_duration)
-            .ease_bezier(0.22, 1.0, 0.36, 1.0),
+    let selection = selection_motion::Indicator::new();
+    selection.follow(target, || None);
+    selection.vertical(
+        view()
+            .test_id("texzi.activity.selection")
+            .left(px(0.0))
+            .w(px(3.0))
+            .rounded(px(2.0))
+            .bg(indicator),
     )
 }
 

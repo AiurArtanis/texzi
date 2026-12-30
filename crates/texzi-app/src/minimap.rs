@@ -1,11 +1,18 @@
-use super::{frame, secondary_foreground, selected_surface};
+use super::{frame, secondary_foreground, selected_surface, selection_motion};
 use crate::editor_owner::NativeView;
-use nsh_core::{AccessibilityRole, PointerEvents, PressEvent, prelude::*};
-use std::rc::Rc;
+use nsh_core::{
+    AccessibilityRole, PointerEvents, PressEvent,
+    prelude::*,
+    time::{Instant, now},
+};
+use std::{rc::Rc, time::Duration};
 use texzi_document::Body;
 
 const MAX_BANDS: usize = 80;
 const MAX_PREFIX: usize = 72;
+const MARKER_MIN: f32 = 3.0;
+/// The editor's viewport answers a jump from the minimap within this long.
+const JUMP: Duration = Duration::from_millis(250);
 
 #[derive(Clone, PartialEq)]
 struct Miniature {
@@ -89,10 +96,39 @@ pub(super) fn render(
             (last - first) as f32 / lines as f32,
         )
     });
-    let target = Rc::new(navigate);
+    let jumped = stored(None::<Instant>);
+    let target = Rc::new(move |line| {
+        jumped.replace(Some(now()));
+        navigate(line);
+    });
     let pointer = target.clone();
     let focused = signal(false);
     let height = signal(0.0_f32);
+    let marker = selection_motion::Indicator::new();
+    effect(move || {
+        let height = height.get();
+        let (top, share) = extent.get();
+        if height <= 0.0 || share <= 0.0 {
+            return marker.hide();
+        }
+        let size = (share * height).max(MARKER_MIN).min(height);
+        let last = height - size;
+        let place = selection_motion::Target {
+            range: (0.0, last),
+            ..selection_motion::Target::new((top * height).min(last), size, size)
+        };
+        // Scrolling and dragging the editor are followed at once. Only a
+        // jump made here has a way to go, and it never swings past its end.
+        let jump = jumped.get().is_some_and(|at| now() < at + JUMP);
+        marker.aim(
+            place,
+            if jump && marker.placed() {
+                selection_motion::Approach::Damped
+            } else {
+                selection_motion::Approach::Direct
+            },
+        );
+    });
     effect(move || {
         if !focused.get() {
             return;
@@ -140,16 +176,13 @@ pub(super) fn render(
             }
         })
         .child(
-            view()
-                .absolute()
-                .pointer_events(PointerEvents::None)
-                .accessible(false)
-                .left_0()
-                .right_0()
-                .top(move || relative(extent.get().0))
-                .h(move || relative(extent.get().1))
-                .min_h(px(3.0))
-                .bg(selected_surface),
+            marker.vertical(
+                view()
+                    .test_id("texzi.editor.minimap.viewport")
+                    .left_0()
+                    .right_0()
+                    .bg(selected_surface),
+            ),
         )
         // One paint list even for alternating spaces and symbols. Scrolling
         // moves the viewport marker without sampling or rebuilding this layer.
@@ -246,6 +279,75 @@ mod tests {
         let many = NativeView::fixture(&format!("{}\n", "x ".repeat(300)).repeat(300));
         let map = sample(&many.current_body().unwrap(), true);
         assert_eq!(map.blocks.len(), MAX_BANDS * MAX_PREFIX / 2);
+    }
+
+    type Marker = (Signal<(u32, u32)>, Rc<dyn Fn(u32)>);
+    thread_local! {
+        static MARKER: std::cell::RefCell<Option<Marker>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[component]
+    fn MarkerFixture() -> impl IntoElement {
+        let source = NativeView::fixture(&"line\n".repeat(199));
+        let viewport = signal((0, 39));
+        // The editor answers a jump with the lines it shows then.
+        let navigate: Rc<dyn Fn(u32)> =
+            Rc::new(move |line| viewport.set((line.min(160), line.min(160) + 39)));
+        MARKER.set(Some((viewport, navigate.clone())));
+        view().w(px(64.0)).h(px(400.0)).child(render(
+            source,
+            viewport,
+            || false,
+            move |line| navigate(line),
+        ))
+    }
+
+    #[test]
+    fn the_viewport_marker_glides_only_for_jumps_and_never_overshoots() {
+        use super::super::selection_motion::tests::Mounted;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        for reduced in [false, true] {
+            let mut m = Mounted::new(
+                &Root::new::<MarkerFixture>(|| ()),
+                &clock,
+                reduced,
+                "texzi.editor.minimap.viewport",
+            );
+            let (viewport, _) = MARKER.take().unwrap();
+            m.frame(16);
+            assert_eq!(m.bar(), (0.0, 1.0));
+            // The editor scrolls: 200 lines over 400 DIP, at once.
+            m.act(move || viewport.set((50, 89)));
+            assert_eq!(m.bar(), (100.0, 1.0));
+            let map = *m
+                .labels
+                .iter()
+                .find(|(_, label)| *label == crate::i18n::text("minimap.minimapScrollPosition"))
+                .unwrap()
+                .0;
+            let press = EventPayload::Press(PressEvent {
+                position: point(px(10.0), px(300.0)),
+                ..Default::default()
+            });
+            assert!(m.core.component_event(map, EventKind::Press, &press));
+            let mut last = 100.0;
+            for _ in 0..30 {
+                m.frame(16);
+                let at = m.bar().0;
+                assert!(at >= last && at <= 300.0, "{last} to {at}");
+                assert!(!reduced || at == 300.0);
+                last = at;
+            }
+            assert_eq!(last, 300.0);
+            // Scrolling after the jump is direct again.
+            m.act(move || viewport.set((20, 59)));
+            assert_eq!(m.bar(), (40.0, 1.0));
+        }
     }
 
     thread_local! {

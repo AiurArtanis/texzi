@@ -19,7 +19,8 @@ fn FileWorkbench() -> impl IntoElement {
     let preferences = shell.settings.clone();
     crate::origami::install(move || preferences.palette());
     WORKBENCH.set(Some(shell.clone()));
-    dynamic(move || folder(shell.clone(), false))
+    let selection = folder_motion::Selection::new();
+    dynamic(move || folder(shell.clone(), false, selection))
 }
 
 #[test]

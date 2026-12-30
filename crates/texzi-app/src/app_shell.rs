@@ -45,6 +45,7 @@ mod rich_slash_insert;
 mod rich_toolbar;
 mod save_overwrite;
 mod save_status;
+mod selection_motion;
 #[cfg(test)]
 mod settings_feedback_tests;
 mod sidebar_search;
@@ -6749,12 +6750,13 @@ fn file_sidebar_with_top(
                     let shell = s.clone();
                     move || {
                         let shell = shell.clone();
+                        let selection = folder_motion::Selection::new();
                         view()
                             .flex_1()
                             .min_h(px(0.0))
                             .px(px(8.0))
                             .pb(px(8.0))
-                            .child(dynamic(move || folder(shell.clone(), false)))
+                            .child(dynamic(move || folder(shell.clone(), false, selection)))
                     }
                 })
                 .into_element()
@@ -6854,21 +6856,6 @@ fn tab_close_button(
         .on_press(move |_: &()| close())
 }
 
-fn tab_ribbon(selected: impl Fn() -> bool + Clone + 'static) -> impl IntoElement {
-    workbench_switch_motion::tab_accent(
-        view()
-            .absolute()
-            .bottom(px(0.0))
-            .left(px(10.0))
-            .right(px(10.0))
-            .h(px(metric("tabMark")))
-            .rounded_full()
-            .pointer_events(PointerEvents::None),
-        selected,
-        false,
-    )
-}
-
 fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
     let settings_tab = shell.settings_tab;
     let open = shell.clone();
@@ -6946,12 +6933,6 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
                 )
             },
         ))
-        .child(if shelf {
-            bookshelf::selection_accent(move || settings_tab.get() == SettingsTab::Active)
-                .into_element()
-        } else {
-            tab_ribbon(move || settings_tab.get() == SettingsTab::Active).into_element()
-        })
 }
 
 fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
@@ -7086,12 +7067,6 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 )
             },
         ))
-        .child(tab_ribbon(move || {
-            active.get() == id
-                && settings_tab.get() != SettingsTab::Active
-                && !viewing.get()
-                && result_active.get().is_none()
-        }))
 }
 
 // A pointer scrim alone leaves underlying controls reachable by retained UIA
@@ -7137,10 +7112,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .h(px(metric("title")))
             },
         )
-        .child(tab_actions::modern_tab_strip(
-            s.clone(),
-            workbench_tabs(s, false),
-        ))
+        .child(tab_actions::modern_tab_strip(s))
         .child(
             icon_button(
                 ADD_ICON,
@@ -7203,9 +7175,11 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
                 }
             });
             let shell = shell.clone();
-            let slot = shelf
-                .then(|| bookshelf::row_slot(shell.clone(), row.get_untracked()))
-                .flatten();
+            let slot = if shelf {
+                bookshelf::row_slot(shell.clone(), row.get_untracked())
+            } else {
+                tab_actions::strip_slot(selection_motion::Tab::Row(row.get_untracked()))
+            };
             let content = dynamic(move || {
                 if let Row::Results(id) = row.get() {
                     return Some(
@@ -8331,11 +8305,13 @@ fn failed_workspace(shell: Rc<Shell>, failure: WorkspaceIssue) -> AnyElement {
     .into_element()
 }
 
-fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
+fn folder(s: Rc<Shell>, bookshelf: bool, selection: folder_motion::Selection) -> AnyElement {
     if let Some(failure) = s.failed_root.get() {
+        selection.clear();
         return failed_workspace(s, failure);
     }
     let Some(root) = s.root.get() else {
+        selection.clear();
         let open = s.clone();
         let empty = view()
             .rounded(px(9.0))
@@ -8398,13 +8374,14 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         reads,
         rows.len()
     );
-    scroll()
+    selection
+        .viewport(scroll())
         .flex_1()
         .child(
             view()
                 .child(file_actions::root_row(s.clone(), root.clone(), bookshelf))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
-                .children(folder_motion::rows(&s, &rows, bookshelf, &|row| {
+                .child(selection.list(&s, &rows, bookshelf, &|row| {
                     let TreeEntry {
                         path,
                         depth,

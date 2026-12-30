@@ -1146,6 +1146,30 @@ fn spotlight_high_contrast_paths_follow_the_highlighted_file() {
 }
 
 #[test]
+fn spotlight_selection_bar_is_carried_by_the_highlighted_result() {
+    let mut h = Harness::new();
+    let carried = |h: &Harness| {
+        let active = h.active_descendants[&h.input.unwrap()];
+        let bar = h.frame_regions["texzi.spotlight.selection"];
+        assert!(h.is_exposed_within(bar, active), "{bar} in {active}");
+        active
+    };
+    let first = carried(&h);
+    assert!(h.press("down").consumed());
+    let second = carried(&h);
+    assert_ne!(first, second);
+    assert!(h.press("up").consumed());
+    assert_eq!(carried(&h), first);
+    // A new list places the bar with its first result.
+    h.query("save");
+    carried(&h);
+    assert!(h.press("tab").consumed());
+    assert!(h.press("tab").consumed());
+    assert!(h.press("tab").consumed());
+    carried(&h);
+}
+
+#[test]
 fn spotlight_material_tracks_native_backdrop_and_transparency_preferences() {
     use super::spotlight::{CARD_ID, SCRIM_ID};
     use nsh_core::{Filter, platform::Appearance};

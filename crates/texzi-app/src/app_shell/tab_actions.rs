@@ -165,9 +165,31 @@ pub(super) fn measured_title(
         )
 }
 
-pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl IntoElement {
+/// Reports where a tab lies among the others, for the selection indicator.
+pub(super) fn strip_slot(tab: selection_motion::Tab) -> Option<View> {
+    let tabs = use_context::<selection_motion::Tabs>()?;
+    cleanup(move || tabs.forget(tab));
+    Some(
+        view()
+            .flex_shrink_0()
+            .pointer_events(PointerEvents::BoxNone)
+            .on_layout(move |b: &Bounds<Points>| {
+                tabs.report(tab, b.origin.x.0, b.size.width.0);
+            }),
+    )
+}
+
+pub(super) fn modern_tab_strip(shell: Rc<Shell>) -> impl IntoElement {
     let strip = shell.tab_drag.strip;
     let strip_width = shell.tab_drag.strip_width;
+    let scrolled = signal(0.0_f32);
+    let frames = selection_motion::Tabs::new();
+    provide_context(frames);
+    let selection = frames.indicator(&shell, 10.0, move || {
+        let left = scrolled.get();
+        Some((left, left + strip_width.get().0))
+    });
+    let tabs = workbench_tabs(shell.clone(), false);
     let viewer_shell = shell.clone();
     let layout = shell.clone();
     view()
@@ -199,12 +221,16 @@ pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl
                         strip_width.set(frame.size.width);
                     }
                 })
+                .on_scroll(move |event: &nsh_core::element::ScrollEvent| {
+                    scrolled.set(event.offset.x.0);
+                })
                 .horizontal()
                 .scrollbar(false)
                 .size_full()
                 .pointer_events(PointerEvents::BoxNone)
                 .child(
                     view()
+                        .relative()
                         .pointer_events(PointerEvents::BoxNone)
                         .flex_row()
                         .items_center()
@@ -212,7 +238,18 @@ pub(super) fn modern_tab_strip(shell: Rc<Shell>, tabs: impl IntoElement) -> impl
                         .gap(px(4.0))
                         .pl(px(metric("splitGap")))
                         .child(tabs)
-                        .child(viewer::tab(viewer_shell, false)),
+                        .child(viewer::tab(viewer_shell, false))
+                        .child(
+                            selection.horizontal(
+                                crate::origami::ribbon(view())
+                                    .test_id("texzi.tab.selection")
+                                    // The bottom of the tabs, inside their border.
+                                    .bottom(px((metric("tabTrack") - metric("tab")) / 2.0
+                                        + shell_border().0))
+                                    .h(px(metric("tabMark")))
+                                    .rounded_full(),
+                            ),
+                        ),
                 ),
         )
         .child(
