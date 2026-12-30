@@ -9,7 +9,7 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
-    path::{Component, Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -27,9 +27,22 @@ use windows_sys::Win32::{
 };
 
 use super::{file_release, save_status::same_path};
-use texzi_document::files::paged::FileSource;
+use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
 
 const MAX_PATH_UNITS: usize = 32_768;
+
+#[cfg(test)]
+thread_local! {
+    /// Files and folders that this module and the file commands opened on this
+    /// thread. A test that plays the UI thread expects none.
+    pub(super) static OPENED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks a step that can wait for the device.
+pub(super) fn asks_the_disk() {
+    #[cfg(test)]
+    OPENED_HERE.set(OPENED_HERE.get() + 1);
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(super) enum FileIdentity {
@@ -37,7 +50,22 @@ pub(super) enum FileIdentity {
     Legacy { volume: u32, file: u64 },
 }
 
+/// The volume part of an identity. Comparing two of them needs no disk. A file
+/// system reports one kind of identity, so different kinds are different volumes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Volume {
+    Wide(u64),
+    Legacy(u32),
+}
+
 impl FileIdentity {
+    pub(super) fn volume(self) -> Volume {
+        match self {
+            Self::Wide { volume, .. } => Volume::Wide(volume),
+            Self::Legacy { volume, .. } => Volume::Legacy(volume),
+        }
+    }
+
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         Self::of(&open_shared(path)?)
     }
@@ -169,6 +197,16 @@ impl FileLocation {
         self.identity
     }
 
+    /// Whether this holds the file that a text was read from or saved to. A name
+    /// can change hands between that and the pin, so the name proves nothing.
+    pub(super) fn is(&self, saved: SaveFileIdentity) -> bool {
+        self.identity
+            == FileIdentity::Wide {
+                volume: saved.volume,
+                file: saved.file,
+            }
+    }
+
     pub(super) fn still_identifies(&self, path: &Path) -> bool {
         !self.displaced.load(std::sync::atomic::Ordering::Relaxed)
             && FileIdentity::read(path).ok() == Some(self.identity)
@@ -176,6 +214,15 @@ impl FileLocation {
 
     pub(super) fn pin(path: &Path) -> io::Result<Self> {
         Self::from_open(open_shared(path)?, path)
+    }
+
+    /// Open `path` once, check that it is the very version `source` reads, and
+    /// keep that handle as the pin. Ok(None) means that it is, but the volume
+    /// has no identity to follow it by.
+    pub(super) fn pin_source(source: &FileSource, path: &Path) -> io::Result<Option<Self>> {
+        let open = open_shared(path)?;
+        source.verify_file(&open)?;
+        Ok(Self::from_open(open, path).ok())
     }
 
     /// Keep this very handle as the pin of `path`.
@@ -300,6 +347,75 @@ impl FileLocation {
     }
 }
 
+/// Why a check opened nothing more.
+#[derive(Debug)]
+pub(super) enum Refused {
+    /// The way leads into a folder this window is moving. Ask again later.
+    Occupied,
+    /// Nobody waits for the answer any more.
+    Stopped,
+}
+
+/// Find where the links on the way to `path` lead, and tell `held` about each
+/// place before anything there is opened. Windows would follow them silently,
+/// into a folder that nobody knows this check is using.
+pub(super) fn approach(
+    path: &Path,
+    held: &file_release::Held,
+    go: &dyn Fn() -> bool,
+) -> Result<PathBuf, Refused> {
+    let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // Windows gives up after 63 links as well.
+    for _ in 0..=63 {
+        if !held.settle(&path) {
+            return Err(Refused::Occupied);
+        }
+        let Some(next) = first_link(&path, go)? else {
+            return Ok(path);
+        };
+        path = next;
+    }
+    Ok(path)
+}
+
+/// `path` with its first link replaced by the target. The link itself is read,
+/// never followed.
+fn first_link(path: &Path, go: &dyn Fn() -> bool) -> Result<Option<PathBuf>, Refused> {
+    let mut at = PathBuf::new();
+    let mut rest = path.components();
+    while let Some(part) = rest.next() {
+        at.push(part);
+        if !matches!(part, Component::Normal(_)) {
+            continue;
+        }
+        if !go() {
+            return Err(Refused::Stopped);
+        }
+        match std::fs::symlink_metadata(&at) {
+            Ok(entry) if entry.file_type().is_symlink() => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            // Whatever is wrong here, opening the file reports it.
+            _ => continue,
+        }
+        if !go() {
+            return Err(Refused::Stopped);
+        }
+        let Ok(target) = std::fs::read_link(&at) else {
+            continue;
+        };
+        // A mounted volume has no other name to go on with.
+        if let Some(Component::Prefix(prefix)) = target.components().next()
+            && matches!(prefix.kind(), Prefix::Verbatim(_))
+        {
+            continue;
+        }
+        let mut next = at.parent().unwrap_or(&at).join(target);
+        next.extend(rest);
+        return Ok(Some(std::path::absolute(&next).unwrap_or(next)));
+    }
+    Ok(None)
+}
+
 /// The file a closed tab showed, recorded without a handle.
 #[derive(Clone)]
 pub(super) struct ClosedLocation {
@@ -324,63 +440,98 @@ impl ClosedLocation {
     ///
     /// Any step can wait for the device. `go` is asked in between, so a check
     /// that was given up on opens nothing more, and `held` learns where the
-    /// handles are before they open.
+    /// handles are before they open. It refuses folders that are being moved.
     pub(super) fn reopen(
         &self,
         held: &file_release::Held,
         go: &dyn Fn() -> bool,
-    ) -> Option<(PathBuf, FileLocation)> {
-        match open_shared(&self.path) {
+    ) -> Result<Option<(PathBuf, FileLocation)>, Refused> {
+        let next = || if go() { Ok(()) } else { Err(Refused::Stopped) };
+        let at = approach(&self.path, held, go)?;
+        next()?;
+        match open_shared(&at) {
             Ok(file) => {
-                let pin = FileLocation::from_open(file, &self.path).ok()?;
-                return (pin.identity == self.identity).then(|| (self.path.clone(), pin));
+                let Ok(pin) = FileLocation::from_open(file, &self.path) else {
+                    return Ok(None);
+                };
+                // A mapped or substituted drive shows its folder only now.
+                if !held.settle(&pin.opened_at) {
+                    return Err(Refused::Occupied);
+                }
+                return Ok((pin.identity == self.identity).then(|| (self.path.clone(), pin)));
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
+        if self.sole_name.get() != Some(&true) {
+            return Ok(None);
+        }
+        next()?;
         // A dangling link still owns the old name.
-        if self.sole_name.get() != Some(&true)
-            || !go()
-            || std::fs::symlink_metadata(&self.path).is_ok()
-            || !go()
-        {
-            return None;
+        if std::fs::symlink_metadata(&self.path).is_ok() {
+            return Ok(None);
         }
-        held.anywhere();
-        let path = final_path(&self.open_by_id().ok()?).ok()?;
-        held.at(&path);
+        next()?;
+        // From here to the answer the file can be in any folder of its volume.
+        if !held.follow(self.identity.volume()) {
+            return Err(Refused::Occupied);
+        }
+        let found = self
+            .open_by_id(&at, go)?
+            .and_then(|file| final_path(&file).ok());
+        // That handle is closed. The next one opens under a known name.
+        let Some(path) = found else {
+            return Ok(None);
+        };
+        if !held.settle(&path) {
+            return Err(Refused::Occupied);
+        }
         let recycled = path.components().any(|part| {
             matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case("$Recycle.Bin"))
         });
-        if recycled || !go() {
-            return None;
+        if recycled {
+            return Ok(None);
         }
-        let file = open_shared(&path).ok()?;
-        if link_count(&file).ok()? != 1 || !go() {
-            return None;
+        next()?;
+        let Ok(file) = open_shared(&path) else {
+            return Ok(None);
+        };
+        if !link_count(&file).is_ok_and(|names| names == 1) {
+            return Ok(None);
         }
-        let pin = FileLocation::from_open(file, &path).ok()?;
-        (pin.identity == self.identity && pin.opened_at == path).then_some((path, pin))
+        next()?;
+        let Ok(pin) = FileLocation::from_open(file, &path) else {
+            return Ok(None);
+        };
+        Ok((pin.identity == self.identity && pin.opened_at == path).then_some((path, pin)))
     }
 
-    fn open_by_id(&self) -> io::Result<File> {
+    /// Open the file wherever it is on its volume. `near` is where its old path
+    /// led. None means that Windows did not find it.
+    fn open_by_id(&self, near: &Path, go: &dyn Fn() -> bool) -> Result<Option<File>, Refused> {
         let FileIdentity::Wide { file, .. } = self.identity else {
-            return Err(FileIdentity::unavailable());
+            return Ok(None);
         };
         // Any directory on the volume serves as its hint. The caller compares
         // the volume in the full identity before trusting the result.
-        let hint = self
-            .path
-            .ancestors()
-            .skip(1)
-            .find_map(|folder| {
-                File::options()
-                    .access_mode(FILE_READ_ATTRIBUTES)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                    .open(folder)
-                    .ok()
-            })
-            .ok_or(ErrorKind::NotFound)?;
+        let mut hint = None;
+        for folder in near.ancestors().skip(1) {
+            // A dead share lets every one of these wait for its own timeout.
+            if !go() {
+                return Err(Refused::Stopped);
+            }
+            hint = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(folder)
+                .ok();
+            if hint.is_some() {
+                break;
+            }
+        }
+        let Some(hint) = hint else {
+            return Ok(None);
+        };
         let (low, high) = file.split_at(8);
         let (kind, id) = if high == [0; 8] {
             let id = i64::from_le_bytes(low.try_into().expect("eight bytes"));
@@ -397,6 +548,9 @@ impl ClosedLocation {
             Type: kind,
             Anonymous: id,
         };
+        if !go() {
+            return Err(Refused::Stopped);
+        }
         // SAFETY: hint and descriptor live across the call. A valid result is a
         // new handle owned only by the returned File.
         unsafe {
@@ -408,10 +562,7 @@ impl ClosedLocation {
                 std::ptr::null(),
                 0,
             );
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(File::from_raw_handle(handle))
+            Ok((handle != INVALID_HANDLE_VALUE).then(|| File::from_raw_handle(handle)))
         }
     }
 }
@@ -425,10 +576,24 @@ pub(super) struct Target {
 
 impl Target {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let open = File::open(path)?;
+        Self::open_as(path, path)
+    }
+
+    /// Open what is at `at`, for a tab that calls it `path`.
+    pub(super) fn open_as(at: &Path, path: &Path) -> io::Result<Self> {
+        asks_the_disk();
+        let open = File::open(at)?;
         let file = FileSource::from_file(open.try_clone()?)?;
         let pin = FileLocation::from_open(open, path).ok();
         Ok(Self { file, pin })
+    }
+
+    /// Tell `held` which folder Windows really opened. False if that one is
+    /// being moved: drop this then.
+    pub(super) fn settle(&self, held: &file_release::Held) -> bool {
+        self.pin
+            .as_ref()
+            .is_none_or(|pin| held.settle(&pin.opened_at))
     }
 }
 
@@ -442,6 +607,7 @@ fn link_count(file: &File) -> io::Result<u32> {
 }
 
 fn open_shared(path: &Path) -> io::Result<File> {
+    asks_the_disk();
     let file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -557,7 +723,8 @@ mod tests {
         let releases = file_release::Releases::default();
         let resolve = || {
             let held = releases.check(&original).unwrap();
-            closed.reopen(&held, &|| true).map(|(path, _)| path)
+            let found = closed.reopen(&held, &|| true).unwrap();
+            found.map(|(path, _)| path)
         };
         assert_eq!(resolve(), Some(original.clone()));
         fs::rename(&folder, &moved).unwrap();
@@ -582,6 +749,80 @@ mod tests {
         fs::remove_file(&expected).unwrap();
         assert_eq!(resolve(), None);
         assert!(!original.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_check_opens_nothing_more_once_it_is_stopped() {
+        let root = fixture_directory("stopped-check");
+        let folder = root.join("甲").join("乙").join("丙");
+        fs::create_dir_all(&folder).unwrap();
+        let original = folder.join("一.md");
+        fs::write(&original, b"body").unwrap();
+        let pin = FileLocation::pin(&original).unwrap();
+        let closed = pin.remember(&original, 0);
+        pin.close();
+        // The file is elsewhere and its old folders are gone, so the search
+        // tries one ancestor after another.
+        let moved = root.join("一.md");
+        fs::rename(&original, &moved).unwrap();
+        fs::remove_dir_all(root.join("甲")).unwrap();
+        let releases = file_release::Releases::default();
+        let steps = |allowed: usize| {
+            let held = releases.check(&original).unwrap();
+            let asked = std::cell::Cell::new(0);
+            let found = closed.reopen(&held, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() <= allowed
+            });
+            (asked.get(), found)
+        };
+        let (total, found) = steps(usize::MAX);
+        assert_eq!(found.unwrap().unwrap().0, moved.canonicalize().unwrap());
+        assert!(total > 6, "every ancestor is asked about: {total}");
+        for allowed in 0..total {
+            let (asked, found) = steps(allowed);
+            assert!(matches!(found, Err(Refused::Stopped)), "after {allowed}");
+            assert_eq!(asked, allowed + 1, "the first refusal ends the check");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_link_into_a_moving_folder_is_not_followed() {
+        let root = fixture_directory("moving-link").canonicalize().unwrap();
+        let target = root.join("目标");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("一.md"), b"body").unwrap();
+        let link = root.join("旧目录");
+        let plain = |path: &Path| PathBuf::from(super::super::display_path(path));
+        // A junction, as creating a symbolic link needs a privilege.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([plain(&link), plain(&target)])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let releases = file_release::Releases::default();
+        let volume = {
+            let pin = FileLocation::pin(&target.join("一.md")).unwrap();
+            pin.identity().volume()
+        };
+        let path = link.join("一.md");
+        let now = std::time::Duration::ZERO;
+        let held = releases.check(&path).unwrap();
+        let moving = releases.claim(&target, volume, now).unwrap();
+        assert!(matches!(
+            approach(&path, &held, &|| true),
+            Err(Refused::Occupied)
+        ));
+        drop(moving);
+        let found = approach(&path, &held, &|| true).unwrap();
+        assert!(same_path(&found, &target.join("一.md")), "{found:?}");
+        // The ticket covers the real folder before anything there opens.
+        assert!(releases.claim(&target, volume, now).is_none());
+        drop(held);
+        fs::remove_dir(link).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

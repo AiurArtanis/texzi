@@ -10,7 +10,7 @@
 //! one is closed or belongs to an open tab. Given up on, it opens nothing more,
 //! cannot answer any more, and still counts as holding the folder.
 use super::*;
-use file_location::{ClosedLocation, FileLocation, Target};
+use file_location::{ClosedLocation, FileLocation, Refused, Target, approach};
 use opening::Opened;
 use std::time::Duration;
 use texzi_document::files::{
@@ -22,7 +22,7 @@ const CHECK_LIMIT: Duration = Duration::from_secs(5);
 /// How often a waiting request looks whether the window is free again.
 const RETRY: Duration = Duration::from_millis(50);
 
-/// Lets a test act on the worker, right before and right after a check.
+/// Lets a test act on the worker, right before and right after it opens files.
 #[cfg(test)]
 pub(super) type Probe = Box<dyn Fn(Stage) + Send>;
 #[cfg(test)]
@@ -59,6 +59,8 @@ enum Found {
     /// or whatever a tab without text names now.
     Opened(Opened),
     Picture(PathBuf),
+    /// It leads into a folder that is being moved. Look again afterwards.
+    Occupied,
     Unproven,
     Failed(String),
 }
@@ -79,53 +81,100 @@ impl Drop for Wanted {
     }
 }
 
+enum Halt {
+    Refused(Refused),
+    Failed(String),
+}
+
+impl From<Refused> for Halt {
+    fn from(refused: Refused) -> Self {
+        Self::Refused(refused)
+    }
+}
+
+impl From<std::io::Error> for Halt {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl Text {
+    /// Whether `file` is the one the text came from or went to. A location is
+    /// taken by name after each save, so it can belong to a stranger that got
+    /// the name in between. Only the identity saved with the bytes decides.
+    fn belongs_to(&self, file: &FileSource) -> bool {
+        self.identity
+            .is_some_and(|saved| file.save_identity().is_ok_and(|now| now == saved))
+    }
+}
+
 impl Known {
     fn check(&self, held: file_release::Held, stop: &AtomicBool) -> Checked {
-        let found = self
-            .find(&held, stop)
-            .unwrap_or_else(|error| match self.text {
+        let found = self.find(&held, stop).unwrap_or_else(|halt| {
+            let error = match halt {
+                Halt::Refused(Refused::Occupied) => return Found::Occupied,
+                Halt::Refused(Refused::Stopped) => self.late(),
+                Halt::Failed(error) => error,
+            };
+            match self.text {
                 Some(_) => Found::Unproven,
                 None => Found::Failed(error),
-            });
+            }
+        });
         Checked { found, held }
     }
 
+    fn late(&self) -> String {
+        crate::i18n::format("release.late", &[("path", &display_path(&self.path))])
+    }
+
     /// Every step may wait for the device, so each asks first whether anyone
-    /// still wants to know.
-    fn find(&self, held: &file_release::Held, stop: &AtomicBool) -> Result<Found, String> {
+    /// still wants to know. `held` knows each folder before it is entered.
+    fn find(&self, held: &file_release::Held, stop: &AtomicBool) -> Result<Found, Halt> {
         let go = || !stop.load(Ordering::Acquire);
-        let late = || crate::i18n::format("release.late", &[("path", &display_path(&self.path))]);
+        let next = || if go() { Ok(()) } else { Err(Refused::Stopped) };
+        let open = |path: &Path| -> Result<Target, Halt> {
+            let at = approach(path, held, &go)?;
+            next()?;
+            let target = Target::open_as(&at, path)?;
+            if !target.settle(held) {
+                return Err(Refused::Occupied.into());
+            }
+            Ok(target)
+        };
         // The link count that permits following a rename comes from the release.
         // An earlier check of this file that is still stuck ends this one too.
-        if !held.alone(&self.path, file_release::LIMIT) || !go() {
-            return Err(late());
+        if !held.alone(&self.path, file_release::LIMIT) {
+            return Err(Halt::Failed(self.late()));
         }
+        next()?;
         let Some(text) = &self.text else {
-            let path = self
-                .path
-                .canonicalize()
-                .map_err(|error| error.to_string())?;
+            let at = approach(&self.path, held, &go)?;
+            next()?;
+            let path = at.canonicalize()?;
             if viewer::supports(&path) {
                 return Ok(Found::Picture(path));
             }
-            if !go() {
-                return Err(late());
-            }
-            let target = Target::open(&path).map_err(|error| error.to_string())?;
-            return Opened::read(path, target, None, false, stop).map(Found::Opened);
+            let target = open(&path)?;
+            next()?;
+            return Opened::read(path, target, None, false, stop)
+                .map(Found::Opened)
+                .map_err(Halt::Failed);
         };
         if let Some(location) = &text.location {
-            if let Some((path, pin)) = location.reopen(held, &go) {
-                let file = pin.source().map_err(|error| error.to_string())?;
-                return Ok(Found::Same {
-                    path,
-                    pin: Some(pin),
-                    file,
-                });
+            if let Some((path, pin)) = location.reopen(held, &go)? {
+                let file = pin.source()?;
+                if text.belongs_to(&file) {
+                    return Ok(Found::Same {
+                        path,
+                        pin: Some(pin),
+                        file,
+                    });
+                }
             }
-        } else if let Some(identity) = text.identity {
-            let target = Target::open(&self.path).map_err(|error| error.to_string())?;
-            if target.file.save_identity().is_ok_and(|now| now == identity) {
+        } else if text.identity.is_some() {
+            let target = open(&self.path)?;
+            if text.belongs_to(&target.file) {
                 return Ok(Found::Same {
                     path: self.path.clone(),
                     pin: target.pin,
@@ -133,14 +182,18 @@ impl Known {
                 });
             }
         }
-        let Some(successor) = text.successor.filter(|_| go()) else {
+        let Some(successor) = text.successor else {
             return Ok(Found::Unproven);
         };
-        let target = Target::open(&self.path).map_err(|error| error.to_string())?;
-        if !target.file.version().is_ok_and(|now| now == successor) || !go() {
+        next()?;
+        let target = open(&self.path)?;
+        if !target.file.version().is_ok_and(|now| now == successor) {
             return Ok(Found::Unproven);
         }
-        let opened = Opened::read(self.path.clone(), target, None, false, stop)?;
+        next()?;
+        let opened =
+            Opened::read(self.path.clone(), target, None, false, stop).map_err(Halt::Failed)?;
+        next()?;
         // The name must still lead to the version whose text was just read.
         Ok(match opened.file.verify_path(&self.path) {
             Ok(()) if go() => Found::Opened(opened),
@@ -248,8 +301,8 @@ impl Shell {
         let checked = {
             let (known, stop) = (known.clone(), wanted.0.clone());
             #[cfg(test)]
-            let probe = self.reopen_probe.take();
-            file_release::bounded(CHECK_LIMIT, move || {
+            let probe = self.disk_probe.take();
+            file_release::bounded(CHECK_LIMIT, wanted.0.clone(), move || {
                 #[cfg(test)]
                 if let Some(probe) = &probe {
                     probe(Stage::Before);
@@ -267,6 +320,12 @@ impl Shell {
         if self.leaving.get() || self.reopening_must_wait() {
             self.keep_closed(closed, &known);
             self.let_go(checked);
+            return false;
+        }
+        if matches!(&checked, Some(checked) if matches!(checked.found, Found::Occupied)) {
+            self.keep_closed(closed, &known);
+            self.let_go(checked);
+            nsh_core::element::timer(RETRY).await;
             return false;
         }
         self.finish_reopening(closed, &known, checked)
@@ -343,7 +402,8 @@ impl Shell {
                 // Path and pin first: the tab is never listed with a stale path.
                 let moved = path != known.path;
                 if moved {
-                    bookmarks::moved(self, &known.path, &path);
+                    let identity = pin.as_ref().map(FileLocation::identity);
+                    bookmarks::moved(self, &known.path, &path, |_| identity);
                     doc.path.set(Some(path.clone()));
                 }
                 self.track_file_location(doc.id, &path, pin);
@@ -384,8 +444,8 @@ impl Shell {
             (ClosedTab::File(_), Found::Failed(error)) => {
                 self.reopen_failed(closed, known, &error);
             }
-            (ClosedTab::File(_), Found::Same { .. } | Found::Unproven) => {
-                unreachable!("only a tab with text is compared with its file")
+            (ClosedTab::File(_), Found::Same { .. } | Found::Unproven | Found::Occupied) => {
+                unreachable!("only text is compared, and an occupied folder is waited for")
             }
         }
         true

@@ -1,7 +1,7 @@
 //! Windows file operations. The clipboard contains a pinned identity, never a
 //! pathname parsed from editor text. Moves never fall back to copy + delete.
 use super::*;
-use file_location::FileIdentity;
+use file_location::{FileIdentity, Volume};
 use std::{
     fs::{self, File},
     io,
@@ -46,6 +46,7 @@ pub(super) fn valid(name: &str) -> bool {
         })
 }
 fn handle(path: &Path, dir: bool, access: u32, share: u32) -> io::Result<File> {
+    file_location::asks_the_disk();
     let f = File::options()
         .access_mode(access)
         .share_mode(share)
@@ -96,6 +97,9 @@ impl Entry {
             id: FileIdentity::of(&f)?,
             _witness: Some(Arc::new(f)),
         })
+    }
+    pub fn volume(&self) -> Volume {
+        self.id.volume()
     }
     /// Keep the object's name and identity but not its handle. A clipboard entry
     /// can outlive every tab, and an open child blocks a rename of its folders.

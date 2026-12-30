@@ -201,12 +201,23 @@ impl FileSource {
         Ok(Handle::from_file(file.try_clone()?)? == *self.identity()?)
     }
 
+    /// Whether `path` leads to this very version of the file. The path is
+    /// opened once, so both answers are about the same object.
     pub fn verify_path(&self, path: &Path) -> io::Result<()> {
-        let named = Handle::from_path(path)?;
-        if named != *self.identity()? {
+        self.verify(&Handle::from_path(path)?)
+    }
+
+    /// Like [`Self::verify_path`], for a file the caller has open already and
+    /// is about to keep in its place.
+    pub fn verify_file(&self, file: &File) -> io::Result<()> {
+        self.verify(&Handle::from_file(file.try_clone()?)?)
+    }
+
+    fn verify(&self, named: &Handle) -> io::Result<()> {
+        if *named != *self.identity()? {
             return Err(io::Error::other("该路径已指向另一个文件，请重新打开"));
         }
-        self.check(path.metadata()?)
+        self.check(named.as_file().metadata()?)
     }
 
     fn check(&self, metadata: Metadata) -> io::Result<()> {

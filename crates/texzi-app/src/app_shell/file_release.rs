@@ -6,8 +6,10 @@
 //! revokes the reader, hands the handles over and returns. Whoever needs the
 //! folder free waits here for the report, with a limit.
 use super::*;
+use file_location::Volume;
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::{Component, Prefix},
     sync::{Condvar, Mutex, MutexGuard, Weak, mpsc},
     time::{Duration, Instant},
 };
@@ -16,14 +18,19 @@ use std::{
 /// the user hears about it. The release itself is never abandoned.
 pub(super) const LIMIT: Duration = Duration::from_secs(2);
 
-/// Closing threads at a time. A few dead devices may keep some of them; the
-/// rest still serve everything else, and no number of tabs can add more.
+/// Closing threads at a time. No number of tabs or devices can add more.
 const WORKERS: usize = 16;
+/// How many of them one device may keep. A share that stopped replying never
+/// gives them back, so it must not get enough to stop the files elsewhere.
+const PER_DEVICE: usize = 4;
+/// Threads that only serve a device which has none yet.
+const RESERVED: usize = 4;
 
 struct Entry {
     path: PathBuf,
-    // The holder follows a file ID and does not know yet where that leads.
-    anywhere: bool,
+    // The holder follows a file ID on this volume and does not know yet which
+    // folder that leads to.
+    following: Option<Volume>,
     // None while the holder still needs its handle.
     since: Option<Instant>,
     // Windows refused the thread that should close it.
@@ -32,17 +39,29 @@ struct Entry {
 }
 
 impl Entry {
-    fn blocks(&self, folder: &Path) -> bool {
-        self.since.is_some() && (self.anywhere || below(&self.path, folder))
+    /// Whether it still holds something at or below `folder`, as far as known.
+    fn holds(&self, folder: &Path) -> bool {
+        self.since.is_some() && below(&self.path, folder)
     }
+
+    /// Whether it stands in the way of moving `folder`. A file ID leads to one
+    /// volume, so following it concerns no folder on any other.
+    fn blocks_move(&self, folder: &Path, volume: Volume) -> bool {
+        self.holds(folder) || self.since.is_some() && self.following == Some(volume)
+    }
+}
+
+/// A folder that this window is moving or deleting.
+struct Leaving {
+    folder: PathBuf,
+    volume: Volume,
 }
 
 #[derive(Default)]
 struct Board {
     next: u64,
     entries: BTreeMap<u64, Entry>,
-    // Folders this window is moving or deleting.
-    moving: BTreeMap<u64, PathBuf>,
+    moving: BTreeMap<u64, Leaving>,
 }
 
 impl Board {
@@ -55,13 +74,17 @@ impl Board {
         let id = self.id();
         let entry = Entry {
             path: path.to_owned(),
-            anywhere: false,
+            following: None,
             since,
             stalled: false,
             reported: false,
         };
         self.entries.insert(id, entry);
         id
+    }
+
+    fn in_a_moving_folder(&self, path: &Path) -> bool {
+        self.moving.values().any(|one| below(path, &one.folder))
     }
 }
 
@@ -72,10 +95,102 @@ struct Job {
     held: Held,
 }
 
+/// The releases of one device.
+struct Lane {
+    device: String,
+    jobs: VecDeque<Job>,
+    running: usize,
+}
+
+/// Devices take turns, each with a limited number of threads.
 #[derive(Default)]
 struct Queue {
-    jobs: VecDeque<Job>,
+    lanes: VecDeque<Lane>,
+    // Threads, including those that have not taken a job yet.
     workers: usize,
+}
+
+impl Queue {
+    fn push(&mut self, device: String, job: Job) {
+        let at = self.lanes.iter().position(|lane| lane.device == device);
+        let at = at.unwrap_or_else(|| {
+            self.lanes.push_back(Lane {
+                device,
+                jobs: VecDeque::new(),
+                running: 0,
+            });
+            self.lanes.len() - 1
+        });
+        self.lanes[at].jobs.push_back(job);
+    }
+
+    fn running(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.running).sum()
+    }
+
+    /// The next job and its device. A device without a thread comes first.
+    fn take(&mut self) -> Option<(String, Job)> {
+        let shared = self.running() < WORKERS - RESERVED;
+        let waits = |lane: &Lane| !lane.jobs.is_empty();
+        let at = self
+            .lanes
+            .iter()
+            .position(|lane| waits(lane) && lane.running == 0)
+            .or_else(|| {
+                self.lanes
+                    .iter()
+                    .position(|lane| waits(lane) && shared && lane.running < PER_DEVICE)
+            })?;
+        let mut lane = self.lanes.remove(at)?;
+        let job = lane.jobs.pop_front()?;
+        lane.running += 1;
+        let device = lane.device.clone();
+        self.lanes.push_back(lane);
+        Some((device, job))
+    }
+
+    fn finished(&mut self, device: &str) {
+        if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.device == device) {
+            lane.running -= 1;
+        }
+        self.lanes
+            .retain(|lane| lane.running > 0 || !lane.jobs.is_empty());
+    }
+
+    /// Whether another thread would find a job. Threads that have started but
+    /// not taken one yet will take theirs first.
+    fn needs_worker(&self) -> bool {
+        let running = self.running();
+        let first = |lane: &Lane| usize::from(lane.running == 0 && !lane.jobs.is_empty());
+        let firsts: usize = self.lanes.iter().map(first).sum();
+        let more: usize = self
+            .lanes
+            .iter()
+            .map(|lane| {
+                let first = first(lane);
+                (lane.jobs.len() - first).min(PER_DEVICE - lane.running - first)
+            })
+            .sum();
+        let more = more.min((WORKERS - RESERVED).saturating_sub(running + firsts));
+        self.workers < WORKERS && firsts + more > self.workers - running
+    }
+}
+
+/// What stops answering together: a drive, or a server with all its shares.
+/// Read from the name alone, since asking the device is what must not happen.
+fn device(path: &Path) -> String {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return String::new();
+    };
+    match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+            char::from(drive.to_ascii_uppercase()).into()
+        }
+        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
+            format!(r"\\{}", server.to_string_lossy().to_lowercase())
+        }
+        _ => prefix.as_os_str().to_string_lossy().to_lowercase(),
+    }
 }
 
 #[derive(Default)]
@@ -107,45 +222,58 @@ impl Shared {
         std::thread::Builder::new()
             .name("texzi-file-release".into())
             .spawn(move || {
+                let mut served: Option<String> = None;
                 loop {
-                    let job = {
+                    let (device, Job { close, held }) = {
                         let mut queue = lock(&shared.queue);
-                        let Some(job) = queue.jobs.pop_front() else {
+                        if let Some(device) = served.take() {
+                            queue.finished(&device);
+                        }
+                        let Some(next) = queue.take() else {
                             queue.workers -= 1;
                             return;
                         };
-                        job
+                        next
                     };
-                    let Job { close, held } = job;
                     close();
                     drop(held);
+                    served = Some(device);
                 }
             })
             .map(drop)
     }
 
-    /// Give the queue a worker. Without one the jobs stay queued, with their
-    /// tickets, until the next release or the regular check tries again.
+    /// Give the queue the workers it can use. Without one the jobs stay queued,
+    /// with their tickets, until the next release or the regular check tries
+    /// again.
     fn dispatch(self: &Arc<Self>) {
-        {
-            let mut queue = lock(&self.queue);
-            if queue.jobs.is_empty() || queue.workers >= WORKERS {
-                return;
+        let error = loop {
+            {
+                let mut queue = lock(&self.queue);
+                if !queue.needs_worker() {
+                    return;
+                }
+                queue.workers += 1;
             }
-            queue.workers += 1;
-        }
-        let Err(error) = self.start_worker() else {
-            return;
+            if let Err(error) = self.start_worker() {
+                break error;
+            }
         };
         log::warn!("file release has no thread yet: {error}");
         let waiting: Vec<_> = {
             let mut queue = lock(&self.queue);
             queue.workers -= 1;
-            // Another worker is running and will get to them.
+            // A worker that comes back will get to them. If all of them wait
+            // for dead devices, these are reported as late instead.
             if queue.workers > 0 {
                 return;
             }
-            queue.jobs.iter().map(|job| job.held.id).collect()
+            queue
+                .lanes
+                .iter()
+                .flat_map(|lane| &lane.jobs)
+                .map(|job| job.held.id)
+                .collect()
         };
         let mut board = self.board();
         for id in waiting {
@@ -211,31 +339,57 @@ impl Closer {
 }
 
 impl Held {
-    /// The next handle is opened by file ID, wherever the file is by now.
-    pub(super) fn anywhere(&self) {
-        self.revise(|entry| entry.anywhere = true);
+    /// The next handle is opened by file ID, in whatever folder of `volume` the
+    /// file is by now. False while this window moves any folder there: nothing
+    /// may open then, and the ticket stays as it was.
+    pub(super) fn follow(&self, volume: Volume) -> bool {
+        self.revise(
+            |board| board.moving.values().all(|one| one.volume != volume),
+            |entry| entry.following = Some(volume),
+        )
     }
 
-    pub(super) fn at(&self, path: &Path) {
-        self.revise(|entry| {
-            entry.path = path.to_owned();
-            entry.anywhere = false;
-        });
+    /// The handles are at `path` from now on. False if that is inside a folder
+    /// being moved: the caller lets go of what it has and opens nothing there.
+    pub(super) fn settle(&self, path: &Path) -> bool {
+        self.revise(
+            |board| !board.in_a_moving_folder(path),
+            |entry| {
+                entry.path = path.to_owned();
+                entry.following = None;
+            },
+        )
     }
 
-    fn revise(&self, change: impl FnOnce(&mut Entry)) {
-        if let Some(shared) = self.shared.upgrade()
-            && let Some(entry) = shared.board().entries.get_mut(&self.id)
+    /// Asking and changing are one step, so no folder starts to move between.
+    fn revise(&self, free: impl FnOnce(&Board) -> bool, change: impl FnOnce(&mut Entry)) -> bool {
+        let Some(shared) = self.shared.upgrade() else {
+            return false;
+        };
         {
+            let mut board = shared.board();
+            if !free(&board) {
+                return false;
+            }
+            let Some(entry) = board.entries.get_mut(&self.id) else {
+                return false;
+            };
             change(entry);
         }
+        // Whoever waits for the place it has left can go on.
+        shared.released.notify_all();
+        true
     }
 
-    /// Wait until every other holder of `path` has let go of it.
+    /// Wait until every other holder of `path` has let go of it. Somebody who
+    /// follows another file is no reason to doubt this one.
     pub(super) fn alone(&self, path: &Path, limit: Duration) -> bool {
-        self.shared
-            .upgrade()
-            .is_some_and(|shared| pending(&shared, path, limit, Some(self.id)).is_some())
+        self.shared.upgrade().is_some_and(|shared| {
+            pending(&shared, limit, |id, entry| {
+                id != self.id && entry.holds(path)
+            })
+            .is_some()
+        })
     }
 }
 
@@ -244,22 +398,17 @@ fn below(path: &Path, folder: &Path) -> bool {
     key(path).starts_with(key(folder))
 }
 
-/// The locked board once nothing but `own` holds anything at or below `folder`.
-fn pending<'a>(
-    shared: &'a Arc<Shared>,
-    folder: &Path,
+/// The locked board once no entry `blocks` any more.
+fn pending(
+    shared: &Arc<Shared>,
     limit: Duration,
-    own: Option<u64>,
-) -> Option<MutexGuard<'a, Board>> {
+    blocks: impl Fn(u64, &Entry) -> bool,
+) -> Option<MutexGuard<'_, Board>> {
     shared.dispatch();
     let deadline = Instant::now() + limit;
     let mut board = shared.board();
     loop {
-        if !board
-            .entries
-            .iter()
-            .any(|(id, entry)| Some(*id) != own && entry.blocks(folder))
-        {
+        if !board.entries.iter().any(|(id, entry)| blocks(*id, entry)) {
             return Some(board);
         }
         let left = deadline
@@ -290,7 +439,7 @@ impl Releases {
     /// the look opens and however long it takes. None while the folder moves.
     pub(super) fn check(&self, path: &Path) -> Option<Held> {
         let mut board = self.0.board();
-        if board.moving.values().any(|folder| below(path, folder)) {
+        if board.in_a_moving_folder(path) {
             return None;
         }
         Some(Held {
@@ -300,7 +449,7 @@ impl Releases {
     }
 
     /// Run `close` on a worker: a device that stopped replying must not delay
-    /// the caller, nor the release of files elsewhere.
+    /// the caller, nor the release of files on other devices.
     pub(super) fn close(&self, path: &Path, close: impl FnOnce() + Send + 'static) {
         let (held, closer) = self.hold(path);
         closer.begin();
@@ -309,25 +458,37 @@ impl Releases {
 
     /// Like [`Self::close`], for handles that already have a ticket.
     pub(super) fn finish(&self, held: Held, close: impl FnOnce() + Send + 'static) {
-        lock(&self.0.queue).jobs.push_back(Job {
+        let path = self
+            .0
+            .board()
+            .entries
+            .get(&held.id)
+            .map(|entry| device(&entry.path));
+        let job = Job {
             close: Box::new(close),
             held,
-        });
+        };
+        lock(&self.0.queue).push(path.unwrap_or_default(), job);
         self.0.dispatch();
     }
 
     /// Whether nothing at or below `folder` is still closing within `limit`.
     #[cfg(test)]
     pub(super) fn wait(&self, folder: &Path, limit: Duration) -> bool {
-        pending(&self.0, folder, limit, None).is_some()
+        pending(&self.0, limit, |_, entry| entry.holds(folder)).is_some()
     }
 
-    /// Wait until nothing at or below `folder` is still closing, then keep new
-    /// checks out of it. Blocks, so never on the UI thread.
-    fn claim(&self, folder: &Path, limit: Duration) -> Option<Moving> {
-        let mut board = pending(&self.0, folder, limit, None)?;
+    /// Wait until nothing at or below `folder` is still closing and no check
+    /// may yet be led there, then keep checks out of it. Blocks, so never on
+    /// the UI thread.
+    pub(super) fn claim(&self, folder: &Path, volume: Volume, limit: Duration) -> Option<Moving> {
+        let mut board = pending(&self.0, limit, |_, entry| entry.blocks_move(folder, volume))?;
         let id = board.id();
-        board.moving.insert(id, folder.to_owned());
+        let leaving = Leaving {
+            folder: folder.to_owned(),
+            volume,
+        };
+        board.moving.insert(id, leaving);
         Some(Moving {
             shared: Arc::downgrade(&self.0),
             id,
@@ -356,8 +517,12 @@ impl Releases {
 /// Run `work` on a thread and give up waiting, not the work, after `limit`.
 /// None also means that `work` did not finish. Its late answer is dropped on
 /// that thread, with any ticket in it, and never reaches the caller.
+///
+/// `stop` is set at the limit itself, not when the caller gets to run again, so
+/// work that looks at it between two steps does not begin another.
 pub(super) async fn bounded<R: Send + 'static>(
     limit: Duration,
+    stop: Arc<AtomicBool>,
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Option<R> {
     let (answer, answered) = mpsc::channel();
@@ -368,6 +533,7 @@ pub(super) async fn bounded<R: Send + 'static>(
             .spawn(run)
             .is_ok()
     };
+    let late = stop.clone();
     if !start(
         "texzi-file-check",
         Box::new(move || {
@@ -376,9 +542,14 @@ pub(super) async fn bounded<R: Send + 'static>(
     ) || !start(
         "texzi-file-check-limit",
         Box::new(move || {
-            let _ = tell.send(answered.recv_timeout(limit).ok());
+            let answer = answered.recv_timeout(limit).ok();
+            if answer.is_none() {
+                late.store(true, Ordering::Release);
+            }
+            let _ = tell.send(answer);
         }),
     ) {
+        stop.store(true, Ordering::Release);
         return None;
     }
     told.await.ok().flatten()
@@ -404,11 +575,15 @@ impl Shell {
 
     /// Wait until closed tabs let go of everything below `folder`, and keep
     /// them from reopening there until the answer is dropped.
-    pub(super) async fn await_release(&self, folder: &Path) -> Result<Moving, String> {
+    pub(super) async fn await_release(
+        &self,
+        folder: &Path,
+        volume: Volume,
+    ) -> Result<Moving, String> {
         let (releases, target) = (self.releases.clone(), folder.to_owned());
         // The extra second only covers a worker that never started.
-        bounded(LIMIT + Duration::from_secs(1), move || {
-            releases.claim(&target, LIMIT)
+        bounded(LIMIT + Duration::from_secs(1), Arc::default(), move || {
+            releases.claim(&target, volume, LIMIT)
         })
         .await
         .flatten()
@@ -419,6 +594,9 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HERE: Volume = Volume::Wide(1);
+    const ELSEWHERE: Volume = Volume::Wide(2);
 
     #[test]
     fn closing_returns_at_once_and_reports_only_when_the_handle_is_gone() {
@@ -483,7 +661,7 @@ mod tests {
             move || closed.store(true, Ordering::Release)
         });
         assert!(!releases.wait(folder, Duration::from_millis(30)));
-        assert!(releases.claim(folder, Duration::ZERO).is_none());
+        assert!(releases.claim(folder, HERE, Duration::ZERO).is_none());
         assert!(!closed.load(Ordering::Acquire));
         // Named at once, as what it is, and only once.
         let minute = Duration::from_secs(60);
@@ -495,26 +673,76 @@ mod tests {
         assert!(closed.load(Ordering::Acquire));
     }
 
-    #[test]
-    fn stuck_devices_use_a_bounded_number_of_threads() {
-        let releases = Releases::default();
-        let gates: Vec<_> = (0..WORKERS + 8)
+    /// `count` releases below `root` that wait until the answer is dropped.
+    fn stuck(releases: &Releases, root: &str, count: usize) -> Vec<mpsc::Sender<()>> {
+        (0..count)
             .map(|n| {
                 let (free, blocked) = mpsc::channel::<()>();
-                releases.close(&Path::new(r"C:\稿件").join(n.to_string()), move || {
+                releases.close(&Path::new(root).join(n.to_string()), move || {
                     let _ = blocked.recv();
                 });
                 free
             })
-            .collect();
+            .collect()
+    }
+
+    fn settled(releases: &Releases, running: usize) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&releases.0.queue).jobs.len() > 8 {
-            assert!(Instant::now() < deadline, "every worker takes one job");
+        loop {
+            {
+                let queue = lock(&releases.0.queue);
+                assert!(queue.workers <= WORKERS);
+                if queue.running() == running && queue.workers == running {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "workers take what they may");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(lock(&releases.0.queue).workers, WORKERS);
-        drop(gates);
-        assert!(releases.wait(Path::new(r"C:\稿件"), Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_dead_share_never_keeps_other_devices_from_releasing() {
+        let releases = Releases::default();
+        // Two shares of one server, under both spellings, are one device.
+        let mut dead = stuck(&releases, r"\\?\UNC\Nas\稿件", WORKERS);
+        dead.extend(stuck(&releases, r"\\nas\图片", WORKERS));
+        settled(&releases, PER_DEVICE);
+        let local = Path::new(r"C:\稿件");
+        for n in 0..WORKERS * 2 {
+            releases.close(&local.join(n.to_string()), || ());
+        }
+        assert!(releases.wait(local, Duration::from_secs(10)));
+        assert!(!releases.wait(Path::new(r"\\nas\图片"), Duration::ZERO));
+        // The rest of the share follows, in turn, once it replies again.
+        drop(dead);
+        assert!(releases.wait(Path::new(r"\\nas\稿件"), Duration::from_secs(10)));
+        assert!(releases.wait(Path::new(r"\\nas\图片"), Duration::from_secs(10)));
+        settled(&releases, 0);
+        assert!(lock(&releases.0.queue).lanes.is_empty());
+    }
+
+    #[test]
+    fn several_dead_devices_leave_threads_for_the_next_one() {
+        let releases = Releases::default();
+        let dead: Vec<_> = ["X:", "Y:", "Z:"]
+            .iter()
+            .flat_map(|drive| stuck(&releases, &format!(r"{drive}\稿件"), WORKERS))
+            .collect();
+        settled(&releases, WORKERS - RESERVED);
+        let local = Path::new(r"C:\稿件");
+        for n in 0..WORKERS {
+            releases.close(&local.join(n.to_string()), || ());
+        }
+        assert!(releases.wait(local, Duration::from_secs(10)));
+        settled(&releases, WORKERS - RESERVED);
+        // More devices than threads: the total still holds.
+        let more: Vec<_> = ('M'..='T')
+            .flat_map(|drive| stuck(&releases, &format!(r"{drive}:\稿件"), 2))
+            .collect();
+        settled(&releases, WORKERS);
+        drop((dead, more));
+        settled(&releases, 0);
     }
 
     #[test]
@@ -528,13 +756,32 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let answer = runtime.block_on(bounded(Duration::from_millis(30), move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, told) = mpsc::channel();
+        let waiting = bounded(Duration::from_millis(30), stop.clone(), move || {
+            // Set by the limit, while the caller is not running at all.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            seen.send(stop.load(Ordering::Acquire)).unwrap();
             let _ = blocked.recv();
             held
-        }));
+        });
+        let answer = runtime.block_on(async {
+            let mut waiting = std::pin::pin!(waiting);
+            // Start it, then keep this thread busy past the limit.
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(told.recv_timeout(Duration::from_secs(10)).unwrap());
+            waiting.await
+        });
         assert!(answer.is_none());
         assert!(!releases.wait(folder, Duration::from_millis(30)));
-        assert!(releases.claim(folder, Duration::ZERO).is_none());
+        assert!(releases.claim(folder, HERE, Duration::ZERO).is_none());
         // The next check of the same file sees that the last one is not over.
         let next = releases.check(file).unwrap();
         assert!(!next.alone(file, Duration::ZERO));
@@ -547,20 +794,73 @@ mod tests {
     fn a_check_and_a_folder_move_exclude_each_other() {
         let releases = Releases::default();
         let (folder, file) = (Path::new(r"C:\稿件"), Path::new(r"C:\稿件\一.md"));
-        let moving = releases.claim(folder, Duration::ZERO).unwrap();
+        let now = Duration::ZERO;
+        let moving = releases.claim(folder, HERE, now).unwrap();
         assert!(releases.check(file).is_none());
         assert!(releases.check(Path::new(r"C:\别处\一.md")).is_some());
         drop(moving);
         let held = releases.check(file).unwrap();
-        assert!(releases.claim(folder, Duration::ZERO).is_none());
-        // While it follows a file ID, the file may be in any folder.
-        held.anywhere();
-        let other = Path::new(r"D:\新位置");
-        assert!(!releases.wait(other, Duration::ZERO));
-        held.at(&other.join("一.md"));
-        assert!(!releases.wait(other, Duration::ZERO));
-        assert!(releases.claim(folder, Duration::ZERO).is_some());
+        assert!(releases.claim(folder, HERE, now).is_none());
+        // While it follows a file ID, the file may be in any folder there.
+        assert!(held.follow(HERE));
+        let other = Path::new(r"C:\新位置");
+        assert!(releases.claim(other, HERE, now).is_none());
+        assert!(held.settle(&other.join("一.md")));
+        assert!(releases.claim(other, HERE, now).is_none());
+        assert!(releases.claim(folder, HERE, now).is_some());
         drop(held);
-        assert!(releases.wait(other, Duration::ZERO));
+        assert!(releases.claim(other, HERE, now).is_some());
+    }
+
+    #[test]
+    fn a_check_cannot_follow_a_file_into_a_folder_that_already_moves() {
+        let releases = Releases::default();
+        let (old, new) = (Path::new(r"C:\甲\一.md"), Path::new(r"C:\乙"));
+        let now = Duration::ZERO;
+        let held = releases.check(old).unwrap();
+        // The move came first and knows nothing of the file it contains.
+        let moving = releases.claim(new, HERE, now).unwrap();
+        assert!(!held.follow(HERE));
+        assert!(!held.settle(&new.join("一.md")));
+        // A refusal changes nothing: the ticket still covers the old place.
+        assert!(releases.claim(Path::new(r"C:\甲"), HERE, now).is_none());
+        drop(moving);
+        assert!(held.follow(HERE));
+        // A waiting move goes on as soon as the search ends somewhere else.
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| releases.claim(new, HERE, Duration::from_secs(10)));
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(held.settle(Path::new(r"C:\丙\一.md")));
+            assert!(waiting.join().unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn a_stuck_search_concerns_only_folder_moves_on_its_volume() {
+        let releases = Releases::default();
+        let held = releases.check(Path::new(r"\\nas\稿件\一.md")).unwrap();
+        assert!(held.follow(ELSEWHERE));
+        let now = Duration::ZERO;
+        let local = Path::new(r"C:\稿件\二.md");
+        // Another file, on this volume or that one, is recognized as usual.
+        for file in [local, Path::new(r"\\nas\稿件\二.md")] {
+            assert!(releases.check(file).unwrap().alone(file, now));
+        }
+        // The same file is not.
+        let same = releases.check(Path::new(r"\\nas\稿件\一.md")).unwrap();
+        assert!(!same.alone(Path::new(r"\\nas\稿件\一.md"), now));
+        drop(same);
+        // Folders elsewhere move, and other searches there go on meanwhile.
+        let moving = releases.claim(Path::new(r"C:\稿件"), HERE, now).unwrap();
+        assert!(
+            releases
+                .claim(Path::new(r"\\nas\图片"), ELSEWHERE, now)
+                .is_none()
+        );
+        let next = releases.check(Path::new(r"\\nas\稿件\三.md")).unwrap();
+        assert!(next.follow(ELSEWHERE));
+        assert!(!next.follow(HERE));
+        drop(moving);
+        assert!(next.follow(HERE));
     }
 }

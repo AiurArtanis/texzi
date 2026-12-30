@@ -1,5 +1,5 @@
 use super::super::{ClosedTab, Document, Shell, render_shell, reopen_tab::Stage, save_status};
-use super::fixture_directory;
+use super::{FileLocation, OPENED_HERE, Volume, fixture_directory};
 use nsh_base::editor::{EditorApi, ExternalDocument};
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Op, PayloadValue, ROOT_ID, Size,
@@ -892,12 +892,166 @@ fn a_later_version_of_a_published_file_is_not_the_published_one() {
     bench.finish();
 }
 
+#[test]
+fn a_stranger_that_took_the_name_during_a_save_is_never_the_saved_file() {
+    // The save has ended with the file it wrote. Before Texzi opens the name to
+    // pin it, another program puts a file of its own there.
+    for forced in [false, true] {
+        let mut bench = Bench::new("reopen-save-race");
+        let doc = bench.open("正文.txt", "原文");
+        let path = bench.folder().join("正文.txt");
+        let written = identity(&path);
+        fs::rename(&path, bench.folder().join("旧稿.txt")).unwrap();
+        fs::write(&path, "别人的文字").unwrap();
+        let (saved, named) = (doc.clone(), path.clone());
+        bench.act(move |shell| {
+            assert_eq!(saved.source.save_baseline_identity(), Some(written));
+            shell.record_save(&saved, &named, None, false);
+            // The stranger is not taken for the saved file in the first place.
+            assert!(
+                !shell
+                    .tracked_file_locations
+                    .borrow()
+                    .contains_key(&saved.id)
+            );
+            if forced {
+                // Nor does a pin that got there some other way prove anything.
+                let pin = FileLocation::pin(&named).unwrap();
+                shell.track_file_location(saved.id, &named, Some(pin));
+            }
+        });
+        bench.close(doc.id);
+        bench.reopen();
+        bench.assert_detached("原文");
+        bench.poll();
+        let text = bench.act(|shell| shell.current().unwrap().source.text().unwrap());
+        assert_eq!(text, "原文");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "别人的文字");
+        bench.finish();
+    }
+}
+
+#[test]
+fn a_tab_waits_for_the_folder_that_its_file_has_moved_into() {
+    let mut bench = Bench::new("reopen-into-move");
+    let doc = bench.open("正文.txt", "原文");
+    let old = bench.folder().join("正文.txt");
+    let volume = bench.shell.tracked_file_locations.borrow()[&doc.id]
+        .pinned
+        .identity()
+        .volume();
+    bench.close(doc.id);
+    let target = bench.base.canonicalize().unwrap().join("目标");
+    fs::create_dir(&target).unwrap();
+    fs::rename(&old, target.join("正文.txt")).unwrap();
+    // This window is already moving that folder when the tab comes back.
+    let releases = bench.shell.releases.clone();
+    let moving = releases.claim(&target, volume, Duration::ZERO).unwrap();
+    bench.act(|shell| shell.reopen_closed_tab());
+    let away = target.with_file_name("别处");
+    let until = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < until {
+        bench.pump();
+        // Nothing below it is open at any moment, so each move succeeds.
+        fs::rename(&target, &away).unwrap();
+        fs::rename(&away, &target).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    // Still being asked about: neither shown nor turned into a draft.
+    assert!(bench.shell.reopening.get().is_some());
+    assert!(!bench.shell.modal.get(), "no draft, no question");
+    let id = doc.id;
+    assert!(
+        !bench.act(move |shell| { shell.docs.with(|docs| docs.iter().any(|doc| doc.id == id)) })
+    );
+    drop(moving);
+    let (core, keys) = (&mut bench.core, &mut bench.keys);
+    wait_for_reopening(core, &bench.shell, keys);
+    let path = bench.act(|shell| shell.current().unwrap().path.get());
+    assert_eq!(path, Some(target.join("正文.txt")));
+    bench.finish();
+}
+
+#[test]
+fn a_stuck_search_on_another_volume_costs_no_tab_its_file() {
+    let mut bench = Bench::new("reopen-other-volume");
+    let doc = bench.open("正文.txt", "原文");
+    let (id, path) = (doc.id, bench.folder().join("正文.txt"));
+    bench.close(id);
+    let dead = Path::new(r"\\失联\稿件\一.txt");
+    let stuck = bench.shell.releases.check(dead).unwrap();
+    assert!(stuck.follow(Volume::Wide(1)));
+    let asked = Instant::now();
+    bench.reopen();
+    assert!(asked.elapsed() < Duration::from_secs(2));
+    bench.act(move |shell| {
+        let doc = shell.current().unwrap();
+        assert_eq!((doc.id, doc.path.get()), (id, Some(path)));
+        assert!(!shell.modal.get());
+    });
+    bench.finish();
+}
+
+#[test]
+fn an_imported_large_file_is_the_one_the_worker_checked() {
+    let mut bench = Bench::new("import-handover");
+    let line = "一行普通的文字，用来凑足长度。\n";
+    let count = super::super::LARGE_BYTES as usize / line.len() + 1;
+    let path = bench.folder().join("大稿.txt");
+    fs::write(&path, line.repeat(count)).unwrap();
+    // After the worker's answer, before the UI hears of it, the name goes to
+    // another file.
+    let (swapped, aside) = (path.clone(), bench.folder().join("旧稿.txt"));
+    bench.act(move |shell| {
+        shell.disk_probe.replace(Some(Box::new(move |stage| {
+            assert!(stage == Stage::After);
+            fs::rename(&swapped, &aside).unwrap();
+            fs::write(&swapped, "别人的文字").unwrap();
+        })));
+    });
+    let doc = bench.open("大稿.txt", "");
+    assert!(doc.large.is_some());
+    let id = doc.id;
+    let opened = OPENED_HERE.get();
+    let importing = doc.clone();
+    bench.act(move |shell| shell.import_without_a_frame(&importing));
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let imported = loop {
+        bench.pump();
+        let current = bench.act(move |shell| {
+            shell
+                .docs
+                .with(|docs| docs.iter().find(|doc| doc.id == id).cloned().unwrap())
+        });
+        if current.large.is_none() {
+            break current;
+        }
+        if Instant::now() > deadline {
+            let status = bench.act(move |_| current.large.as_ref().unwrap().status());
+            panic!("the import did not finish: {status}");
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    assert_eq!(OPENED_HERE.get(), opened, "the UI thread opened nothing");
+    let length = (line.len() * count) as u64;
+    bench.act(move |shell| {
+        assert_eq!(imported.source.disk_len(), length);
+        assert!(imported.path.get().is_some());
+        let tracked = shell.tracked_file_locations.borrow();
+        let pin = &tracked[&imported.id].pinned;
+        assert!(pin.is(imported.source.save_baseline_identity().unwrap()));
+        assert!(!pin.still_identifies(&path), "the pin is the read file");
+    });
+    drop(doc);
+    bench.finish();
+}
+
 /// Let the test decide when the worker may start its check.
 fn hold_check(bench: &mut Bench) -> (Receiver<()>, Sender<()>) {
     let (started, ready) = channel();
     let (go, wait) = channel::<()>();
     bench.act(move |shell| {
-        shell.reopen_probe.replace(Some(Box::new(move |stage| {
+        shell.disk_probe.replace(Some(Box::new(move |stage| {
             if stage == Stage::Before {
                 started.send(()).unwrap();
                 let _ = wait.recv();
@@ -1034,7 +1188,7 @@ fn the_ui_shows_what_the_worker_opened_and_never_asks_the_path_again() {
         let (swapped, aside) = (path.clone(), bench.folder().join("旧稿.txt"));
         let (done, ready) = channel();
         bench.act(move |shell| {
-            shell.reopen_probe.replace(Some(Box::new(move |stage| {
+            shell.disk_probe.replace(Some(Box::new(move |stage| {
                 if stage == Stage::After {
                     fs::rename(&swapped, &aside).unwrap();
                     fs::write(&swapped, "别人的文字").unwrap();

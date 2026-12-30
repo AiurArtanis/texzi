@@ -802,7 +802,7 @@ struct Shell {
     // Reopen requests waiting for the running one. None when idle.
     reopening: Cell<Option<usize>>,
     #[cfg(test)]
-    reopen_probe: RefCell<Option<reopen_tab::Probe>>,
+    disk_probe: RefCell<Option<reopen_tab::Probe>>,
     // The window is going away. Nothing may enter its tabs or record any more.
     leaving: Cell<bool>,
     writing_modes: writing_modes::State,
@@ -1383,7 +1383,7 @@ impl Shell {
             releases: file_release::Releases::default(),
             reopening: Cell::new(None),
             #[cfg(test)]
-            reopen_probe: RefCell::default(),
+            disk_probe: RefCell::default(),
             leaving: Cell::new(false),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
@@ -1931,7 +1931,7 @@ impl Shell {
     ) -> Rc<Document> {
         let pin = path
             .as_deref()
-            .and_then(|named| file_location::FileLocation::pin(named).ok());
+            .and_then(|named| self.pin_of(&source, named));
         self.make_pinned_document(id, source, path, large, start_rich, pin)
     }
     /// `pin` was opened together with the content, so this does no file I/O.
@@ -2064,8 +2064,15 @@ impl Shell {
         }
     }
 
-    fn pin_file_location(&self, id: u64, path: &Path) {
-        self.track_file_location(id, path, file_location::FileLocation::pin(path).ok());
+    /// The pin of the file that `source` was read from or saved to. The name is
+    /// opened after that, and may lead to another file by then. Such a file is
+    /// not pinned: the tab must not follow it, nor be recognized by it later.
+    fn pin_of(&self, source: &NativeView, path: &Path) -> Option<file_location::FileLocation> {
+        let pin = file_location::FileLocation::pin(path).ok()?;
+        source
+            .save_baseline_identity()
+            .is_none_or(|saved| pin.is(saved))
+            .then_some(pin)
     }
 
     fn track_file_location(&self, id: u64, path: &Path, pin: Option<file_location::FileLocation>) {
@@ -2172,6 +2179,7 @@ impl Shell {
                             .cloned()
                     });
                     if still_original && let Some(doc) = doc {
+                        let identity = pin.identity();
                         if let Some(large) = &doc.large {
                             large.moved_to(new.clone());
                         }
@@ -2182,7 +2190,7 @@ impl Shell {
                                 pinned: pin,
                             },
                         );
-                        bookmarks::moved(&shell, &old, &new);
+                        bookmarks::moved(&shell, &old, &new, |_| Some(identity));
                         shell.bind_saved_path(&doc, &new);
                         changed = true;
                     }
@@ -3091,7 +3099,7 @@ impl Shell {
     }
     fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
         bookmarks::saved(self, doc, path);
-        self.pin_file_location(doc.id, path);
+        self.track_file_location(doc.id, path, self.pin_of(&doc.source, path));
         save_status::show_clock(self, doc.id);
         self.last_save_receipt.set(Some(save_status::SaveReceipt {
             doc_id: doc.id,

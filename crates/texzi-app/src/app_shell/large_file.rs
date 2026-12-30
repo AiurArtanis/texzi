@@ -749,6 +749,23 @@ struct Import {
     progress: Arc<Mutex<ImportProgress>>,
 }
 
+/// The file that a finished import belongs to, found on a worker.
+struct Bound {
+    path: PathBuf,
+    // An error if the path no longer leads to the version that was read. No pin
+    // if the volume cannot identify its files.
+    pin: std::io::Result<Option<file_location::FileLocation>>,
+    held: file_release::Held,
+}
+
+impl Bound {
+    /// Close the file on a worker. Nobody is going to show it.
+    fn let_go(self, releases: &file_release::Releases) {
+        let Self { pin, held, .. } = self;
+        releases.finish(held, move || drop(pin));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ImportQueue {
     jobs: RefCell<VecDeque<Import>>,
@@ -820,7 +837,10 @@ impl Shell {
         restored_view: Option<session_recovery::EditorView>,
         restored_draft: Option<session_recovery::Draft>,
     ) -> Rc<Document> {
-        let pin = file_location::FileLocation::pin(&path).ok();
+        // The path is opened again here, so it can lead to another file by now.
+        let pin = file_location::FileLocation::pin_source(&source, &path)
+            .ok()
+            .flatten();
         let pages = pages::has_record(&path);
         self.show_large(
             path,
@@ -953,6 +973,24 @@ impl Shell {
         });
     }
 
+    /// Start the import of a tab right away. Without a window no frame shows its
+    /// preview, which the regular path waits for.
+    #[cfg(test)]
+    pub(super) fn import_without_a_frame(self: &Rc<Self>, doc: &Rc<Document>) {
+        let large = doc.large.clone().unwrap();
+        large.cancel_import();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *large.cancel.borrow_mut() = Some(cancel.clone());
+        large.import_state.set(ImportState::Loading);
+        self.imports.jobs.borrow_mut().push_back(Import {
+            doc: doc.clone(),
+            large,
+            cancel,
+            progress: Arc::new(Mutex::new(ImportProgress::Queued)),
+        });
+        self.next_import();
+    }
+
     fn cancel_full_import(&self, file: &LargeFile) {
         let Some(token) = file.cancel.borrow().clone() else {
             return;
@@ -974,6 +1012,49 @@ impl Shell {
                 .borrow_mut()
                 .retain(|job| !Arc::ptr_eq(&token, &job.cancel));
             file.cancelled(&token);
+        }
+    }
+
+    /// Check on a worker that the imported file is still at its path, and pin
+    /// it with the same handle. The tab may learn of a rename meanwhile, and a
+    /// folder on the way may be moving: then the answer is asked for again.
+    /// None once the import is not wanted any more.
+    async fn bind_import(&self, job: &Import) -> Option<Bound> {
+        #[cfg(test)]
+        let probe = self
+            .disk_probe
+            .take()
+            .map(|probe| Arc::new(Mutex::new(probe)));
+        loop {
+            if job.cancel.load(Ordering::Relaxed)
+                || !self
+                    .docs
+                    .with(|docs| docs.iter().any(|doc| Rc::ptr_eq(&job.doc, doc)))
+            {
+                return None;
+            }
+            let path = job.large.path.borrow().clone();
+            let Some(held) = self.releases.check(&path) else {
+                nsh_core::element::timer(Duration::from_millis(50)).await;
+                continue;
+            };
+            let (source, target) = (job.large.source.clone(), path.clone());
+            #[cfg(test)]
+            let probe = probe.clone();
+            let work = blocking(move || {
+                let pin = file_location::FileLocation::pin_source(&source, &target);
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.lock().unwrap()(reopen_tab::Stage::After);
+                }
+                (pin, held)
+            });
+            let (pin, held) = work.await.ok()?;
+            let bound = Bound { path, pin, held };
+            if bound.path == *job.large.path.borrow() {
+                return Some(bound);
+            }
+            bound.let_go(&self.releases);
         }
     }
 
@@ -1019,7 +1100,14 @@ impl Shell {
                     report(ImportProgress::Attaching);
                     Ok(prepared)
                 })
-                .await;
+                .await
+                .map_err(|e| PrepareError::Other(e.to_string()))
+                .and_then(|r| r);
+                let mut bound = if matches!(&result, Ok((_, true))) {
+                    shell.bind_import(&job).await
+                } else {
+                    None
+                };
                 if job.cancel.load(Ordering::Relaxed) {
                     // A complete model may already be in transit. Release it away from the UI
                     // before acknowledging cancellation or starting another full import.
@@ -1030,31 +1118,39 @@ impl Shell {
                     .with(|docs| docs.iter().any(|d| Rc::ptr_eq(&job.doc, d)))
                 {
                     job.large.cancel_import();
+                    // Only what the worker found counts. Asking the path again
+                    // here could wait for the device, and get another file.
+                    let found = bound.take().map(|Bound { path, pin, held }| {
+                        let file = pin.map(|pin| (path, pin));
+                        (file, held)
+                    });
+                    let (file, _held) = found.unzip();
                     match result
-                        .map_err(|e| PrepareError::Other(e.to_string()))
-                        .and_then(|r| r)
-                        .and_then(|(mut data, mut named)| {
-                            if named
-                                && let Err(error) =
-                                    job.large.source.verify_path(&job.large.path.borrow())
+                        .and_then(|(mut data, named)| match file {
+                            Some(Ok(file)) => Ok((data, Some(file))),
+                            Some(Err(error))
+                                if job.large.restored_draft.get_untracked().is_none() =>
                             {
-                                if job.large.restored_draft.get_untracked().is_none() {
-                                    return Err(PrepareError::Other(error.to_string()));
-                                }
-                                data.detach_baseline();
-                                named = false;
+                                Err(PrepareError::Other(error.to_string()))
                             }
-                            Ok((data, named))
+                            None if named => Err(PrepareError::Other(
+                                crate::i18n::text("files.changed").to_owned(),
+                            )),
+                            _ => {
+                                data.detach_baseline();
+                                Ok((data, None))
+                            }
                         })
-                        .and_then(|(data, named)| {
+                        .and_then(|(data, file)| {
                             shell
                                 .owner
                                 .run(|| data.attach())
-                                .map(|source| (source, named))
+                                .map(|source| (source, file))
                                 .map_err(PrepareError::Other)
                         }) {
-                        Ok((source, named)) => {
-                            let path = named.then(|| job.large.path.borrow().clone());
+                        Ok((source, file)) => {
+                            let named = file.is_some();
+                            let (path, pin) = file.unzip();
                             let startup_goto = job.large.startup_goto.take();
                             let start_rich =
                                 named && job.large.initial_rich && startup_goto.is_none();
@@ -1062,7 +1158,14 @@ impl Shell {
                             if let Some(view) = restored {
                                 view.restore_source(&source);
                             }
-                            let doc = shell.make_document(job.doc.id, source, path, None, false);
+                            let doc = shell.make_pinned_document(
+                                job.doc.id,
+                                source,
+                                path,
+                                None,
+                                false,
+                                pin.flatten(),
+                            );
                             doc.import_complete.set(named);
                             if let Some(view) = restored {
                                 view.restore_in_mode(&doc, start_rich);
@@ -1143,6 +1246,9 @@ impl Shell {
                             job.large.message.set(InspectorMessage::error(message));
                         }
                     }
+                }
+                if let Some(bound) = bound {
+                    bound.let_go(&shell.releases);
                 }
                 shell.imports.active.borrow_mut().take();
                 shell.next_import();

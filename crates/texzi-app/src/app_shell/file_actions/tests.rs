@@ -23,6 +23,23 @@ fn FileWorkbench() -> impl IntoElement {
     dynamic(move || folder(shell.clone(), false, selection))
 }
 
+fn ask_explorer(shell: &Shell, hit: &Hit, entry: &Entry) -> Result<PathBuf, String> {
+    explorer_path(shell, hit, entry)?()
+}
+/// What a worker would answer now.
+fn look(shell: &Shell, entry: &Entry) -> Answer {
+    Seen::now(shell).question(shell, entry).answer()
+}
+fn release(shell: &Shell, entry: &Entry) -> FolderPins {
+    let (pins, handles) = FolderPins::release(shell, entry, &look(shell, entry)).unwrap();
+    drop(handles);
+    pins
+}
+fn restore(shell: &Shell, pins: FolderPins, moved: Option<&Path>) -> bool {
+    let again = FolderPins::find(&pins.pins, moved);
+    pins.restore(shell, again)
+}
+
 #[test]
 fn modern_plus_cancels_then_creates_only_inside_the_hit_nested_folder() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -106,13 +123,19 @@ fn modern_plus_cancels_then_creates_only_inside_the_hit_nested_folder() {
     for (submit, conflict) in [(false, false), (true, true), (true, false)] {
         assert!(core.component_event(plus, EventKind::Press, &EventPayload::None));
         let mut field = None;
-        settle_layout(&mut core, |item| {
-            if let MountItem::ViewProps { id, props } = item
-                && props.test_id.as_deref() == Some("texzi.files.name")
-            {
-                field = Some(id)
-            }
-        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        // The folder is looked at on a worker before its field appears.
+        while field.is_none() {
+            assert!(Instant::now() < deadline, "no naming field");
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { id, props } = item
+                    && props.test_id.as_deref() == Some("texzi.files.name")
+                {
+                    field = Some(id)
+                }
+            });
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let input = field.expect("inline naming field");
         assert!(!nested.join("draft.txt").exists());
         if !submit {
@@ -253,11 +276,12 @@ fn moving_a_folder_preserves_dirty_split_views_and_ignores_late_replacements() {
                 Some(false),
             );
             let folder = Entry::capture(&old, true).unwrap();
-            let approved = affected(&shell, &folder);
+            let answer = look(&shell, &folder);
+            let approved = affected(&shell, &answer.inside);
             assert_eq!(approved.len(), 1);
-            assert!(can_mutate(&shell, &folder));
+            assert!(can_mutate(&shell, &folder, &answer));
             let second = shell.mount_split(&primary, false).unwrap();
-            let original = affected(&shell, &folder);
+            let original = affected(&shell, &answer.inside);
             assert_eq!(original.len(), 2);
             assert!(!unchanged_views(&original, &approved));
             let snap = second.source.snapshot().unwrap();
@@ -277,25 +301,25 @@ fn moving_a_folder_preserves_dirty_split_views_and_ignores_late_replacements() {
             assert!(recycle_blocked(&shell, &second));
             let changed = second.source.snapshot().unwrap().revision;
             let base = Entry::capture(&root, true).unwrap();
-            let pins = FolderPins::release(&shell, &folder).unwrap();
+            let pins = release(&shell, &folder);
             assert!(folder.transfer(&base, "drafts", true).is_err());
-            assert!(pins.restore(&shell, None));
-            assert!(can_mutate(&shell, &folder));
+            assert!(restore(&shell, pins, None));
+            assert!(can_mutate(&shell, &folder, &look(&shell, &folder)));
             assert_eq!(second.source.snapshot().unwrap().revision, changed);
-            let pins = FolderPins::release(&shell, &folder).unwrap();
+            let pins = release(&shell, &folder);
             // A separate observer is not owned by the transaction. Windows
             // must refuse this attempt; never retry by copying then deleting.
             let outside = fs::File::open(&path).unwrap();
             assert!(folder.transfer(&base, "moved", true).is_err());
-            assert!(pins.restore(&shell, None));
-            assert!(can_mutate(&shell, &folder));
+            assert!(restore(&shell, pins, None));
+            assert!(can_mutate(&shell, &folder, &look(&shell, &folder)));
             assert_eq!(second.source.snapshot().unwrap().revision, changed);
             assert_eq!(fs::read(&path).unwrap(), b"initial");
             assert!(!root.join("moved").exists());
             drop(outside);
-            let pins = FolderPins::release(&shell, &folder).unwrap();
+            let pins = release(&shell, &folder);
             let moved = folder.transfer(&base, "moved", true).unwrap();
-            assert!(pins.restore(&shell, Some(&moved)));
+            assert!(restore(&shell, pins, Some(&moved)));
             fs::create_dir(&old).unwrap();
             fs::write(&path, b"replacement").unwrap();
             let late = shell.add_with_mode(
@@ -306,7 +330,8 @@ fn moving_a_folder_preserves_dirty_split_views_and_ignores_late_replacements() {
             // The second view was already live in the captured pair. Reattach
             // the same view to model the return from an out-of-order open.
             shell.split.set(Some(second.clone()));
-            update_paths(&shell, &folder, &moved, original);
+            let marks = Identities::new();
+            update_paths(&shell, &folder, &moved, original, &answer.inside, &marks);
             for doc in [primary, second] {
                 assert_eq!(doc.path.get(), Some(moved.join("one.txt")));
                 assert_eq!(doc.source.snapshot().unwrap().revision, changed);
@@ -389,7 +414,7 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         shell.activate_primary(other.id);
         let hit = Hit::tab(&shell, Target::Document(original.id));
         let entry = hit.capture().unwrap();
-        let shell_path = explorer_path(&shell, &hit, &entry).unwrap();
+        let shell_path = ask_explorer(&shell, &hit, &entry).unwrap();
         assert_eq!(shell_path.file_name(), path.file_name());
         assert_eq!(shell_path.canonicalize().unwrap(), path);
         assert!(!shell_path.to_string_lossy().starts_with(r"\\?\"));
@@ -401,21 +426,22 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         );
         let moved = path.with_file_name("已移走.txt");
         fs::rename(&path, &moved).unwrap();
-        assert!(explorer_path(&shell, &hit, &entry).is_err());
+        assert!(ask_explorer(&shell, &hit, &entry).is_err());
         fs::write(&path, b"replacement").unwrap();
         // Capture happens on menu activation, after another file can take the
         // same name. Its current disk identity alone cannot prove tab ownership.
         let replacement = hit.capture().unwrap();
-        let stale = explorer_path(&shell, &hit, &replacement);
+        let stale = ask_explorer(&shell, &hit, &replacement);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
         assert_eq!(fs::read(&moved).unwrap(), b"original");
         fs::remove_file(&path).unwrap();
-        shell.pin_file_location(original.id, &moved);
+        let pin = file_location::FileLocation::pin(&moved).unwrap();
+        shell.track_file_location(original.id, &moved, Some(pin));
         original.path.set(Some(moved.clone()));
         let refreshed = Hit::tab(&shell, Target::Document(original.id));
         let updated = refreshed.capture().unwrap();
         assert_eq!(
-            explorer_path(&shell, &refreshed, &updated)
+            ask_explorer(&shell, &refreshed, &updated)
                 .unwrap()
                 .canonicalize()
                 .unwrap(),
@@ -427,4 +453,104 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
     });
     drop(core);
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn moving_a_folder_or_a_file_never_asks_the_disk_on_the_ui_thread() {
+    use file_location::OPENED_HERE;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.), px(640.));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<FileWorkbench>(|| ()).tokens(crate::origami::initial_tokens()));
+    settle_layout(&mut core, |_| {});
+    let shell = WORKBENCH.take().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "texzi-347-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let old = root.join("旧目录");
+    fs::create_dir(&old).unwrap();
+    for name in ["开着.txt", "关了.txt"] {
+        fs::write(old.join(name), name).unwrap();
+    }
+    let open = inspect(&mut core, {
+        let (shell, root, old) = (shell.clone(), root.clone(), old.clone());
+        move || {
+            shell.root.set(Some(root));
+            let open = |name: &str| {
+                let path = old.join(name);
+                let source = NativeView::open_file(&path).unwrap();
+                shell.add_with_mode(source, Some(path), Some(false))
+            };
+            let closed = open("关了.txt");
+            let doc = open("开着.txt");
+            shell.close_tab(closed.id);
+            doc
+        }
+    });
+    let mut act = |action: Box<dyn FnOnce(&Rc<Shell>)>, done: fn(&Shell) -> bool| {
+        let s = shell.clone();
+        inspect(&mut core, move || action(&s));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let s = shell.clone();
+            if inspect(&mut core, move || done(&s)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the command did not finish");
+            settle_layout(&mut core, |_| {});
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let opened = OPENED_HERE.get();
+    let new = root.join("新目录");
+    let id = open.id;
+    for (folder, name) in [(true, "新目录"), (false, "改名.txt")] {
+        let (root, old) = (root.clone(), old.clone());
+        act(
+            Box::new(move |shell| {
+                let hit = if folder {
+                    Hit::folder(root, old)
+                } else {
+                    Hit::tab(shell, Target::Document(id))
+                };
+                start(shell, &hit, Rename);
+            }),
+            |shell| shell.files.naming.get().is_some(),
+        );
+        act(
+            Box::new(move |shell| {
+                let request = shell.files.naming.get().unwrap();
+                run(shell, request, name.into());
+                assert!(shell.saving_explicitly.get());
+            }),
+            |shell| !shell.saving_explicitly.get(),
+        );
+    }
+    assert_eq!(OPENED_HERE.get(), opened, "the UI thread opened something");
+    // The open tab, its pin and the closed tab all know the new places.
+    let at = new.join("改名.txt");
+    let (doc, s) = (open.clone(), shell.clone());
+    inspect(&mut core, move || {
+        assert!(!s.modal.get());
+        assert_eq!(doc.path.get().as_ref(), Some(&at));
+        let tracked = s.tracked_file_locations.borrow();
+        let location = &tracked[&doc.id];
+        assert!(location.path == at && location.pinned.still_identifies(&at));
+        let closed = s.closed_file_locations.borrow();
+        assert!(closed.values().any(|one| one.path == new.join("关了.txt")));
+    });
+    assert!(!old.exists());
+    drop((open, shell, core));
+    fs::remove_dir_all(root).unwrap();
 }
