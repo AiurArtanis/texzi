@@ -1,7 +1,7 @@
 //! Backspace at the start and Delete at the end of a block.
 use super::{
     Caret, Decline, Draft, Outcome, Place, Reply, item, rows,
-    rows::StepKind,
+    rows::{Row, StepKind},
     settle,
     tree::{Document, Kind, is_blank, line_end, line_start},
 };
@@ -122,6 +122,115 @@ fn leave_quote(doc: &Document, leaf: usize, quote: usize, at: usize) -> Reply {
             draft.replace(last..last, format!("\n{prefix}"));
         }
         drafts.push(draft);
+    }
+    settle(doc, &expected, drafts, None)
+}
+
+/// Where a block's own spelling begins, behind its containers.
+fn opening(doc: &Document, block: usize) -> usize {
+    match doc.blocks[block].kind {
+        Kind::List { .. } => doc
+            .children(block)
+            .next()
+            .map_or(doc.blocks[block].span.start, |item| opening(doc, item)),
+        Kind::Item => doc
+            .head(block)
+            .map_or(doc.blocks[block].span.start, |head| head.marker.start),
+        _ => doc.blocks[block].span.start,
+    }
+}
+
+/// The list that exactly fills a range, from its first marker on. Text and
+/// single objects such as a rule are selected by their own rules.
+pub(super) fn covered(doc: &Document, range: &std::ops::Range<usize>) -> Option<usize> {
+    (1..doc.blocks.len()).find(|&i| {
+        matches!(doc.blocks[i].kind, Kind::List { .. })
+            && opening(doc, i) == range.start
+            && doc.last_line_end(i) == range.end
+    })
+}
+
+pub(super) fn replace_blocks(
+    doc: &Document,
+    range: std::ops::Range<usize>,
+    text: Option<&str>,
+) -> Reply {
+    let list = covered(doc, &range).ok_or(Decline::NotMine)?;
+    if text.is_some_and(|text| text.contains('\n') || is_blank(text)) {
+        return Err(Decline::NotMine);
+    }
+    let parent = doc.blocks[list].parent.ok_or(Decline::NotMine)?;
+    let mut expected = rows::of(doc);
+    let inside = |row: &Row| doc.within(row.block, list);
+    let at = expected.iter().position(inside).ok_or(Decline::NotMine)?;
+    let count = expected.iter().filter(|row| inside(row)).count();
+    let replacement = text.map(|text| Row {
+        kind: Kind::Paragraph,
+        lines: vec![text.to_owned()],
+        path: rows::path(doc, parent),
+        absorbed: false,
+        block: list,
+    });
+    expected.splice(at..at + count, replacement);
+    let line = line_start(doc.source, range.start);
+    let end = doc.last_line_end(list);
+    let above = doc.source[..line]
+        .trim_end_matches(['\n', ' ', '\t', '>'])
+        .len();
+    let below = end + doc.source[end..].len()
+        - doc.source[end..]
+            .trim_start_matches(['\n', ' ', '\t', '>'])
+            .len();
+    let mut drafts = Vec::new();
+    if let Some(text) = text {
+        let prefix = &doc.source[line..range.start];
+        let empty = prefix.trim_end_matches([' ', '\t']);
+        for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut draft = Draft::new(Place::Kept {
+                at: range.start,
+                after: false,
+            });
+            if before {
+                draft.replace(line..line, format!("{empty}\n"));
+            }
+            let caret = Place::Written {
+                edit: draft.edits.len(),
+                offset: text.len(),
+            };
+            let tail = if after {
+                format!("\n{empty}")
+            } else {
+                String::new()
+            };
+            draft.replace(range.start..end, format!("{text}{tail}"));
+            (draft.anchor, draft.head) = (caret, caret);
+            drafts.push(draft);
+        }
+    } else {
+        let next = line_start(doc.source, below);
+        let caret = Place::Kept {
+            at: if above > 0 {
+                line_end(doc.source, above)
+            } else {
+                below
+            },
+            after: false,
+        };
+        let removed = [
+            // Nothing follows: the previous text becomes the last again.
+            (below == doc.source.len()).then(|| line_end(doc.source, above)..end),
+            // Keep an authored gap above, else the one below.
+            (below < doc.source.len()
+                && (line == 0 || doc.source[above..line].matches('\n').count() > 1))
+                .then_some(line..next),
+            (below < doc.source.len()).then_some(line..(end + 1).min(next)),
+            (below < doc.source.len()).then_some(line..next),
+        ];
+        for range in removed.into_iter().flatten() {
+            let mut draft = Draft::new(caret);
+            draft.replace(range, "");
+            drafts.push(draft);
+        }
     }
     settle(doc, &expected, drafts, None)
 }

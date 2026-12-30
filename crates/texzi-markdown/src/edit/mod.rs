@@ -8,13 +8,20 @@
 use std::ops::Range;
 
 mod boundary;
+mod clip;
+mod gap;
 mod item;
+mod paste;
 mod rows;
 mod split;
 #[cfg(test)]
 mod tests;
 pub mod tree;
+mod verbatim;
 
+pub use clip::{Clip, clip};
+pub use gap::{Gap, rows as blank_rows};
+pub use paste::escape_bars;
 use tree::{Dialect, Document, Kind, Spot};
 
 /// A directed selection in UTF-8 byte offsets of the logical source.
@@ -42,15 +49,21 @@ impl Caret {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Settings {
+pub struct Settings<'a> {
     /// The user's Tab width. New nesting uses at least this many columns and
     /// never fewer than Markdown needs for the parent marker.
     pub tab_width: usize,
+    /// Starts of the blank lines that the view shows around the caret. Empty
+    /// if it only shows what it always does.
+    pub rows: &'a [usize],
 }
 
-impl Default for Settings {
+impl Default for Settings<'_> {
     fn default() -> Self {
-        Self { tab_width: 2 }
+        Self {
+            tab_width: 2,
+            rows: &[],
+        }
     }
 }
 
@@ -78,6 +91,21 @@ pub struct Plan {
 impl Plan {
     pub fn apply(&self, source: &str) -> String {
         splice(source, &self.edits)
+    }
+
+    /// Where the start of a line is afterwards, unless the line goes.
+    pub fn line_after(&self, start: usize) -> Option<usize> {
+        let mut at = start;
+        for (range, text) in &self.edits {
+            if range.start >= start {
+                break;
+            }
+            if start <= range.end {
+                return None;
+            }
+            at = at + text.len() - range.len();
+        }
+        Some(at)
     }
 }
 
@@ -108,6 +136,9 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
     match command {
         Command::Indent => return item::indent(&doc, caret, settings),
         Command::Outdent => return item::outdent(&doc, caret),
+        Command::Backspace | Command::Delete if !caret.empty() => {
+            return boundary::replace_blocks(&doc, range, None);
+        }
         _ if !caret.empty() => return Err(Decline::NotMine),
         _ => {}
     }
@@ -117,12 +148,89 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
         {
             split::run(&doc, leaf, range.start, command)
         }
+        (Spot::Leaf(leaf), Command::Backspace) if doc.blocks[leaf].kind == Kind::Paragraph => {
+            boundary::backspace(&doc, leaf, range.start)
+                .or_else(|_| gap::before(&doc, leaf, range.start))
+        }
         (Spot::Leaf(leaf), Command::Backspace) => boundary::backspace(&doc, leaf, range.start),
+        (Spot::Leaf(leaf), Command::Delete)
+            if matches!(
+                doc.blocks[leaf].kind,
+                Kind::Paragraph | Kind::Heading { .. }
+            ) =>
+        {
+            gap::behind(&doc, leaf, range.start)
+                .or_else(|_| boundary::delete(&doc, leaf, range.start))
+        }
         (Spot::Leaf(leaf), Command::Delete) => boundary::delete(&doc, leaf, range.start),
         (Spot::EmptyItem(item), Command::Enter) => item::leave_empty(&doc, item, true),
         (Spot::EmptyItem(item), Command::Backspace) => item::leave_empty(&doc, item, false),
+        (Spot::Blank(_), Command::Enter) => gap::enter(&doc, range.start),
+        (Spot::Blank(_), Command::Backspace) => gap::backspace(&doc, range.start, settings.rows),
+        (Spot::Blank(_), Command::Delete) => gap::delete(&doc, range.start, settings.rows),
         _ => Err(Decline::NotMine),
     }
+}
+
+/// Keys inside a block that is shown as it is written: code, HTML, a formula
+/// or unknown syntax. `lines` are its lines without the markers around them.
+pub fn run_verbatim(source: &str, lines: &[Range<usize>], caret: Caret, command: Command) -> Reply {
+    if source.get(caret.range()).is_none() {
+        return Err(Decline::NotMine);
+    }
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    verbatim::run(&doc, lines, caret, command)
+}
+
+/// The content between the fences of such a block.
+pub fn inside_fences(source: &str, lines: &[Range<usize>]) -> Range<usize> {
+    verbatim::inside(source, lines)
+}
+
+/// A typed character that opens a code block, formula or comment, together
+/// with what closes it again.
+pub fn open_block(source: &str, at: usize, text: &str) -> Reply {
+    if !source.is_char_boundary(at) {
+        return Err(Decline::NotMine);
+    }
+    verbatim::open(source, at, text)
+}
+
+/// Text typed on a line without content.
+pub fn type_on_blank(source: &str, at: usize, text: &str) -> Reply {
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    gap::type_text(&doc, at, text)
+}
+
+/// Markdown from elsewhere at the caret or over a selection.
+pub fn paste(source: &str, caret: Caret, text: &str) -> Reply {
+    if source.get(caret.range()).is_none() {
+        return Err(Decline::NotMine);
+    }
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    paste::run(&doc, caret, text)
+}
+
+/// Removes selected text of one block, as it is spelled.
+pub fn erase(source: &str, range: Range<usize>) -> Reply {
+    if range.is_empty() || source.get(range.clone()).is_none() {
+        return Err(Decline::NotMine);
+    }
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    paste::erase(&doc, range)
+}
+
+/// Text typed over a list that is selected as an object, markers included.
+pub fn type_over(source: &str, caret: Caret, text: &str) -> Reply {
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    boundary::replace_blocks(&doc, caret.range(), Some(text))
+}
+
+/// Whether the range is a complete list with its markers, rather than a
+/// stretch of text.
+pub fn covers_blocks(source: &str, range: Range<usize>) -> bool {
+    Document::parse(source, Dialect::Editor)
+        .is_ok_and(|doc| boundary::covered(&doc, &range).is_some())
 }
 
 fn splice(source: &str, edits: &[(Range<usize>, String)]) -> String {
@@ -206,8 +314,7 @@ impl Draft {
         };
         // Name only the bytes that change. The Store keeps the authored line
         // ending and history origin of everything else.
-        let edits = self
-            .edits
+        let edits = joined(self.edits)
             .into_iter()
             .filter_map(|(range, text)| {
                 let old = &source[range.clone()];
@@ -223,6 +330,21 @@ impl Draft {
             .collect();
         Plan { edits, caret }
     }
+}
+
+/// Edits that touch are one edit, so no byte position is named twice.
+fn joined(edits: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
+    let mut joined: Vec<(Range<usize>, String)> = Vec::with_capacity(edits.len());
+    for (range, text) in edits {
+        match joined.last_mut() {
+            Some((last, before)) if last.end == range.start => {
+                last.end = range.end;
+                before.push_str(&text);
+            }
+            _ => joined.push((range, text)),
+        }
+    }
+    joined
 }
 
 fn common(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {

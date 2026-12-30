@@ -96,11 +96,13 @@ pub fn options(dialect: Dialect, frontmatter: bool) -> ParseOptions {
     options
 }
 
-pub(crate) fn line_start(source: &str, at: usize) -> usize {
+/// Where the line of a position starts.
+pub fn line_start(source: &str, at: usize) -> usize {
     source[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
-pub(crate) fn line_end(source: &str, at: usize) -> usize {
+/// Where the line of a position ends, before its line feed.
+pub fn line_end(source: &str, at: usize) -> usize {
     source[at..].find('\n').map_or(source.len(), |i| at + i)
 }
 
@@ -126,8 +128,16 @@ pub(crate) fn advance(from: usize, text: &str) -> usize {
 
 impl<'a> Document<'a> {
     pub fn parse(source: &'a str, dialect: Dialect) -> Result<Self, String> {
-        let root = markdown::to_mdast(source, &options(dialect, true))
-            .map_err(|error| error.to_string())?;
+        Self::read(source, options(dialect, true))
+    }
+
+    /// Complete top-level blocks from the middle of a document.
+    pub fn fragment(source: &'a str) -> Result<Self, String> {
+        Self::read(source, options(Dialect::Editor, false))
+    }
+
+    fn read(source: &'a str, options: ParseOptions) -> Result<Self, String> {
+        let root = markdown::to_mdast(source, &options).map_err(|error| error.to_string())?;
         let mut document = Self {
             source,
             blocks: Vec::new(),
@@ -171,7 +181,8 @@ impl<'a> Document<'a> {
                 setext: !raw.trim_start_matches([' ', '\t']).starts_with('#'),
             },
             mdast::Node::Code(_) => Kind::Code {
-                fenced: raw.trim_start_matches([' ', '\t']).starts_with(['`', '~']),
+                // An indented block starts with its indentation.
+                fenced: raw.starts_with(['`', '~']),
             },
             mdast::Node::Table(_) => Kind::Table,
             mdast::Node::Math(_) => Kind::Math,
@@ -358,7 +369,7 @@ impl<'a> Document<'a> {
         // A container never owns trailing blank lines.
         while end > start {
             let line = line_start(self.source, end);
-            if line <= start || !is_blank(&self.source[line..end]) {
+            if line <= start || !self.blank_line(line) {
                 break;
             }
             end = line - 1;
@@ -567,6 +578,9 @@ impl<'a> Document<'a> {
         leaf: usize,
         at: usize,
     ) -> Option<Vec<(Range<usize>, Range<usize>)>> {
+        if self.in_wiki_reference(at) {
+            return None;
+        }
         let mut node = self.node(leaf)?;
         let mut wrappers = Vec::new();
         'descend: while let Some(children) = node.children() {
@@ -619,6 +633,19 @@ impl<'a> Document<'a> {
             break;
         }
         Some(wrappers)
+    }
+
+    /// `[[target|label]]` is one reference. The parser sees plain text.
+    fn in_wiki_reference(&self, at: usize) -> bool {
+        let line = line_start(self.source, at);
+        let before = &self.source[line..at];
+        let after = &self.source[at..line_end(self.source, at)];
+        before
+            .rfind("[[")
+            .is_some_and(|open| !before[open..].contains("]]"))
+            && after
+                .find("]]")
+                .is_some_and(|close| !after[..close].contains("[["))
     }
 
     /// The parsed node of a block, for language-specific readers.

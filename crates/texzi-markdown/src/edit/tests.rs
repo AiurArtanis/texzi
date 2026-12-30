@@ -365,11 +365,512 @@ fn new_nesting_follows_the_tab_width_within_the_legal_range() {
         // An existing sublist keeps its own indentation.
         (4, "- A\n  - x\n- |B", "- A\n  - x\n  - |B"),
     ] {
-        let settings = Settings { tab_width: width };
+        let settings = Settings {
+            tab_width: width,
+            ..Settings::default()
+        };
         assert_eq!(
             run_marked(source, Command::Indent, settings),
             expected,
             "{width}"
         );
+    }
+}
+
+#[test]
+fn a_selected_structure_is_removed_or_replaced_as_a_whole() {
+    let cases = [
+        // #322
+        ("P\n‹1. A\n   - B\n2. C›\n\nQ", "P|\n\nQ", "P\n\nZ|\n\nQ"),
+        ("P\n\n‹1. A\n   - B\n2. C›\n\nQ", "P|\n\nQ", "P\n\nZ|\n\nQ"),
+        ("P\n‹- A\n  - B›", "P|", "P\n\nZ|"),
+        ("P\n‹- A\n  - B›\n", "P|\n", "P\n\nZ|\n"),
+        ("‹- A\n  - B›\n\nQ", "|Q", "Z|\n\nQ"),
+        (
+            "> P\n> ‹- A\n>   - B›\n>\n> Q",
+            "> P|\n>\n> Q",
+            "> P\n>\n> Z|\n>\n> Q",
+        ),
+        // Text is not an object.
+        ("‹P›\n\nQ", "not mine", "not mine"),
+        ("P\n1. ‹A\n   - B\n2. C›\n\nQ", "not mine", "not mine"),
+    ];
+    for (before, removed, typed) in cases {
+        for command in [Command::Delete, Command::Backspace] {
+            assert_eq!(
+                run_marked(before, command, Settings::default()),
+                removed,
+                "{before:?}"
+            );
+        }
+        let (source, caret) = marked(before);
+        let actual = match type_over(&source, caret, "Z") {
+            Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+            Err(Decline::NotMine) => "not mine".into(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(actual, typed, "{before:?}");
+        assert_eq!(
+            covers_blocks(&source, caret.range()),
+            removed != "not mine",
+            "{before:?}"
+        );
+    }
+}
+
+#[test]
+fn blank_lines_grow_and_shrink_one_shown_line_at_a_time() {
+    for (before, command, after) in [
+        // #256: exactly one more line.
+        ("A\n|\nB", Command::Enter, "A\n\n|\nB"),
+        ("A\n\n|\n\nB", Command::Enter, "A\n\n\n|\n\nB"),
+        ("|\nA", Command::Enter, "\n|\nA"),
+        ("A\n\n|", Command::Enter, "A\n\n\n|"),
+        ("> A\n> |\n> B", Command::Enter, "> A\n> \n> |\n> B"),
+        ("A\n\n\n|\n\nB", Command::Backspace, "A\n\n|\n\nB"),
+        // The last shown line takes the separators of its Enter along.
+        ("A\n\n|\n\nB", Command::Backspace, "A|\n\nB"),
+        ("A\n\n|\n", Command::Backspace, "A|\n"),
+        ("A\n\n|", Command::Backspace, "A|"),
+        ("- A\n|\n\nB", Command::Backspace, "- A|\n\nB"),
+        ("A\n|\nB", Command::Backspace, "select A|\n\nB"),
+        ("A\n\n|\nB", Command::Backspace, "A|\n\nB"),
+        ("|\nA", Command::Backspace, "not mine"),
+        ("A\n\n|\n\nB", Command::Delete, "A\n\n|B"),
+        ("A\n\n|\n\n\nB", Command::Delete, "A\n\n|\n\nB"),
+        ("A\n|\nB", Command::Delete, "select A\n\n|B"),
+        ("|\n\nB", Command::Delete, "|B"),
+        ("|\nB", Command::Delete, "|B"),
+        ("A\n|\n\nB", Command::Delete, "A\n\n|B"),
+        // The authored separator of a heading keeps its spaces.
+        ("甲\n==\n  \n|\n\nB", Command::Backspace, "甲|\n==\n  \nB"),
+        (
+            "甲\n==\n  \n|\n\n\nB",
+            Command::Backspace,
+            "甲|\n==\n  \n\nB",
+        ),
+        ("甲\n==\n  \n|", Command::Backspace, "甲|\n==\n  "),
+        // An earlier version wrote two lines for each empty paragraph.
+        ("A\n\n\n\n|\n\nB", Command::Backspace, "A\n\n|\n\nB"),
+        ("A\n\n|\n\n\n\nB", Command::Delete, "A\n\n|\n\nB"),
+        // The keys beside the empty rows take one of them away as well.
+        ("A\n\n\n\n|B", Command::Backspace, "A\n\n|B"),
+        ("A\n\n\n|B", Command::Backspace, "A\n\n|B"),
+        ("A\n\n\n\n\n|B", Command::Backspace, "A\n\n\n\n|B"),
+        ("\n\n|B", Command::Backspace, "|B"),
+        ("\n\n\n|B", Command::Backspace, "\n\n|B"),
+        ("A\n\n|B", Command::Backspace, "not mine"),
+        ("A|\n\n\n\nB", Command::Delete, "A|\n\nB"),
+        ("A|\n\n\nB", Command::Delete, "A|\n\nB"),
+        ("A|\n\n\n\n\nB", Command::Delete, "A|\n\n\n\nB"),
+        ("# A|\n\n\n\nB", Command::Delete, "# A|\n\nB"),
+        ("A|\n\n", Command::Delete, "A|"),
+        ("A|\n\n\n", Command::Delete, "A|\n"),
+        ("A|\n\nB", Command::Delete, "not mine"),
+    ] {
+        assert_eq!(
+            run_marked(before, command, Settings::default()),
+            after,
+            "{before:?} {command:?}"
+        );
+    }
+}
+
+#[test]
+fn rows_a_view_already_shows_stay_until_the_caret_leaves() {
+    // Three Enters at the end of A: a view shows the lines 3, 4 and 5.
+    let source = "A\n\n\n\n\n\nB";
+    let ordinary = |lines| blank_rows(lines, true, true);
+    assert_eq!(ordinary(5), [1, 3]);
+    let rows = [3, 4, 5];
+    let settings = Settings {
+        rows: &rows,
+        ..Settings::default()
+    };
+    let plan = |command, at| match run(source, Caret::at(at), command, settings) {
+        Ok(Outcome::Edit(plan)) => plan,
+        other => panic!("{other:?}"),
+    };
+    let back = plan(Command::Backspace, 5);
+    assert_eq!(back.apply(source), "A\n\n\n\n\nB");
+    assert_eq!(back.caret, Caret::at(4));
+    let kept: Vec<_> = rows
+        .iter()
+        .filter_map(|&row| back.line_after(row))
+        .collect();
+    assert_eq!(kept, [3, 4]);
+    let more = plan(Command::Enter, 4);
+    assert_eq!(more.caret, Caret::at(5));
+    let kept: Vec<_> = rows
+        .iter()
+        .filter_map(|&row| more.line_after(row))
+        .collect();
+    assert_eq!(kept, [3, 4, 6]);
+    // The number of rows without a caret, for each number of blank lines.
+    let count = |above, below| -> Vec<_> {
+        (1..=7)
+            .map(|lines| blank_rows(lines, above, below).len())
+            .collect()
+    };
+    assert_eq!(count(true, true), [0, 1, 1, 2, 2, 3, 3]);
+    assert_eq!(count(false, true), [0, 1, 2, 2, 3, 3, 4]);
+    assert_eq!(count(true, false), [0, 1, 1, 2, 2, 3, 3]);
+    assert_eq!(count(false, false), [1, 1, 2, 2, 3, 3, 4]);
+}
+
+#[test]
+fn text_on_a_blank_line_gets_only_the_separators_it_needs() {
+    for (before, text, after) in [
+        ("A\n|\nB", "x", "A\n\nx|\n\nB"),
+        ("A\n\n|\n\nB", "x", "A\n\nx|\n\nB"),
+        ("- A\n|\n\nB", "x", "- A\n\nx|\n\nB"),
+        ("- A\n|\n- C", "x", "- A\n\nx|\n- C"),
+        ("1. A\n|\n3. C", "x", "1. A\n\nx|\n\n3. C"),
+        ("|", "x", "x|"),
+        ("|\n\nQ", "x", "x|\n\nQ"),
+        ("|\nQ", "x", "x|\n\nQ"),
+        ("# H\n|\nQ", "x", "# H\nx|\n\nQ"),
+        ("> A\n>|\n> B", "x", "> A\n>\n> x|\n>\n> B"),
+        ("> |", "x", "> x|"),
+        ("A\n\n|", "-", "A\n\n-|"),
+        // Spaces alone keep the line blank, and are typed as spaces.
+        ("A\n\n|\n\nB", " ", "A\n\n |\n\nB"),
+        ("A\n\n     |\n\nB", "x", "A\n\n   x|\n\nB"),
+        ("A\n\n  |  \n\nB", "x", "A\n\n  x|  \n\nB"),
+    ] {
+        let (source, caret) = marked(before);
+        let actual = match type_on_blank(&source, caret.head, text) {
+            Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(actual, after, "{before:?}");
+    }
+}
+
+fn pasted(before: &str, text: &str) -> String {
+    let (source, caret) = marked(before);
+    match paste(&source, caret, text) {
+        Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+        Err(Decline::NotMine) => "not mine".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn pasted_markdown_keeps_every_byte_beside_the_caret() {
+    for (before, text, after) in [
+        // #326 and #245: what stands behind the caret is not selected.
+        ("p| ", "**x**", "p**x**| "),
+        ("p|  \n下一行", "**x**", "p**x**|  \n下一行"),
+        ("p|\t", "`x`", "p`x`|\t"),
+        ("- p|   \n- q", "[x](a.md)", "- p[x](a.md)|   \n- q"),
+        (
+            "> p|  \n> q\n\n尾  \n",
+            "~~x~~",
+            "> p~~x~~|  \n> q\n\n尾  \n",
+        ),
+        ("## p| ", "_x_.", "## p_x_.| "),
+        ("- [ ] p| ", "[u](u)", "- [ ] p[u](u)| "),
+        ("前文|", " `code` 后文 ", "前文 `code` 后文 |"),
+        // #328: line ends are the text's own.
+        ("P|\n\nQ", "aa\nbb", "Paa\nbb|\n\nQ"),
+        ("P|\n\nQ", "aa\n\n\nbb", "Paa\n\n\nbb|\n\nQ"),
+        ("L|R\n\nKEEP  \n", "\na\n", "L\na\n|R\n\nKEEP  \n"),
+        ("L|R\n\nKEEP", "a\n\n", "La\n\n|R\n\nKEEP"),
+        ("L|R\n\nKEEP", "\n\na", "L\n\na|R\n\nKEEP"),
+        (
+            "|\n\nKEEP __K__  \n",
+            "A\tB\nC\tD",
+            "A\tB\nC\tD|\n\nKEEP __K__  \n",
+        ),
+        ("|\n\nK", "A\n\nB", "A\n\nB|\n\nK"),
+        ("A\\|", "\nB", "A\\\nB|"),
+        // Later lines stay in their containers.
+        ("> L|R\n> q", "a\nb\n\nc", "> La\n> b\n>\n> c|R\n> q"),
+        ("1. L|R\n2. q", "a\n\nb", "1. La\n\n   b|R\n2. q"),
+        ("- L|R", "a\n", "- La\n  |R"),
+        // Blocks that cannot share a line with text get one of their own.
+        ("L|R", "- a\n- b", "L\n\n- a\n- b|\n\nR"),
+        ("L|", "# H\nx", "L\n\n# H\nx|"),
+        ("L|\n\nQ", "```\nx\n```", "L\n\n```\nx\n```|\n\nQ"),
+        ("|L", "- a\n- b", "- a\n- b|\n\nL"),
+        // One line continues the line it lands in.
+        ("L|R", "- a", "L- a|R"),
+        ("L |", "# H", "L # H|"),
+        ("|L", "- a", "- a|L"),
+        ("## A|", "# H", "## A# H|"),
+        ("L|R", "```\nx", "L\n\n```\nx|\n```\n\nR"),
+        ("A\n|\nB", "x", "A\n\nx|\n\nB"),
+        ("A\n\n|\n\nB", "x\ny", "A\n\nx\ny|\n\nB"),
+        ("- |", "a\nb", "- a\n  b|"),
+        // Selected text of one block goes, the rest stays.
+        ("A‹B›C", "x\ny", "Ax\ny|C"),
+        ("**A‹B›C**", "*x*", "**A*x*|C**"),
+        // Code has no Markdown.
+        ("```\na|b\n```", "*x*\ny", "```\na*x*\ny|b\n```"),
+        ("- ```\n  a|\n  ```", "x\n\ny", "- ```\n  ax\n\n  y|\n  ```"),
+        // The indentation of a fence is not part of its text.
+        ("  ~~~\n|abc\n  ~~~", "\t", "  ~~~\n  \t|abc\n  ~~~"),
+        ("  ~~~\n  a|\n  ~~~", "b\n  c", "  ~~~\n  ab\n    c|\n  ~~~"),
+    ] {
+        assert_eq!(pasted(before, text), after, "{before:?} <- {text:?}");
+    }
+}
+
+#[test]
+fn a_bar_pasted_into_a_cell_is_text_and_a_pasted_table_keeps_its_bars() {
+    for (before, text, after) in [
+        // #234: the other cells keep their spelling.
+        (
+            "|H|K|\n|---|---|\n|A\\|a¦|B|",
+            "`A|B`",
+            "|H|K|\n|---|---|\n|A\\|a`A\\|B`¦|B|",
+        ),
+        (
+            "| H |\n|---|\n| A¦ |",
+            "x\\|y|",
+            "| H |\n|---|\n| Ax\\|y\\|¦ |",
+        ),
+        ("| H |\n|---|\n| A¦ |", "x\n", "| H |\n|---|\n| Ax¦ |"),
+        ("| H |\n|---|\n| A¦ |", "x\ny", ""),
+        ("| H |\n|-¦--|\n| A |", "x", ""),
+        (
+            "¦\n\nK",
+            "| a |\n|---|\n| b |\n",
+            "| a |\n|---|\n| b |\n¦\n\nK",
+        ),
+        ("L¦R", "| a |\n|---|", "L\n\n| a |\n|---|¦\n\nR"),
+    ] {
+        let at = before.find('¦').unwrap();
+        let source = before.replace('¦', "");
+        let actual = match paste(&source, Caret::at(at), text) {
+            Ok(Outcome::Edit(plan)) => {
+                let mut text = plan.apply(&source);
+                text.insert(plan.caret.head, '¦');
+                text
+            }
+            _ => String::new(),
+        };
+        assert_eq!(actual, after, "{before:?} <- {text:?}");
+    }
+}
+
+#[test]
+fn pasted_items_join_the_list_at_the_caret() {
+    for (before, text, after) in [
+        // #312: a copied list goes behind the last item of its source.
+        (
+            "1. A\n2. B\n   1. x\n   2. \n   3. z\n3. C|",
+            "1. A\n2. B\n   1. x\n   2. \n   3. z\n3. C",
+            "1. A\n2. B\n   1. x\n   2. \n   3. z\n3. C\n4. A\n5. B\n   1. x\n   2. \n   3. z\n6. C|",
+        ),
+        ("- A|\n  - B\n- C", "- x\n- y", "- A\n  - B\n- x\n- y|\n- C"),
+        ("- A|", "1. x\n2. y\n   - z", "- A\n- x\n- y\n  - z|"),
+        ("9. A|", "- x\n  - y", "9. A\n10. x\n    - y|"),
+        ("- |", "- x\n- y", "- x\n- y|"),
+        ("- |\n- C", "* x\n  * y\n* z", "- x\n  * y\n- z|\n- C"),
+        ("- A\n- |BC", "- x", "- A\n- x|\n- BC"),
+        ("- AB|CD\n  - E", "- x\n- y", "- AB\n- x\n- y|\n- CD\n  - E"),
+        ("- [x] A|", "- x", "- [x] A\n- x|"),
+        ("- A|", "- [ ] x", "- A\n- [ ] x|"),
+        ("> - A|\n>\n> q", "- x\n  y", "> - A\n> - x\n>   y|\n>\n> q"),
+        ("|", "1. A\n2. \n3. C", "1. A\n2. \n3. C|"),
+    ] {
+        assert_eq!(pasted(before, text), after, "{before:?} <- {text:?}");
+    }
+}
+
+#[test]
+fn erased_text_leaves_the_rest_as_it_is_spelled() {
+    for (before, after) in [
+        ("前\n\n‹AB›\nCD\n\n尾", "前\n\n|\nCD\n\n尾"),
+        ("  ‹AB›  \n\n\n尾\n", "  |  \n\n\n尾\n"),
+        ("- ‹AB›\n- C", "- |\n- C"),
+        ("- X\n  - ‹AB›", "- X\n  - |"),
+        ("A‹B\nC›D", "A|D"),
+        ("## ‹A›B", "## |B"),
+        ("```\na‹b\nc›d\n```", "```\na|d\n```"),
+        // The rest would become part of the text above.
+        ("A\n‹# B›x", "Err(NotMine)"),
+    ] {
+        let (source, caret) = marked(before);
+        let actual = match erase(&source, caret.range()) {
+            Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(actual, after, "{before:?}");
+    }
+}
+
+#[test]
+fn a_copied_selection_keeps_the_markers_of_its_items_and_drops_shared_prefixes() {
+    for (before, after) in [
+        // #312: all of a tight list, byte for byte.
+        (
+            "1. ‹A\n2. B\n   1. x\n   2. \n3. C›\n\nQ",
+            "1. A\n2. B\n   1. x\n   2. \n3. C",
+        ),
+        ("- A‹B\n- C›D", "- B\n- C"),
+        ("- [ ] ‹A\n- [x] B›", "- [ ] A\n- [x] B"),
+        ("- X\n  - ‹A\n  - B›\n- Y", "- A\n- B"),
+        ("> ‹A\n>\n> B›", "A\n\nB"),
+        ("> - ‹A\n> - B›", "- A\n- B"),
+        ("‹A\n\n- B›", "A\n\n- B"),
+        ("- A\n\n  ‹B\n- C›", "B\n- C"),
+        ("- ‹A\n\n  B›", "A\n\nB"),
+        // One paragraph or code block of a container.
+        ("- A‹B\n  C›D", "B\nC"),
+        ("> ‹A\n> B›", "A\nB"),
+        ("- ```\n  ‹a\n    b›\n  ```", "a\n  b"),
+    ] {
+        let (source, caret) = marked(before);
+        let range = caret.range();
+        let clip = clip(&source, range.clone()).expect("a prefix or a marker");
+        assert_eq!(clip.apply(&source[range]), after, "{before:?}");
+    }
+    for plain in ["A‹B\nC›D", "- A‹BC›D", "```\n‹a\n  b›\n```"] {
+        let (source, caret) = marked(plain);
+        assert_eq!(clip(&source, caret.range()), None);
+    }
+}
+
+fn verbatim_marked(before: &str, command: Command) -> String {
+    let (source, caret) = marked(before);
+    let doc = tree::Document::parse(&source, tree::Dialect::Editor).unwrap();
+    let Some(tree::Spot::Leaf(leaf)) = doc.spot(caret.range().start) else {
+        panic!("no leaf in {before:?}");
+    };
+    match run_verbatim(&source, &doc.region(leaf), caret, command) {
+        Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+        Ok(Outcome::Select(caret)) => format!("select {}", show(&source, caret)),
+        Err(_) => "not mine".into(),
+    }
+}
+
+#[test]
+fn keys_in_code_write_what_they_say_and_keep_the_containers() {
+    for (command, before, after) in [
+        (Command::Enter, "```\na|b\n```", "```\na\n|b\n```"),
+        (Command::Enter, "```\n    a|\n```", "```\n    a\n    |\n```"),
+        (Command::Enter, "```rs|\n```", "```rs\n|\n```"),
+        (Command::Enter, "```\na‹bc›d\n```", "```\na\n|d\n```"),
+        (Command::SoftBreak, "```\na|b\n```", "```\na\n|b\n```"),
+        (
+            Command::Enter,
+            "- ```\n  a|\n  ```",
+            "- ```\n  a\n  |\n  ```",
+        ),
+        (
+            Command::Enter,
+            "> - ```\n>   a|\n>   ```",
+            "> - ```\n>   a\n>   |\n>   ```",
+        ),
+        // Behind the closing fence the text around the block goes on.
+        (Command::Enter, "```\na\n```|\n\nB", "```\na\n```\n|\n\nB"),
+        (Command::Enter, "  ```\n  a\n  ```|", "  ```\n  a\n  ```\n|"),
+        (Command::Enter, "    a|\n\nB", "    a\n    |\n\nB"),
+        (
+            Command::Enter,
+            "<div>\n  a|\n</div>",
+            "<div>\n  a\n  |\n</div>",
+        ),
+        (Command::Indent, "```\na|b\n```", "```\na    |b\n```"),
+        (Command::Indent, "```\n\ta|\n```", "```\n\ta\t|\n```"),
+        (
+            Command::Indent,
+            "```\n‹a\n\nb›\n```",
+            "```\n‹    a\n\n    b›\n```",
+        ),
+        (
+            Command::Indent,
+            "```\na‹b\n›c\n```",
+            "```\n    a‹b\n›c\n```",
+        ),
+        (Command::Indent, "```|\na\n```", "select ```|\na\n```"),
+        (Command::Outdent, "```\n      a|\n```", "```\n  a|\n```"),
+        (Command::Outdent, "```\n\ta|\n  b\n```", "```\na|\n  b\n```"),
+        (
+            Command::Outdent,
+            "- ```\n    ‹a\n   b›\n  ```",
+            "- ```\n  ‹a\n  b›\n  ```",
+        ),
+        (Command::Outdent, "```\na|\n```", "select ```\na|\n```"),
+        // Its start and end only touch the empty rows beside the block.
+        (Command::Backspace, "A\n\n\n\n|```\n```", "A\n\n|```\n```"),
+        (
+            Command::Backspace,
+            "A\n\n|```\nx\n```",
+            "select A|\n\n```\nx\n```",
+        ),
+        (Command::Backspace, "|```\nx\n```", "select |```\nx\n```"),
+        (Command::Backspace, "```\nx|\n```", "not mine"),
+        (
+            Command::Delete,
+            "```\nx\n```|\n\nB",
+            "select ```\nx\n```|\n\nB",
+        ),
+        (
+            Command::Delete,
+            "```\nx\n```|\n\n\n\nB",
+            "```\nx\n```|\n\nB",
+        ),
+        // An untouched pair goes together.
+        (Command::Backspace, "A\n\n```|\n```\n\nB", "A\n\n``|\n\nB"),
+        (Command::Backspace, "- ~~~|\n  ~~~", "- ~~|"),
+        (Command::Backspace, "```rs|\n```", "not mine"),
+    ] {
+        assert_eq!(
+            verbatim_marked(before, command),
+            after,
+            "{before:?} {command:?}"
+        );
+    }
+}
+
+#[test]
+fn an_opened_block_is_closed_at_once() {
+    for (before, text, after) in [
+        ("A\n\n``|\n\nB\n", "`", "A\n\n```|\n```\n\nB\n"),
+        ("``|\nB", "`", "```|\n```\nB"),
+        ("- ``|\n- B", "`", "- ```|\n  ```\n- B"),
+        ("> ~~|\n\nB", "~", "> ~~~|\n> ~~~\n\nB"),
+        ("  ``|", "`", "  ```|\n```"),
+        ("A\n\n<!-|\n\nB", "-", "A\n\n<!--| -->\n\nB"),
+        ("$|\n\nB", "$", "$$|\n$$\n\nB"),
+        ("A ``|", "`", ""),
+        ("```|", "`", ""),
+        ("    ``|", "`", ""),
+        ("```\n``|\n```", "`", ""),
+        ("A $|", "$", ""),
+        ("``|", "x", ""),
+    ] {
+        let (source, caret) = marked(before);
+        let result = match open_block(&source, caret.head, text) {
+            Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+            _ => String::new(),
+        };
+        assert_eq!(result, after, "{before:?} + {text:?}");
+    }
+}
+
+#[test]
+fn the_content_of_a_code_block_is_between_its_fences() {
+    for (text, inside) in [
+        ("```rs\na\nb\n```", "a\nb"),
+        ("```\n```", ""),
+        ("```\na", "a"),
+        ("```", ""),
+        ("~~~~\n~~~\n~~~~", "~~~"),
+        ("```\na\n``` x", "a\n``` x"),
+        ("    a\n    b", "    a\n    b"),
+        ("    ```\n    b", "    ```\n    b"),
+    ] {
+        let mut lines = Vec::new();
+        let mut at = 0;
+        for line in text.split('\n') {
+            lines.push(at..at + line.len());
+            at += line.len() + 1;
+        }
+        assert_eq!(&text[inside_fences(text, &lines)], inside, "{text:?}");
     }
 }

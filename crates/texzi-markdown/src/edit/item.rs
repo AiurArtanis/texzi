@@ -163,38 +163,65 @@ impl Move<'_> {
     }
 }
 
-/// The items a selection moves, as siblings of one list.
-fn selected(doc: &Document, caret: Caret) -> Option<(usize, Vec<usize>)> {
+/// The items a selection moves, as siblings of one list. Outside a list, and
+/// inside a code block or table that has its own use for Tab, it is not ours.
+fn selected(doc: &Document, caret: Caret) -> Result<(usize, Vec<usize>), Decline> {
     let range = caret.range();
-    let item = |at| match doc.spot(at)? {
+    let spots = [range.start, range.end].map(|at| doc.spot(at));
+    if let [Some(Spot::Leaf(first)), Some(Spot::Leaf(last))] = spots
+        && first == last
+        && !matches!(
+            doc.blocks[first].kind,
+            Kind::Paragraph | Kind::Heading { .. }
+        )
+    {
+        return Err(Decline::NotMine);
+    }
+    let item = |spot| match spot? {
         Spot::Leaf(leaf) => doc.item_of(leaf),
         Spot::EmptyItem(item) => Some(item),
         Spot::Blank(container) => doc.item_of(container),
     };
-    let first = item(range.start)?;
-    let mut last = item(range.end)?;
+    let (first, mut last) = match spots.map(item) {
+        [Some(first), Some(last)] => (first, last),
+        [None, None] => return Err(Decline::NotMine),
+        _ => return Err(Decline::Refused(NOT_ONE_LIST)),
+    };
     // Nothing of an item is selected if the selection ends before its text.
     if !range.is_empty()
         && last != first
-        && doc.head(last).is_some_and(|head| range.end <= head.body)
+        && let Some(head) = doc.head(last).filter(|head| range.end <= head.body)
+        && let Some(before) = head.line.checked_sub(1)
     {
-        let before = doc.head(last)?.line.checked_sub(1)?;
-        last = item(before).unwrap_or(last);
+        last = item(doc.spot(before)).unwrap_or(last);
     }
     let last: Vec<_> = doc.ancestors(last).collect();
     let mut from = first;
     loop {
-        let list = doc.blocks[from].parent?;
+        let list = doc.blocks[from].parent.ok_or(Decline::NotMine)?;
         if let Some(i) = last.iter().position(|&i| i == list) {
             let to = last[i - 1];
-            return Some((
+            return Ok((
                 list,
                 doc.children(list)
                     .filter(|&i| (from..=to).contains(&i))
                     .collect(),
             ));
         }
-        from = doc.item_of(list)?;
+        from = doc.item_of(list).ok_or(Decline::Refused(NOT_ONE_LIST))?;
+    }
+}
+
+fn is_task(doc: &Document, item: usize) -> bool {
+    doc.head(item).is_some_and(|head| head.checkbox.is_some())
+}
+
+fn other_marker(marker: &str) -> &'static str {
+    match marker {
+        "." => ")",
+        ")" => ".",
+        "*" => "-",
+        _ => "*",
     }
 }
 
@@ -231,13 +258,7 @@ fn keep(caret: Caret) -> (Place, Place) {
 }
 
 pub(super) fn indent(doc: &Document, caret: Caret, settings: Settings) -> Reply {
-    let Some((list, items)) = selected(doc, caret) else {
-        return if caret.empty() {
-            Err(Decline::NotMine)
-        } else {
-            Err(Decline::Refused(NOT_ONE_LIST))
-        };
-    };
+    let (list, items) = selected(doc, caret)?;
     let first = items[0];
     let Some(parent) = doc.children(list).take_while(|&i| i < first).last() else {
         return Err(if items.len() == 1 {
@@ -257,7 +278,10 @@ pub(super) fn indent(doc: &Document, caret: Caret, settings: Settings) -> Reply 
         .last()
         .filter(|&i| matches!(doc.blocks[i].kind, Kind::List { .. }));
     let sibling = sublist.and_then(|list| doc.children(list).last());
-    let joined = sublist.is_some_and(|sublist| ordered(doc, sublist) == ordered(doc, list));
+    let joined = sublist.is_some_and(|sublist| {
+        ordered(doc, sublist) == ordered(doc, list)
+            && sibling.is_some_and(|i| is_task(doc, i) == is_task(doc, first))
+    });
     let mut indents = Vec::new();
     if let Some(head) = sibling.and_then(|i| doc.head(i)) {
         let written = &doc.source[doc.prefix_end(list, head.line)..head.marker.start];
@@ -307,12 +331,18 @@ pub(super) fn indent(doc: &Document, caret: Caret, settings: Settings) -> Reply 
             for &item in &items {
                 let head = doc.head(item).ok_or(Decline::NotMine)?;
                 let own = &doc.source[head.marker.clone()];
-                let style = match sibling.and_then(|i| doc.head(i)) {
-                    Some(sibling) if joined => &doc.source[sibling.marker.clone()],
+                let near = sibling
+                    .and_then(|i| doc.head(i))
+                    .map(|sibling| &doc.source[sibling.marker.clone()]);
+                let own = &own[own.len() - 1..];
+                let style = match near.map(|near| &near[near.len() - 1..]) {
+                    Some(near) if joined => near,
+                    // Another marker keeps two kinds of items two lists.
+                    Some(near) if near == own => other_marker(own),
                     _ => own,
                 };
                 let marker = if kind {
-                    format!("{number}{}", &style[style.len() - 1..])
+                    format!("{number}{style}")
                 } else {
                     style.to_owned()
                 };
@@ -345,13 +375,7 @@ fn blank_line_before(doc: &Document, item: usize, draft: &mut Draft) {
 }
 
 pub(super) fn outdent(doc: &Document, caret: Caret) -> Reply {
-    let Some((list, items)) = selected(doc, caret) else {
-        return if caret.empty() {
-            Err(Decline::NotMine)
-        } else {
-            Err(Decline::Refused(NOT_ONE_LIST))
-        };
-    };
+    let (list, items) = selected(doc, caret)?;
     outdent_items(doc, list, &items, caret)
 }
 
