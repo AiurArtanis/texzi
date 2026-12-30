@@ -43,12 +43,13 @@ high contrast forces Outline. Reduced motion keeps the committed state.
 
 ## 0.7.2 native catalog
 
-Pinned upstream ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe supersedes the
-earlier export for Blitz, the 29 Fluid pilots and the 48 new command icons.
+Pinned upstream 4327162e94d995c12ae09b992193f1c7a65dc408 supersedes the
+earlier export for Blitz, the 29 Fluid pilots, the 48 command icons of 0.7.2 and
+the 12 text toolbox icons (#150–#161) of 0.8.0.
 Run `node scripts/import-origami-icons.mjs <origami-icon checkout> --check`.
 The importer checks the MIT license, reads Git objects, verifies the canonical
-24 DIP tracks, and omits the retired collection icon from the 149 original rows. The 119 explicit Line fallbacks
+24 DIP tracks, and omits the retired collection icon from the 161 original rows. The 131 explicit Line fallbacks
 are the None entries in motion/editions.rs. New Line animations sample
-src/motion.css into SVG strips at 60 Hz. commands.rs contains the 93 retained upstream
+src/motion.css into SVG strips at 60 Hz, including each part's animation delay. commands.rs contains the 110 retained upstream
 commandId/iconId pairs and two local mappings. formatDocument reuses file-code
 and updates.open reuses update-download.

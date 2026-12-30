@@ -75,7 +75,7 @@
 
 | 名称与来源 | 使用与分发 | 身份及复核 |
 |---|---|---|
-| [Origami Icon](../crates/texzi-app/assets/origami-icons/README.md) | Windows 内建图标，MIT | 保留原批次 `50e3bf0` 和后续 `ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe` 的适用范围。按[导入脚本](../scripts/import-origami-icons.mjs)检查 Git、许可、线型、动效及映射 |
+| [Origami Icon](../crates/texzi-app/assets/origami-icons/README.md) | Windows 内建图标，MIT | 保留原批次 `50e3bf0` 和后续 `4327162e94d995c12ae09b992193f1c7a65dc408` 的适用范围。按[导入脚本](../scripts/import-origami-icons.mjs)检查 Git、许可、线型、动效及映射 |
 | [Satin Z 1.0](../crates/texzi-app/assets/README.md)、主题与徽标 | 应用 ICO、origami-tokens.json、v050-palettes.json、主题 RGBA 内建 | 交付图源及 ICO 摘要见资源说明。项目设计素材，独立再分发授权待核。图标和主题数据摘要见 `inputs` |
 | [Emoji Mart v5](../vendor/quiet-core/LICENSE-Emoji-Mart) | Quiet 输入、HTML 粘贴与表情检索共用 `vendor/quiet-core/src/emoji.tsv` | MIT，许可 blob `a82512e9801fc52264be325de678c6cf692a6abc` 见 NOTICE。[只读数据声明](../vendor/quiet-core/TEXZI-PATCH.md)与表内容分开跟踪，核名字、标识符和顺序 |
 | [KaTeX 字体](../vendor/nsh-base/fonts/katex.LICENSE.txt) | 仓内 zstd 字体包，许可随分发材料携带 | SIL OFL 1.1，包摘要见 `inputs`。实际嵌入另查字体加载路径 |

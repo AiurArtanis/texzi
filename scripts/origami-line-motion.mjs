@@ -91,7 +91,8 @@ export function lineStrip(css, source, id) {
         for (const pct of numbers(at)) keys.push({at:pct/100,...fields});
       }
       keys.sort((a,b) => a.at - b.at);
-      tracks.set(cls,{ keys, duration:+anim[2], curve:anim[3] });
+      const [,curve,delay] = anim[3].match(/^(.*?)(?:\s+(\d+)ms)?$/);
+      tracks.set(cls,{ keys, duration:+anim[2], delay:+(delay || 0), curve });
     }
   }
   let duration = 0;
@@ -102,9 +103,10 @@ export function lineStrip(css, source, id) {
     if (!cls) return () => plain;
     const track = tracks.get(cls);
     track.origin = origins.get(cls);
-    duration = Math.max(duration, track.duration);
-    return ms => ms <= 0 || ms >= track.duration ? plain :
-      plain.replace(/^<[\w-]+/, name => name + sample(track,ms/track.duration,plain));
+    duration = Math.max(duration, track.delay + track.duration);
+    // CSS holds a delayed part in its resting pose until its own start.
+    return ms => ms <= track.delay || ms >= track.delay + track.duration ? plain :
+      plain.replace(/^<[\w-]+/, name => name + sample(track,(ms-track.delay)/track.duration,plain));
   });
   assert(duration > 0, id);
   const last = Math.ceil(duration*.06);
