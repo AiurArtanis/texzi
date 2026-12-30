@@ -15,7 +15,8 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+        ERROR_CANT_RESOLVE_FILENAME, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, ExtendedFileIdType, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_128,
@@ -207,6 +208,12 @@ impl FileLocation {
             }
     }
 
+    /// Whether another file has taken the name of this one.
+    pub(super) fn is_displaced(&self) -> bool {
+        self.displaced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(super) fn still_identifies(&self, path: &Path) -> bool {
         !self.displaced.load(std::sync::atomic::Ordering::Relaxed)
             && FileIdentity::read(path).ok() == Some(self.identity)
@@ -354,11 +361,15 @@ pub(super) enum Refused {
     Occupied,
     /// Nobody waits for the answer any more.
     Stopped,
+    /// Nothing tells where the way leads. Trying again would not help.
+    Unresolved(io::Error),
 }
 
 /// Find where the links on the way to `path` lead, and tell `held` about each
 /// place before anything there is opened. Windows would follow them silently,
 /// into a folder that nobody knows this check is using.
+///
+/// Only a place that `held` covers and that has no further link is returned.
 pub(super) fn approach(
     path: &Path,
     held: &file_release::Held,
@@ -370,12 +381,48 @@ pub(super) fn approach(
         if !held.settle(&path) {
             return Err(Refused::Occupied);
         }
+        if let Some(root) = unnamed_root(&path) {
+            if !go() {
+                return Err(Refused::Stopped);
+            }
+            // The folders of this volume can have a drive letter as well, and
+            // the two names do not compare. So cover the whole volume.
+            let volume = volume_at(&root).map_err(Refused::Unresolved)?;
+            if !held.follow(volume) {
+                return Err(Refused::Occupied);
+            }
+        }
         let Some(next) = first_link(&path, go)? else {
             return Ok(path);
         };
         path = next;
     }
-    Ok(path)
+    // The next place is not covered, and its own links are unknown.
+    Err(Refused::Unresolved(io::Error::from_raw_os_error(
+        ERROR_CANT_RESOLVE_FILENAME as i32,
+    )))
+}
+
+/// The root of a path that names its volume by an ID, as a volume mounted in a
+/// folder does.
+fn unnamed_root(path: &Path) -> Option<PathBuf> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    matches!(prefix.kind(), Prefix::Verbatim(_)).then(|| {
+        let mut root = prefix.as_os_str().to_owned();
+        root.push(r"\");
+        root.into()
+    })
+}
+
+/// The volume of a root. No folder move can be in the way of a root.
+fn volume_at(root: &Path) -> io::Result<Volume> {
+    let root = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)?;
+    Ok(FileIdentity::of(&root)?.volume())
 }
 
 /// `path` with its first link replaced by the target. The link itself is read,
@@ -393,22 +440,15 @@ fn first_link(path: &Path, go: &dyn Fn() -> bool) -> Result<Option<PathBuf>, Ref
         }
         match std::fs::symlink_metadata(&at) {
             Ok(entry) if entry.file_type().is_symlink() => {}
+            Ok(_) => continue,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            // Whatever is wrong here, opening the file reports it.
-            _ => continue,
+            // This may be a link, so nobody knows what opening it would open.
+            Err(error) => return Err(Refused::Unresolved(error)),
         }
         if !go() {
             return Err(Refused::Stopped);
         }
-        let Ok(target) = std::fs::read_link(&at) else {
-            continue;
-        };
-        // A mounted volume has no other name to go on with.
-        if let Some(Component::Prefix(prefix)) = target.components().next()
-            && matches!(prefix.kind(), Prefix::Verbatim(_))
-        {
-            continue;
-        }
+        let target = std::fs::read_link(&at).map_err(Refused::Unresolved)?;
         let mut next = at.parent().unwrap_or(&at).join(target);
         next.extend(rest);
         return Ok(Some(std::path::absolute(&next).unwrap_or(next)));
@@ -823,6 +863,138 @@ mod tests {
         assert!(releases.claim(&target, volume, now).is_none());
         drop(held);
         fs::remove_dir(link).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn plain(path: &Path) -> PathBuf {
+        super::super::display_path(path).into()
+    }
+
+    /// Junctions, as creating a symbolic link needs a privilege.
+    fn junctions(folder: &Path, links: impl Iterator<Item = (String, String)>) {
+        use std::os::windows::process::CommandExt;
+        let all: Vec<_> = links
+            .map(|(link, target)| format!("mklink /J {link} \"{target}\""))
+            .collect();
+        let made = std::process::Command::new("cmd")
+            .current_dir(plain(folder))
+            .raw_arg(format!("/C \"{}\"", all.join("&&")))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[test]
+    fn a_way_with_too_many_links_is_refused_and_not_returned() {
+        let root = fixture_directory("endless-links").canonicalize().unwrap();
+        fs::create_dir(root.join("l64")).unwrap();
+        fs::write(root.join("l64").join("一.md"), b"body").unwrap();
+        // l0 leads to l64 over 64 links, and a and b lead to each other.
+        junctions(
+            &root,
+            (0..64)
+                .map(|n| (format!("l{n}"), format!("l{}", n + 1)))
+                .chain([("a".into(), "b".into()), ("b".into(), "a".into())]),
+        );
+        let releases = file_release::Releases::default();
+        let held = releases.check(&root).unwrap();
+        let end = |first: &str| approach(&root.join(first).join("一.md"), &held, &|| true);
+        let found = end("l1").unwrap();
+        assert!(same_path(&found, &root.join("l64").join("一.md")));
+        for first in ["l0", "a"] {
+            let found = end(first);
+            assert!(matches!(found, Err(Refused::Unresolved(_))), "{found:?}");
+        }
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_read_is_not_followed() {
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const LX_SYMLINK: u32 = 0xA000_001D;
+        let root = fixture_directory("foreign-link").canonicalize().unwrap();
+        let link = root.join("外来链接");
+        fs::write(&link, b"").unwrap();
+        // The header of the tag and its data: a version, then the target.
+        let target = b"\x02\0\0\0/tmp";
+        let mut link_data = LX_SYMLINK.to_le_bytes().to_vec();
+        link_data.extend((target.len() as u32).to_le_bytes());
+        link_data.extend(target);
+        let file = File::options()
+            .write(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&link)
+            .unwrap();
+        let mut returned = 0;
+        // SAFETY: the file and the buffer live across this synchronous call.
+        let set = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                link_data.as_ptr().cast(),
+                link_data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(set, 0, "{}", io::Error::last_os_error());
+        drop(file);
+        assert!(fs::read_link(&link).is_err());
+        let releases = file_release::Releases::default();
+        let held = releases.check(&link).unwrap();
+        let found = approach(&link, &held, &|| true);
+        assert!(matches!(found, Err(Refused::Unresolved(_))), "{found:?}");
+        drop(held);
+        fs::remove_file(link).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_volume_mounted_in_a_folder_is_covered_as_a_whole() {
+        let root = fixture_directory("mounted").canonicalize().unwrap();
+        let target = root.join("稿件");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("一.md"), b"body").unwrap();
+        let mut parts = plain(&target)
+            .components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let drive = parts.next().unwrap();
+        let below: PathBuf = parts.skip(1).collect();
+        let asked = std::process::Command::new("mountvol")
+            .arg(&drive)
+            .arg("/L")
+            .output()
+            .unwrap();
+        let volume = String::from_utf8_lossy(&asked.stdout).trim().to_owned();
+        assert!(volume.starts_with(r"\\?\Volume{"), "{asked:?}");
+        // Only into this fixture: a failed test must not leave a way to the
+        // whole drive behind.
+        let named = format!("{volume}{}", below.display());
+        junctions(&root, [("mount".into(), named)].into_iter());
+        let path = root.join("mount").join("一.md");
+        let at = {
+            let pin = FileLocation::pin(&target.join("一.md")).unwrap();
+            pin.identity().volume()
+        };
+        let releases = file_release::Releases::default();
+        let now = std::time::Duration::ZERO;
+        let held = releases.check(&path).unwrap();
+        let moving = releases.claim(&target, at, now).unwrap();
+        // The two names of the folder have nothing in common.
+        let found = approach(&path, &held, &|| true);
+        assert!(matches!(found, Err(Refused::Occupied)), "{found:?}");
+        drop(moving);
+        let found = approach(&path, &held, &|| true).unwrap();
+        assert_eq!(fs::read(&found).unwrap(), b"body");
+        assert!(releases.claim(&target, at, now).is_none());
+        drop(held);
+        fs::remove_dir(root.join("mount")).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

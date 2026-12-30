@@ -1243,6 +1243,76 @@ fn an_answer_about_closing_covers_only_the_changes_it_named() {
 }
 
 #[test]
+fn a_late_file_command_leaves_the_question_about_closing_alone() {
+    use super::super::{file_actions, tab_actions::Target};
+    let title = "关闭前保留未保存内容";
+    // The command can still succeed or fail, while the question is open or
+    // after the user went back to the text.
+    for (fails, answered) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut workbench = Workbench::new();
+        let (free, blocked) = std::sync::mpsc::channel::<()>();
+        let (opening, begun) = std::sync::mpsc::channel();
+        let ends = std::sync::Mutex::new((blocked, opening));
+        let path = workbench.folder.0.join(A).canonicalize().unwrap();
+        let away = path.with_extension("away");
+        let (from, to) = (path.clone(), away.clone());
+        workbench.in_shell(move |shell| {
+            shell.session.replace(None);
+            shell.files.before_opening(move |_| {
+                let ends = ends.lock().unwrap();
+                let _ = ends.1.send(());
+                let _ = ends.0.recv();
+                if fails && from.exists() {
+                    fs::rename(&from, &to).unwrap();
+                }
+            });
+            let target = Some(Target::Document(tab(shell, A).id));
+            file_actions::spotlight_file(shell, path, target, shell.root.get(), "rename");
+            assert!(shell.files.asking());
+        });
+        let _ = workbench.pump();
+        begun.recv_timeout(Duration::from_secs(10)).unwrap();
+        workbench.in_shell(|shell| shell.close_window());
+        let mut question = Some(workbench.await_dialog(title, None));
+        if answered {
+            workbench.choose(question.take().unwrap(), "继续编辑");
+            let _ = workbench.pump();
+            assert!(!workbench.in_shell(|shell| shell.modal.get()));
+        }
+        drop(free);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut quiet = 0;
+        while quiet < 20 {
+            assert!(Instant::now() < deadline, "the command did not finish");
+            for command in workbench.pump() {
+                assert!(
+                    !matches!(command, CoreCommand::Dialog(_)),
+                    "a second dialog"
+                );
+            }
+            quiet += usize::from(!workbench.in_shell(|shell| shell.files.asking()));
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let (modal, naming) =
+            workbench.in_shell(|shell| (shell.modal.get(), file_actions::cancel(shell)));
+        assert_eq!(modal, !answered, "the mark belongs to the open question");
+        assert!(!naming, "nothing may ask for a name now");
+        if fails {
+            fs::rename(&away, workbench.folder.0.join(A)).unwrap();
+        }
+        if let Some(question) = question {
+            workbench.choose(question, "放弃并关闭");
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !workbench.shell.leaving.get() {
+                assert!(Instant::now() < deadline, "the window never closed");
+                let _ = workbench.pump();
+            }
+        }
+        workbench.assert_original_files();
+    }
+}
+
+#[test]
 fn failed_real_recovery_write_keeps_the_two_live_drafts_and_neighbour_untouched() {
     let mut workbench = Workbench::new();
     let before = fs::read(&workbench.disk.path).unwrap();

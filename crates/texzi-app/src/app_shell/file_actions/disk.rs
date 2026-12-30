@@ -76,21 +76,27 @@ impl PartialEq for Entry {
 impl Eq for Entry {}
 impl Entry {
     pub fn capture(path: &Path, folder: bool) -> io::Result<Self> {
+        Self::capture_in(&Look::unlimited(), path, folder)
+    }
+    pub fn capture_in(look: &Look, path: &Path, folder: bool) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(invalid());
         }
+        look.enter(path)?;
         let f = handle(
             path,
             folder,
             FILE_READ_ATTRIBUTES,
             SHARE | FILE_SHARE_DELETE,
         )?;
+        look.go()?;
         let canonical = path.canonicalize()?;
         if !save_status::same_path(&canonical, path)
             && !display_path(&canonical).eq_ignore_ascii_case(&display_path(path))
         {
             return Err(invalid());
         }
+        look.go()?;
         Ok(Self {
             path: canonical,
             folder,
@@ -118,7 +124,10 @@ impl Entry {
         Ok(f)
     }
     pub fn matches(&self, path: &Path) -> bool {
-        Self::capture(path, self.folder)
+        self.matches_in(&Look::unlimited(), path)
+    }
+    pub fn matches_in(&self, look: &Look, path: &Path) -> bool {
+        Self::capture_in(look, path, self.folder)
             .as_ref()
             .is_ok_and(|e| e == self)
     }
@@ -140,7 +149,7 @@ impl Entry {
         Ok(())
     }
     pub fn ensure_destination(&self, parent: &Entry) -> io::Result<()> {
-        if !parent.folder || within(&parent.path, self).is_some() {
+        if !parent.folder || within(&Look::unlimited(), &parent.path, self).is_some() {
             return Err(invalid());
         }
         Ok(())
@@ -283,7 +292,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         fs::create_dir(other.join("original")).unwrap();
         assert!(!src.matches(&other.join("original")));
-        assert!(within(&other.join("original/child"), &src).is_none());
+        assert!(within(&Look::unlimited(), &other.join("original/child"), &src).is_none());
         for moving in [true, false] {
             assert!(
                 src.transfer(&Entry::capture(&other, true).unwrap(), "original", moving)
@@ -315,12 +324,13 @@ mod tests {
         let current = Entry::capture(&moved, true).unwrap();
         if alias.try_exists().unwrap_or(false) {
             assert_eq!(
-                within(&alias.join("draft.md"), &current),
+                within(&Look::unlimited(), &alias.join("draft.md"), &current),
                 Some(PathBuf::from("draft.md"))
             );
         }
         assert!(
             within(
+                &Look::unlimited(),
                 &moved.with_file_name("moved-more").join("draft.md"),
                 &current
             )

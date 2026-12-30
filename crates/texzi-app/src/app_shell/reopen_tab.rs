@@ -73,7 +73,7 @@ struct Checked {
 
 /// Ends the check when its answer is no longer wanted: after the time limit, or
 /// when the window and with it the waiting task goes away.
-struct Wanted(Arc<AtomicBool>);
+pub(super) struct Wanted(pub(super) Arc<AtomicBool>);
 
 impl Drop for Wanted {
     fn drop(&mut self) {
@@ -114,6 +114,8 @@ impl Known {
             let error = match halt {
                 Halt::Refused(Refused::Occupied) => return Found::Occupied,
                 Halt::Refused(Refused::Stopped) => self.late(),
+                // Not Occupied: that would be tried again without end.
+                Halt::Refused(Refused::Unresolved(error)) => error.to_string(),
                 Halt::Failed(error) => error,
             };
             match self.text {

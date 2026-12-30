@@ -24,11 +24,13 @@ fn FileWorkbench() -> impl IntoElement {
 }
 
 fn ask_explorer(shell: &Shell, hit: &Hit, entry: &Entry) -> Result<PathBuf, String> {
-    explorer_path(shell, hit, entry)?()
+    explorer_path(shell, hit, entry)?(&Look::unlimited())
 }
 /// What a worker would answer now.
 fn look(shell: &Shell, entry: &Entry) -> Answer {
-    Seen::now(shell).question(shell, entry).answer()
+    Seen::now(shell)
+        .question(shell, entry)
+        .answer(&Look::unlimited())
 }
 fn release(shell: &Shell, entry: &Entry) -> FolderPins {
     let (pins, handles) = FolderPins::release(shell, entry, &look(shell, entry)).unwrap();
@@ -413,7 +415,7 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         let other = shell.add_with_mode(NativeView::fixture("other"), None, Some(false));
         shell.activate_primary(other.id);
         let hit = Hit::tab(&shell, Target::Document(original.id));
-        let entry = hit.capture().unwrap();
+        let entry = hit.capture(&Look::unlimited()).unwrap();
         let shell_path = ask_explorer(&shell, &hit, &entry).unwrap();
         assert_eq!(shell_path.file_name(), path.file_name());
         assert_eq!(shell_path.canonicalize().unwrap(), path);
@@ -421,7 +423,7 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         assert!(entry.matches(&shell_path));
         assert!(
             Hit::tab(&shell, Target::Document(other.id))
-                .capture()
+                .capture(&Look::unlimited())
                 .is_err()
         );
         let moved = path.with_file_name("已移走.txt");
@@ -430,7 +432,7 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         fs::write(&path, b"replacement").unwrap();
         // Capture happens on menu activation, after another file can take the
         // same name. Its current disk identity alone cannot prove tab ownership.
-        let replacement = hit.capture().unwrap();
+        let replacement = hit.capture(&Look::unlimited()).unwrap();
         let stale = ask_explorer(&shell, &hit, &replacement);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
         assert_eq!(fs::read(&moved).unwrap(), b"original");
@@ -439,7 +441,7 @@ fn explorer_selection_uses_the_inactive_tab_identity() {
         shell.track_file_location(original.id, &moved, Some(pin));
         original.path.set(Some(moved.clone()));
         let refreshed = Hit::tab(&shell, Target::Document(original.id));
-        let updated = refreshed.capture().unwrap();
+        let updated = refreshed.capture(&Look::unlimited()).unwrap();
         assert_eq!(
             ask_explorer(&shell, &refreshed, &updated)
                 .unwrap()
@@ -553,4 +555,207 @@ fn moving_a_folder_or_a_file_never_asks_the_disk_on_the_ui_thread() {
     assert!(!old.exists());
     drop((open, shell, core));
     fs::remove_dir_all(root).unwrap();
+}
+
+/// A folder with two open tabs, and a disk that can be made to stop answering.
+struct Bench {
+    core: Core<ApproxTextEngine>,
+    _runtime: tokio::runtime::Runtime,
+    shell: Rc<Shell>,
+    root: PathBuf,
+    folder: PathBuf,
+    docs: Vec<Rc<Document>>,
+}
+/// The disk while it does not answer. Dropping it lets every look go on.
+struct Silence {
+    _free: std::sync::mpsc::Sender<()>,
+    opened: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+}
+impl Silence {
+    fn opened(&self) -> usize {
+        self.opened.lock().unwrap().len()
+    }
+}
+impl Bench {
+    fn new(name: &str) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let size = Size::new(px(960.), px(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(
+            &Root::new::<FileWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
+        );
+        settle_layout(&mut core, |_| {});
+        let shell = WORKBENCH.take().unwrap();
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("texzi-{name}-{}-{unique}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let folder = root.join("上级").join("稿件");
+        fs::create_dir_all(&folder).unwrap();
+        let paths = ["一.txt", "二.txt"].map(|name| folder.join(name));
+        for path in &paths {
+            fs::write(path, "正文").unwrap();
+        }
+        let docs = inspect(&mut core, {
+            let (shell, root) = (shell.clone(), root.clone());
+            move || {
+                shell.root.set(Some(root));
+                paths
+                    .into_iter()
+                    .map(|path| {
+                        let source = NativeView::open_file(&path).unwrap();
+                        shell.add_with_mode(source, Some(path), Some(false))
+                    })
+                    .collect()
+            }
+        });
+        Self {
+            core,
+            _runtime: runtime,
+            shell,
+            root,
+            folder,
+            docs,
+        }
+    }
+    fn act<T: 'static>(&mut self, action: impl FnOnce(&Rc<Shell>) -> T + 'static) -> T {
+        let shell = self.shell.clone();
+        inspect(&mut self.core, move || action(&shell))
+    }
+    fn until(&mut self, done: impl Fn(&Shell) -> bool + Clone + 'static) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let done = done.clone();
+            if self.act(move |shell| done(shell)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the command did not finish");
+            settle_layout(&mut self.core, |_| {});
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+    /// The disk does not answer once a path that `stops` it is opened. It
+    /// counts what is opened from there on.
+    fn silence(&mut self, stops: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Silence {
+        let (free, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let opened: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+        let log = opened.clone();
+        self.act(move |shell| {
+            shell.files.before_opening(move |at| {
+                let first = {
+                    let mut log = log.lock().unwrap();
+                    if log.is_empty() && !stops(at) {
+                        return;
+                    }
+                    log.push(at.to_owned());
+                    log.len() == 1
+                };
+                if first {
+                    let _ = blocked.lock().unwrap().recv();
+                }
+            });
+        });
+        Silence {
+            _free: free,
+            opened,
+        }
+    }
+    fn answering(&mut self) {
+        self.act(|shell| drop(shell.files.probe.take()));
+    }
+    /// Rename a folder of the tree as the user does, up to the result.
+    fn rename(&mut self, folder: PathBuf, name: &'static str) {
+        let root = self.root.clone();
+        self.act(move |shell| start(shell, &Hit::folder(root, folder), Rename));
+        self.until(|shell| !shell.files.capturing.get());
+        self.act(move |shell| {
+            let request = shell.files.naming.get().expect("a name can be entered");
+            run(shell, request, name.into());
+        });
+        self.until(|shell| !shell.saving_explicitly.get());
+    }
+    fn held(&self, folder: &Path) -> bool {
+        !self.shell.releases.wait(folder, Duration::from_millis(30))
+    }
+    fn wait_until_free(&self) {
+        let limit = Duration::from_secs(10);
+        assert!(self.shell.releases.wait(&self.root, limit));
+    }
+    fn finish(self) {
+        let root = self.root.clone();
+        drop(self);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn a_command_given_up_on_keeps_its_ticket_until_the_disk_answers() {
+    let mut bench = Bench::new("late-capture");
+    let (root, folder) = (bench.root.clone(), bench.folder.clone());
+    let stops = folder.clone();
+    let silence = bench.silence(move |at| at == stops);
+    let target = folder.clone();
+    bench.act(move |shell| start(shell, &Hit::folder(root, target), Copy));
+    bench.until(|shell| !shell.files.capturing.get());
+    // Nobody waits any more, but the worker still opens the folder.
+    let parent = folder.parent().unwrap().to_owned();
+    assert!(bench.held(&parent), "the late handle must be known");
+    assert!(bench.act(|shell| shell.files.clipboard.get().is_none()));
+    // The next move is refused for that reason, and the folder stays.
+    bench.answering();
+    bench.act(|shell| shell.modal.set(false));
+    bench.rename(parent.clone(), "新上级");
+    assert!(parent.exists());
+    let said = bench.act(|shell| shell.notice.get().to_string());
+    let late = crate::i18n::format("release.late", &[("path", &display_path(&parent))]);
+    assert_eq!(said, late);
+    assert_eq!(silence.opened(), 1);
+    drop(silence);
+    bench.wait_until_free();
+    bench.act(|shell| shell.modal.set(false));
+    bench.rename(parent.clone(), "新上级");
+    assert!(!parent.exists() && bench.root.join("新上级").exists());
+    bench.finish();
+}
+
+#[test]
+fn a_survey_given_up_on_outlives_its_claim_without_the_pins() {
+    let mut bench = Bench::new("late-survey");
+    let folder = bench.folder.clone();
+    // Only the survey, under the claim on the folder, opens the files in it.
+    let stops = folder.clone();
+    let silence = bench.silence(move |at| at.parent() == Some(&stops));
+    bench.rename(folder.clone(), "新稿件");
+    assert!(folder.exists());
+    assert_eq!(silence.opened(), 1);
+    assert!(bench.held(&folder), "the claim ended before the worker did");
+    let shared = bench.act(|shell| {
+        let locations = shell.tracked_file_locations.borrow();
+        assert_eq!(locations.len(), 2);
+        locations
+            .values()
+            .any(|at| Arc::strong_count(&at.pinned) != 1)
+    });
+    assert!(!shared, "a stuck worker must not own the file of a tab");
+    let opened = silence.opened.clone();
+    drop(silence);
+    bench.wait_until_free();
+    // The other file was still to be looked at, but nobody asks any more.
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    bench.answering();
+    bench.act(|shell| shell.modal.set(false));
+    bench.rename(folder.clone(), "新稿件");
+    let moved = folder.with_file_name("新稿件").join("一.txt");
+    let doc = bench.docs[0].clone();
+    assert_eq!(bench.act(move |_| doc.path.get()), Some(moved));
+    assert!(!folder.exists());
+    bench.finish();
 }

@@ -83,8 +83,16 @@ impl Board {
         id
     }
 
-    fn in_a_moving_folder(&self, path: &Path) -> bool {
-        self.moving.values().any(|one| below(path, &one.folder))
+    /// The folders that anybody but the holder of the claim `own` is moving.
+    fn moved_by_others(&self, own: Option<u64>) -> impl Iterator<Item = &Leaving> {
+        self.moving
+            .iter()
+            .filter_map(move |(id, one)| (Some(*id) != own).then_some(one))
+    }
+
+    fn in_a_moving_folder(&self, path: &Path, own: Option<u64>) -> bool {
+        self.moved_by_others(own)
+            .any(|one| below(path, &one.folder))
     }
 }
 
@@ -292,6 +300,8 @@ pub(super) struct Held {
     // Weak: a queued job must not keep the queue it is in alive.
     shared: Weak<Shared>,
     id: u64,
+    // The claim it was taken out under, which does not refuse it any place.
+    claim: Option<u64>,
 }
 
 /// Asks the thread that owns a [`Held`] to finish. One per watched root, so a
@@ -338,13 +348,26 @@ impl Closer {
     }
 }
 
+impl Moving {
+    /// A ticket for a look that the mover itself takes before it moves the
+    /// folder. This claim lets it in. A later one waits for it, so a look that
+    /// got stuck still counts after this claim was given up.
+    pub(super) fn check(&self, path: &Path) -> Option<Held> {
+        check(&self.shared.upgrade()?, path, Some(self.id))
+    }
+}
+
 impl Held {
     /// The next handle is opened by file ID, in whatever folder of `volume` the
     /// file is by now. False while this window moves any folder there: nothing
     /// may open then, and the ticket stays as it was.
     pub(super) fn follow(&self, volume: Volume) -> bool {
         self.revise(
-            |board| board.moving.values().all(|one| one.volume != volume),
+            |board| {
+                board
+                    .moved_by_others(self.claim)
+                    .all(|one| one.volume != volume)
+            },
             |entry| entry.following = Some(volume),
         )
     }
@@ -353,7 +376,7 @@ impl Held {
     /// being moved: the caller lets go of what it has and opens nothing there.
     pub(super) fn settle(&self, path: &Path) -> bool {
         self.revise(
-            |board| !board.in_a_moving_folder(path),
+            |board| !board.in_a_moving_folder(path, self.claim),
             |entry| {
                 entry.path = path.to_owned();
                 entry.following = None;
@@ -398,6 +421,18 @@ fn below(path: &Path, folder: &Path) -> bool {
     key(path).starts_with(key(folder))
 }
 
+fn check(shared: &Arc<Shared>, path: &Path, claim: Option<u64>) -> Option<Held> {
+    let mut board = shared.board();
+    if board.in_a_moving_folder(path, claim) {
+        return None;
+    }
+    Some(Held {
+        id: board.enter(path, Some(Instant::now())),
+        shared: Arc::downgrade(shared),
+        claim,
+    })
+}
+
 /// The locked board once no entry `blocks` any more.
 fn pending(
     shared: &Arc<Shared>,
@@ -430,6 +465,7 @@ impl Releases {
             Held {
                 shared: shared.clone(),
                 id,
+                claim: None,
             },
             Closer { shared, id },
         )
@@ -438,14 +474,21 @@ impl Releases {
     /// A ticket for a passing look at `path`. It counts from now on, whatever
     /// the look opens and however long it takes. None while the folder moves.
     pub(super) fn check(&self, path: &Path) -> Option<Held> {
-        let mut board = self.0.board();
-        if board.in_a_moving_folder(path) {
-            return None;
-        }
-        Some(Held {
-            id: board.enter(path, Some(Instant::now())),
-            shared: Arc::downgrade(&self.0),
-        })
+        check(&self.0, path, None)
+    }
+
+    /// Whether the device of `path` keeps as many tickets past `limit` as it
+    /// may have closing threads. One more question would only wait with them.
+    pub(super) fn stuck(&self, path: &Path, limit: Duration) -> bool {
+        let device = self::device(path);
+        self.0
+            .board()
+            .entries
+            .values()
+            .filter(|entry| entry.since.is_some_and(|at| at.elapsed() >= limit))
+            .filter(|entry| self::device(&entry.path) == device)
+            .count()
+            >= PER_DEVICE
     }
 
     /// Run `close` on a worker: a device that stopped replying must not delay
@@ -788,6 +831,43 @@ mod tests {
         drop(next);
         free.send(()).unwrap();
         assert!(releases.wait(folder, Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_look_by_the_mover_outlives_its_claim() {
+        let releases = Releases::default();
+        let (folder, file) = (Path::new(r"C:\稿件"), Path::new(r"C:\稿件\一.md"));
+        let now = Duration::ZERO;
+        let moving = releases.claim(folder, HERE, now).unwrap();
+        let other = releases.claim(Path::new(r"C:\别处"), HERE, now).unwrap();
+        let own = moving.check(file).unwrap();
+        // Its own claim lets it in. Any other one keeps it out as usual.
+        assert!(own.settle(&folder.join("二.md")));
+        assert!(!own.settle(Path::new(r"C:\别处\一.md")) && !own.follow(HERE));
+        assert!(moving.check(Path::new(r"C:\别处\一.md")).is_none());
+        drop(other);
+        assert!(own.follow(HERE) && own.settle(file));
+        drop(moving);
+        assert!(releases.claim(folder, HERE, now).is_none());
+        drop(own);
+        assert!(releases.claim(folder, HERE, now).is_some());
+    }
+
+    #[test]
+    fn a_device_that_never_answers_gets_no_more_looks() {
+        let releases = Releases::default();
+        let share = |n: usize| PathBuf::from(format!(r"\\server\{n}\一.md"));
+        let mut held: Vec<_> = (1..PER_DEVICE)
+            .map(|n| releases.check(&share(n)).unwrap())
+            .collect();
+        assert!(!releases.stuck(&share(9), Duration::ZERO));
+        held.push(releases.check(&share(0)).unwrap());
+        assert!(releases.stuck(&share(9), Duration::ZERO));
+        // Neither recent looks nor other devices count.
+        assert!(!releases.stuck(&share(9), Duration::from_secs(60)));
+        assert!(!releases.stuck(Path::new(r"C:\一.md"), Duration::ZERO));
+        held.pop();
+        assert!(!releases.stuck(&share(9), Duration::ZERO));
     }
 
     #[test]

@@ -3133,6 +3133,7 @@ impl Shell {
                 .set(crate::i18n::text("shell.waitForAutoSaveToTheWindow").into());
             return;
         }
+        self.files.expire();
         if self.updates.handle_close(self) {
             return;
         }
