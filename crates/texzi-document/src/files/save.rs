@@ -353,6 +353,10 @@ fn write_original_alias_inner(
 /// CLI transforms pin the input and any pre-existing output before scanning.
 /// Recheck both paths after flushing the temporary file, immediately before commit.
 /// An initially missing destination always uses the no-overwrite move.
+///
+/// Returns the identity of the file written here, taken from its own handle
+/// before publication and confirmed after it. The path may name another file
+/// by the time the caller looks. None if the volume reports no identity.
 pub fn write_from(
     target: &Path,
     bytes: &[u8],
@@ -360,25 +364,32 @@ pub fn write_from(
     source_path: &Path,
     source: &FileSource,
     original: &[u8],
-) -> io::Result<()> {
+) -> io::Result<Option<SaveFileIdentity>> {
     let commit = previous_target.map_or(Commit::Create, |previous| Commit::ReplacePinned {
         previous: Previous::Source(previous),
         canonical_target: None,
     });
-    write_validated(target, bytes, commit, |target| {
-        source.verify_path(source_path)?;
-        if source.len != original.len() as u64 {
-            return Err(io::Error::other("输入文件字节数已变更"));
-        }
-        if !contents_match(source, original)? {
-            return Err(io::Error::other("输入文件已被修改，请重新运行"));
-        }
-        source.verify_path(source_path)?;
-        if let Some(previous) = previous_target {
-            previous.verify_path(target)?;
-        }
-        Ok(())
-    })
+    write_validated_with(
+        target,
+        bytes,
+        commit,
+        |target| {
+            source.verify_path(source_path)?;
+            if source.len != original.len() as u64 {
+                return Err(io::Error::other("输入文件字节数已变更"));
+            }
+            if !contents_match(source, original)? {
+                return Err(io::Error::other("输入文件已被修改，请重新运行"));
+            }
+            source.verify_path(source_path)?;
+            if let Some(previous) = previous_target {
+                previous.verify_path(target)?;
+            }
+            Ok(())
+        },
+        true,
+        replace_with_backup,
+    )
 }
 
 fn contents_match(source: &FileSource, expected: &[u8]) -> io::Result<bool> {
@@ -425,15 +436,6 @@ fn written_file_identity(file: &File) -> Option<SaveFileIdentity> {
             SaveFileIdentity::of(&unsafe { File::from_raw_handle(attributes) })
         })
         .ok()
-}
-
-fn write_validated(
-    path: &Path,
-    bytes: &[u8],
-    commit: Commit<'_>,
-    validate: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    write_validated_with(path, bytes, commit, validate, false, replace_with_backup).map(|_| ())
 }
 
 fn write_validated_with(

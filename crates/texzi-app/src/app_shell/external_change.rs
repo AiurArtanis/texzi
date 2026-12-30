@@ -7,12 +7,16 @@ use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
 
 #[derive(Clone)]
 pub(super) struct Check {
+    path: PathBuf,
     file: Arc<FileSource>,
     baseline: Arc<[u8]>,
 }
 impl Check {
-    pub(super) fn close(self) {
-        self.file.close();
+    pub(super) fn release(self, releases: &file_release::Releases) {
+        // A check in progress may be reading this file at the same moment.
+        self.file.revoke();
+        let file = self.file;
+        releases.close(&self.path, move || file.close());
     }
 }
 
@@ -20,10 +24,18 @@ impl Check {
 /// revokes it, so a queued or running read cannot keep the folder in use.
 #[derive(Default)]
 pub(super) struct Reading {
+    path: PathBuf,
     stop: Stop,
     file: Mutex<Option<Arc<FileSource>>>,
 }
 impl Reading {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            ..Self::default()
+        }
+    }
+
     fn open(&self, path: &Path) -> Option<Arc<FileSource>> {
         let mut slot = self.file.lock().ok()?;
         if self.stop.load(Ordering::Acquire) {
@@ -31,23 +43,29 @@ impl Reading {
         }
         let file = Arc::new(FileSource::open(path).ok()?);
         *slot = Some(file.clone());
-        drop(slot);
-        // Revocation does not wait for a slow open. It sets stop first, so
-        // either it finds the reader above or this check sees the request.
-        if self.stop.load(Ordering::Acquire) {
-            file.close();
-            return None;
-        }
         Some(file)
     }
 
-    pub(super) fn revoke(&self) {
+    /// Stop the comparison and return. The worker below waits for the slot, so
+    /// it also closes a file whose slow open had not finished yet.
+    pub(super) fn release(self: Arc<Self>, releases: &file_release::Releases) {
         self.stop.store(true, Ordering::Release);
-        if let Ok(mut slot) = self.file.try_lock()
-            && let Some(file) = slot.take()
+        if let Ok(slot) = self.file.try_lock()
+            && let Some(file) = slot.as_ref()
         {
-            file.close();
+            file.revoke();
         }
+        let path = self.path.clone();
+        releases.close(&path, move || {
+            let file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(file) = file {
+                file.close();
+            }
+        });
     }
 }
 pub(super) struct Change {
@@ -221,7 +239,7 @@ impl Shell {
                 .filter(|check| Arc::ptr_eq(&check.baseline, &bytes))
                 .map(|x| x.file.clone());
             let identity = doc.source.save_baseline_identity();
-            let reading = Arc::new(Reading::default());
+            let reading = Arc::new(Reading::new(&path));
             self.disk_reads.borrow_mut().insert(doc.id, reading.clone());
             pending.push((
                 doc,
@@ -271,10 +289,14 @@ impl Shell {
                             continue;
                         }
                     } else {
-                        shell
-                            .disk_checks
-                            .borrow_mut()
-                            .insert(doc.id, Check { file, baseline });
+                        shell.disk_checks.borrow_mut().insert(
+                            doc.id,
+                            Check {
+                                path,
+                                file,
+                                baseline,
+                            },
+                        );
                     }
                 }
                 if let Some(shell) = weak.upgrade() {

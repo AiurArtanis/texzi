@@ -136,6 +136,7 @@ struct Harness {
     active_descendants: HashMap<NodeId, NodeId>,
     texts: BTreeMap<NodeId, String>,
     text_inks: HashMap<NodeId, Option<nsh_core::Color>>,
+    drawings: HashMap<NodeId, String>,
     list_scroll: Option<Point<Points>>,
     frame_regions: HashMap<String, NodeId>,
     styles: HashMap<NodeId, nsh_core::ViewStyle>,
@@ -193,6 +194,7 @@ impl Harness {
             active_descendants: HashMap::new(),
             texts: BTreeMap::new(),
             text_inks: HashMap::new(),
+            drawings: HashMap::new(),
             list_scroll: None,
             frame_regions: HashMap::new(),
             styles: HashMap::new(),
@@ -391,6 +393,9 @@ impl Harness {
                             let offset = self.list_scroll.unwrap_or(Point::new(px(0.0), px(0.0)));
                             self.report_scroll(id, Point::new(offset.x + dx, offset.y + dy));
                         }
+                        MountItem::Canvas { id, drawing } => {
+                            self.drawings.insert(id, format!("{drawing:?}"));
+                        }
                         MountItem::Text { id, text, .. } => {
                             self.text_inks.insert(id, text.uniform_color());
                             let text = text.visible_text();
@@ -436,6 +441,7 @@ impl Harness {
                             self.active_descendants.remove(&id);
                             self.texts.remove(&id);
                             self.text_inks.remove(&id);
+                            self.drawings.remove(&id);
                             self.styles.remove(&id);
                             self.frame_regions.retain(|_, node| *node != id);
                             self.menu_nodes.remove(&id);
@@ -1167,6 +1173,27 @@ fn spotlight_selection_bar_is_carried_by_the_highlighted_result() {
     assert!(h.press("tab").consumed());
     assert!(h.press("tab").consumed());
     carried(&h);
+}
+
+#[test]
+fn spotlight_heading_commands_draw_their_icon_in_the_ink_of_the_level() {
+    let mut h = Harness::new();
+    h.query("级标题");
+    let tokens = crate::origami::initial_tokens();
+    for (name, level) in ["一", "二", "三", "四", "五", "六"].into_iter().zip(1..) {
+        let label = format!("设为{name}级标题 · 此命令只适用于所见即所得正文，请先切换模式");
+        let (row, _) = h.option_row(&label, true);
+        let icons: Vec<_> = h
+            .drawings
+            .iter()
+            .filter(|&(&id, _)| h.is_exposed_within(id, row))
+            .map(|(_, drawing)| drawing)
+            .collect();
+        let ink = tokens.color(&format!("outline-h{level}")).unwrap().light;
+        let ink = format!("{:?}", nsh_core::Color::from(ink));
+        assert_eq!(icons.len(), 1, "H{level}");
+        assert!(icons[0].contains(&ink), "H{level} {ink}: {}", icons[0]);
+    }
 }
 
 #[test]

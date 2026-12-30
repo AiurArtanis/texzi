@@ -47,7 +47,7 @@ pub(crate) const HEADINGS: [&str; 6] = [
     "texzi.markdown.heading6",
 ];
 
-fn heading_level(id: &str) -> Option<u8> {
+pub(crate) fn heading_level(id: &str) -> Option<u8> {
     HEADINGS
         .iter()
         .position(|heading| *heading == id)

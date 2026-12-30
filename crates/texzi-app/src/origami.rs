@@ -1283,6 +1283,15 @@ mod tests {
             assert!(small[&key].contains(&format!("text-(--{name}-h{level})")));
         }
         assert!(!small.contains_key("heading[level=7]"));
+        for (level, shape) in [
+            (4, "text-[16.00px] leading-[26.00px]"),
+            (5, "text-[15.00px] leading-[26.00px]"),
+            (6, "text-[14.00px] leading-[24.00px]"),
+        ] {
+            let class = &normal[&format!("heading[level={level}]")];
+            assert!(class.starts_with(shape), "{class}");
+            assert_eq!(class.contains("tracking-[0.02em]"), level == 6);
+        }
     }
 
     #[test]

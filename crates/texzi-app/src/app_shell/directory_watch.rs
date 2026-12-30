@@ -11,7 +11,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Component,
-    sync::{Mutex, mpsc},
+    sync::Mutex,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_IO_PENDING, GetLastError, WAIT_OBJECT_0},
@@ -21,10 +21,6 @@ use windows_sys::Win32::{
         Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
     },
 };
-
-// The watched root blocks a rename of the folders above it. Its worker answers
-// the stop event at once; the limit only covers a device that stopped replying.
-const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Default)]
 struct Batch {
@@ -78,18 +74,20 @@ pub(super) struct Watch {
     pub(super) registered: tokio::sync::watch::Receiver<bool>,
     stop: Arc<AtomicBool>,
     wake: Arc<OwnedHandle>,
-    // Disconnects after the worker has closed the root.
-    closed: mpsc::Receiver<()>,
+    // The watched root blocks a rename of the folders above it. The worker
+    // reports to the shell's releases once it has closed this root.
+    closer: file_release::Closer,
     batch: Arc<Mutex<Batch>>,
 }
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.closer.begin();
         // SAFETY: wake owns a live event handle.
         unsafe { SetEvent(self.wake.as_raw_handle()) };
-        if self.closed.recv_timeout(CLOSE_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-            log::warn!("workspace watch did not close its folder in time");
-        }
+        // Do not wait here: replacing several roots in a row would add up.
+        // The worker alone owns the buffer and the OVERLAPPED, and frees them
+        // only after the kernel has finished with both.
     }
 }
 
@@ -103,26 +101,27 @@ fn event() -> Option<OwnedHandle> {
 }
 
 impl Watch {
-    pub(super) fn new(root: &Path) -> Option<Self> {
+    pub(super) fn new(root: &Path, releases: &file_release::Releases) -> Option<Self> {
         let root = root.to_owned();
         let (ready, registered) = tokio::sync::watch::channel(false);
         let stop = Arc::new(AtomicBool::new(false));
         let batch = Arc::new(Mutex::new(Batch::default()));
         let wake = Arc::new(event()?);
-        let (closing, closed) = mpsc::channel::<()>();
+        let (held, closer) = releases.hold(&root);
         let watch = Self {
             patching: Cell::new(false),
             retry: RefCell::default(),
             registered,
             stop: stop.clone(),
             wake: wake.clone(),
-            closed,
+            closer,
             batch: batch.clone(),
         };
         std::thread::Builder::new()
             .name("texzi-workspace-watch".into())
             .spawn(move || {
-                let _closing = closing;
+                // Dropped last, after the root and any pending request.
+                let _held = held;
                 let ok = OpenOptions::new()
                     .access_mode(FILE_LIST_DIRECTORY)
                     .custom_flags(
@@ -518,7 +517,8 @@ mod tests {
             }
         }
         let _cleanup = Fixture(root.clone());
-        let watch = Watch::new(&root).expect("watch worker");
+        let releases = file_release::Releases::default();
+        let watch = Watch::new(&root, &releases).expect("watch worker");
         let mut receiver = watch.registered.clone();
         let (tx, rx) = mpsc::channel();
         let collector = std::thread::spawn(move || {
@@ -567,7 +567,7 @@ mod tests {
             collector.is_finished() || matches!(event(), Err(mpsc::RecvTimeoutError::Disconnected))
         );
         collector.join().unwrap();
-        let missing = Watch::new(&root.join("missing")).unwrap();
+        let missing = Watch::new(&root.join("missing"), &releases).unwrap();
         let mut gate = missing.registered.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -582,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_watch_frees_the_folders_above_it_before_it_returns() {
+    fn dropping_a_watch_reports_when_the_folders_above_it_are_free() {
         use std::{fs, time::SystemTime};
         let base = std::env::temp_dir().join(format!(
             "texzi-watch-close-{}-{}",
@@ -598,13 +598,15 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let releases = file_release::Releases::default();
         // Repeat to show that neither the handle nor the worker accumulates.
         for _ in 0..8 {
-            let watch = Watch::new(&parent.join("工作区")).unwrap();
+            let watch = Watch::new(&parent.join("工作区"), &releases).unwrap();
             let mut gate = watch.registered.clone();
             assert!(runtime.block_on(gate.wait_for(|ready| *ready)).is_ok());
             assert!(fs::rename(&parent, &moved).is_err());
             drop(watch);
+            assert!(releases.wait(&base, std::time::Duration::from_secs(10)));
             fs::rename(&parent, &moved).unwrap();
             fs::rename(&moved, &parent).unwrap();
         }

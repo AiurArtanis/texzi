@@ -271,6 +271,41 @@ fn an_origin_out_of_view_enters_from_the_nearer_edge() {
 }
 
 #[test]
+fn a_stall_or_steady_relayout_cannot_hold_the_bar_past_its_deadline() {
+    list(false, |m| {
+        m.go(row(2));
+        m.frame(45);
+        m.frame(45);
+        // One frame after a long stall: there at once, not 64 ms further.
+        m.go(row(9));
+        m.frame(420);
+        assert_eq!(m.bar(), (225.0, 1.0));
+        // Short of the deadline a late frame is still only one step.
+        m.go(row(2));
+        m.frame(419);
+        assert!(m.bar().0 > 60.0, "{:?}", m.bar());
+        m.frame(1);
+        assert_eq!(m.bar(), (50.0, 1.0));
+        // The row is laid out anew every frame. It keeps its first deadline.
+        m.go(row(9));
+        for frame in 1..=27_u8 {
+            let nudged = Target::new(225.0 + f32::from(frame % 2), 24.0, 25.0);
+            m.go(Some((9, Some(nudged))));
+            m.frame(16);
+        }
+        assert_eq!(m.bar(), (226.0, 1.0));
+        // A new selection during a stall has its own time.
+        m.go(row(2));
+        m.frame(300);
+        m.go(row(9));
+        m.frame(200);
+        assert_ne!(m.bar(), (225.0, 1.0));
+        m.frame(220);
+        assert_eq!(m.bar(), (225.0, 1.0));
+    });
+}
+
+#[test]
 fn reduced_motion_only_places_the_bar() {
     list(true, |m| {
         for key in [2, 9, 0, 30] {
@@ -316,6 +351,53 @@ fn a_carried_bar_starts_at_the_last_row_and_ends_in_its_own() {
     assert_eq!(m.bar(), (6.0, 1.0));
     select(&mut m, None, false);
     assert!(m.bars.is_empty());
+}
+
+#[test]
+fn only_the_latest_selection_of_the_present_list_counts_its_measurement() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let target = Target {
+        range: (f32::NEG_INFINITY, f32::INFINITY),
+        ..Target::new(6.0, 26.0, 38.0)
+    };
+    for reduced in [false, true] {
+        let mut m = Mounted::new(&Root::new::<CarriedFixture>(|| ()), &clock, reduced, BAR);
+        let carried = CARRIED.get().unwrap();
+        m.act(move || carried.select(Some("a".into()), true, target));
+        // A, B, C and B again before any row is measured: one trip, once.
+        m.act(move || {
+            for id in ["b", "c", "b"] {
+                carried.select(Some(id.into()), false, target);
+                let now = carried.carrier.get_untracked().unwrap();
+                assert_eq!(now, if reduced { id } else { "a" });
+            }
+        });
+        assert_eq!(m.bar(), (if reduced { 6.0 } else { 6.0 - 38.0 }, 1.0));
+        for _ in 0..30 {
+            m.frame(16);
+        }
+        // Every one of these overtakes the measurement under way.
+        for (overtake, on) in [("direct", Some("a")), ("list", Some("c")), ("none", None)] {
+            m.act(move || carried.select(Some("b".into()), true, target));
+            m.act(move || {
+                carried.select(Some("c".into()), false, target);
+                match overtake {
+                    "direct" => carried.select(Some("a".into()), true, target),
+                    "list" => carried.relist(),
+                    _ => carried.select(None, false, target),
+                }
+                assert_eq!(carried.carrier.get_untracked().as_deref(), on);
+            });
+            m.act(move || {
+                assert_eq!(carried.carrier.get_untracked().as_deref(), on);
+                assert!(!carried.indicator.moving(), "{overtake}");
+            });
+            if on.is_some() {
+                assert_eq!(m.bar(), (6.0, 1.0), "{overtake}");
+            }
+        }
+    }
 }
 
 thread_local! {

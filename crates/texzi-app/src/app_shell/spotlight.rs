@@ -401,6 +401,8 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
     let list = computed(move || (query.get(), scope.get()));
     effect(move || {
         let list = list.get();
+        // A trip still being measured belongs to the rows of the last list.
+        selection.relist();
         nsh_core::element::after_render(move || {
             listed.try_with(|listed| *listed = Some(list));
         });
@@ -628,7 +630,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     } else {
                         crate::origami_icons::command_icon(command).unwrap_or("command")
                     };
-                    let icon = if command == "texzi.sidebar.toggle" {
+                    let icon = if let Some(level) = crate::rich_commands::heading_level(command) {
+                        crate::origami_icons::heading_glyph(level, 16.0)
+                    } else if command == "texzi.sidebar.toggle" {
                         let shell = icon_shell.clone();
                         crate::origami_icons::state_glyph(glyph, 16.0, move || !shell.sidebar_actually_visible())
                     } else if let Some(mode) = writing_modes::Mode::ALL

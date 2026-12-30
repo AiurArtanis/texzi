@@ -310,6 +310,18 @@ fn slash_options_draw_their_origami_glyphs_inside_the_same_accessible_row() {
             assert!(offset >= px(24.0), "{label} title must follow its icon");
             let first = first_label_offset.get_or_insert(offset);
             assert_eq!(offset, *first, "consistent title start");
+            // Headings share one icon in the ink of their level.
+            let ink = ["一", "二", "三", "四", "五", "六"]
+                .iter()
+                .position(|name| label.strip_suffix("级标题") == Some(*name))
+                .map_or(ink, |level| {
+                    let name = format!("outline-h{}", level + 1);
+                    crate::origami::initial_tokens()
+                        .color(&name)
+                        .unwrap()
+                        .light
+                        .into()
+                });
             let expected = nsh_core::svg::drawing(expected_outline(label))
                 .unwrap()
                 .painted(
@@ -334,7 +346,7 @@ fn slash_options_draw_their_origami_glyphs_inside_the_same_accessible_row() {
                 assert_eq!(
                     drawing.as_ref(),
                     &expected,
-                    "{label} must paint its Origami outline in the row ink"
+                    "{label} must paint its Origami outline in its ink"
                 );
             }
         }

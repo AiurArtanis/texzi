@@ -370,6 +370,20 @@ impl DraftCapture {
     }
 }
 
+/// The text of a document as an unsaved draft of its own. It keeps the encoding
+/// and line endings but no path, saved bytes or file identity.
+pub(super) fn detached_copy(doc: &Document) -> Result<Rc<NativeView>, String> {
+    let draft = DraftCapture {
+        body: doc.source.current_body().ok_or("文档内容尚未载入")?,
+        format: doc.source.recovery_format().0,
+        baseline: None,
+        shared_save_identity: None,
+    }
+    .materialize();
+    let (format, eol) = draft.metadata.format.restore();
+    NativeView::recover_file(draft.text, format, eol, None, None)
+}
+
 /// The state handed to a new editor process. Path and disk identity are checked
 /// separately before the receiver mounts the text from the offer frame.
 #[derive(Clone, Serialize, Deserialize)]

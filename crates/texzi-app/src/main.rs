@@ -238,9 +238,9 @@ mod app {
             (1, 26.0, 36.0, 24.0, 10.0),
             (2, 21.0, 30.0, 20.0, 8.0),
             (3, 18.0, 26.0, 16.0, 6.0),
-            (4, 16.0, 24.0, 12.0, 4.0),
-            (5, 15.0, 23.0, 12.0, 4.0),
-            (6, 14.0, 22.0, 12.0, 4.0),
+            (4, 16.0, 26.0, 12.0, 4.0),
+            (5, 15.0, 26.0, 12.0, 4.0),
+            (6, 14.0, 24.0, 12.0, 4.0),
         ] {
             // Light H1 and H2 prose inks meet contrast at title size only.
             // Below that size they use the outline ink of the same level.
@@ -250,13 +250,18 @@ mod app {
             } else {
                 small
             };
-            let weight = if level <= 2 { "font-bold " } else { "" };
+            // H6 has the size of small body text; the tracking sets it apart.
+            let shape = match level {
+                1 | 2 => "font-bold ",
+                6 => "tracking-[0.02em] ",
+                _ => "",
+            };
             nodes.insert(
                 format!("heading[level={level}]"),
                 typography(
                     size,
                     leading,
-                    &format!("{weight}text-(--{ink}) {}", margins(top, bottom)),
+                    &format!("{shape}text-(--{ink}) {}", margins(top, bottom)),
                 ),
             );
         }

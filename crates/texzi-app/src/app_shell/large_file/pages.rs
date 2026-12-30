@@ -329,8 +329,9 @@ impl Book {
         Ok(())
     }
 
-    pub fn release(&self) {
-        self.source.close();
+    /// The writeback handle, which must close with the tab.
+    pub fn file(&self) -> Arc<FileSource> {
+        self.source.clone()
     }
 
     /// A full journal must not trap an additional valid page in the editor.

@@ -194,6 +194,7 @@ pub(super) struct LargeFile {
     #[cfg(windows)]
     calibration: Option<&'static nsh_platform_windows::SyntheticFirstPage>,
     editing: Signal<Option<Rc<page_editor::Session>>>,
+    opening: Arc<page_editor::Opening>,
     indexing: Signal<bool>,
     writing: Signal<bool>,
     source: Arc<FileSource>,
@@ -273,6 +274,7 @@ impl LargeFile {
                 None
             },
             editing: signal_with(None, SignalEquals::Never),
+            opening: Arc::default(),
             indexing: signal(false),
             writing: signal(false),
             source,
@@ -464,16 +466,29 @@ impl LargeFile {
         self.reading.set(false);
     }
 
-    pub(super) fn close(&self) {
-        // Readers and views can outlive this call. Their files may not.
-        self.source.close();
-        if let Some(session) = self.editing.get_untracked() {
-            session.release();
-        }
-        self.editing.set(None);
-        self.indexing.set(false);
+    /// Readers and views can outlive this call. Their results no longer count
+    /// and their files close on a worker, so this never waits for a read.
+    pub(super) fn close(&self, releases: &file_release::Releases) {
+        // First the generation and the cancel flags, then the files.
         self.cancel_import();
         self.cancel_read();
+        let mut sources = vec![self.source.clone()];
+        if let Some(session) = self.editing.get_untracked() {
+            sources.push(session.file());
+        }
+        for source in &sources {
+            source.revoke();
+        }
+        let opening = self.opening.clone();
+        opening.stop();
+        releases.close(&self.path.borrow(), move || {
+            for source in &sources {
+                source.close();
+            }
+            opening.close();
+        });
+        self.editing.set(None);
+        self.indexing.set(false);
         self.reader.borrow_mut().take();
         self.page.set(None);
     }
@@ -1026,7 +1041,7 @@ impl Shell {
                             if job.large.restored_draft.get_untracked().is_some() {
                                 doc.auto_save.protect_revision(doc.source.dirty_revision());
                             }
-                            job.large.close();
+                            job.large.close(&shell.releases);
                             shell.docs.update(|docs| {
                                 if let Some(slot) =
                                     docs.iter_mut().find(|d| Rc::ptr_eq(d, &job.doc))

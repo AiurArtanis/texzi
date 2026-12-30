@@ -129,10 +129,10 @@ impl From<Skip> for MutationError {
     }
 }
 
-fn completed_write(
-    result: std::io::Result<()>,
+fn completed_write<T>(
+    result: std::io::Result<T>,
     recovery: impl FnOnce(&std::io::Error) -> Option<Recovery>,
-) -> Result<(), MutationError> {
+) -> Result<T, MutationError> {
     result.map_err(|error| match recovery(&error) {
         Some(proof) => MutationError::Recovery(proof),
         None => MutationError::Skipped(Skip::Unavailable),
@@ -219,6 +219,30 @@ type FileClaims = Rc<RefCell<Vec<(PathBuf, Option<Arc<FileSource>>)>>>;
 struct Reservation {
     claims: FileClaims,
     paths: Vec<PathBuf>,
+}
+
+impl Reservation {
+    /// Add the file found behind a path that was claimed by name. False when
+    /// another claim already covers that file under a different name.
+    fn identify(&self, path: &Path, file: Arc<FileSource>) -> bool {
+        let mut claims = self.claims.borrow_mut();
+        let own = |claimed: &Path| self.paths.iter().any(|path| same_target(claimed, path));
+        if claims.iter().any(|(claimed, source)| {
+            !own(claimed)
+                && source
+                    .as_deref()
+                    .is_some_and(|source| source.is_same_file(&file))
+        }) {
+            return false;
+        }
+        for (_, source) in claims
+            .iter_mut()
+            .filter(|(claimed, _)| same_target(claimed, path))
+        {
+            *source = Some(file.clone());
+        }
+        true
+    }
 }
 
 impl Drop for Reservation {
@@ -358,15 +382,13 @@ impl Controller {
         self.undo_busy.get() || matches!(self.stage.get(), Stage::Applying(_))
     }
 
-    pub(in crate::app_shell) fn was_written(&self, path: &Path) -> bool {
+    /// The caller resolves `canonical` on a worker; this only compares names.
+    pub(in crate::app_shell) fn was_written(&self, path: &Path, canonical: Option<&Path>) -> bool {
         let paths = self.published.borrow();
-        if paths.is_empty() {
-            return false;
-        }
-        paths.contains(&path_key(path))
-            || path
-                .canonicalize()
-                .is_ok_and(|canonical| paths.contains(&path_key(&canonical)))
+        [Some(path), canonical]
+            .into_iter()
+            .flatten()
+            .any(|path| paths.contains(&path_key(path)))
     }
 
     fn record_publish(&self, path: &Path) {
@@ -755,16 +777,13 @@ impl Controller {
             }) {
                 return;
             }
-            // Hold the file only while this undo runs. A missing file still
-            // reserves its path and is reported by the restore itself.
-            let path = files[index].path.clone();
-            let current = FileSource::open(&path).ok().map(Arc::new);
-            let Some(reservation) = self.claim([(path, current)]) else {
+            // The name is claimed here. The file behind it is opened on a
+            // worker below, because its drive may be slow to answer.
+            let Some(reservation) = self.claim([(files[index].path.clone(), None)]) else {
                 return;
             };
             (files.remove(index), reservation)
         };
-        let paths = open_paths(shell);
         let root = pending.root.clone();
         let state = self.clone();
         let weak = Rc::downgrade(shell);
@@ -775,6 +794,31 @@ impl Controller {
         });
         owner.run(|| {
             spawn(async move {
+                // Hold the file only while this undo runs. A missing file still
+                // reserves its path and is reported by the restore itself.
+                let path = pending.path.clone();
+                let current = blocking(move || FileSource::open(&path).ok().map(Arc::new))
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(paths) = weak.upgrade().map(|shell| open_paths(&shell)) else {
+                    return;
+                };
+                if let Some(current) = current
+                    && !reservation.identify(&pending.path, current)
+                {
+                    state.update_feedback(&root, |feedback| {
+                        feedback.undo = Some(
+                            crate::i18n::text("replaceFiles.anotherReplacementOrUndoIsThisFile")
+                                .into(),
+                        )
+                    });
+                    state.undo.borrow_mut().push(pending);
+                    state.sync_undo_paths();
+                    drop(reservation);
+                    state.undo_busy.set(false);
+                    return;
+                }
                 let restored = blocking(move || {
                     let done = restore_file(&paths, &pending);
                     (pending, done)
@@ -1556,19 +1600,13 @@ fn write_file(
     if !fresh.is_same_file(&identity) || identity.verify_path(&path).is_err() {
         return Err(Skip::Changed.into());
     }
-    completed_write(
+    // Atomic replacement changes the file identity, so take the new one from
+    // the write itself. Without it nothing can prove what an undo would hit.
+    let wrote = completed_write(
         save::write_from(&path, &next, Some(&fresh), &path, &fresh, &original),
         post_replace_recovery,
     )?;
-    // Atomic replacement changes the file identity. Record the resulting
-    // version; restoring requires that version and its exact written bytes.
-    let actual = FileSource::open(&path).ok().filter(|source| {
-        source
-            .complete_bytes(MAX_FILE_OUTPUT as u64, &AtomicBool::new(false))
-            .is_ok_and(|bytes| bytes == next)
-            && source.verify_path(&path).is_ok()
-    });
-    let stamp = actual.and_then(|source| source.version().ok());
+    let stamp = wrote.and_then(|identity| written_version(&path, identity, &next));
     Ok(stamp.map(|stamp| AppliedFile {
         root: root.to_owned(),
         path,
@@ -1576,6 +1614,24 @@ fn write_file(
         original,
         written: next,
     }))
+}
+
+/// The version to undo: the very file the write published, still at its path
+/// with the written bytes. A file that took the name since then, even one with
+/// the same bytes, belongs to someone else and gets no receipt.
+fn written_version(
+    path: &Path,
+    wrote: save::SaveFileIdentity,
+    bytes: &[u8],
+) -> Option<FileVersion> {
+    let source = FileSource::open(path).ok()?;
+    let version = source.version().ok()?;
+    (version.identity() == wrote
+        && source
+            .complete_bytes(MAX_FILE_OUTPUT as u64, &AtomicBool::new(false))
+            .is_ok_and(|written| written == bytes)
+        && source.verify_path(path).is_ok())
+    .then_some(version)
 }
 
 fn restore_file(open: &[PathBuf], file: &AppliedFile) -> Result<(), MutationError> {
@@ -1600,6 +1656,7 @@ fn restore_file(open: &[PathBuf], file: &AppliedFile) -> Result<(), MutationErro
         save::write_from(path, original, Some(&fresh), path, &fresh, written),
         post_replace_recovery,
     )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1783,6 +1840,44 @@ mod tests {
         assert_eq!(fs::read(&west).unwrap(), b"new externally now");
     }
 
+    #[test]
+    fn a_same_byte_stand_in_never_receives_or_satisfies_an_undo_receipt() {
+        let tree = Tree::new();
+        let path = tree.0.join("note.txt");
+        let aside = tree.0.join("aside.txt");
+        let (original, next) = (b"cat".as_slice(), b"new".as_slice());
+        fs::write(&path, original).unwrap();
+        let wrote = {
+            let fresh = FileSource::open_for_writeback(&path).unwrap();
+            save::write_from(&path, next, Some(&fresh), &path, &fresh, original)
+                .unwrap()
+                .expect("the volume reports identities")
+        };
+        let stamp = written_version(&path, wrote, next).unwrap();
+        // Another program puts an equal file there before the receipt is made.
+        fs::rename(&path, &aside).unwrap();
+        fs::write(&path, next).unwrap();
+        assert!(written_version(&path, wrote, next).is_none());
+        // The same swap after the receipt: the stranger is left alone.
+        let applied = AppliedFile {
+            root: tree.0.clone(),
+            path: path.clone(),
+            stamp,
+            original: original.to_vec(),
+            written: next.to_vec(),
+        };
+        assert!(matches!(
+            restore_file(&[], &applied),
+            Err(MutationError::Skipped(Skip::Changed))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), next);
+        // The file that was written can still be undone once it is back.
+        fs::remove_file(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        restore_file(&[], &applied).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
     thread_local! {
         static CLAIM_FIXTURE: RefCell<Option<(PathBuf, Rc<Cell<bool>>)>> = const { RefCell::new(None) };
     }
@@ -1812,6 +1907,12 @@ mod tests {
                 .claim([(alias, Some(Arc::new(alias_source)))])
                 .is_none()
         );
+        // An undo claims the name first and learns the file later.
+        let by_name = controller.claim([(second.clone(), None)]).unwrap();
+        assert!(!by_name.identify(&second, first_source.clone()));
+        assert!(by_name.identify(&second, second_source.clone()));
+        assert!(controller.reserves(&root.join("other.md"), Some(&second_source)));
+        drop(by_name);
         drop(lease);
         assert!(!controller.reserves(&first, Some(&first_source)));
 
@@ -1869,7 +1970,7 @@ mod tests {
             })
         };
         for action in ["替换", "撤回"] {
-            let err = completed_write(Err(std::io::Error::other("injected outcome")), inject)
+            let err = completed_write::<()>(Err(std::io::Error::other("injected outcome")), inject)
                 .unwrap_err();
             let MutationError::Recovery(proof) = err else {
                 panic!("proven publication requires a recovery receipt")
@@ -1882,7 +1983,7 @@ mod tests {
             assert!(receipt.contains("合成写入恢复结果"));
         }
         assert!(matches!(
-            completed_write(
+            completed_write::<()>(
                 Err(std::io::Error::other("ordinary failure")),
                 post_replace_recovery
             ),
@@ -1925,10 +2026,10 @@ mod tests {
             applied(&parent, from_parent.clone()),
             applied(&child, from_child.clone()),
         ]);
-        assert!(!controller.was_written(&from_parent));
+        assert!(!controller.was_written(&from_parent, None));
         controller.record_publish(&from_parent);
-        assert!(controller.was_written(&PathBuf::from(display_path(&from_parent))));
-        assert!(!controller.was_written(&from_child));
+        assert!(controller.was_written(&PathBuf::from(display_path(&from_parent)), None));
+        assert!(!controller.was_written(&from_child, None));
         controller.update_feedback(&parent, |feedback| {
             feedback.apply = Some("父根初次应用".into());
             feedback.undo = Some("父根撤回回执".into());

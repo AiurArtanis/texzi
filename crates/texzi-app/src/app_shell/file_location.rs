@@ -10,7 +10,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle},
     },
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use windows_sys::Win32::{
@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 };
 
 use super::save_status::same_path;
+use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
 
 const MAX_PATH_UNITS: usize = 32_768;
 
@@ -156,6 +157,7 @@ pub(super) struct FileLocation {
     // A displaced handle cannot prove a rename, even if the replacement
     // is later deleted. Reload/save installs a fresh pin.
     displaced: std::sync::atomic::AtomicBool,
+    sole_name: Arc<OnceLock<bool>>,
 }
 
 impl FileLocation {
@@ -173,7 +175,11 @@ impl FileLocation {
     }
 
     pub(super) fn pin(path: &Path) -> io::Result<Self> {
-        let open = open_shared(path)?;
+        Self::from_open(open_shared(path)?, path)
+    }
+
+    /// Keep this very handle as the pin of `path`.
+    fn from_open(open: File, path: &Path) -> io::Result<Self> {
         let identity = FileIdentity::of(&open)?;
         let opened_at = final_path(&open)?;
         Ok(Self {
@@ -182,23 +188,43 @@ impl FileLocation {
             opened_as: path.to_owned(),
             opened_at,
             displaced: std::sync::atomic::AtomicBool::new(false),
+            sole_name: Arc::default(),
         })
     }
 
-    /// Close the handle now, even while a background check shares this pin.
-    /// What remains can recognize the file again without holding its folder.
-    pub(super) fn close(&self, path: &Path) -> ClosedLocation {
+    /// What can recognize the file again without holding its folder. This does
+    /// no I/O: [`Self::close`] fills in the link count when it runs.
+    pub(super) fn remember(&self, path: &Path) -> ClosedLocation {
+        ClosedLocation {
+            path: path.to_owned(),
+            identity: self.identity,
+            sole_name: self.sole_name.clone(),
+        }
+    }
+
+    /// Close the handle, even while a background check shares this pin. Such a
+    /// check may be asking the device for a name, so call this on a worker.
+    pub(super) fn close(&self) {
         let open = self
             .open
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        ClosedLocation {
-            path: path.to_owned(),
-            identity: self.identity,
-            sole_name: !self.displaced.load(std::sync::atomic::Ordering::Relaxed)
-                && open.is_some_and(|file| link_count(&file).is_ok_and(|names| names == 1)),
+        if let Some(file) = open {
+            let _ = self.sole_name.set(
+                !self.displaced.load(std::sync::atomic::Ordering::Relaxed)
+                    && link_count(&file).is_ok_and(|names| names == 1),
+            );
         }
+    }
+
+    /// A reader of the pinned object itself, not of whatever its name shows.
+    pub(super) fn source(&self) -> io::Result<FileSource> {
+        let open = self
+            .open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        FileSource::from_file(open.as_ref().ok_or(ErrorKind::NotConnected)?.try_clone()?)
     }
 
     fn current_path(&self) -> io::Result<PathBuf> {
@@ -273,11 +299,13 @@ impl FileLocation {
 }
 
 /// The file a closed tab showed, recorded without a handle.
+#[derive(Clone)]
 pub(super) struct ClosedLocation {
     pub(super) path: PathBuf,
     identity: FileIdentity,
     // An ID alone cannot tell which of several hard links the tab had open.
-    sole_name: bool,
+    // Unset until the release has finished, which counts as unknown.
+    sole_name: Arc<OnceLock<bool>>,
 }
 
 impl ClosedLocation {
@@ -285,27 +313,36 @@ impl ClosedLocation {
         self.identity
     }
 
-    /// The path that names the same file now, following a rename of the file or
-    /// of any folder above it. None means it was replaced, deleted or recycled.
-    pub(super) fn resolve(&self) -> Option<PathBuf> {
-        match FileIdentity::read(&self.path) {
-            Ok(identity) => return (identity == self.identity).then(|| self.path.clone()),
+    /// Pin the same file again, following a rename of the file or of any folder
+    /// above it. The returned pin is the handle whose identity was checked, so
+    /// no other file can take the name in between. None means the file was
+    /// replaced, deleted or recycled, or that nothing proves it is the same.
+    pub(super) fn reopen(&self) -> Option<(PathBuf, FileLocation)> {
+        match open_shared(&self.path) {
+            Ok(file) => {
+                let pin = FileLocation::from_open(file, &self.path).ok()?;
+                return (pin.identity == self.identity).then(|| (self.path.clone(), pin));
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(_) => return None,
         }
         // A dangling link still owns the old name.
-        if !self.sole_name || std::fs::symlink_metadata(&self.path).is_ok() {
+        if self.sole_name.get() != Some(&true) || std::fs::symlink_metadata(&self.path).is_ok() {
             return None;
         }
-        let file = self.open_by_id().ok()?;
-        if link_count(&file).ok()? != 1 {
-            return None;
-        }
-        let path = final_path(&file).ok()?;
+        let path = final_path(&self.open_by_id().ok()?).ok()?;
         let recycled = path.components().any(|part| {
             matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case("$Recycle.Bin"))
         });
-        (!recycled && FileIdentity::read(&path).ok() == Some(self.identity)).then_some(path)
+        if recycled {
+            return None;
+        }
+        let file = open_shared(&path).ok()?;
+        if link_count(&file).ok()? != 1 {
+            return None;
+        }
+        let pin = FileLocation::from_open(file, &path).ok()?;
+        (pin.identity == self.identity && pin.opened_at == path).then_some((path, pin))
     }
 
     fn open_by_id(&self) -> io::Result<File> {
@@ -359,6 +396,28 @@ impl ClosedLocation {
             Ok(File::from_raw_handle(handle))
         }
     }
+}
+
+/// Whether `path` still holds the file a tab was reading, when the tab had no
+/// pin to remember. Some volumes report no identity at all; there, and only
+/// there, the saved bytes decide.
+pub(super) fn unchanged_since_read(
+    path: &Path,
+    identity: Option<SaveFileIdentity>,
+    saved: &[u8],
+) -> Option<FileSource> {
+    let file = FileSource::open(path).ok()?;
+    let same = match (identity, file.save_identity().ok()) {
+        (Some(before), Some(now)) => before == now,
+        (None, None) => {
+            file.len == saved.len() as u64
+                && file
+                    .complete_bytes(file.len, &std::sync::atomic::AtomicBool::new(false))
+                    .is_ok_and(|bytes| bytes == saved)
+        }
+        _ => false,
+    };
+    (same && file.verify_path(path).is_ok()).then_some(file)
 }
 
 fn link_count(file: &File) -> io::Result<u32> {
@@ -481,29 +540,31 @@ mod tests {
         let moved = root.join("新目录");
         let pin = FileLocation::pin(&original).unwrap();
         assert!(fs::rename(&folder, &moved).is_err());
-        let closed = pin.close(&original);
-        assert_eq!(closed.resolve(), Some(original.clone()));
+        let closed = pin.remember(&original);
+        pin.close();
+        let resolve = || closed.reopen().map(|(path, _)| path);
+        assert_eq!(resolve(), Some(original.clone()));
         fs::rename(&folder, &moved).unwrap();
         assert_eq!(
             pin.moved_path(&original).unwrap_err().kind(),
             ErrorKind::NotConnected
         );
         let expected = moved.join("稿 件.md").canonicalize().unwrap();
-        assert_eq!(closed.resolve(), Some(expected.clone()));
+        assert_eq!(resolve(), Some(expected.clone()));
 
         // A new file under the old name is not the one that was closed.
         fs::create_dir(&folder).unwrap();
         fs::write(&original, b"other").unwrap();
-        assert_eq!(closed.resolve(), None);
+        assert_eq!(resolve(), None);
         fs::remove_file(&original).unwrap();
-        assert_eq!(closed.resolve(), Some(expected.clone()));
+        assert_eq!(resolve(), Some(expected.clone()));
 
         // With a second name the ID cannot say which entry was closed.
         fs::hard_link(&expected, folder.join("另一名.md")).unwrap();
-        assert_eq!(closed.resolve(), None);
+        assert_eq!(resolve(), None);
         fs::remove_file(folder.join("另一名.md")).unwrap();
         fs::remove_file(&expected).unwrap();
-        assert_eq!(closed.resolve(), None);
+        assert_eq!(resolve(), None);
         assert!(!original.exists());
         fs::remove_dir_all(root).unwrap();
     }

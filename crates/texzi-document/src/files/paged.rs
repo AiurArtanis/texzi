@@ -44,6 +44,9 @@ pub enum Position {
 }
 
 pub struct FileSource {
+    // Set before the handles close. A reader stops at its next step, and a
+    // caller that must not wait for the device needs nothing more.
+    closing: AtomicBool,
     file: Mutex<Option<File>>,
     // same_file keeps its own handle open for as long as the identity lives.
     identity: Mutex<Option<Arc<Handle>>>,
@@ -59,6 +62,13 @@ pub struct FileVersion {
     identity: super::save::SaveFileIdentity,
     len: u64,
     modified: SystemTime,
+}
+
+#[cfg(windows)]
+impl FileVersion {
+    pub fn identity(&self) -> super::save::SaveFileIdentity {
+        self.identity
+    }
 }
 
 pub struct PagedFile {
@@ -115,12 +125,14 @@ impl FileSource {
         )
     }
 
-    fn from_file(file: File) -> io::Result<Self> {
+    /// Read through a file that is already open, whatever its path names now.
+    pub fn from_file(file: File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("只能分页查看普通文件"));
         }
         Ok(Self {
+            closing: AtomicBool::new(false),
             identity: Mutex::new(Some(Arc::new(Handle::from_file(file.try_clone()?)?))),
             file: Mutex::new(Some(file)),
             len: metadata.len(),
@@ -128,11 +140,20 @@ impl FileSource {
         })
     }
 
-    /// Close both Windows handles now, even while a worker still shares this
+    /// Refuse every later read. This takes no lock and does no I/O, so a UI
+    /// thread may call it while a worker waits for a slow device.
+    pub fn revoke(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    /// Close both Windows handles, even while a worker still shares this
     /// reader. NTFS refuses to rename a folder while any file below it is open,
     /// whatever sharing the handle allows. Later reads fail.
+    ///
+    /// This waits for a read already in the kernel, which has no time limit on
+    /// a network drive. Call it on a worker, after [`Self::revoke`].
     pub fn close(&self) {
-        // Wait for at most the chunk being read, then the next one is refused.
+        self.revoke();
         self.file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -144,6 +165,9 @@ impl FileSource {
     }
 
     fn identity(&self) -> io::Result<Arc<Handle>> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(closed());
+        }
         self.identity
             .lock()
             .map_err(|_| io::Error::other("读取已中断"))?
@@ -198,7 +222,9 @@ impl FileSource {
             .file
             .lock()
             .map_err(|_| io::Error::other("读取已中断"))?;
-        if file.is_none() {
+        // Checked under the lock: a waiting reader must not start another
+        // read ahead of the worker that closes this file.
+        if file.is_none() || self.closing.load(Ordering::Acquire) {
             return Err(closed());
         }
         Ok(OpenFile(file))
@@ -927,6 +953,30 @@ pub(super) mod tests {
                 .is_err()
         );
         assert_eq!(reported, [chunk as u64]);
+    }
+
+    #[test]
+    fn revoking_never_waits_and_closing_waits_for_the_read_in_progress() {
+        let path = std::env::temp_dir().join(format!("texzi-revoke-{}.txt", std::process::id()));
+        fs::write(&path, b"text").unwrap();
+        let source = Arc::new(FileSource::open(&path).unwrap());
+        let reading = source.lock().unwrap();
+        source.revoke();
+        let (closed, done) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn({
+            let source = source.clone();
+            move || {
+                source.close();
+                closed.send(()).unwrap();
+            }
+        });
+        let short = std::time::Duration::from_millis(50);
+        assert!(done.recv_timeout(short).is_err(), "the read still has it");
+        drop(reading);
+        worker.join().unwrap();
+        done.recv().unwrap();
+        assert!(source.lock().is_err());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

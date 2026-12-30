@@ -1,18 +1,12 @@
 use super::{frame, secondary_foreground, selected_surface, selection_motion};
 use crate::editor_owner::NativeView;
-use nsh_core::{
-    AccessibilityRole, PointerEvents, PressEvent,
-    prelude::*,
-    time::{Instant, now},
-};
-use std::{rc::Rc, time::Duration};
+use nsh_core::{AccessibilityRole, PointerEvents, PressEvent, element::next_frame, prelude::*};
+use std::rc::Rc;
 use texzi_document::Body;
 
 const MAX_BANDS: usize = 80;
 const MAX_PREFIX: usize = 72;
 const MARKER_MIN: f32 = 3.0;
-/// The editor's viewport answers a jump from the minimap within this long.
-const JUMP: Duration = Duration::from_millis(250);
 
 #[derive(Clone, PartialEq)]
 struct Miniature {
@@ -96,10 +90,29 @@ pub(super) fn render(
             (last - first) as f32 / lines as f32,
         )
     });
-    let jumped = stored(None::<Instant>);
+    // The jump that waits for the editor's answer: its number and its line.
+    // The first new viewport takes it, whether it is the answer or not.
+    let jump = stored(None::<(u64, u32)>);
+    let jumps = stored(0_u64);
+    let owner = Owner::current();
     let target = Rc::new(move |line| {
-        jumped.replace(Some(now()));
+        let number = jumps.get().wrapping_add(1);
+        jumps.replace(number);
+        jump.replace(Some((number, line)));
         navigate(line);
+        // The editor scrolls and reports within this update. A jump to a line
+        // already in view has no answer, and must not wait for a later scroll.
+        owner.run(|| {
+            let frame = next_frame();
+            spawn(async move {
+                let _ = frame.await;
+                jump.try_with(|jump| {
+                    if jump.is_some_and(|(waiting, _)| waiting == number) {
+                        *jump = None;
+                    }
+                });
+            });
+        });
     });
     let pointer = target.clone();
     let focused = signal(false);
@@ -119,10 +132,13 @@ pub(super) fn render(
         };
         // Scrolling and dragging the editor are followed at once. Only a
         // jump made here has a way to go, and it never swings past its end.
-        let jump = jumped.get().is_some_and(|at| now() < at + JUMP);
+        let (first, last) = viewport.get_untracked();
+        let answered = jump
+            .replace(None)
+            .is_some_and(|(_, line)| (first..=last).contains(&line));
         marker.aim(
             place,
-            if jump && marker.placed() {
+            if answered && marker.placed() {
                 selection_motion::Approach::Damped
             } else {
                 selection_motion::Approach::Direct
@@ -347,6 +363,23 @@ mod tests {
             // Scrolling after the jump is direct again.
             m.act(move || viewport.set((20, 59)));
             assert_eq!(m.bar(), (40.0, 1.0));
+
+            // So is scrolling that starts during the trip.
+            assert!(m.core.component_event(map, EventKind::Press, &press));
+            m.frame(16);
+            m.frame(16);
+            assert!(reduced || m.bar().0 < 300.0);
+            for first in [148, 143, 100] {
+                m.act(move || viewport.set((first, first + 39)));
+                assert_eq!(m.bar(), (first as f32 * 2.0, 1.0));
+            }
+            // A jump that changes nothing leaves nothing behind either. The
+            // next scroll still shows its line, yet is only a scroll.
+            m.act(move || viewport.set((150, 189)));
+            assert!(m.core.component_event(map, EventKind::Press, &press));
+            m.frame(16);
+            m.act(move || viewport.set((130, 169)));
+            assert_eq!(m.bar(), (260.0, 1.0));
         }
     }
 

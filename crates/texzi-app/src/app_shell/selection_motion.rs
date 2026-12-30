@@ -14,6 +14,8 @@ pub(super) use spring::{Approach, Target};
 
 /// A frame later than this is a stall, not a long step.
 const FRAME_MAX: f32 = 64.0;
+/// The real time one selection may take to arrive, stalls included.
+const DEADLINE: std::time::Duration = std::time::Duration::from_millis(spring::TRAVEL_MAX as u64);
 
 #[derive(Clone, Copy)]
 pub(super) struct Indicator {
@@ -24,6 +26,9 @@ pub(super) struct Indicator {
     /// Whether the frame loop runs. The loop belongs to `owner`, so it ends
     /// with the list and not with the row or effect that set it going.
     running: Stored<bool>,
+    /// When the present selection was made, on the monotonic clock. A new
+    /// layout of the same row does not renew it.
+    since: Stored<nsh_core::time::Instant>,
     owner: Owner,
 }
 
@@ -35,6 +40,7 @@ impl Indicator {
             opacity: animated_value(0.0),
             size: signal(0.0),
             running: stored(false),
+            since: stored(nsh_core::time::now()),
             owner: Owner::current(),
         }
     }
@@ -52,8 +58,14 @@ impl Indicator {
         self.show();
     }
 
-    /// Heads for `target`, from where the indicator is now.
+    /// Heads for `target`, a new selection, from where the indicator is now.
     pub(super) fn aim(self, target: Target, approach: Approach) {
+        self.since.replace(nsh_core::time::now());
+        self.head(target, approach);
+    }
+
+    /// Heads for `target` without giving the selection more time.
+    fn head(self, target: Target, approach: Approach) {
         let reduced = untracked(reduce_motion);
         self.motion
             .with(|motion| motion.aim(target, approach, reduced));
@@ -68,9 +80,12 @@ impl Indicator {
                     let frame = next_frame().await;
                     let dt = frame.saturating_duration_since(last).as_secs_f32() * 1000.0;
                     last = last.max(frame);
+                    // The step below is capped, so it cannot count the time
+                    // of a stall. The clock can.
+                    let late = frame.saturating_duration_since(self.since.get()) >= DEADLINE;
                     let more = self.motion.with(|motion| {
-                        // Turned on during a trip: the trip ends here.
-                        if reduce_motion() {
+                        // Reduced motion can come on during a trip.
+                        if late || reduce_motion() {
                             motion.finish();
                         }
                         motion.step(dt.min(FRAME_MAX))
@@ -136,15 +151,14 @@ impl Indicator {
             Some((_, None)) => {}
             Some((key, Some(place))) => {
                 let moved = previous.replace(Some(key.clone())) != Some(key);
-                let approach = if moved {
-                    self.origin(untracked(&viewport))
+                if moved {
+                    self.aim(place, self.origin(untracked(&viewport)));
                 } else if self.moving() {
                     // The row was laid out again during the trip.
-                    Approach::Spring
+                    self.head(place, Approach::Spring);
                 } else {
-                    Approach::Direct
-                };
-                self.aim(place, approach);
+                    self.head(place, Approach::Direct);
+                }
             }
         });
     }
@@ -200,7 +214,12 @@ impl Indicator {
 pub(super) struct Carried {
     indicator: Indicator,
     rows: Stored<HashMap<SharedString, ElementRef>>,
-    wanted: Stored<Option<SharedString>>,
+    /// Counts selections and lists. A measurement answers later and only
+    /// counts for the number it was asked under: the same row can be selected
+    /// again in between, or come back in another list.
+    turn: Stored<u64>,
+    /// The selection that waits for its measurement.
+    waiting: Stored<Option<(SharedString, Target)>>,
     carrier: Signal<Option<SharedString>>,
 }
 
@@ -209,25 +228,48 @@ impl Carried {
         Self {
             indicator: Indicator::new(),
             rows: stored(HashMap::new()),
-            wanted: stored(None),
+            turn: stored(0),
+            waiting: stored(None),
             carrier: signal(None),
+        }
+    }
+
+    fn next_turn(self) -> u64 {
+        self.waiting.replace(None);
+        let turn = self.turn.get().wrapping_add(1);
+        self.turn.replace(turn);
+        turn
+    }
+
+    /// The rows are those of another list. A selection still waiting to be
+    /// measured is put in place: it has no way to go between two lists.
+    pub(super) fn relist(self) {
+        let waiting = self.waiting.get();
+        self.next_turn();
+        if let Some((id, target)) = waiting {
+            self.carrier.set(Some(id));
+            self.indicator.aim(target, Approach::Direct);
         }
     }
 
     /// The list selected `id`. `direct` places the bar without a trip.
     pub(super) fn select(self, id: Option<SharedString>, direct: bool, target: Target) {
-        self.wanted.replace(id.clone());
-        let row = |id: &SharedString| self.rows.with(|rows| rows.get(id).copied());
+        let turn = self.next_turn();
+        let direct = direct || untracked(reduce_motion);
+        let row = move |id: &SharedString| self.rows.with(|rows| rows.get(id).copied());
         let last = self.carrier.get_untracked();
-        let ends = last.as_ref().and_then(row).zip(id.as_ref().and_then(row));
-        let place = move |by: Option<f32>| {
-            self.carrier.set(id.clone());
+        let Some(id) = id else {
+            self.carrier.set(None);
+            return self.indicator.hide();
+        };
+        let Some(last) = last.filter(|_| !direct) else {
+            self.carrier.set(Some(id));
+            return self.indicator.aim(target, Approach::Direct);
+        };
+        let place = move |id: SharedString, by: Option<f32>| {
+            self.carrier.set(Some(id));
             match by {
-                _ if id.is_none() => self.indicator.hide(),
                 Some(by) => self.indicator.aim_from(by, target),
-                None if direct || last.is_none() => {
-                    self.indicator.aim(target, Approach::Direct);
-                }
                 None => {
                     // One of the rows is not there to measure.
                     self.indicator.hide();
@@ -235,17 +277,25 @@ impl Carried {
                 }
             }
         };
-        let Some((from, to)) = ends.filter(|_| !direct) else {
-            return place(None);
+        let Some((from, to)) = row(&last).zip(row(&id)) else {
+            return place(id, None);
         };
-        let wanted = self.wanted.get();
+        self.waiting.replace(Some((id.clone(), target)));
         self.indicator.owner.run(|| {
             spawn(async move {
-                let (from, to) = (from.measure(), to.measure());
-                let (from, to) = (from.await, to.await);
-                if self.wanted.get() == wanted {
-                    place(from.zip(to).map(|(from, to)| from.page.y.0 - to.page.y.0));
+                let (start, end) = (from.measure(), to.measure());
+                let (start, end) = (start.await, end.await);
+                if self.turn.get() != turn {
+                    return;
                 }
+                self.waiting.replace(None);
+                // A row made again meanwhile is another element elsewhere.
+                let same = row(&last) == Some(from) && row(&id) == Some(to);
+                let by = start
+                    .zip(end)
+                    .filter(|_| same)
+                    .map(|(start, end)| start.page.y.0 - end.page.y.0);
+                place(id, by);
             });
         });
     }

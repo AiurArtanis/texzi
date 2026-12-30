@@ -762,6 +762,13 @@ async fn execute(
                 (src, entry, name, moving)
             };
             let dest = parent.path.join(&name);
+            if moving && src.folder {
+                // A tab closed a moment ago may still hold a file in here.
+                s.await_release(&src.path).await?;
+                if !src.matches(&src.path) {
+                    return Err(changed());
+                }
+            }
             if s.folder_replace.reserves_inside(&dest)
                 || (moving && !can_mutate(s, &src))
                 || save_status::opened_document(s, &dest).is_some()
@@ -856,6 +863,9 @@ async fn execute(
                 || affected(s, &entry).iter().any(|(d, _)| protected(d))
             {
                 return Err(changed());
+            }
+            if entry.folder {
+                s.await_release(&entry.path).await?;
             }
             let check = entry.clone();
             blocking(move || check.check_tree())

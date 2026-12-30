@@ -335,6 +335,12 @@ impl Workbench {
             EventKind::KeyCommand,
             &EventPayload::Value(PayloadValue::Number(binding as f64))
         ));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while self.shell.reopening.get().is_some() {
+            assert!(Instant::now() < deadline, "reopening did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = self.pump();
+        }
         self.await_settled();
     }
 
