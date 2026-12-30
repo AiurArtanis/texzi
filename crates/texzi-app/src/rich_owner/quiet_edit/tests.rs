@@ -90,7 +90,7 @@ fn clearing_visible_text_preserves_authored_padding_and_code_fences() {
         for reverse in [false, true] {
             replay(json!({
                 "id":"Q-DELETE-BODY", "source":source, "bom":true, "reverseSelection":reverse,
-                "steps":[{"key":"delete","raw":expected,"path":path,"textContent":"","offset":0,"ownUndo":true}],
+                "steps":[{"key":"delete","raw":expected,"path":path,"ownUndo":true}],
                 "final":expected
             }));
         }
@@ -131,7 +131,8 @@ fn selected_line_deletion_preserves_the_soft_eol_and_one_undo() {
     }
     replay(
         json!({"id":"Q-DELETE-SOFT-GUARD","source":"原 __拼写__\n\n‹AB›\nCD\n\n尾 &amp;\n",
-        "steps":[{"key":"backspace","textContent":"CD","offset":0,"ownUndo":true}],
+        // The emptied line is a row of its own now, and the caret is on it.
+        "steps":[{"key":"backspace","textContent":"","offset":0,"ownUndo":true}],
         "final":"原 __拼写__\n\n\nCD\n\n尾 &amp;\n"}),
     );
     replay(json!({"id":"Q-REPLACE-SOFT-EDGE","source":"‹AB›\nCD",

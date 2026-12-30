@@ -227,6 +227,7 @@ fn rebuilt(
         literal_footnotes,
         unbound_atoms: Vec::new(),
         pending_break: None,
+        focus: None,
         generated_spaces: Default::default(),
     }
 }

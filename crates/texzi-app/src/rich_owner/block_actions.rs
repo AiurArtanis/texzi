@@ -76,6 +76,15 @@ impl ModeGate {
         if !available(&o, action) {
             return Err(UNMAPPED.into());
         }
+        let mut anchor = *anchor;
+        if !anchor.insert_only {
+            // The menu's block is selected as an object. Shown source belongs to
+            // the caret, and there is none.
+            o.plain();
+            let state = o.session.state();
+            anchor.pos = state.selection().from() as u32;
+            anchor.revision = state.revision();
+        }
         match action {
             Action::AddBelow(kind) if anchor.insert_only => super::slash::insert_at_empty(&o, kind),
             Action::AddBelow(kind) => super::slash::add_below(&o, kind),
@@ -88,7 +97,7 @@ impl ModeGate {
                 if action == Action::Cut {
                     let gate = Rc::downgrade(self);
                     let original = Rc::downgrade(&o);
-                    let target = *anchor;
+                    let target = anchor;
                     spawn(async move {
                         let written = answer.await;
                         let Some(gate) = gate.upgrade() else { return };

@@ -465,6 +465,8 @@ fn code_text(node: &Node) -> Option<&str> {
 }
 struct Entry {
     node: Node,
+    /// The code in the node's text. Shown fences are not part of it.
+    inside: Range<usize>,
     language: Language,
     spans: Arc<Vec<Span>>,
 }
@@ -473,8 +475,12 @@ struct Cache {
     entries: Vec<Entry>,
     last: Option<(Node, Option<usize>, DecorationSet)>,
 }
+/// Where a code block is shown together with its fences: its position, and
+/// the bytes of its text that are code.
+type Fenced = dyn Fn(&EditorState) -> Option<(usize, Range<usize>)> + Send + Sync;
 struct Highlight {
     cache: Mutex<Cache>,
+    fenced: Box<Fenced>,
 }
 struct Pass {
     deadline: Instant,
@@ -482,13 +488,22 @@ struct Pass {
     nodes: usize,
     decorations: Vec<Decoration>,
     active: Option<usize>,
+    fenced: Option<(usize, Range<usize>)>,
 }
 impl Cache {
     fn block(&mut self, node: &Node, pos: usize, pass: &mut Pass) {
         let Some(language) = Language::of(node) else {
             return;
         };
-        let Some(text) = code_text(node) else { return };
+        let Some(whole) = code_text(node) else { return };
+        let inside = match &pass.fenced {
+            Some((at, inside)) if *at == pos => inside.clone(),
+            _ => 0..whole.len(),
+        };
+        let Some(text) = whole.get(inside.clone()) else {
+            return;
+        };
+        let from = pos + 1 + whole[..inside.start].encode_utf16().count();
         if text.len() >= MAX_BYTES
             || pass.bytes + text.len() > MAX_BYTES
             || pass.decorations.len() >= MAX_SPANS
@@ -499,7 +514,8 @@ impl Cache {
         pass.bytes += text.len();
         let spans = if let Some(index) = self.entries.iter().position(|entry| {
             entry.language == language
-                && (entry.node.ptr_eq(node) || code_text(&entry.node) == Some(text))
+                && code_text(&entry.node).and_then(|code| code.get(entry.inside.clone()))
+                    == Some(text)
         }) {
             let entry = self.entries.remove(index);
             let spans = entry.spans.clone();
@@ -512,6 +528,7 @@ impl Cache {
             let spans = Arc::new(spans);
             self.entries.push(Entry {
                 node: node.clone(),
+                inside,
                 language,
                 spans: spans.clone(),
             });
@@ -535,7 +552,7 @@ impl Cache {
                 ("language".into(), json!(language.name())),
             ]);
             pass.decorations.push(
-                Decoration::inline(pos + 1 + span.units.start, pos + 1 + span.units.end, attrs)
+                Decoration::inline(from + span.units.start, from + span.units.end, attrs)
                     .with_spec(spec),
             );
         }
@@ -583,6 +600,7 @@ impl PluginSpec for Highlight {
             nodes: 0,
             decorations: Vec::new(),
             active,
+            fenced: (self.fenced)(state),
         };
         if let Some(pos) = active {
             cache.block(head.parent(), pos, &mut pass);
@@ -602,9 +620,12 @@ impl PluginSpec for Highlight {
 
 /// Add once to RichOwner's EditorStateConfig plugins. Existing Source refresh
 /// and history reconstruction keep that plugin list and trigger fresh queries.
-pub fn plugin() -> Plugin {
+pub fn plugin(
+    fenced: impl Fn(&EditorState) -> Option<(usize, Range<usize>)> + Send + Sync + 'static,
+) -> Plugin {
     Arc::new(Highlight {
         cache: Mutex::new(Cache::default()),
+        fenced: Box::new(fenced),
     })
 }
 

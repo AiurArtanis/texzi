@@ -441,6 +441,7 @@ impl TableControls {
         if !self.gate.rich_mode.get() {
             return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
+        self.gate.show_plain()?;
         let state = self.gate.session().state();
         let snapshot = self.source.snapshot()?;
         let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;

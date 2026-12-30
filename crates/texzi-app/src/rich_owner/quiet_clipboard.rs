@@ -160,6 +160,13 @@ impl PluginSpec for QuietClipboard {
         })
     }
 
+    fn transform_copied_html(&self, state: &EditorState, slice: &Slice, html: String) -> String {
+        match super::owner(self.owner) {
+            Some(owner) if state.selection().content() == *slice => owner.stamped_copy(state, html),
+            _ => html,
+        }
+    }
+
     fn handle_paste(
         &self,
         state: &EditorState,
@@ -434,6 +441,33 @@ impl PluginSpec for QuietClipboard {
         core.sel.head = end;
         core.copied().map(|(text, _)| text)
     }
+}
+
+/// What the HTML of another program is worth beside its plain text.
+pub(super) enum External {
+    /// It only repeats the text.
+    Restated,
+    Markdown(String),
+}
+
+/// `None` leaves the paste to the native parser and its own refusals.
+pub(super) fn external(text: &str, html: &str) -> Option<External> {
+    let blocks = quiet_core::paste::external_html_to_blocks(html, 256)?;
+    if !text.is_empty() && missing_plain_tail(&blocks, text) {
+        return None;
+    }
+    if blocks.is_empty() || html_restates_text(&blocks, text) {
+        return (!text.is_empty()).then_some(External::Restated);
+    }
+    if !blocks.iter().all(supported) {
+        return None;
+    }
+    let mut core = clipboard_core(vec![Block::text("")]);
+    core.paste_blocks(blocks);
+    let markdown = quiet_core::markdown::write_file(&core.doc, "", None);
+    Some(External::Markdown(
+        markdown.trim_end_matches('\n').to_owned(),
+    ))
 }
 
 /// A clipboard read is asynchronous. Bind it to the source view and actual

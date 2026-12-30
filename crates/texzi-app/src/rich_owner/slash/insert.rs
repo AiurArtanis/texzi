@@ -64,10 +64,16 @@ pub(super) fn accept(
     kind: SlashKind,
 ) -> Result<SlashOutcome, String> {
     let range = source_range(&o.projection.borrow(), menu)?;
+    let (mut from, mut to) = (menu.anchor, menu.target.caret);
+    if o.projection.borrow().focused().is_some() {
+        o.plain();
+        let p = o.projection.borrow();
+        from = p.rich_position(range.start).ok_or(STALE)?;
+        to = p.rich_position(range.end).ok_or(STALE)?;
+    }
     let state = o.session.state();
     let mut tr = state.tr();
-    tr.delete(menu.anchor, menu.target.caret)
-        .map_err(|e| e.to_string())?;
+    tr.delete(from, to).map_err(|e| e.to_string())?;
     tr.set_meta(CLOSE, true.into())
         .set_origin(TransactionOrigin::User);
     insert_kind(o, tr, Some(range), kind)
@@ -99,6 +105,10 @@ pub(in crate::rich_owner) fn insert_at_empty(
     o: &RichOwner,
     kind: SlashKind,
 ) -> Result<SlashOutcome, String> {
+    if o.blank_without_row().is_some() {
+        return on_blank(o, kind);
+    }
+    o.plain();
     let state = o.session.state();
     let at = state.selection().resolved_head();
     if !state.selection().empty()
@@ -109,6 +119,25 @@ pub(in crate::rich_owner) fn insert_at_empty(
         return Err(STALE.into());
     }
     insert_kind(o, state.tr(), None, kind)
+}
+
+/// On a line that is only a place for the caret, the source is written directly.
+fn on_blank(o: &RichOwner, kind: SlashKind) -> Result<SlashOutcome, String> {
+    let (markdown, back) = match kind {
+        SlashKind::Text => return Ok(SlashOutcome::Applied),
+        SlashKind::Image => return Ok(SlashOutcome::Image(SlashTarget::capture(o))),
+        SlashKind::Table => return Ok(SlashOutcome::Table(SlashTarget::capture(o))),
+        SlashKind::Link => return Ok(SlashOutcome::Link),
+        SlashKind::Code => ("~~~\n~~~".to_owned(), 4),
+        SlashKind::Divider => ("---\n".to_owned(), 0),
+        SlashKind::Heading(level) => (format!("{} ", "#".repeat(level as usize)), 0),
+        SlashKind::Quote => ("> ".to_owned(), 0),
+        SlashKind::Ordered => ("1. ".to_owned(), 0),
+        SlashKind::Bullet => ("- ".to_owned(), 0),
+        SlashKind::Todo => ("- [ ] ".to_owned(), 0),
+    };
+    o.write_on_blank(&markdown, back)?;
+    Ok(SlashOutcome::Applied)
 }
 
 fn insert_kind(
@@ -275,6 +304,10 @@ pub(super) fn insert_table(
     columns: usize,
     header: bool,
 ) -> Result<(), String> {
+    let on_blank = o.blank_without_row().is_some();
+    if !on_blank {
+        o.plain();
+    }
     let state = o.session.state();
     let table = nsh_base::rich_editor::tables::commands::create_table(
         state.schema(),
@@ -296,6 +329,11 @@ pub(super) fn insert_table(
     for _ in 1..rows {
         source.push('\n');
         source.push_str(&line);
+    }
+    if on_blank {
+        // The caret goes to the first cell.
+        let first = source.find('|').map_or(0, |at| at + 2);
+        return o.write_on_blank(&source, source.len() - first);
     }
     block(o, state.tr(), None, vec![table], &source, false)
 }
@@ -334,6 +372,14 @@ fn insert_images(
     images: &[ResourceValues],
     origin: TransactionOrigin,
 ) -> Result<(), String> {
+    if o.blank_without_row().is_some() {
+        let images: Vec<_> = images
+            .iter()
+            .map(crate::rich_projection::new_image_source)
+            .collect::<Result<_, _>>()?;
+        return o.write_on_blank(&images.concat(), 0);
+    }
+    o.plain();
     let state = o.session.state();
     let sel = state.selection();
     let p = o.projection.borrow();

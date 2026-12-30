@@ -41,6 +41,8 @@ pub(super) enum Command<'a> {
     Composition(bool, &'a str),
     Sink(&'a str),
     History(bool),
+    /// A command of the toolbar or the palette.
+    Run(&'a str),
     Save,
 }
 
@@ -60,7 +62,7 @@ pub(super) fn observe(source: &NativeView, gate: &ModeGate) -> Value {
     json!({
         "cellRectangle":cells,
         "sourceRanges":cell_ranges.map(|s| json!({"primary":s.primary,"ranges":s.ranges})),
-        "raw": snap.rope.to_string(), "model":state.doc().to_json(), "path":path.join("/"),
+        "raw": snap.rope.to_string(), "model":gate.plain_model().to_json(), "path":path.join("/"),
         "textContent":at.parent().text_content(), "offset":at.parent_offset,
         "selection":[state.selection().anchor(),state.selection().head()], "revision":snap.revision,
         "status":gate.status.get(),"dirty":dirty,"undos":history.0,"redos":history.1
@@ -194,6 +196,8 @@ pub(super) fn replay(
             act(Command::Sink(input))
         } else if let Some(undo) = step["undo"].as_bool() {
             act(Command::History(undo))
+        } else if let Some(id) = step["command"].as_str() {
+            act(Command::Run(id))
         } else {
             act(Command::Key(step["key"].as_str().unwrap()))
         };
@@ -237,6 +241,20 @@ pub(super) fn replay(
                 faults.push(format!(
                     "{stage}: {field} expected {expected}, got {}",
                     now[field]
+                ));
+            }
+        }
+        if let Some(marked) = step["source"].as_str() {
+            let (raw, (start, end)) = super::marked(marked);
+            let mut range: (usize, usize) =
+                serde_json::from_value(now["keySourceSelection"]["ranges"][0].clone()).unwrap();
+            if range.0 > range.1 {
+                range = (range.1, range.0);
+            }
+            if now["raw"] != raw || range != (start, end) {
+                faults.push(format!(
+                    "{stage}: expected {marked:?}, got {} with {range:?}",
+                    now["raw"]
                 ));
             }
         }

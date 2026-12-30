@@ -589,16 +589,18 @@ fn mounted_toolbar_applies_two_formats_to_the_same_right_group_selection_and_ope
         assert!(core.component_event(button, EventKind::PressDown, &EventPayload::None));
         assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
         settle(&mut core, &mut labels);
-        let state = right.gate.session().state();
-        assert_eq!(
-            (state.selection().anchor(), state.selection().head()),
-            (5, 1)
-        );
+        let target = right.clone();
+        let selection = inspect(&mut core, move || target.gate.plain_selection());
+        assert_eq!(selection, (5, 1));
         assert_eq!(bytes(&left), LEFT.as_bytes());
     }
 
-    let state = right.gate.session().state();
-    let marks = state.doc().child(0).child(0).marks();
+    let model = |core: &mut Core<ApproxTextEngine>| {
+        let target = right.clone();
+        inspect(core, move || target.gate.plain_model())
+    };
+    let shown = model(&mut core);
+    let marks = shown.child(0).child(0).marks();
     assert!(marks.iter().any(|mark| mark.ty().name() == "bold"));
     assert!(marks.iter().any(|mark| mark.ty().name() == "italic"));
     for (expected, active_marks) in [
@@ -607,8 +609,10 @@ fn mounted_toolbar_applies_two_formats_to_the_same_right_group_selection_and_ope
     ] {
         let editing = right.clone();
         run(&mut core, move || editing.gate.shell_history(true).unwrap());
-        let state = right.gate.session().state();
-        assert_eq!(state.doc().child(0).child(0).marks().len(), active_marks);
+        assert_eq!(
+            model(&mut core).child(0).child(0).marks().len(),
+            active_marks
+        );
         assert_eq!(bytes(&right), expected.as_bytes());
     }
 
@@ -759,7 +763,7 @@ fn format_context(
                 .with_visible_projection(snapshot.revision, |projection| {
                     state.doc() == &projection.doc
                 }),
-            selected: (state.selection().anchor(), state.selection().head()),
+            selected: doc.gate.plain_selection(),
             direct: crate::rich_commands::availability_all(
                 &doc.gate,
                 &doc.source,
@@ -932,10 +936,7 @@ fn pane_button(
 
 fn rich_selection(core: &mut Core<ApproxTextEngine>, doc: &Rc<Document>) -> (usize, usize) {
     let doc = doc.clone();
-    inspect(core, move || {
-        let state = doc.gate.session().state();
-        (state.selection().anchor(), state.selection().head())
-    })
+    inspect(core, move || doc.gate.plain_selection())
 }
 
 #[test]

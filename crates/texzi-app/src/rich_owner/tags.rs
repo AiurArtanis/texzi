@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 struct Tags {
     owner: u64,
-    last: Mutex<Option<(u64, DecorationSet)>>,
+    last: Mutex<Option<((u64, u64), DecorationSet)>>,
 }
 
 pub(super) fn plugin(owner: u64) -> Plugin {
@@ -29,7 +29,9 @@ impl PluginSpec for Tags {
         }
         // A retained session can still request decorations while its reactive
         // scope is being torn down. Don't serve a cached set after disposal.
-        let revision = nsh_core::element::untracked(|| owner.revision.try_get())?;
+        let revision = nsh_core::element::untracked(|| {
+            Some((owner.revision.try_get()?, owner.display.try_get()?))
+        })?;
         let mut last = self.last.lock().ok()?;
         if let Some((saved, set)) = last.as_ref()
             && *saved == revision

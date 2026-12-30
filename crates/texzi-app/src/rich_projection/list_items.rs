@@ -13,17 +13,16 @@ use std::ops::Range;
 mod nested_lift;
 
 type Edit = (Range<usize>, String);
-const EMPTY_ITEM_IMPORT: &str = "\u{e000}";
 
 // GFM requires non-whitespace after a checkbox. The editor also needs its
 // transient, source-spelled empty task item. Bind that extension to one AST
 // paragraph and an exact unescaped checkbox prefix, never to decoded text alone.
 pub(super) fn recognize_empty_tasks(node: &mut mdast::Node, source: &str) {
     fn value(item: &mdast::ListItem, source: &str) -> Option<bool> {
-        if item.checked.is_some() || item.children.len() != 1 {
+        if item.checked.is_some() {
             return None;
         }
-        let mdast::Node::Paragraph(p) = &item.children[0] else {
+        let Some(mdast::Node::Paragraph(p)) = item.children.first() else {
             return None;
         };
         let [mdast::Node::Text(text)] = p.children.as_slice() else {
@@ -190,113 +189,6 @@ pub(super) fn align_list_families(node: &mut mdast::Node, source: &str) {
 
     recognize_empty_tasks(node, source);
     split(node, source, false);
-}
-
-fn empty_first_paragraph(item: &mdast::ListItem) -> bool {
-    matches!(item.children.first(), Some(mdast::Node::Paragraph(p))
-        if p.children.is_empty() && (item.checked.is_some() || p.position.is_none()))
-}
-
-pub(super) fn needs_empty_import(node: &mdast::Node) -> bool {
-    matches!(node, mdast::Node::ListItem(item) if empty_first_paragraph(item))
-        || node
-            .children()
-            .is_some_and(|children| children.iter().any(needs_empty_import))
-}
-
-// The placeholder exists only in a disposable importer input. Remove it only
-// from the exact AST-empty paragraph at the same list-item path afterwards.
-pub(super) fn import_empty_paragraphs(
-    schema: &Schema,
-    ast: &mdast::Node,
-    source: &str,
-    definitions: &super::references::Definitions<'_>,
-) -> Option<Node> {
-    fn positions(node: &mdast::Node, source: &str, out: &mut Vec<usize>) -> Option<()> {
-        if let mdast::Node::ListItem(item) = node
-            && empty_first_paragraph(item)
-        {
-            let start = item.position.as_ref()?.start.offset;
-            let tail = source.get(start..)?;
-            out.push(start + tail.find(['\r', '\n']).unwrap_or(tail.len()));
-        }
-        if let Some(children) = node.children() {
-            for child in children {
-                positions(child, source, out)?;
-            }
-        }
-        Some(())
-    }
-    fn restore(ast: &mdast::Node, node: &Node, removed: &mut usize) -> Option<Node> {
-        match ast {
-            mdast::Node::ListItem(item) if item.children.is_empty() => (node.child_count() == 1
-                && node.child(0).ty().name() == "paragraph"
-                && node.child(0).child_count() == 0)
-                .then(|| node.clone()),
-            mdast::Node::List(_) | mdast::Node::ListItem(_) => {
-                let children = ast.children()?;
-                if children.len() != node.child_count() {
-                    return None;
-                }
-                let children = children
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ast)| restore(ast, node.child(i), removed))
-                    .collect::<Option<Vec<_>>>()?;
-                Some(node.copy(Fragment::from(children)))
-            }
-            mdast::Node::Paragraph(p) if p.children.is_empty() => {
-                if node.ty().name() != "paragraph"
-                    || node.child_count() != 1
-                    || node.child(0).text() != Some(EMPTY_ITEM_IMPORT)
-                    || !node.child(0).marks().is_empty()
-                {
-                    return None;
-                }
-                *removed += 1;
-                Some(node.copy(Fragment::empty()))
-            }
-            // An unhandled container may contain an injected item. Refuse
-            // the whole shim instead of cloning a derived placeholder out.
-            _ if needs_empty_import(ast) => None,
-            _ => Some(node.clone()),
-        }
-    }
-    if !matches!(ast, mdast::Node::List(_)) {
-        return None;
-    }
-    let mut empty = Vec::new();
-    positions(ast, source, &mut empty)?;
-    if empty.is_empty() {
-        return None;
-    }
-    let span = ast.position()?;
-    let mut input = source.get(span.start.offset..span.end.offset)?.to_owned();
-    empty.sort_unstable();
-    empty.dedup();
-    let expected = empty.len();
-    for at in empty.into_iter().rev() {
-        let relative = at.checked_sub(span.start.offset)?;
-        input.get(relative..relative)?;
-        input.insert_str(relative, EMPTY_ITEM_IMPORT);
-    }
-    let tree = super::import_format()
-        .parse_mdast(&input, &super::parse_options())
-        .ok()?;
-    let [import_ast] = tree.children()?.as_slice() else {
-        return None;
-    };
-    let input = super::references::import_source(import_ast, &input, definitions)?;
-    let imported = super::import_format().parse(schema, &input).ok()?;
-    if imported.child_count() != 1 {
-        return None;
-    }
-    let mut removed = 0;
-    let node = restore(ast, imported.child(0), &mut removed)?;
-    if removed != expected {
-        return None;
-    }
-    Some(imported.copy(Fragment::from(vec![node])))
 }
 
 use texzi_markdown::list::{ItemHead, indentation, starts_literal_block_marker};
@@ -494,7 +386,7 @@ pub(super) fn index_empty_items(
     frontmatter: bool,
 ) {
     fn needs_anchor(block: &Block) -> bool {
-        if block.opaque || !list_name(&block.node) {
+        if block.opaque || !(list_name(&block.node) || block.node.ty().name() == "blockquote") {
             return false;
         }
         let mut found = false;
@@ -525,10 +417,10 @@ pub(super) fn index_empty_items(
         return;
     };
     for node in children {
-        let mdast::Node::List(list) = node else {
+        if !matches!(node, mdast::Node::List(_) | mdast::Node::Blockquote(_)) {
             continue;
-        };
-        let Some(position) = &list.position else {
+        }
+        let Some(position) = node.position() else {
             continue;
         };
         let start = position.start.offset;
@@ -538,20 +430,89 @@ pub(super) fn index_empty_items(
         let Some(block) = pending.next_if(|b| b.source.start == start) else {
             continue;
         };
-        if let Some(items) = collect_item_sources(block, source, list, LaterParagraphs::Reject) {
-            let offsets = items
-                .into_iter()
-                .filter(|item| item.paragraph.is_empty() && item.head.body.is_empty())
-                .map(|item| {
-                    Some((
-                        item.paragraph.start,
-                        item.head.body.start.checked_sub(start)?,
-                    ))
-                })
-                .collect::<Option<Vec<_>>>();
-            block.list_empty_offsets = offsets.filter(|v| !v.is_empty()).map(Into::into);
-        }
+        let mut offsets = Vec::new();
+        empty_items(node, &block.node, 0, source, &mut |pos, byte| {
+            offsets.extend(byte.checked_sub(start).map(|offset| (pos, offset)));
+        });
+        block.list_empty_offsets = (!offsets.is_empty()).then(|| offsets.into());
     }
+}
+
+/// Finds items whose first paragraph is empty, with the byte behind the
+/// marker. Containers are followed as far as the display has the same blocks.
+fn empty_items(
+    ast: &mdast::Node,
+    node: &Node,
+    at: usize,
+    source: &str,
+    found: &mut impl FnMut(usize, usize),
+) {
+    let blocks = |children: &[mdast::Node], node: &Node, at: usize, found: &mut _| {
+        // An item that starts with another block is displayed with an empty
+        // paragraph in front of it.
+        let Some(lead) = node.child_count().checked_sub(children.len()) else {
+            return;
+        };
+        let mut at = at + 1;
+        for i in 0..node.child_count() {
+            if let Some(ast) = i.checked_sub(lead).and_then(|i| children.get(i)) {
+                empty_items(ast, node.child(i), at, source, found);
+            }
+            at += node.child(i).node_size();
+        }
+    };
+    match ast {
+        mdast::Node::Blockquote(quote)
+            if node.ty().name() == "blockquote" && node.child_count() == quote.children.len() =>
+        {
+            blocks(&quote.children, node, at, found);
+        }
+        mdast::Node::List(list) if list_name(node) && node.child_count() == list.children.len() => {
+            let mut at = at + 1;
+            for (i, item) in list.children.iter().enumerate() {
+                let rich = node.child(i);
+                if let mdast::Node::ListItem(item) = item {
+                    if rich.child_count() > 0
+                        && rich.child(0).ty().name() == "paragraph"
+                        && rich.child(0).content().size() == 0
+                        && let Some(position) = &item.position
+                        && let Some(byte) =
+                            empty_body(source, position.start.offset, item.checked.is_some())
+                    {
+                        found(at + 2, byte);
+                    }
+                    if rich.child_count() <= item.children.len() + 1 {
+                        blocks(&item.children, rich, at, found);
+                    }
+                }
+                at += rich.node_size();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Where an item without text takes some: behind its marker and task box.
+pub(super) fn empty_body(source: &str, at: usize, task: bool) -> Option<usize> {
+    let line = source.get(at..)?.split('\n').next()?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let blank = [' ', '\t'];
+    let marker = line.trim_start_matches(blank);
+    let digits = marker.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let rest = if digits.len() < marker.len() {
+        digits.strip_prefix(['.', ')'])?
+    } else {
+        marker.strip_prefix(['-', '+', '*'])?
+    };
+    let mut body = rest.trim_start_matches(blank);
+    if task
+        && let Some(rest) = ["[ ]", "[x]", "[X]"]
+            .iter()
+            .find_map(|b| body.strip_prefix(b))
+    {
+        body = rest.trim_start_matches(blank);
+    }
+    body.is_empty().then_some(at + line.len())
 }
 
 pub(super) fn empty_positions(block: &Block) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -1833,13 +1794,21 @@ mod tests {
                 let source = format!("{prefix}{source}");
                 let projection = Projection::parse(manager.schema(), source.clone()).unwrap();
                 for block in &projection.blocks {
-                    let old: Vec<_> =
-                        super::item_sources(block, &source, super::LaterParagraphs::Reject)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|item| item.head.body.is_empty() && item.paragraph.is_empty())
-                            .map(|item| (item.paragraph.start, item.head.body.start))
-                            .collect();
+                    let strict =
+                        super::item_sources(block, &source, super::LaterParagraphs::Reject);
+                    if strict.is_none() && super::list_name(&block.node) {
+                        // A code block in another item keeps the structural
+                        // mapping out, but not the caret.
+                        let empty = source.rfind("- \n").unwrap() + 2;
+                        assert_eq!(super::empty_positions(block).next().unwrap().1, empty);
+                        continue;
+                    }
+                    let old: Vec<_> = strict
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|item| item.head.body.is_empty() && item.paragraph.is_empty())
+                        .map(|item| (item.paragraph.start, item.head.body.start))
+                        .collect();
                     assert_eq!(
                         super::empty_positions(block).collect::<Vec<_>>(),
                         old,

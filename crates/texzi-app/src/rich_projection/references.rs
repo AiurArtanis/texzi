@@ -1,7 +1,7 @@
 //! Resolve reference resources only in the disposable import input. Original
 //! reference spelling, labels and definitions remain authoritative source.
 use markdown::mdast;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 pub(super) type Definitions<'a> =
     texzi_markdown::references::DefinitionIndex<&'a mdast::Definition>;
@@ -19,6 +19,81 @@ fn overlay(source: &str, span: Range<usize>, mut edits: Vec<SourceEdit>) -> Opti
         before = range.start;
     }
     Some(raw)
+}
+
+/// A parsed block as it is displayed: references stand for their targets, and
+/// an item that starts with a list has an empty line in front of it. `None` if
+/// a reference has no target.
+pub(super) fn resolved<'a>(
+    node: &'a mdast::Node,
+    source: &str,
+    definitions: &Definitions<'_>,
+) -> Option<Cow<'a, mdast::Node>> {
+    fn lead(item: &mdast::ListItem, source: &str) -> bool {
+        matches!(item.children.first(), Some(mdast::Node::List(_)))
+            && item.position.as_ref().is_some_and(|position| {
+                let at = position.start.offset;
+                super::list_items::empty_body(source, at, item.checked.is_some()).is_some()
+            })
+    }
+    fn changes(node: &mdast::Node, source: &str) -> bool {
+        match node {
+            mdast::Node::LinkReference(_) | mdast::Node::ImageReference(_) => return true,
+            mdast::Node::ListItem(item) if lead(item, source) => return true,
+            _ => {}
+        }
+        node.children()
+            .is_some_and(|children| children.iter().any(|child| changes(child, source)))
+    }
+    fn resolve(node: &mut mdast::Node, source: &str, definitions: &Definitions<'_>) -> Option<()> {
+        if let Some(children) = node.children_mut() {
+            for child in children {
+                resolve(child, source, definitions)?;
+            }
+        }
+        let target = |id: &str| {
+            let definition = definitions.get(id)?;
+            let url = definition.url.replace('<', "%3C").replace('>', "%3E");
+            Some((url, definition.title.clone()))
+        };
+        match node {
+            mdast::Node::LinkReference(reference) => {
+                let (url, title) = target(&reference.identifier)?;
+                *node = mdast::Node::Link(mdast::Link {
+                    children: std::mem::take(&mut reference.children),
+                    position: reference.position.take(),
+                    url,
+                    title,
+                });
+            }
+            mdast::Node::ImageReference(reference) => {
+                let (url, title) = target(&reference.identifier)?;
+                *node = mdast::Node::Image(mdast::Image {
+                    alt: std::mem::take(&mut reference.alt),
+                    position: reference.position.take(),
+                    url,
+                    title,
+                });
+            }
+            mdast::Node::ListItem(item) if lead(item, source) => {
+                item.children.insert(
+                    0,
+                    mdast::Node::Paragraph(mdast::Paragraph {
+                        children: Vec::new(),
+                        position: None,
+                    }),
+                );
+            }
+            _ => {}
+        }
+        Some(())
+    }
+    if !changes(node, source) {
+        return Some(Cow::Borrowed(node));
+    }
+    let mut node = node.clone();
+    resolve(&mut node, source, definitions)?;
+    Some(Cow::Owned(node))
 }
 
 pub(super) fn import_source(

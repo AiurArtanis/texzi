@@ -244,6 +244,14 @@ impl PluginSpec for QuietInput {
         if caret::command(state, event, dispatch) {
             return true;
         }
+        // The source engine owns list and paragraph structure. Leaders such as
+        // ``` still open their own block, and other nodes keep their handlers.
+        if !(event.key == "Enter"
+            && block_shortcut(state, state.selection().head(), true).is_some())
+            && super::owner(self.0).is_some_and(|owner| owner.structural_key(state, event))
+        {
+            return true;
+        }
         if list::command(state, event, dispatch) {
             return true;
         }

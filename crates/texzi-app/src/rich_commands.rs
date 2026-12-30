@@ -103,6 +103,9 @@ fn current_context(
     let state = current_state(gate, writable)?;
     let snapshot = source.snapshot()?;
     let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
+    let state = gate
+        .plain_context(snapshot.revision, |state, _| state.clone())
+        .unwrap_or(state);
     if state.doc() != &projection.doc {
         return Err(crate::i18n::text("richCommand.textChangedRunTheCommandAgain").into());
     }
@@ -187,7 +190,8 @@ fn check_context(
         return crate::rich_owner::list_indentation(state, outdent, None);
     }
     if let Some(down) = move_direction(id)
-        && !gate.can_move_quiet_blocks(down)
+        && (gate.selection_view().is_composing()
+            || !crate::rich_owner::blocks_can_move(state, projection, down))
     {
         return Err(crate::i18n::text("richCommand.noAdjacentBlockInThatSameLevel").into());
     }
@@ -233,7 +237,7 @@ fn selected_bold_availability(
         return None;
     }
     let snapshot = source.snapshot().ok()?;
-    gate.with_visible_projection(snapshot.revision, |projection| {
+    gate.plain_context(snapshot.revision, |state, projection| {
         if !projection.literal_footnotes.is_empty()
             || !projection.generated_spaces.is_empty()
             || snapshot.rope != projection.source.as_str()
@@ -301,9 +305,9 @@ pub(crate) fn availability_all<'a>(
     ids: &[&'a str],
 ) -> BTreeMap<&'a str, Result<(), String>> {
     let stale = crate::i18n::text("richCommand.textChangedRunTheCommandAgain");
-    let results = current_state(gate, writable).and_then(|state| {
+    let results = current_state(gate, writable).and_then(|_| {
         let snapshot = source.body_snapshot().ok_or(stale)?;
-        gate.with_visible_projection(snapshot.revision.0, |projection| {
+        gate.plain_context(snapshot.revision.0, |state, projection| {
             if state.doc() != &projection.doc {
                 return Err(stale.to_owned());
             }
@@ -311,9 +315,9 @@ pub(crate) fn availability_all<'a>(
                 .iter()
                 .map(|&id| {
                     let ready = if id == "texzi.markdown.insertLink" {
-                        projection.link_available(&state)
+                        projection.link_available(state)
                     } else {
-                        check_context(gate, &state, projection, id)
+                        check_context(gate, state, projection, id)
                     };
                     (id, ready)
                 })
@@ -513,6 +517,25 @@ fn execute(
             body_changed: false,
         });
     }
+    if let Some(outdent) = list_indent_direction(id)
+        && gate.owns_source_view(source)
+    {
+        current_state(gate, writable)?;
+        gate.status.set(String::new());
+        if let Some(body_changed) = gate.move_items(outdent)? {
+            return Ok(Outcome::Applied { body_changed });
+        }
+    }
+    gate.command(|| execute_plain(gate, source, id, args, writable))
+}
+
+fn execute_plain(
+    gate: &ModeGate,
+    source: &NativeView,
+    id: &str,
+    args: Option<&Value>,
+    writable: bool,
+) -> Result<Outcome, String> {
     if let Some(down) = move_direction(id) {
         check_move(gate, source, down, writable)?;
         return gate

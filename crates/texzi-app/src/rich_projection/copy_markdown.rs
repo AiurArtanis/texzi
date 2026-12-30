@@ -14,6 +14,54 @@ const UNMAPPED: &str = "此选区缺少精确的 Markdown 源范围，可切换�
 mod node_tests;
 
 impl Projection {
+    /// Whether text can take the place of a range without leaving a mark, link
+    /// or code span of the same block half open.
+    pub(crate) fn whole_marks(&self, range: &Range<usize>) -> bool {
+        let Some(block) = self
+            .blocks
+            .iter()
+            .find(|block| block.source.start <= range.start && range.end <= block.source.end)
+        else {
+            return false;
+        };
+        let raw = &self.source[block.source.clone()];
+        let mut edges = Edges::default();
+        match super::import_format().parse_mdast(raw, &parse_options()) {
+            Ok(ast) => edges.collect(&ast, raw, block.source.start, range),
+            Err(_) => return false,
+        }
+        !edges.cut
+    }
+
+    /// The selection as Markdown that can stand on its own: selected list
+    /// items keep their markers, and the prefixes of a container around the
+    /// whole selection stay behind. Line endings are the authored ones.
+    pub(crate) fn markdown_clip(&self, state: &EditorState, body: &Body) -> Result<String, String> {
+        let selection = state.selection();
+        let copied = self.markdown_copy(state, body)?;
+        if selection.empty()
+            || selection.is_all()
+            || selection.as_node().is_some()
+            || selection.as_custom::<CellSelection>().is_some()
+        {
+            return Ok(copied);
+        }
+        let (Some(from), Some(to)) = (
+            self.source_position(selection.from()),
+            self.source_position(selection.to()),
+        ) else {
+            return Ok(copied);
+        };
+        let lines = copied.matches('\n').count();
+        Ok(
+            match texzi_markdown::edit::clip(&self.source, from.min(to)..from.max(to)) {
+                // Every later line of the copy is a line of the source.
+                Some(clip) if clip.shared.len() == lines => clip.apply(&copied),
+                _ => copied,
+            },
+        )
+    }
+
     pub(crate) fn markdown_copy(&self, state: &EditorState, body: &Body) -> Result<String, String> {
         let selection = state.selection();
         if state.doc() != &self.doc {
@@ -185,6 +233,8 @@ impl Projection {
 struct Edges {
     open: Vec<Range<usize>>,
     close: Vec<Range<usize>>,
+    /// The selection starts inside a mark and ends outside, or the reverse.
+    cut: bool,
 }
 
 /// At a caret strictly inside a run, the same authored edges used by
@@ -228,10 +278,13 @@ pub(super) fn underline_split(raw: &str, at: usize, marks: usize) -> Option<Stri
 
 impl Edges {
     fn mark(&mut self, left: Range<usize>, right: Range<usize>, sel: &Range<usize>) {
-        if left.end <= sel.start && sel.start < right.start {
+        let starts = left.end <= sel.start && sel.start < right.start;
+        let ends = left.end < sel.end && sel.end <= right.start;
+        self.cut |= starts != ends;
+        if starts {
             self.open.push(left.clone());
         }
-        if left.end < sel.end && sel.end <= right.start {
+        if ends {
             self.close.push(right);
         }
     }

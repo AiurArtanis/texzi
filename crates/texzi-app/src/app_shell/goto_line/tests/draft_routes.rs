@@ -20,7 +20,7 @@ enum Edit {
 const LIST: &str = "\u{feff}- A\r\n- B\r\n- C\r\n- D\r\n- E\r\n\r\nTail __keep__\r\n";
 const SHORT: &str = "\u{feff}- A\r\n- D\r\n- E\r\n\r\nTail __keep__\r\n";
 const H2: &str = "\u{feff}## 示例标题\r\n\r\n- Next\r\n- More\r\n";
-const BULLET: &str = "\u{feff}## 示例标题\r\n\r\n\r\n\r\n- \r\n\r\n- Next\r\n- More\r\n";
+const BULLET: &str = "\u{feff}## 示例标题\r\n\r\n\r\n- \r\n\r\n- Next\r\n- More\r\n";
 
 #[component]
 fn RetainedWorkbench() -> impl IntoElement {
@@ -104,7 +104,7 @@ fn verify(m: &mut Mounted, doc: &Rc<Document>, path: &Path, expected: &str, dirt
         LIST => &[1, 2, 3, 4, 5, 7],
         SHORT => &[1, 2, 3, 5],
         H2 => &[1, 3, 4],
-        BULLET => &[1, 3, 5, 7, 8],
+        BULLET => &[1, 2, 4, 6, 7],
         _ => unreachable!(),
     };
     let marks = lines
@@ -196,7 +196,7 @@ fn run(edit: Edit, route: Route) {
     // caret and its persisted UTF-8 offset independently of that pane.
     let expected_caret = match edit {
         Edit::DeleteMiddle => "- A\n- ".len(),
-        Edit::Heading => "## 示例标题\n\n\n\n- ".len(),
+        Edit::Heading => "## 示例标题\n\n\n- ".len(),
     };
     {
         let (mut m, shell, doc) = mount(path, &runtime);

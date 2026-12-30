@@ -514,7 +514,8 @@ pub(crate) mod tests {
             let case = json!({
                 "id":format!("late-note-{id}"), "source":format!("{start}|{suffix}"),
                 "steps":steps, "requiresEdit":true, "pendingNotes":pending, "bom":!start.is_empty(),
-                "final":format!("{start}{typed}\n\n\n\n{token}: CD{suffix}"),
+                // #256: the second Enter adds a single line.
+                "final":format!("{start}{typed}\n\n\n{token}: CD{suffix}"),
             });
             run_case(&case, "\r\n");
             if !start.is_empty() {

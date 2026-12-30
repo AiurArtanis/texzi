@@ -1,5 +1,5 @@
 //! Quiet's explicit Markdown copy, implemented over the current workbench source.
-use super::{ExternalDocument, ModeGate, RichOwner};
+use super::{EditorState, ExternalDocument, ModeGate, RichOwner};
 use nsh_core::prelude::set_clipboard;
 
 pub(crate) const ID: &str = "texzi.markdown.copyMarkdown";
@@ -8,6 +8,11 @@ const COMPOSING: &str = "请先完成或取消中文组合，再复制 Markdown"
 
 impl RichOwner {
     pub(super) fn markdown_clip(&self) -> Result<String, String> {
+        self.markdown_clip_of(&self.session.state())
+    }
+
+    /// The exact Markdown of a selection that this view shows.
+    pub(super) fn markdown_clip_of(&self, state: &EditorState) -> Result<String, String> {
         if self.native.is_composing() || self.session.composing() {
             return Err(COMPOSING.into());
         }
@@ -21,9 +26,7 @@ impl RichOwner {
         if body.revision.0 != snapshot.revision {
             return Err(STALE.into());
         }
-        self.projection
-            .borrow()
-            .markdown_copy(&self.session.state(), &body.body)
+        self.projection.borrow().markdown_clip(state, &body.body)
     }
 
     pub(super) fn send_markdown_clip(&self) -> Result<(), String> {

@@ -58,9 +58,9 @@ fn backspace_lifts_the_split_item_but_removes_an_inline_break() {
                     0,
                 )
             } else {
-                // The existing separator already reopens as the authored
-                // ordered remainder. Do not insert a blank line before it.
-                (format!("{left}{lifted}ta{suffix}"), "doc/paragraph", 0)
+                // #318: only a blank line keeps the next number an item. A
+                // CommonMark reader takes `4.` below text for more text.
+                (format!("{left}{lifted}ta\n{suffix}"), "doc/paragraph", 0)
             };
             let start = if id == "bullet" { 17 } else { 8 };
             let split_at = start + if hard { 1 } else { 4 };
@@ -117,7 +117,7 @@ fn nested_backspace_preserves_authored_gaps_and_the_parent_of_repeated_siblings(
 }
 
 #[test]
-fn middle_lift_preserves_authored_start_and_protects_opaque_siblings() {
+fn middle_lift_preserves_authored_start_and_the_blocks_of_later_siblings() {
     let tail = "\n\n009) __keep__ &amp;\n\nTail  \n";
     let case = json!({
         "id":"286-authored","source":format!("7) one\n8) |two{tail}"),
@@ -131,9 +131,10 @@ fn middle_lift_preserves_authored_start_and_protects_opaque_siblings() {
     let source = "- outer\n  - one\n  - |two\n  - next\n\n    ~~~\n    opaque\n    ~~~\n- last\n";
     run_case(
         &json!({
-            "id":"286-protected","source":source,"switchFromSource":true,
-            "steps":[{"key":"backspace","preserveEditorState":true,"statusContains":"暂不能保真映射"}],
-            "final":source.replace('|',"")
+            // The fence of the next item is not touched, so nothing is refused.
+            "id":"286-fence-below","source":source,"switchFromSource":true,
+            "steps":[{"key":"backspace","ownUndo":true}],
+            "final":source.replace("\n  - |two", "\n\n  two")
         }),
         "\r\n",
     );

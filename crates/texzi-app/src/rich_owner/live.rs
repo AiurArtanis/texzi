@@ -1,0 +1,968 @@
+//! What the view draws around the caret. A blank line gets a place of its own,
+//! and in live mode the leaf at the caret appears as its source. Switching the
+//! place only redraws: the Store, its revision and its history stay the same.
+use super::{
+    EditorState, EditorStateConfig, ExternalDocument, ExternalSelections, ExternalSnapshot,
+    ModeGate, NodeSelection, Projection, RichOwner, Selection, TextSelection, Transaction,
+    mode_selection, parallel, slash,
+    structure::{before_blanks, behind_blanks, shown, whole_blocks},
+};
+use crate::rich_projection::focus::{Outside, Place};
+use nsh_base::rich_editor::{
+    model::{Mark, Schema},
+    state::KeyEvent,
+    tables::CellSelection,
+    transform::{MapResult, Mappable, StepMap},
+    view::InputEvent,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+};
+use texzi_document::{InputKind, StateToken};
+use texzi_markdown::edit::{self, Caret, Command, Decline, Outcome, Plan, tree::Kind};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// The display state of one view. Nothing here is saved or undone.
+#[derive(Default)]
+pub(super) struct Live {
+    /// Show the leaf at the caret as its source.
+    source: Cell<bool>,
+    /// The user works in this view: since the first input or a switch from the
+    /// source at their caret, until Escape.
+    engaged: Cell<bool>,
+    /// The pointer is down; nothing may move below it.
+    pressed: Cell<bool>,
+    /// The last press changed what is drawn below the pointer.
+    moved: Cell<bool>,
+    /// An input is being handled. The display settles when it is complete.
+    busy: Cell<bool>,
+    /// The visible caret is only the closest place to the Store's own.
+    lent: Cell<bool>,
+    /// Which blank lines had a row, for undo and redo to the same state.
+    rows: RefCell<HashMap<StateToken, Vec<usize>>>,
+}
+
+impl RichOwner {
+    /// Each input of the mounted view, before the view reads the state.
+    pub(super) fn input(&self, event: InputEvent<'_>) -> bool {
+        let live = &self.live;
+        match event {
+            InputEvent::PointerDown { clicks } => {
+                live.pressed.set(true);
+                clicks > 1 && live.moved.get()
+            }
+            InputEvent::PointerUp => {
+                live.pressed.set(false);
+                live.engaged.set(true);
+                live.moved.set(self.settle());
+                false
+            }
+            InputEvent::Done => {
+                live.busy.set(false);
+                self.settle();
+                false
+            }
+            _ if self.composing() => false,
+            InputEvent::Key(event) => {
+                if !(event.ctrl || event.mod_key || event.alt || event.meta) {
+                    self.engage();
+                }
+                live.busy.set(true);
+                self.key(event)
+            }
+            InputEvent::Text { text, composed } => {
+                live.pressed.set(false);
+                self.engage();
+                live.busy.set(true);
+                self.typed(text, composed)
+            }
+            InputEvent::Paste { text, html } => {
+                self.engage();
+                live.busy.set(true);
+                if self.paste(text, html) {
+                    return true;
+                }
+                self.plain();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn engaged(&self) -> bool {
+        self.live.engaged.get()
+    }
+
+    /// From now on the caret's place shows. The input that starts it finds the
+    /// place already there.
+    pub(super) fn engage(&self) {
+        if !self.live.engaged.replace(true) {
+            self.settle();
+        }
+    }
+
+    /// After a switch from the source view its caret keeps the exact place,
+    /// which only a display with the source at the caret can show.
+    pub(super) fn adopt(&self, source: &ExternalSelections) -> Result<(), String> {
+        let &[(anchor, head)] = source.ranges.as_slice() else {
+            return Ok(());
+        };
+        // A list selected as one object keeps the markers it owns.
+        if whole_blocks(&self.projection.borrow(), source)
+            && self.shows_exactly(&self.session.state(), source)
+        {
+            return self.select_exactly(source);
+        }
+        if !self.live.source.get() {
+            return Ok(());
+        }
+        // A new document opens at its start, unless a blank line is there.
+        let start = (anchor, head) == (0, 0)
+            && !self
+                .projection
+                .borrow()
+                .source
+                .trim_start_matches([' ', '\t'])
+                .starts_with('\n');
+        if start || self.session.state().selection().as_node().is_some() {
+            return Ok(());
+        }
+        self.live.engaged.set(true);
+        let rows = self.recorded_rows();
+        if !self.place(&mut self.projection.borrow_mut(), anchor, head, &rows) {
+            return Ok(());
+        }
+        self.select_exactly(source)?;
+        self.redraw(&self.session.state(), source, None);
+        Ok(())
+    }
+
+    fn select_exactly(&self, source: &ExternalSelections) -> Result<(), String> {
+        let current = self.native.snapshot()?;
+        let selected = self
+            .native
+            .select(current.revision, current.view_epoch, source.clone())?;
+        self.epoch.set(selected.view_epoch);
+        Ok(())
+    }
+
+    fn composing(&self) -> bool {
+        self.session.composing() || self.native.is_composing()
+    }
+
+    pub(super) fn current(&self) -> Option<ExternalSnapshot> {
+        self.native.snapshot().ok().filter(|current| {
+            current.revision == self.revision.get_untracked()
+                && current.view_epoch == self.epoch.get()
+        })
+    }
+
+    /// Shows the place of the Store's caret. True if the display changed.
+    pub(super) fn settle(&self) -> bool {
+        let live = &self.live;
+        if !live.engaged.get() || live.pressed.get() || live.busy.get() || self.composing() {
+            return false;
+        }
+        let Some(current) = self.current() else {
+            return false;
+        };
+        let state = self.session.state();
+        let Ok(mut projection) = self.projection.try_borrow_mut() else {
+            return false;
+        };
+        let text = self.session.is_editable()
+            && (state.selection().as_text().is_some() || state.selection().is_gap_cursor());
+        let place = match current.selections.ranges.as_slice() {
+            &[(anchor, head)] if text && !self.enters_formula(&state) => Some((anchor, head)),
+            _ => None,
+        };
+        if projection.doc != *state.doc()
+            || place.is_some_and(|(anchor, head)| projection.holds_focus(anchor, head))
+        {
+            return false;
+        }
+        let outside = projection.focused().map(|focus| focus.outside);
+        let rows = projection
+            .focused()
+            .map_or(Vec::new(), |focus| focus.rows.clone());
+        let shown =
+            place.is_some_and(|(anchor, head)| self.place(&mut projection, anchor, head, &rows));
+        if !shown && outside.is_none() {
+            return false;
+        }
+        if !shown {
+            projection.unfocus();
+        }
+        drop(projection);
+        self.redraw(&state, &current.selections, outside.as_ref());
+        true
+    }
+
+    /// `$$` at the start of a paragraph waits for its closing pair, escaped in
+    /// the source. It becomes a formula, which has an editor of its own.
+    fn enters_formula(&self, state: &EditorState) -> bool {
+        let head = state.selection().resolved_head();
+        head.depth > 0
+            && self.equation_prefix.get()
+                == Some((self.revision.get_untracked(), head.start(head.depth)))
+    }
+
+    /// Focuses the projection where this view shows more than the ordinary
+    /// display does.
+    pub(super) fn place(
+        &self,
+        p: &mut Projection,
+        anchor: usize,
+        head: usize,
+        rows: &[usize],
+    ) -> bool {
+        if !self.live.engaged.get() {
+            false
+        } else if self.live.source.get() {
+            p.show_source_at(anchor, head, rows)
+        } else {
+            anchor == head && p.show_blank_line_at(head, rows)
+        }
+    }
+
+    /// The current Store state keeps these rows for undo and redo.
+    pub(super) fn record_rows(&self, rows: &[usize]) {
+        let Some(token) = self.state_token() else {
+            return;
+        };
+        let mut recorded = self.live.rows.borrow_mut();
+        if rows.is_empty() {
+            recorded.remove(&token);
+        } else if recorded.insert(token, rows.to_vec()).is_none()
+            && recorded.len().is_multiple_of(64)
+        {
+            self.native.inspect(|store, view| {
+                if let Ok(view) = store.view(view)
+                    && let Ok(live) = store.retained_state_tokens(view.doc)
+                {
+                    *recorded = live
+                        .filter_map(|key| recorded.remove(&key).map(|rows| (key, rows)))
+                        .collect();
+                }
+            });
+        }
+    }
+
+    pub(super) fn recorded_rows(&self) -> Vec<usize> {
+        self.state_token()
+            .and_then(|token| self.live.rows.borrow().get(&token).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Returns to the ordinary display, for commands that work on it. The
+    /// Store's caret stays; the next `settle` shows its place again.
+    pub(super) fn plain(&self) {
+        let outside = self
+            .projection
+            .borrow()
+            .focused()
+            .map(|focus| focus.outside);
+        let Some(outside) = outside else { return };
+        let Some(current) = self.current() else {
+            return;
+        };
+        self.projection.borrow_mut().unfocus();
+        self.redraw(&self.session.state(), &current.selections, Some(&outside));
+    }
+
+    /// The state that commands work on: the ordinary display with the same
+    /// selection. The view itself does not change.
+    pub(super) fn plain_context<T>(
+        &self,
+        read: impl FnOnce(&EditorState, &Projection) -> T,
+    ) -> Option<T> {
+        let state = self.session.state();
+        {
+            let p = self.projection.try_borrow().ok()?;
+            if p.focused().is_none() {
+                return Some(read(&state, &p));
+            }
+        }
+        let mut p = self.projection.try_borrow_mut().ok()?;
+        let current = self.current()?;
+        p.plainly(|p| {
+            let mut config = EditorStateConfig::new(state.schema().clone())
+                .doc(p.doc.clone())
+                .plugins(state.plugins().to_vec());
+            if let Some(selection) = mode_selection(p, &current.selections) {
+                config = config.selection(selection);
+            }
+            let state = EditorState::create(config).ok()?;
+            Some(read(&state, p))
+        })
+    }
+
+    /// The caret's blank line, if only this view gives it a row.
+    pub(super) fn blank_without_row(&self) -> Option<usize> {
+        let mut p = self.projection.try_borrow_mut().ok()?;
+        let Place::Blank { line } = &p.focused()?.place else {
+            return None;
+        };
+        let at = line.start;
+        p.plainly(|p| p.rich_position(at).is_none()).then_some(at)
+    }
+
+    /// Before a command: the ordinary display, which has every place that a
+    /// command can change. `finish_command` shows the caret's place again.
+    pub(super) fn begin_command(&self) -> Result<(), String> {
+        if self.blank_without_row().is_some() {
+            return Err("光标在两段之间的空行上，请先输入文字再使用此命令；原文未变".into());
+        }
+        self.live.busy.set(true);
+        self.plain();
+        Ok(())
+    }
+
+    /// Runs an insertion that puts the ordinary display back by itself.
+    pub(super) fn finishing<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.live.busy.set(true);
+        let result = run();
+        self.finish_command();
+        result
+    }
+
+    pub(super) fn finish_command(&self) {
+        self.live.busy.set(false);
+        if self.live.source.get() {
+            self.live.engaged.set(true);
+        }
+        self.settle();
+    }
+
+    /// Markdown at the caret's blank line. The caret goes `back` bytes in
+    /// front of the end of what is written.
+    pub(super) fn write_on_blank(&self, markdown: &str, back: usize) -> Result<(), String> {
+        const STALE: &str = "光标位置已变化，请重试；原文未变";
+        let current = self.current().ok_or(STALE)?;
+        let &[(anchor, head)] = current.selections.ranges.as_slice() else {
+            return Err(STALE.into());
+        };
+        let reply = {
+            let p = self.projection.borrow();
+            if markdown.contains('\n') {
+                edit::paste(&p.source, Caret { anchor, head }, markdown)
+            } else {
+                edit::type_on_blank(&p.source, head, markdown)
+            }
+        };
+        match reply {
+            Ok(Outcome::Edit(mut plan)) => {
+                plan.caret = Caret::at(plan.caret.head - back);
+                self.commit_plan(&current, plan, InputKind::Structural)
+            }
+            Err(Decline::Refused(reason)) => Err(reason.into()),
+            _ => Err("此处不能保真插入该内容，原文未变".into()),
+        }
+    }
+
+    /// Publishes the projection's display. No source is written.
+    fn redraw(&self, old: &EditorState, source: &ExternalSelections, outside: Option<&Outside>) {
+        let mut projection = self.projection.borrow_mut();
+        let selection = kept(&projection, old.selection(), outside)
+            .or_else(|| parallel::restore(&projection, source))
+            .or_else(|| mode_selection(&projection, source));
+        let changed = shown(old, &mut projection).and_then(|mut tr| {
+            if let Some(selection) = selection {
+                tr.set_selection(selection);
+            }
+            Ok(tr)
+        });
+        let doc = projection.doc.clone();
+        drop(projection);
+        nsh_core::prelude::batch(|| self.publish_display(old, changed, doc));
+        self.lend_caret(&self.session.state(), source);
+    }
+
+    fn publish_display(
+        &self,
+        old: &EditorState,
+        changed: Result<Transaction, String>,
+        doc: nsh_base::rich_editor::model::Node,
+    ) {
+        self.display.update(|shown| *shown = shown.wrapping_add(1));
+        match changed.and_then(|tr| old.apply_transaction(tr).map_err(|error| error.to_string())) {
+            Ok((next, applied)) if *next.doc() == doc => self.session.commit(next, &applied),
+            result => {
+                if let Err(error) = result {
+                    log::warn!("rich display rebuilt: {error}");
+                }
+                let config = EditorStateConfig::new(old.schema().clone())
+                    .doc(doc)
+                    .plugins(old.plugins().to_vec());
+                match EditorState::create(config) {
+                    Ok(next) => self.session.update_state(next),
+                    Err(error) => log::error!("rich display lost: {error}"),
+                }
+            }
+        }
+    }
+
+    /// Notes whether the visible caret stands for another one in the Store.
+    pub(super) fn lend_caret(&self, state: &EditorState, source: &ExternalSelections) {
+        self.live.lent.set(!self.shows_exactly(state, source));
+    }
+
+    /// Before a change of the ordinary display: the Store's caret moves to
+    /// where the visible one was put.
+    pub(super) fn return_lent_caret(&self) -> Result<(), String> {
+        if self.live.lent.replace(false) {
+            self.activate()?;
+        }
+        Ok(())
+    }
+
+    /// Moves a change that was made beside the shown place to the ordinary
+    /// display. A change of the place itself has no counterpart there.
+    pub(super) fn carry(&self, tr: Transaction) -> Result<Transaction, String> {
+        let outside = self
+            .projection
+            .borrow()
+            .focused()
+            .map(|focus| focus.outside);
+        let Some(outside) = outside else {
+            return Ok(tr);
+        };
+        self.plain();
+        carried(&tr, &self.session.state(), outside)
+            .ok_or_else(|| "此处正显示源码，不能直接套用这个操作；原文未变".into())
+    }
+
+    fn key(&self, event: &KeyEvent) -> bool {
+        let modified = event.ctrl || event.mod_key || event.alt || event.meta;
+        match event.key.as_str() {
+            "Shift" | "Control" | "Alt" | "Meta" | "CapsLock" | "Process" | "Dead"
+            | "Unidentified" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home"
+            | "End" | "PageUp" | "PageDown" => return false,
+            // History belongs to the Store and restores its own caret.
+            "z" | "Z" | "y" | "Y" if modified => return false,
+            // The text itself arrives as text.
+            key if !modified && key.chars().count() == 1 => return false,
+            _ => {}
+        }
+        self.live.pressed.set(false);
+        if self.projection.borrow().focused().is_none() {
+            return false;
+        }
+        let command = match (event.key.as_str(), event.shift) {
+            ("Enter", false) => Some(Command::Enter),
+            ("Enter", true) => Some(Command::SoftBreak),
+            ("Backspace", _) => Some(Command::Backspace),
+            ("Delete", false) => Some(Command::Delete),
+            ("Tab", false) => Some(Command::Indent),
+            ("Tab", true) => Some(Command::Outdent),
+            _ => None,
+        };
+        let erases = matches!(command, Some(Command::Backspace | Command::Delete));
+        if let Some(command) = command
+            && self.slash.get_untracked().is_none()
+            && !(event.alt || event.meta)
+            && (!modified || erases)
+        {
+            match self.edit_source(command, modified) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(reason) => {
+                    self.status.set(reason);
+                    return true;
+                }
+            }
+        }
+        self.plain();
+        false
+    }
+
+    /// A structural key, or the deletion of shown source text.
+    fn edit_source(&self, command: Command, word: bool) -> Result<bool, String> {
+        let Some(current) = self.current() else {
+            return Ok(false);
+        };
+        let &[(anchor, head)] = current.selections.ranges.as_slice() else {
+            return Ok(false);
+        };
+        let caret = Caret { anchor, head };
+        if !word {
+            let outcome = {
+                let p = self.projection.borrow();
+                let rows = p.rows_around(head);
+                match p.focused().map(|focus| &focus.place) {
+                    Some(Place::Leaf {
+                        kind: Kind::Code { .. } | Kind::Html,
+                        lines,
+                    }) => edit::run_verbatim(&p.source, lines, caret, command),
+                    _ => edit::run(&p.source, caret, command, self.settings(&rows)),
+                }
+            };
+            match outcome {
+                Ok(Outcome::Edit(plan)) => {
+                    self.commit_plan(&current, plan, InputKind::Structural)?;
+                    return Ok(true);
+                }
+                Ok(Outcome::Select(caret)) => {
+                    self.select_source(&current, caret)?;
+                    return Ok(true);
+                }
+                Err(Decline::NotMine) => {}
+                Err(Decline::Refused(reason)) => return Err(reason.into()),
+            }
+        }
+        let backward = match command {
+            Command::Backspace => true,
+            Command::Delete => false,
+            _ => return Ok(false),
+        };
+        let range = {
+            let p = self.projection.borrow();
+            erased(&p, caret, backward, word)
+        };
+        let Some(range) = range else {
+            return Ok(false);
+        };
+        let plan = Plan {
+            caret: Caret::at(range.start),
+            edits: vec![(range, String::new())],
+        };
+        self.commit_plan(&current, plan, InputKind::Typing)?;
+        Ok(true)
+    }
+
+    /// Text that belongs to a place only this display has, or that replaces a
+    /// list selected as one object. Other text takes the ordinary way.
+    fn typed(&self, text: &str, composed: bool) -> bool {
+        let Some(current) = self.current() else {
+            return false;
+        };
+        let &[(anchor, head)] = current.selections.ranges.as_slice() else {
+            return false;
+        };
+        let caret = Caret { anchor, head };
+        let place = self
+            .projection
+            .borrow()
+            .focused()
+            .map(|focus| focus.place.clone());
+        let reply = {
+            let p = self.projection.borrow();
+            match &place {
+                Some(Place::Blank { .. }) if caret.empty() => {
+                    if self.live.source.get() {
+                        edit::type_on_blank(&p.source, head, text)
+                    } else {
+                        let state = self.session.state();
+                        let marks = state.stored_marks().unwrap_or_default();
+                        let (written, behind) = ordinary_spelling(p.doc.ty().schema(), text, marks);
+                        type_behind(&p.source, head, &written, behind)
+                    }
+                }
+                Some(Place::Leaf { kind, .. }) => {
+                    let opened = if caret.empty() && matches!(kind, Kind::Paragraph) {
+                        edit::open_block(&p.source, head, text)
+                    } else {
+                        Err(Decline::NotMine)
+                    };
+                    match opened {
+                        // A formula has an editor of its own.
+                        Ok(_) if text == "$" => Err(Decline::NotMine),
+                        Ok(opened) => Ok(opened),
+                        Err(_) => Ok(typed_in_leaf(&p.source, kind, caret, text)),
+                    }
+                }
+                None if whole_blocks(&p, &current.selections) => {
+                    edit::type_over(&p.source, caret, text)
+                }
+                // A row that touches other text needs a separator first.
+                None if caret.empty() && p.crowded_row(head) => {
+                    let state = self.session.state();
+                    let marks = state.stored_marks().unwrap_or_default();
+                    let (written, behind) = ordinary_spelling(p.doc.ty().schema(), text, marks);
+                    type_behind(&p.source, head, &written, behind)
+                }
+                None if caret.empty() => {
+                    let state = self.session.state();
+                    let at = if behind_blanks(&p, &state, head) {
+                        Some(head)
+                    } else {
+                        before_blanks(&p, &state, head, text)
+                    };
+                    at.ok_or(Decline::NotMine).map(|at| {
+                        Outcome::Edit(Plan {
+                            caret: Caret::at(at + text.len()),
+                            edits: vec![(at..at, text.to_owned())],
+                        })
+                    })
+                }
+                _ => Err(Decline::NotMine),
+            }
+        };
+        let plan = match reply {
+            Ok(Outcome::Edit(plan)) => plan,
+            Ok(Outcome::Select(_)) | Err(Decline::NotMine) => {
+                self.plain();
+                return false;
+            }
+            Err(Decline::Refused(reason)) => {
+                self.status.set(reason.into());
+                return true;
+            }
+        };
+        let literal_tag = matches!(plan.edits.as_slice(), [(_, text)] if text.ends_with("\\#"));
+        let kind = if composed {
+            InputKind::ImeCommit
+        } else {
+            InputKind::Typing
+        };
+        if let Err(error) = self.commit_plan(&current, plan, kind) {
+            self.status.set(error);
+            return true;
+        }
+        if literal_tag && text == "#" && !self.live.source.get() {
+            let head = self.session.state().selection().head();
+            self.pending_tag
+                .set(Some((self.revision.get_untracked(), head)));
+        }
+        slash::follow_typed(self, text);
+        true
+    }
+}
+
+impl ModeGate {
+    /// The document without the caret's own display, as a fresh import has it.
+    #[cfg(all(test, windows))]
+    pub(crate) fn plain_model(&self) -> nsh_base::rich_editor::model::Node {
+        let active = self.active.borrow();
+        let owner = active.as_ref().expect("a rich view");
+        let state = owner.session.state();
+        let projection = owner.projection.borrow();
+        assert_eq!(
+            &projection.doc,
+            state.doc(),
+            "the view shows its projection"
+        );
+        projection.plain_doc().clone()
+    }
+
+    /// The selection in that document.
+    #[cfg(all(test, windows))]
+    pub(crate) fn plain_selection(&self) -> (usize, usize) {
+        let owner = self.active.borrow().as_ref().expect("a rich view").clone();
+        owner
+            .plain_context(|state, _| (state.selection().anchor(), state.selection().head()))
+            .expect("a current rich view")
+    }
+
+    /// Runs a command on the ordinary display. The place at the caret shows
+    /// its source again when the command is complete.
+    pub(crate) fn command<T>(&self, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let owner = self.active.borrow().as_ref().cloned();
+        let Some(owner) = owner.filter(|_| self.rich_mode.get_untracked()) else {
+            return run();
+        };
+        owner.begin_command()?;
+        let result = run();
+        owner.finish_command();
+        result
+    }
+
+    /// Before a panel opens: the ordinary display stays until the next input,
+    /// so that the positions the panel remembers keep their meaning.
+    pub(crate) fn show_plain(&self) -> Result<(), String> {
+        let owner = self.active.borrow().as_ref().cloned();
+        let Some(owner) = owner.filter(|_| self.rich_mode.get_untracked()) else {
+            return Ok(());
+        };
+        owner.begin_command()?;
+        owner.live.busy.set(false);
+        owner.live.engaged.set(false);
+        Ok(())
+    }
+
+    /// The state and projection that a command would work on.
+    pub(crate) fn plain_context<T>(
+        &self,
+        revision: u64,
+        read: impl FnOnce(&EditorState, &Projection) -> T,
+    ) -> Option<T> {
+        let owner = self.active.borrow().as_ref().cloned()?;
+        (owner.track() == revision)
+            .then(|| owner.plain_context(read))
+            .flatten()
+    }
+
+    /// Tab and Shift+Tab of the toolbar. `None` if the caret is not in a list
+    /// that the source engine knows.
+    pub(crate) fn move_items(&self, outdent: bool) -> Result<Option<bool>, String> {
+        let owner = self.active.borrow().as_ref().cloned();
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let command = if outdent {
+            Command::Outdent
+        } else {
+            Command::Indent
+        };
+        let revision = owner.revision.get_untracked();
+        let done = if owner.projection.borrow().focused().is_some() {
+            owner.edit_source(command, false)?
+        } else {
+            owner.try_structural(&owner.session.state(), command)?
+        };
+        owner.settle();
+        Ok(done.then(|| owner.revision.get_untracked() != revision))
+    }
+
+    /// Whether the leaf at the caret is shown as its source.
+    pub(crate) fn set_live_source(&self, on: bool) {
+        self.live_source.set(on);
+        if let Some(owner) = self.active.borrow().as_ref() {
+            owner.set_live_source(on);
+        }
+    }
+}
+
+impl ModeGate {
+    /// Whether a code block keeps empty rows where its fences would show, so
+    /// that nothing moves when they do.
+    pub(crate) fn reserves_fences(&self, code: &nsh_base::rich_editor::model::Node) -> bool {
+        self.live_source.get()
+            && self.active.borrow().as_ref().is_some_and(|owner| {
+                owner
+                    .projection
+                    .try_borrow()
+                    .is_ok_and(|p| p.hides_fences(code))
+            })
+    }
+
+    pub(crate) fn live_source(&self) -> bool {
+        self.live_source.get()
+    }
+}
+
+impl RichOwner {
+    pub(super) fn live_source(&self) -> bool {
+        self.live.source.get()
+    }
+
+    pub(super) fn set_live_source(&self, on: bool) {
+        if self.live.source.replace(on) != on {
+            self.plain();
+            self.settle();
+        }
+    }
+}
+
+/// A selection of nodes keeps its nodes when only the place changed.
+fn kept(p: &Projection, selection: &Selection, outside: Option<&Outside>) -> Option<Selection> {
+    let outside = outside?;
+    if selection.as_node().is_some() {
+        let at = outside.plain(selection.from())?;
+        let node = p.doc.node_at(at)?;
+        return (node == *selection.as_node()?.node()).then(|| NodeSelection::create(&p.doc, at));
+    }
+    if let Some(cells) = selection.as_custom::<CellSelection>() {
+        return CellSelection::create(
+            &p.doc,
+            outside.plain(cells.anchor_cell().pos)?,
+            Some(outside.plain(cells.head_cell().pos)?),
+        );
+    }
+    None
+}
+
+struct Carry<'a> {
+    outside: &'a Outside,
+    lost: Cell<bool>,
+}
+
+impl Mappable for Carry<'_> {
+    fn map(&self, pos: usize, _: i8) -> usize {
+        self.outside.plain(pos).unwrap_or_else(|| {
+            self.lost.set(true);
+            self.outside.before
+        })
+    }
+
+    fn map_result(&self, pos: usize, assoc: i8) -> MapResult {
+        StepMap::empty().map_result(self.map(pos, assoc), assoc)
+    }
+}
+
+fn carried(tr: &Transaction, plain: &EditorState, mut outside: Outside) -> Option<Transaction> {
+    let mut next = plain.tr();
+    for step in &tr.steps {
+        let carry = Carry {
+            outside: &outside,
+            lost: Cell::new(false),
+        };
+        let moved = step.map(&carry)?;
+        if carry.lost.get() {
+            return None;
+        }
+        let (shown, plain) = (step.get_map(), moved.get_map());
+        next.step(moved).ok()?;
+        if outside.before != usize::MAX {
+            outside = Outside {
+                before: shown.map(outside.before, -1),
+                shown: shown.map(outside.shown, 1),
+                plain: plain.map(outside.plain, 1),
+            };
+        }
+    }
+    if tr.selection_set() {
+        let selection = tr.selection();
+        let (anchor, head) = (
+            outside.plain(selection.anchor())?,
+            outside.plain(selection.head())?,
+        );
+        let selection = if selection.as_node().is_some() {
+            NodeSelection::create(next.doc(), outside.plain(selection.from())?)
+        } else if let Some(cells) = selection.as_custom::<CellSelection>() {
+            CellSelection::create(
+                next.doc(),
+                outside.plain(cells.anchor_cell().pos)?,
+                Some(outside.plain(cells.head_cell().pos)?),
+            )?
+        } else {
+            TextSelection::create(next.doc(), anchor, Some(head))
+        };
+        next.set_selection(selection);
+    }
+    for (key, value) in tr.meta_entries() {
+        next.set_meta(key, value.clone());
+    }
+    if let Some(origin) = tr.origin() {
+        next.set_origin(origin.clone());
+    }
+    if tr.scrolled_into_view() {
+        next.scroll_into_view();
+    }
+    Some(next)
+}
+
+/// What a deletion key removes from the shown source: the selection, one
+/// character, or a word. Between two lines it removes the break, together
+/// with the container markers of the second line.
+fn erased(p: &Projection, caret: Caret, backward: bool, word: bool) -> Option<Range<usize>> {
+    let Place::Leaf { lines, .. } = &p.focused()?.place else {
+        return None;
+    };
+    if !caret.empty() {
+        return Some(caret.range());
+    }
+    let at = caret.head;
+    let i = lines
+        .iter()
+        .position(|line| line.start <= at && at <= line.end)?;
+    let line = lines[i].clone();
+    if backward {
+        if at == line.start {
+            return Some(lines.get(i.checked_sub(1)?)?.end..at);
+        }
+        let text = p.source.get(line.start..at)?;
+        let kept = if word {
+            text.trim_end()
+                .split_word_bound_indices()
+                .next_back()
+                .map_or(0, |(start, _)| start)
+        } else {
+            text.grapheme_indices(true).next_back()?.0
+        };
+        Some(line.start + kept..at)
+    } else {
+        if at == line.end {
+            return Some(at..lines.get(i + 1)?.start);
+        }
+        let text = p.source.get(at..line.end)?;
+        let gone = if word {
+            let lead = text.len() - text.trim_start().len();
+            lead + text[lead..].split_word_bounds().next().map_or(0, str::len)
+        } else {
+            text.graphemes(true).next()?.len()
+        };
+        Some(at..at + gone)
+    }
+}
+
+/// Text typed into source that is shown as source.
+fn typed_in_leaf(source: &str, kind: &Kind, caret: Caret, text: &str) -> Outcome {
+    let range = caret.range();
+    let mut written = String::with_capacity(text.len() + 1);
+    match kind {
+        // A bar would end the cell; the user typed a character of its text.
+        Kind::Table => {
+            for ch in text.chars() {
+                let slashes = source[..range.start]
+                    .bytes()
+                    .chain(written.bytes())
+                    .rev()
+                    .take_while(|&byte| byte == b'\\')
+                    .count();
+                if ch == '|' && slashes % 2 == 0 {
+                    written.push('\\');
+                }
+                written.push(ch);
+            }
+        }
+        // Text right behind a marker needs the blank that ends the marker.
+        Kind::Item
+            if !source[..range.start].ends_with([' ', '\t']) && !text.starts_with([' ', '\t']) =>
+        {
+            written.push(' ');
+            written.push_str(text);
+        }
+        _ => written.push_str(text),
+    }
+    Outcome::Edit(Plan {
+        caret: Caret::at(range.start + written.len()),
+        edits: vec![(range, written)],
+    })
+}
+
+/// Writes on a blank line, with the caret in front of the last bytes.
+fn type_behind(source: &str, at: usize, written: &str, behind: usize) -> edit::Reply {
+    edit::type_on_blank(source, at, written).map(|reply| match reply {
+        Outcome::Edit(mut plan) => {
+            plan.caret = Caret::at(plan.caret.head - behind);
+            Outcome::Edit(plan)
+        }
+        select => select,
+    })
+}
+
+/// How ordinary typing writes this text at the start of a paragraph: what
+/// would read as markup there is escaped, and stored marks get delimiters.
+/// Also returns how many of the last bytes only close such a mark.
+fn ordinary_spelling(schema: &Schema, text: &str, marks: &[Mark]) -> (String, usize) {
+    let spell = || {
+        let p = Projection::parse_session(schema, String::new(), Vec::new(), None).ok()?;
+        let config = EditorStateConfig::new(schema.clone()).doc(p.doc.clone());
+        let state = EditorState::create(config).ok()?;
+        let mut tr = state.tr();
+        tr.ensure_marks(marks.to_vec());
+        tr.insert_text(text, Some(1), Some(1));
+        let (next, applied) = state.apply_transaction(tr).ok()?;
+        let edits = p.transaction_edits(next.doc(), &applied).ok()?;
+        let mut written = String::new();
+        for (range, text) in edits.iter().rev() {
+            written.replace_range(range.clone(), text);
+        }
+        let behind = if marks.is_empty() {
+            0
+        } else {
+            let shown = Projection::parse_live(next.doc(), written.clone()).ok()?;
+            let end = 1 + text.chars().map(char::len_utf16).sum::<usize>();
+            written.len() - shown.source_position(end)?
+        };
+        Some((written, behind))
+    };
+    let plain = marks.is_empty() && text.chars().all(char::is_alphabetic);
+    if plain || text.trim().is_empty() {
+        return (text.to_owned(), 0);
+    }
+    spell().unwrap_or_else(|| (text.to_owned(), 0))
+}

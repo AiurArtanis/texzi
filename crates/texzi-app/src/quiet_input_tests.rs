@@ -1,6 +1,7 @@
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
 pub(crate) mod clipboard;
 mod feedback;
+mod issues_080;
 mod parity;
 mod reference_syntax;
 mod replace_paste;
@@ -32,6 +33,7 @@ static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static INITIAL_RANGE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FILE: RefCell<PathBuf> = RefCell::default();
     static ACTION: RefCell<Option<Box<dyn FnOnce(&NativeView, &ModeGate)>>> = RefCell::default();
 }
@@ -48,6 +50,7 @@ impl Drop for FixtureFile {
 fn QuietWorkbench() -> impl IntoElement {
     let source = FILE.with(|p| NativeView::open_file(&p.borrow()).unwrap());
     let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.set_live_source(LIVE.get());
     if let Some(range) = INITIAL_RANGE.take() {
         let snap = source.snapshot().unwrap();
         source
@@ -83,6 +86,43 @@ fn record_historical_disk(stage: &str, path: &Path) {
             serde_json::json!({"stage": stage, "state": {"disk": disk}})
         );
     }
+}
+
+thread_local! {
+    static COPIED: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// Text and HTML that Ctrl+C puts on the clipboard for a marked selection.
+pub(crate) fn copied(source: &str, eol: &str) -> (String, String) {
+    run_case(
+        &serde_json::json!({"id":"copied","source":source,"key":"copied"}),
+        eol,
+    );
+    COPIED.take().unwrap()
+}
+
+/// A source with `|` at the caret, or `‹` and `›` around the selection.
+pub(crate) fn marked(text: &str) -> (String, (usize, usize)) {
+    match text.find('‹') {
+        Some(start) => {
+            let raw = text.replace('‹', "");
+            let end = raw.find('›').unwrap();
+            (raw.replace('›', ""), (start, end))
+        }
+        None => {
+            let at = text.find('|').unwrap();
+            (text.replacen('|', "", 1), (at, at))
+        }
+    }
+}
+
+/// The same for "copy as Markdown" of a whole document.
+pub(crate) fn copied_as_markdown(source: &str, eol: &str) -> (String, String) {
+    run_case(
+        &serde_json::json!({"id":"copied","source":source,"caretByte":0,"switchFromSource":true,"key":"copied","markdown":true}),
+        eol,
+    );
+    COPIED.take().unwrap()
 }
 
 fn run(id: &str, eol: &str) {
@@ -161,6 +201,7 @@ pub(crate) fn run_observed_case(
     );
     let _runtime = rt.enter();
     let switch = case["switchFromSource"] == true;
+    LIVE.set(case["live"] == true);
     let reverse_selection = case["reverseSelection"] == true;
     INITIAL_RANGE.set(switch.then_some(if reverse_selection {
         (end, byte)
@@ -230,6 +271,7 @@ pub(crate) fn run_observed_case(
         .cloned();
     let copy_node = case.get("copyNode").cloned();
     let spacing = case["autoCjkSpacing"].as_bool();
+    let tab_width = case["tabWidth"].as_u64();
     let trigger = case["slashTrigger"]
         .as_str()
         .map(crate::rich_owner::SlashTrigger::from_setting);
@@ -239,6 +281,9 @@ pub(crate) fn run_observed_case(
         }
         if let Some(trigger) = trigger {
             gate.set_slash_trigger(trigger);
+        }
+        if let Some(width) = tab_width {
+            gate.set_tab_width(width as usize);
         }
         let session = gate.session();
         let state = session.state();
@@ -296,7 +341,10 @@ pub(crate) fn run_observed_case(
         };
     }
     if case.get("steps").is_some() {
-        let exact_keys = case["exactKeySequence"] == true;
+        let exact_keys = case["exactKeySequence"] == true
+            || case["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|step| step.get("source").is_some()));
         let mut sink_value = String::new();
         let mut step = 0;
         parity::replay(case, &file, eol, &original, |command| {
@@ -311,6 +359,14 @@ pub(crate) fn run_observed_case(
                 Command::Slash(args) => {
                     owner!(move |_: &NativeView, g: &ModeGate| {
                         crate::rich_owner::test_slash_action(g, &args)
+                    });
+                }
+                Command::Run(id) => {
+                    let id = id.to_owned();
+                    owner!(move |source: &NativeView, g: &ModeGate| {
+                        if let Err(error) = crate::rich_commands::run(g, source, &id, true) {
+                            g.status.set(error);
+                        }
                     });
                 }
                 Command::Note(id) => {
@@ -501,6 +557,13 @@ pub(crate) fn run_observed_case(
             case["clipboard"].as_str().unwrap()
         );
         assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+        return;
+    } else if case["key"] == "copied" {
+        COPIED.set(Some(if case["markdown"] == true {
+            (clipboard::markdown(&mut core, &keys), String::new())
+        } else {
+            clipboard::selection(&mut core, &keys)
+        }));
         return;
     } else if case["key"] == "copy-markdown" {
         let before = owner!(|s: &NativeView, g: &ModeGate| parity::observe(s, g));

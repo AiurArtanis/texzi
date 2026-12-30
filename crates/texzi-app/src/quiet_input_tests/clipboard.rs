@@ -81,6 +81,15 @@ pub(super) fn copy_cells(core: &mut Core<ApproxTextEngine>, keys: &Keymap) -> (S
     (item.text, html)
 }
 
+pub(super) fn selection(core: &mut Core<ApproxTextEngine>, keys: &Keymap) -> (String, String) {
+    press(core, keys, "ctrl+c");
+    let item = command(core, |cmd| match cmd {
+        Command::SetClipboardItem(item) => Some(item),
+        _ => None,
+    });
+    (item.text, item.html.unwrap_or_default())
+}
+
 pub(super) fn copy(
     core: &mut Core<ApproxTextEngine>,
     keys: &Arc<Keymap>,

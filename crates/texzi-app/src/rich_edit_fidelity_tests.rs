@@ -638,10 +638,8 @@ fn e02_paste_with_interior_and_trailing_ascii_spaces() {
     let mut pad = Workpad::new("## H2");
     pad.key("end");
     pad.paste(" 甲 乙 ");
-    assert_eq!(
-        pad.sample("pasted heading with pending tail").blocks[0].1,
-        "H2 甲 乙 "
-    );
+    // #60: the blank is in the source as it is. Text goes on behind it.
+    assert_eq!(pad.sample("pasted heading").raw, "## H2 甲 乙 ");
     pad.type_chars("新");
     assert_eq!(pad.save_and_reopen(), "## H2 甲 乙 新".as_bytes());
 }

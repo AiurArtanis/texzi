@@ -109,6 +109,8 @@ impl RichOwner {
         tr.set_selection(NodeSelection::create(state.doc(), pos));
         self.dispatch(&self.session, tr)?;
         self.native.fence();
+        // The ordinary display is back, now that the formula is selected.
+        let pos = self.session.state().selection().from();
         self.equation_serial.set(serial);
         self.equation.set(Some(Form {
             field: EquationEditor {
@@ -159,7 +161,7 @@ impl ModeGate {
             return None;
         }
         let active = self.active.borrow().clone()?;
-        active.revision.get();
+        active.track();
         active.native.track();
         let form = active.equation.get()?;
         active
@@ -174,7 +176,7 @@ impl ModeGate {
         let Some(owner) = self.active.borrow().clone() else {
             return false;
         };
-        owner.revision.get();
+        owner.track();
         let mut found = false;
         owner
             .session
@@ -194,7 +196,7 @@ impl ModeGate {
         let Some(owner) = self.active.borrow().clone() else {
             return Vec::new();
         };
-        let revision = owner.revision.get();
+        let revision = owner.track();
         let state = owner.session.state();
         let limit = state.doc().content().size();
         let from = visible.start.saturating_sub(1).min(limit);

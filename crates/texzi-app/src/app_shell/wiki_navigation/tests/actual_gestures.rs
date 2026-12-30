@@ -334,43 +334,37 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
             left,
         } = MOUNTED.with(|slot| slot.take().expect("rendered workbench"));
         let source = origin.clone();
-        let (session, alias, outside, tabs_before) =
-            in_workbench(&mut core, &shell, move |shell| {
-                let snapshot = source.source.snapshot().unwrap();
-                let text = snapshot.rope.to_string();
-                let alias = text.find("Wiki 别名").unwrap() + 1;
-                assert_eq!(snapshot.selections.ranges, [(alias, alias)]);
-                let (alias, outside) = source
-                    .gate
-                    .with_visible_projection(snapshot.revision, |projection| {
-                        (
-                            projection.rich_position(alias).unwrap(),
-                            projection
-                                .rich_position(text.find("普通正文").unwrap() + "普".len())
-                                .unwrap(),
-                        )
-                    })
-                    .unwrap();
-                let session = source.gate.session();
-                let state = session.state();
-                assert_eq!(state.selection().head(), alias);
-                source
-                    .gate
-                    .with_visible_projection(snapshot.revision, |projection| {
-                        let (range, link) = projection
-                            .wiki_at(state.doc(), alias)
-                            .expect("the live rich projection recognizes the reported Wiki alias");
-                        assert_eq!(link.label(), "Wiki 别名");
-                        assert!(range.contains(&alias));
-                    })
-                    .expect("current rich projection");
-                source
-                    .rich_reference
-                    .api::<RichEditorApi>()
-                    .expect("rich editor mounted")
-                    .focus();
-                (session, alias, outside, listed(shell))
-            });
+        let (session, tabs_before) = in_workbench(&mut core, &shell, move |shell| {
+            let snapshot = source.source.snapshot().unwrap();
+            let text = snapshot.rope.to_string();
+            let alias = text.find("Wiki 别名").unwrap() + 1;
+            assert_eq!(snapshot.selections.ranges, [(alias, alias)]);
+            let alias = source
+                .gate
+                .with_visible_projection(snapshot.revision, |projection| {
+                    projection.rich_position(alias).unwrap()
+                })
+                .unwrap();
+            let session = source.gate.session();
+            let state = session.state();
+            assert_eq!(state.selection().head(), alias);
+            source
+                .gate
+                .with_visible_projection(snapshot.revision, |projection| {
+                    let (range, link) = projection
+                        .wiki_at(state.doc(), alias)
+                        .expect("the live rich projection recognizes the reported Wiki alias");
+                    assert_eq!(link.label(), "Wiki 别名");
+                    assert!(range.contains(&alias));
+                })
+                .expect("current rich projection");
+            source
+                .rich_reference
+                .api::<RichEditorApi>()
+                .expect("rich editor mounted")
+                .focus();
+            (session, listed(shell))
+        });
         events.settle(&mut core);
         let focused = events
             .focus
@@ -434,14 +428,30 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
                     events.rich_contents
                 );
             };
-            for (position, ctrl) in [(outside, true), (alias, false)] {
+            // #330: the paragraph at the caret shows its source, so a click
+            // elsewhere moves the text of both.
+            let glyph = |core: &mut Core<DWriteTextEngine>, label: &'static str| {
+                let origin = origin.clone();
+                in_workbench(core, &shell, move |_| {
+                    let snapshot = origin.source.snapshot().unwrap();
+                    let text = snapshot.rope.to_string();
+                    let at = text.find(label).unwrap() + label.chars().next().unwrap().len_utf8();
+                    let position = origin
+                        .gate
+                        .with_visible_projection(snapshot.revision, |p| p.rich_position(at));
+                    position.flatten().expect("a visible glyph")
+                })
+            };
+            for (label, ctrl) in [("普通正文", true), ("Wiki 别名", false)] {
+                let position = glyph(&mut core, label);
                 let press = glyph_press(&session, position, ctrl);
                 alias_click(&mut core, content, &press, true);
                 alias_click(&mut core, content, &press, false);
                 events.settle(&mut core);
                 still_origin(&mut core);
             }
-            let press = glyph_press(&session, alias, true);
+            let position = glyph(&mut core, "Wiki 别名");
+            let press = glyph_press(&session, position, true);
             alias_click(&mut core, content, &press, true);
             events.settle(&mut core);
             still_origin(&mut core);

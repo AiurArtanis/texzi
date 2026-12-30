@@ -196,10 +196,17 @@ impl Siblings {
     }
 }
 
+/// Whether the selected blocks have a neighbour to change places with.
+pub(crate) fn blocks_can_move(state: &EditorState, p: &Projection, down: bool) -> bool {
+    Siblings::for_state(state, p, down).is_some()
+}
+
 impl RichOwner {
     pub(crate) fn can_move_quiet_blocks(&self, down: bool) -> bool {
         !self.native.is_composing()
-            && Siblings::for_state(&self.session.state(), &self.projection.borrow(), down).is_some()
+            && self
+                .plain_context(|state, p| blocks_can_move(state, p, down))
+                .unwrap_or(false)
     }
 
     pub(crate) fn move_quiet_blocks(&self, down: bool) -> Result<bool, String> {

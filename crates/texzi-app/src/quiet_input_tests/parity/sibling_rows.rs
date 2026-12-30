@@ -16,9 +16,9 @@ fn heading_space_opens_an_empty_item_at_the_marker() {
                 &json!({
                     "id":"160-heading-space", "source":format!("## 示例标题|{tail}"), "bom":true,"requiresEdit":true,
                     "steps":[{"key":"enter"},{"key":"enter"},
-                        {"text":"-", "raw":format!("## 示例标题\n\n\n\n\\-{tail}"), "path":"doc/paragraph"},
+                        {"text":"-", "raw":format!("## 示例标题\n\n\n\\-{tail}"), "path":"doc/paragraph"},
                         {"text":" ", "path":"doc/bulletList/listItem/paragraph","textContent":"","offset":0}],
-                    "final":format!("## 示例标题\n\n\n\n- {tail}")
+                    "final":format!("## 示例标题\n\n\n- {tail}")
                 }),
                 eol,
             );

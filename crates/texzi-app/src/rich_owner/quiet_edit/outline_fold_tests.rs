@@ -909,7 +909,7 @@ fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
 fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
     let long = "例文".repeat(55);
     let start = format!("\u{feff}## 示例标题\r\n\r\n- Next {long} End\r\n- More\r\n");
-    let edited = start.replacen("\r\n", "\r\n\r\n\r\n\r\n- \r\n", 1);
+    let edited = start.replacen("\r\n", "\r\n\r\n\r\n- \r\n", 1);
     with_doc(&start, |w| {
         let first = w.position("示例标题") + 4;
         w.place(first, first);
@@ -943,7 +943,7 @@ fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
         // ordinal). Both ends of the wrapped line belong to the same item.
         let next = u32::try_from(a - 2).unwrap();
         let more = u32::try_from(w.position("More") - 2).unwrap();
-        assert_eq!(marks, [(0, 1), (6, 3), (9, 5), (next, 7), (more, 8)]);
+        assert_eq!(marks, [(0, 1), (6, 2), (9, 4), (next, 6), (more, 7)]);
         assert!((next..more).contains(&u32::try_from(b).unwrap()));
         assert_eq!(w.save(), edited.as_bytes());
     });

@@ -4875,7 +4875,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         spacing_gate.set_slash_trigger(crate::rich_owner::SlashTrigger::from_setting(
             trigger.as_str().unwrap_or_default(),
         ));
+        spacing_gate.set_live_source(true);
     });
+    let widths = s.clone();
+    let tab_gate = doc.gate.clone();
+    effect(move || tab_gate.set_tab_width(widths.tab_display_width() as usize));
     let history_shell = Rc::downgrade(&s);
     let history_doc = Rc::downgrade(&doc);
     doc.gate.bind_history_pane(s.owner, move || {

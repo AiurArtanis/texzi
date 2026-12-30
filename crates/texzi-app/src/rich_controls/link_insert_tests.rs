@@ -187,9 +187,10 @@ fn new_link_over_plain_selection_keeps_escaped_entity_unicode_original_bytes_and
             (9, 16)
         );
         // Store selections are UTF8 byte offsets in BOM-free/LF-normalized
-        // Source. At the shared inline boundary the existing right bias maps
-        // the head to the following ` tail`, after the complete link syntax.
-        assert_eq!(rich.snapshot().unwrap().selections.ranges, vec![(9, 61)]);
+        // Source. #325: a selection of the label ends with its last character,
+        // not behind the closing bracket and the target.
+        let end = 9 + "甲\\* &amp; 🚀".len();
+        assert_eq!(rich.snapshot().unwrap().selections.ranges, [(9, end)]);
         roundtrip(&source, &rich, &gate, &initial, &expected);
     });
 }
