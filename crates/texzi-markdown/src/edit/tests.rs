@@ -874,3 +874,27 @@ fn the_content_of_a_code_block_is_between_its_fences() {
         assert_eq!(&text[inside_fences(text, &lines)], inside, "{text:?}");
     }
 }
+
+#[test]
+fn the_line_that_an_item_left_behind_goes_with_the_next_key() {
+    check(
+        Command::Backspace,
+        &[
+            ("- A\n|\n- C", "- A|\n- C"),
+            (
+                "1. A\n   1. B\n|\n   3. C\n2. D",
+                "1. A\n   1. B|\n   3. C\n2. D",
+            ),
+            ("> - A\n> |\n> - C", "> - A|\n> - C"),
+            // Text needs its separator, in an item as well.
+            ("- A\n\n  B\n|\n  C", "select - A\n\n  B|\n\n  C"),
+            ("A\n|\nB", "select A|\n\nB"),
+            ("# H\n|\nB", "select # H|\n\nB"),
+            ("- A\n|\nB", "select - A|\n\nB"),
+        ],
+    );
+    check(
+        Command::Delete,
+        &[("- A\n|\n- C", "- A\n- |C"), ("A\n|\nB", "select A\n\n|B")],
+    );
+}

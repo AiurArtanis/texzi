@@ -190,7 +190,14 @@ pub(super) fn backspace(doc: &Document, at: usize, kept: &[usize]) -> Reply {
     {
         // The last separator of two blocks stays.
         if gap.current == 0 {
-            return Ok(Outcome::Select(Caret::at(text_end(doc, above))));
+            let caret = Caret::at(text_end(doc, above));
+            return Ok(match between_items(doc, above..range.end) {
+                Some(edit) => Outcome::Edit(Plan {
+                    edits: vec![edit],
+                    caret,
+                }),
+                None => Outcome::Select(caret),
+            });
         }
         range = above..gap.lines[gap.current - 1].end;
     }
@@ -217,11 +224,17 @@ pub(super) fn delete(doc: &Document, at: usize, kept: &[usize]) -> Reply {
     let Some(below) = gap.below else {
         return Err(Decline::NotMine);
     };
-    let text = content_or_text(source, below);
+    let text = text_start(doc, below);
     let from = line_start(source, at);
     let to = if gap.above.is_some() && gap.current == 0 {
         if gap.lines.len() == 1 {
-            return Ok(Outcome::Select(Caret::at(text)));
+            return Ok(match between_items(doc, from..below) {
+                Some((range, _)) => Outcome::Edit(Plan {
+                    caret: Caret::at(text - range.len()),
+                    edits: vec![(range, String::new())],
+                }),
+                None => Outcome::Select(Caret::at(text)),
+            });
         }
         // One separator stays between the two blocks.
         line_start(source, below - 1)
@@ -232,6 +245,19 @@ pub(super) fn delete(doc: &Document, at: usize, kept: &[usize]) -> Reply {
         edits: vec![(from..to, String::new())],
         caret: Caret::at(text - (to - from)),
     }))
+}
+
+/// Items need no line between them. The one that an item left behind when its
+/// marker went can go too, if the list then still has the same items.
+fn between_items(doc: &Document, range: Range<usize>) -> Option<(Range<usize>, String)> {
+    (1..doc.blocks.len()).find(|&i| {
+        matches!(doc.blocks[i].kind, Kind::List { .. })
+            && doc.blocks[i].span.start < range.start
+            && doc.last_line_end(i) > range.end
+    })?;
+    let edit = (range, String::new());
+    let without = super::splice(doc.source, std::slice::from_ref(&edit));
+    rows::holds(&without, &rows::of(doc), rows::readers_agree(doc)).then_some(edit)
 }
 
 /// Backspace at the start of a paragraph takes away the empty row above it.
@@ -298,10 +324,16 @@ fn text_end(doc: &Document, above: usize) -> usize {
         .unwrap_or(above)
 }
 
-/// Where the text of a line starts behind quote markers and spaces.
-fn content_or_text(source: &str, line: usize) -> usize {
-    let text = &source[line..line_end(source, line)];
-    line + text.len() - text.trim_start_matches([' ', '\t', '>']).len()
+/// Where the text of the block that begins on the line at `line` starts.
+fn text_start(doc: &Document, line: usize) -> usize {
+    let end = line_end(doc.source, line);
+    match doc.spot(line) {
+        Some(Spot::Leaf(leaf)) => doc.region(leaf).first().map(|line| line.start),
+        Some(Spot::EmptyItem(item)) => doc.head(item).map(|head| head.body),
+        _ => None,
+    }
+    .filter(|at| (line..=end).contains(at))
+    .unwrap_or(line)
 }
 
 /// Text typed on a line without content becomes a block of its own.
