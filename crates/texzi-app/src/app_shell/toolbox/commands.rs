@@ -217,27 +217,33 @@ impl Commands {
         });
         let (press, menu) = (self.clone(), self.clone());
         let tier = self.tier;
-        let mut button =
-            command_button(tool.title(), tool.icon, key.as_deref(), tier, reason, true)
-                .element_ref(&node)
-                .h(move || {
-                    px(if tier.get() == ToolboxTier::Tiles {
-                        TILE
-                    } else {
-                        ROW
-                    })
-                })
-                .opacity(move || {
-                    if block.with(Option::is_some) {
-                        0.6_f32
-                    } else {
-                        1.0
-                    }
-                })
-                .on_press(move |_: &()| press.press(tool, slot))
-                .on_context_menu(move |event: &ContextMenuEvent| {
-                    menu.open_menu(tool, slot, event.page_position)
-                });
+        let mut button = command_button(
+            tool.title(),
+            Art::of(tool),
+            key.as_deref(),
+            tier,
+            reason,
+            true,
+        )
+        .element_ref(&node)
+        .h(move || {
+            px(if tier.get() == ToolboxTier::Tiles {
+                TILE
+            } else {
+                ROW
+            })
+        })
+        .opacity(move || {
+            if block.with(Option::is_some) {
+                0.6_f32
+            } else {
+                1.0
+            }
+        })
+        .on_press(move |_: &()| press.press(tool, slot))
+        .on_context_menu(move |event: &ContextMenuEvent| {
+            menu.open_menu(tool, slot, event.page_position)
+        });
         if let Some(key) = key {
             button = button.on_layout(toolbox_accelerator(node, Some(Arc::from(key))));
         }
@@ -313,6 +319,7 @@ impl Commands {
         let record = shell.clone();
         let mut entries = vec![
             MenuItem::new(crate::i18n::text("toolbox.setShortcut"))
+                .disabled(!tool.registered())
                 .on_select(move || record.settings_view.record_at(tool.id, slot)),
             MenuItem::separator(),
         ];
@@ -588,11 +595,11 @@ impl Commands {
             let commands = commands.clone();
             command_button(
                 label.clone(),
-                if open.get() {
+                Art::Icon(if open.get() {
                     "chevron-down"
                 } else {
                     "chevron-right"
-                },
+                }),
                 None,
                 tier,
                 computed(|| None),

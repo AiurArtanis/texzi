@@ -117,6 +117,9 @@ pub fn canonical(text: &str) -> Option<String> {
 }
 
 pub fn allowed(id: &str, text: &str) -> bool {
+    let Some(default) = defaults().get(id) else {
+        return false;
+    };
     let Ok(k) = Keystroke::parse_with(text, false) else {
         return false;
     };
@@ -126,9 +129,7 @@ pub fn allowed(id: &str, text: &str) -> bool {
     // Reserved strokes, Ctrl+Tab among them, stay with the command that ships
     // with them.
     if k.key == Key::Tab || matches!(text, "ctrl+enter" | "ctrl+shift+enter" | "ctrl+shift+v") {
-        return defaults()
-            .get(id)
-            .is_some_and(|keys| keys.iter().any(|key| key == text));
+        return default.iter().any(|key| key == text);
     }
     let m = k.modifiers;
     if k.reserved(Os::Windows).is_some()
@@ -188,6 +189,9 @@ pub struct Conflict {
     pub saved: bool,
 }
 
+/// A key, the command that has it and the one that also wants it.
+pub type Clash = (String, &'static str, &'static str);
+
 /// The bindings in force, and what still waits for a decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shortcuts(pub Map, Unresolved);
@@ -205,6 +209,12 @@ fn with_unknown(old: &Value, mut new: Value) -> Value {
         }
     }
     new
+}
+
+fn forget(entries: &mut Value, id: &str) {
+    if let Some(entries) = entries.as_object_mut() {
+        entries.remove(id);
+    }
 }
 
 /// Binds the keys of one saved entry that are valid and still free. Returns
@@ -271,8 +281,12 @@ impl Shortcuts {
     /// that only lost its key is not a choice, so it comes back with the key.
     pub fn overrides(&self) -> Value {
         let chosen = |id: &str, keys: &[String]| {
+            // A command that nothing registered has no binding to save.
+            let Some(default) = defaults().get(id) else {
+                return false;
+            };
             let lost = self.1.defaults.get(id);
-            !defaults()[id]
+            !default
                 .iter()
                 .filter(|key| lost.is_none_or(|lost| !lost.contains(key)))
                 .eq(keys)
@@ -286,12 +300,8 @@ impl Shortcuts {
     }
 
     /// Saves the user's choices beside the entries of other versions.
-    pub fn write_overrides(&self, data: &mut Value) {
-        data[BINDINGS] = with_unknown(&data[BINDINGS], self.overrides());
-    }
-
     pub fn write(&self, data: &mut Value) {
-        self.write_overrides(data);
+        data[BINDINGS] = with_unknown(&data[BINDINGS], self.overrides());
         let waiting = with_unknown(&data[UNRESOLVED], serde_json::json!(self.1.saved));
         if waiting.as_object().is_some_and(|map| !map.is_empty()) {
             data[UNRESOLVED] = waiting;
@@ -300,16 +310,112 @@ impl Shortcuts {
         }
     }
 
+    /// The entries exactly as saved, for a backup or a later comparison.
+    pub fn stored(data: &Value) -> Value {
+        serde_json::json!({BINDINGS: data[BINDINGS], UNRESOLVED: data[UNRESOLVED]})
+    }
+
+    /// Writes entries from [`Self::stored`], [`Self::import`] or
+    /// [`Self::restore`]. Reading `data` then gives what `stored` gives.
+    pub fn store(data: &mut Value, stored: &Value) {
+        for key in [BINDINGS, UNRESOLVED] {
+            if !stored[key].is_null() {
+                data[key] = stored[key].clone();
+            } else if let Some(map) = data.as_object_mut() {
+                map.remove(key);
+            }
+        }
+    }
+
+    /// The entries of a backup, beside the current ones of other versions.
+    pub fn restore(data: &Value, backup: &Value) -> Value {
+        let mut stored = serde_json::json!({});
+        for key in [BINDINGS, UNRESOLVED] {
+            let known: BTreeMap<_, _> = backup[key]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(id, _)| defaults().contains_key(id.as_str()))
+                .collect();
+            let empty = known.is_empty() && backup[key].is_null();
+            let entries = with_unknown(&data[key], serde_json::json!(known));
+            stored[key] = if empty && entries == serde_json::json!({}) {
+                Value::Null
+            } else {
+                entries
+            };
+        }
+        stored
+    }
+
+    /// The entries after an import of `wanted`, and the keys that two commands
+    /// would share. `wanted` decides about each command in it: when the current
+    /// entries would give another binding, it replaces them. All others stay,
+    /// waiting ones included, and take freed keys as after any other edit.
+    pub fn import(data: &Value, wanted: &Map) -> (Value, Vec<Clash>) {
+        let current = Self::read(data);
+        let mut stored = Self::stored(data);
+        let mut result = current.clone();
+        let mut decided = BTreeSet::new();
+        loop {
+            let open: Vec<_> = wanted
+                .iter()
+                .filter(|&(id, keys)| result.0.get(id) != Some(keys) && decided.insert(*id))
+                .collect();
+            if open.is_empty() {
+                break;
+            }
+            for (id, keys) in open {
+                if !stored[BINDINGS].is_object() {
+                    stored[BINDINGS] = serde_json::json!({});
+                }
+                stored[BINDINGS][*id] = serde_json::json!(keys);
+                forget(&mut stored[UNRESOLVED], id);
+            }
+            result = Self::read(&stored);
+        }
+
+        // What only repeats a default, or a default that lost its key, stays a
+        // default. Otherwise it would not come back with the key.
+        for id in decided {
+            let free = |key: &&String| result.owner(key).is_none_or(|owner| owner == id);
+            if defaults()[id].iter().filter(free).eq(&wanted[id]) {
+                let mut lean = stored.clone();
+                forget(&mut lean[BINDINGS], id);
+                if Self::read(&lean).0 == result.0 {
+                    stored = lean;
+                }
+            }
+        }
+
+        let mut clashes = Vec::new();
+        for (&id, bound) in &result.0 {
+            let expected = wanted.get(id).unwrap_or(&current.0[id]);
+            for (at, key) in expected.iter().enumerate() {
+                let owner = result.owner(key);
+                if expected[..at].contains(key) {
+                    clashes.push((key.clone(), id, id));
+                } else if let Some(owner) = owner.filter(|_| !bound.contains(key)) {
+                    clashes.push((key.clone(), owner, id));
+                }
+            }
+        }
+        (stored, clashes)
+    }
+
+    fn owner(&self, key: &str) -> Option<&'static str> {
+        self.0
+            .iter()
+            .find(|(_, keys)| keys.iter().any(|bound| bound == key))
+            .map(|(&owner, _)| owner)
+    }
+
     /// Every key that waits for a decision, for the settings page.
     pub fn conflicts(&self) -> Vec<Conflict> {
         let conflict = |id, key: &str, saved| Conflict {
             id,
             key: key.to_owned(),
-            owner: self
-                .0
-                .iter()
-                .find(|(_, keys)| keys.iter().any(|bound| bound == key))
-                .map(|(&owner, _)| owner),
+            owner: self.owner(key),
             saved,
         };
         let defaults = self
@@ -353,6 +459,7 @@ impl Shortcuts {
         self.apply(&mut commands);
         commands
     }
+    /// Unknown commands leave everything as it is.
     pub fn assign(
         &self,
         id: &'static str,
@@ -360,6 +467,9 @@ impl Shortcuts {
     ) -> (Self, Vec<(&'static str, String)>) {
         let mut updated = self.clone();
         let mut conflicts = vec![];
+        if !defaults().contains_key(id) {
+            return (updated, conflicts);
+        }
         for (&owner, current) in &mut updated.0 {
             if owner != id {
                 current.retain(|k| {
@@ -546,6 +656,26 @@ mod tests {
         let (freed, _) = freed.assign("texzi.compare.open", Vec::new());
         assert_eq!(freed.0["texzi.file.saveAll"], ["ctrl+alt+s"]);
         assert!(freed.conflicts().iter().all(|conflict| !conflict.saved));
+    }
+
+    #[test]
+    fn unknown_commands_never_get_a_binding() {
+        const UNKNOWN: &str = "texzi.test.unregistered";
+        let headings = crate::toolbox_catalog::TOOLS
+            .iter()
+            .filter(|tool| !tool.registered())
+            .map(|tool| tool.id);
+        let saved = Shortcuts::default();
+        for id in headings.chain([UNKNOWN]) {
+            assert!(!allowed(id, "ctrl+alt+f8"), "{id}");
+            for keys in [vec![], vec!["ctrl+k".to_owned()]] {
+                assert_eq!(saved.assign(id, keys), (saved.clone(), vec![]), "{id}");
+            }
+        }
+        // Even a table that already holds one is saved without it.
+        let mut table = saved.clone();
+        table.0.insert(UNKNOWN, vec!["ctrl+alt+f8".into()]);
+        assert_eq!(table.overrides(), serde_json::json!({}));
     }
 
     #[test]

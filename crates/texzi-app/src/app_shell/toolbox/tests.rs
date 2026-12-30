@@ -86,6 +86,8 @@ struct Labels {
     buttons: BTreeMap<NodeId, ButtonState>,
     visible_text: BTreeMap<NodeId, String>,
     parents: BTreeMap<NodeId, NodeId>,
+    icons: BTreeMap<NodeId, Arc<nsh_core::canvas::Drawing>>,
+    menu: Arc<[nsh_core::desktop::MenuItem]>,
 }
 
 impl Labels {
@@ -105,6 +107,24 @@ impl Labels {
 
     fn button_state(&self, id: NodeId) -> &ButtonState {
         self.buttons.get(&id).expect("mounted button ViewProps")
+    }
+
+    /// The ink of the icon inside `button`.
+    fn ink(&self, button: NodeId) -> nsh_core::Color {
+        use nsh_core::canvas::{CanvasOp, Paint};
+        let inside = |id: NodeId| {
+            std::iter::successors(Some(id), |id| self.parents.get(id).copied())
+                .any(|id| id == button)
+        };
+        let icons: Vec<_> = self.icons.iter().filter(|(id, _)| inside(**id)).collect();
+        assert_eq!(icons.len(), 1, "one icon");
+        let mut strokes = icons[0].1.ops.iter().filter_map(|op| match op {
+            CanvasOp::StrokeStyle(Paint::Color(ink)) => Some(*ink),
+            _ => None,
+        });
+        let ink = strokes.next().unwrap();
+        assert!(strokes.all(|other| other == ink), "one ink");
+        ink
     }
 
     fn renders(&self, value: &str) -> bool {
@@ -139,6 +159,18 @@ fn settle_events(
                         }
                     }
                     MountItem::Keymap(keys) => labels.keys = Some(keys),
+                    MountItem::Canvas { id, drawing } => {
+                        labels.icons.insert(id, drawing);
+                    }
+                    MountItem::Command {
+                        command: nsh_core::Command::Desktop(command),
+                        ..
+                    } => {
+                        if let nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } = *command
+                        {
+                            labels.menu = items;
+                        }
+                    }
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = props
                             .accessibility
@@ -173,6 +205,7 @@ fn settle_events(
                         labels.buttons.remove(&id);
                         labels.visible_text.remove(&id);
                         labels.parents.remove(&id);
+                        labels.icons.remove(&id);
                     }
                     MountItem::Insert { parent, child, .. } => {
                         labels.parents.insert(child, parent);
@@ -605,6 +638,116 @@ fn every_group_folds_from_its_header_and_remembers_it() {
             let saved = inspect(&mut core, move || saved.toolbox_expanded());
             let section = crate::settings::toolbox::Section::Group(group);
             assert_eq!(saved.contains(&section), shown, "{first}");
+        }
+    }
+}
+
+/// Mounts the toolbox with every command of the group of `id` in view.
+fn opened(
+    id: &str,
+) -> (
+    Core<ApproxTextEngine>,
+    Labels,
+    Rc<Shell>,
+    tokio::runtime::Runtime,
+) {
+    use crate::toolbox_catalog::{TOOLS, Tier, tool_by_id};
+    let size = Size::new(px(1280.0), px(2400.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    core.set_task_runtime(runtime.handle().clone());
+    let mut labels = Labels::default();
+    {
+        let _entered = runtime.enter();
+        core.mount_root(&Root::new::<ToolWorkbench>(|| ()));
+        settle(&mut core, &mut labels);
+        let group = tool_by_id(id).unwrap().group;
+        let tools = || TOOLS.iter().filter(|tool| tool.group == group);
+        let more = tools().filter(|tool| tool.tier == Tier::More).count();
+        let more = crate::i18n::format("toolbox.more", &[("count", &more)]);
+        for label in [
+            format!("{} · {}", group.title(), tools().count()),
+            format!("{more} · {}", group.title()),
+        ] {
+            let button = labels.one(&label);
+            assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+            settle(&mut core, &mut labels);
+        }
+    }
+    let (shell, ..) = PANES.take().unwrap();
+    (core, labels, shell, runtime)
+}
+
+#[test]
+fn heading_rows_show_their_level_in_the_ink_of_the_icon() {
+    let (mut core, labels, _shell, runtime) = opened("texzi.markdown.heading1");
+    let _entered = runtime.enter();
+    let mut seen = Vec::new();
+    for level in 1..=6 {
+        let id = format!("texzi.markdown.heading{level}");
+        let tool = crate::toolbox_catalog::tool_by_id(&id).unwrap();
+        let ink = labels.ink(labels.one(tool.title()));
+        let (_, token) = crate::origami::heading_tokens(level);
+        let expected = inspect(&mut core, move || crate::origami::current_color(token));
+        assert_eq!(ink, expected.into(), "{id}");
+        assert!(!seen.contains(&ink), "{id}");
+        seen.push(ink);
+    }
+}
+
+#[test]
+fn only_registered_rows_offer_to_record_a_shortcut() {
+    use nsh_core::{ContextMenuEvent, desktop::MenuItem};
+    let item = crate::i18n::text("toolbox.setShortcut");
+    // The last command is registered, but rich text cannot run it now.
+    for (prefix, count) in [
+        ("texzi.markdown.heading", 6),
+        ("texzi.multicursor.above", 1),
+    ] {
+        let tools: Vec<_> = crate::toolbox_catalog::TOOLS
+            .iter()
+            .filter(|tool| tool.id.starts_with(prefix))
+            .collect();
+        assert_eq!(tools.len(), count);
+        let (mut core, mut labels, shell, runtime) = opened(tools[0].id);
+        let _entered = runtime.enter();
+        for tool in tools {
+            let row = labels.one(tool.title());
+            let at = point(px(4.0), px(4.0));
+            let page = core.measure(row).unwrap().page + at;
+            labels.menu = Arc::default();
+            assert!(core.component_event(
+                row,
+                EventKind::ContextMenu,
+                &EventPayload::ContextMenu(ContextMenuEvent::new(
+                    at,
+                    page,
+                    Default::default(),
+                    None
+                )),
+            ));
+            settle(&mut core, &mut labels);
+            let offered = labels.menu.iter().find_map(|entry| match entry {
+                MenuItem::Action(action) if action.label == item => Some(action.enabled),
+                _ => None,
+            });
+            assert_eq!(offered, Some(tool.registered()), "{}", tool.id);
+            // The same rule holds for every other way to start recording.
+            let shell = shell.clone();
+            let recording = inspect(&mut core, move || {
+                shell.settings_view.record_at(tool.id, (0, 0));
+                let recording = shell.settings_view.recording();
+                shell.settings_view.cancel_recording();
+                recording
+            });
+            assert_eq!(recording, tool.registered().then_some(tool.id));
         }
     }
 }

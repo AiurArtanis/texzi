@@ -143,7 +143,12 @@ impl Tool {
 }
 
 pub(crate) fn heading(id: &str) -> bool {
-    id.starts_with("texzi.markdown.heading")
+    heading_level(id).is_some()
+}
+
+pub(crate) fn heading_level(id: &str) -> Option<u8> {
+    let level = id.strip_prefix("texzi.markdown.heading")?.parse().ok()?;
+    (1..=6).contains(&level).then_some(level)
 }
 
 const fn tool(

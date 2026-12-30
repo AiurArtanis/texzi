@@ -503,6 +503,33 @@ fn toolbox_accelerator(reference: ElementRef, key: Option<Arc<str>>) -> impl Fn(
     }
 }
 
+/// The heading commands share one icon, told apart by the ink of their level.
+#[derive(Clone, Copy)]
+enum Art {
+    Icon(&'static str),
+    Heading(u8),
+}
+
+impl Art {
+    fn of(tool: &crate::toolbox_catalog::Tool) -> Self {
+        crate::toolbox_catalog::heading_level(tool.id).map_or(Self::Icon(tool.icon), Self::Heading)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Icon(name) => name,
+            Self::Heading(_) => "heading",
+        }
+    }
+
+    fn draw(self, size: f32) -> Svg {
+        match self {
+            Self::Icon(name) => glyph(name, size),
+            Self::Heading(level) => crate::origami_icons::heading_glyph(level, size),
+        }
+    }
+}
+
 fn toolbox_button(
     label: impl Into<SharedString>,
     icon: &'static str,
@@ -510,13 +537,13 @@ fn toolbox_button(
     tier: Signal<ToolboxTier>,
     blocked: Memo<Option<SharedString>>,
 ) -> nsh_base::ButtonElement {
-    command_button(label, icon, key, tier, blocked, false)
+    command_button(label, Art::Icon(icon), key, tier, blocked, false)
 }
 
 /// `list` rows line their names up and stay flat until hovered.
 fn command_button(
     label: impl Into<SharedString>,
-    icon: &'static str,
+    art: Art,
     key: Option<&str>,
     tier: Signal<ToolboxTier>,
     blocked: Memo<Option<SharedString>>,
@@ -554,7 +581,7 @@ fn command_button(
         .accessibility_label(label)
         .child(hints::content(
             hints::Group::Toolbox,
-            icon,
+            art.name(),
             move || tier.get() == ToolboxTier::Tiles,
             move || hint.clone(),
             move || hint_key.clone(),
@@ -586,7 +613,7 @@ fn command_button(
                     move || !list || tier.get() == ToolboxTier::Tiles,
                     |style| style.justify_center(),
                 )
-                .child(glyph(icon, 14.0))
+                .child(art.draw(14.0))
                 .child(when(
                     move || tier.get() != ToolboxTier::Tiles,
                     move || {

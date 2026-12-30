@@ -83,8 +83,12 @@ impl SettingsView {
         }
     }
     /// Starts recording beside a toolbox row instead of in the settings page.
+    /// A command that nothing registered cannot be bound.
     pub(in crate::app_shell) fn record_at(&self, id: &'static str, slot: (u8, u16)) {
-        if !self.composing() && !self.transfer_pending.get_untracked() {
+        if defaults().contains_key(id)
+            && !self.composing()
+            && !self.transfer_pending.get_untracked()
+        {
             self.recorder_slot.set(Some(slot));
             self.recorder.set(Recorder::Listening(id, false));
         }

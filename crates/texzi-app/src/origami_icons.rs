@@ -109,6 +109,17 @@ pub(crate) fn control_glyph(id: &str, size: f32) -> Svg {
     icon(id, size, Ink::Control, || false)
 }
 
+/// The icon all heading levels share, in the ink of `level`. That is the label
+/// ink, which stays readable at this size on plain, tinted and selected rows.
+/// High contrast keeps the ink of the row.
+pub(crate) fn heading_glyph(level: u8, size: f32) -> Svg {
+    let (_, ink) = crate::origami::heading_tokens(level);
+    control_glyph("heading", size).style_when(
+        || tokens().number("workbench-high-contrast") != Some(1.0),
+        move |style| style.text_color(move || current_color(ink)),
+    )
+}
+
 pub(crate) fn glyph(id: &str, size: f32) -> Svg {
     icon(id, size, Ink::Standard, || false)
 }
