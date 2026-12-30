@@ -192,6 +192,10 @@ pub struct Conflict {
 /// A key, the command that has it and the one that also wants it.
 pub type Clash = (String, &'static str, &'static str);
 
+/// A command, a key that it cannot have yet, and whether the user saved it. It
+/// is a default otherwise.
+pub type Waiting = (&'static str, String, bool);
+
 /// The bindings in force, and what still waits for a decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shortcuts(pub Map, Unresolved);
@@ -349,9 +353,10 @@ impl Shortcuts {
     }
 
     /// The entries after an import of `wanted`, and the keys that two commands
-    /// would share. `wanted` decides about each command in it: when the current
-    /// entries would give another binding, it replaces them. All others stay,
-    /// waiting ones included, and take freed keys as after any other edit.
+    /// would share. `wanted` decides about each command in it: nothing that the
+    /// command had saved stays behind to wait, even when its keys are the same.
+    /// All other entries stay, waiting ones included, and take freed keys as
+    /// after any other edit.
     pub fn import(data: &Value, wanted: &Map) -> (Value, Vec<Clash>) {
         let current = Self::read(data);
         let mut stored = Self::stored(data);
@@ -360,7 +365,11 @@ impl Shortcuts {
         loop {
             let open: Vec<_> = wanted
                 .iter()
-                .filter(|&(id, keys)| result.0.get(id) != Some(keys) && decided.insert(*id))
+                .filter(|&(id, keys)| {
+                    let waits =
+                        result.1.saved.contains_key(id) || stored[UNRESOLVED].get(id).is_some();
+                    (waits || result.0.get(id) != Some(keys)) && decided.insert(*id)
+                })
                 .collect();
             if open.is_empty() {
                 break;
@@ -371,6 +380,9 @@ impl Shortcuts {
                 }
                 stored[BINDINGS][*id] = serde_json::json!(keys);
                 forget(&mut stored[UNRESOLVED], id);
+            }
+            if stored[UNRESOLVED] == serde_json::json!({}) {
+                stored[UNRESOLVED] = Value::Null;
             }
             result = Self::read(&stored);
         }
@@ -434,6 +446,13 @@ impl Shortcuts {
         defaults
             .chain(saved)
             .filter(|conflict| conflict.owner != Some(conflict.id))
+            .collect()
+    }
+
+    pub fn waiting(&self) -> BTreeSet<Waiting> {
+        self.conflicts()
+            .into_iter()
+            .map(|conflict| (conflict.id, conflict.key, conflict.saved))
             .collect()
     }
 

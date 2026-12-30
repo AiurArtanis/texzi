@@ -1,6 +1,6 @@
 //! Only user preferences cross machines. This module never serializes a Settings root.
 use super::*;
-use crate::shortcuts::{self, Shortcuts};
+use crate::shortcuts::{self, Shortcuts, Waiting};
 use std::io::Read;
 
 const FORMAT: &str = "texzi.preferences";
@@ -166,7 +166,21 @@ pub(crate) struct Preview {
     pub(crate) skipped: Vec<String>,
     pub(crate) missing: Vec<String>,
     pub(crate) conflict: Vec<String>,
+    /// Keys that stop waiting, and keys that will wait from now on.
+    pub(crate) cleared: Vec<Waiting>,
+    pub(crate) waiting: Vec<Waiting>,
     pub(crate) restore: bool,
+}
+
+impl Preview {
+    /// Entries that only wait count as well, and so does the way they are saved.
+    pub(crate) fn changes_anything(&self) -> bool {
+        !self.changes.is_empty() || self.before[STORED] != self.after[STORED]
+    }
+
+    pub(crate) fn can_apply(&self) -> bool {
+        self.conflict.is_empty() && self.changes_anything()
+    }
 }
 
 fn local(data: &Value) -> Value {
@@ -206,6 +220,8 @@ fn plan(
         skipped: Vec::new(),
         missing: Vec::new(),
         conflict: Vec::new(),
+        cleared: Vec::new(),
+        waiting: Vec::new(),
     };
     for name in input.as_object().unwrap().keys() {
         if !matches!(name.as_str(), "format" | "version" | "settings" | KEYS)
@@ -306,6 +322,9 @@ fn plan(
             }
         }
     }
+    let (old, new) = (current.waiting(), next.waiting());
+    plan.cleared = old.difference(&new).cloned().collect();
+    plan.waiting = new.difference(&old).cloned().collect();
     plan.after[KEYS] = json!(next.0);
     plan.after[STORED] = stored;
     Ok(plan)
@@ -332,10 +351,7 @@ impl Settings {
     }
 
     pub(crate) fn apply_preferences(&self, preview: &Preview) -> Result<()> {
-        if !self.pending.get_untracked().is_empty()
-            || !preview.conflict.is_empty()
-            || preview.changes.is_empty()
-        {
+        if !self.pending.get_untracked().is_empty() || !preview.can_apply() {
             return Err(STALE);
         }
         let path = self.path.as_deref().ok_or(IO)?;
@@ -468,6 +484,10 @@ mod tests {
         let applied = read(&path).unwrap();
         assert_eq!(Shortcuts::read(&applied).0, shown);
         assert_eq!(settings.app_shortcuts().0, shown);
+        let mut waiting = Shortcuts::read(data).waiting();
+        waiting.retain(|key| !preview.cleared.contains(key));
+        waiting.extend(preview.waiting.iter().cloned());
+        assert_eq!(Shortcuts::read(&applied).waiting(), waiting);
 
         let restore = settings.preview_preferences(None).unwrap();
         settings.apply_preferences(&restore).unwrap();
@@ -496,14 +516,20 @@ mod tests {
         let mut data = empty();
         data[KEYS] = json!({OPEN: ["ctrl+tab"], "future": ["ctrl+k"]});
         let keys = json!({SAVE_ALL: ["ctrl+alt+s"]});
-        for (name, keys) in [("part", keys.clone()), ("all", all(&data, keys))] {
-            let (preview, applied) = import(name, &data, keys);
-            assert_eq!(preview.changes.len(), 1);
-            assert_eq!(applied[KEYS][OPEN], json!(["ctrl+tab"]));
-            assert_eq!(applied[KEYS]["future"], json!(["ctrl+k"]));
-            let conflicts = Shortcuts::read(&applied).conflicts();
-            assert!(conflicts.iter().any(|conflict| conflict.id == OPEN));
-        }
+        let (preview, applied) = import("part", &data, keys.clone());
+        assert_eq!(preview.changes.len(), 1);
+        assert!(preview.cleared.is_empty() && preview.waiting.is_empty());
+        assert_eq!(applied[KEYS][OPEN], json!(["ctrl+tab"]));
+        assert_eq!(applied[KEYS]["future"], json!(["ctrl+k"]));
+        let conflicts = Shortcuts::read(&applied).conflicts();
+        assert!(conflicts.iter().any(|conflict| conflict.id == OPEN));
+
+        // A package that lists the command with the same keys replaces it.
+        let (preview, applied) = import("all", &data, all(&data, keys));
+        assert_eq!(preview.changes.len(), 1);
+        assert_eq!(preview.cleared, [(OPEN, "ctrl+tab".to_owned(), true)]);
+        assert!(applied[KEYS].get(OPEN).is_none());
+        assert_eq!(applied[KEYS]["future"], json!(["ctrl+k"]));
 
         // The package decides about a command that it changes.
         let (_, applied) = import("decided", &data, json!({OPEN: ["ctrl+alt+o"]}));
@@ -533,6 +559,63 @@ mod tests {
                 .get(WAITING)
                 .is_none_or(|map| map.get(OPEN).is_none())
         );
+    }
+
+    /// The key of another command keeps `OPEN` waiting behind its default.
+    fn blocked() -> Value {
+        let mut data = empty();
+        data[KEYS] = json!({SAVE_ALL: ["ctrl+alt+s"]});
+        data[WAITING] = json!({OPEN: ["ctrl+alt+s"], "future": ["ctrl+k"]});
+        data
+    }
+
+    #[test]
+    fn preferences_import_of_the_same_keys_still_ends_the_waiting() {
+        let data = blocked();
+        // Nothing but the waiting entry changes, and the preview says so.
+        let (preview, applied) = import("same", &data, all(&data, json!({})));
+        assert!(preview.changes.is_empty() && preview.waiting.is_empty());
+        assert_eq!(preview.cleared, [(OPEN, "ctrl+alt+s".to_owned(), true)]);
+        assert_eq!(applied[WAITING], json!({"future": ["ctrl+k"]}));
+
+        // Freeing the key later does not bring the old entry back.
+        let (freed, _) = Shortcuts::read(&applied).assign(SAVE_ALL, vec![]);
+        assert_eq!(freed.0[OPEN], ["ctrl+o"]);
+        let again = package(&applied).unwrap();
+        let again = plan(&applied, &again, false, |_| true).unwrap();
+        assert!(!again.changes_anything());
+    }
+
+    #[test]
+    fn preferences_restore_an_entry_that_only_waits() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let root = std::env::temp_dir().join(format!("texzi-pref-only-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let data = blocked();
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let settings = Settings::update_fixture(path.clone());
+        let mut input = package(&data).unwrap();
+        input[KEYS] = json!({OPEN: ["ctrl+alt+o"]});
+        let preview = settings.preview_preferences(Some(input)).unwrap();
+        settings.apply_preferences(&preview).unwrap();
+
+        // The user goes back to the key that was in force before the import.
+        let old = settings.app_shortcuts();
+        let (new, _) = old.assign(OPEN, vec!["ctrl+o".into()]);
+        assert!(settings.save_shortcuts(&old, &new));
+        assert_eq!(settings.app_shortcuts().0, Shortcuts::read(&data).0);
+
+        let restore = settings.preview_preferences(None).unwrap();
+        assert!(restore.changes.is_empty() && restore.cleared.is_empty());
+        assert_eq!(restore.waiting, [(OPEN, "ctrl+alt+s".to_owned(), true)]);
+        settings.apply_preferences(&restore).unwrap();
+        let restored = read(&path).unwrap();
+        assert_eq!(Shortcuts::stored(&restored), Shortcuts::stored(&data));
+        // Restoring once more goes back again.
+        assert!(settings.preview_preferences(None).unwrap().can_apply());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
