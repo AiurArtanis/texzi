@@ -14,6 +14,7 @@
 | toml_edit 0.22.27、roxmltree 0.21.2 | `text_transforms/formatter.rs` 的格式化，XML 还用于 SVG、图标及 MSIX 元数据 | 注释、编码、命名空间和外部资源拒绝 |
 | serde_json 1.0.154、serde 1.0.229（Windows，derive、rc） | 设置、会话及消息序列化 | 旧记录缺字段、读取失败、恢复草稿 |
 | unicode-segmentation 1.13.3 | 光标与选区的字素边界 | 组合字、ZWJ、非 BMP 和 CRLF |
+| icu_normalizer 2.4.0（compiled_data） | `text_transforms/compose.rs` 的 Unicode 规范化 | 组合字、兼容字符及内置数据的 Unicode 版本 |
 | globset 0.4.21（Windows） | `quick_open/discovery.rs` 的路径过滤 | 目录、大小写、排除规则 |
 | unicode-properties 0.1.5、unicode-script 0.5.9（Windows） | 字符分类、标签与字数统计 | 混合脚本、标点及空白 |
 | proc-macro2 1.0.107、syn 2.0.119（Windows） | 应用普通声明启用 span-locations、full、parsing、visit。未找到应用直接调用，保留待核 | 单独验证移除及特性合并。构建图另有 syn 3.0.10 |
