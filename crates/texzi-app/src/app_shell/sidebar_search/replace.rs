@@ -1,7 +1,7 @@
 pub(super) mod drafts;
 use super::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
 };
 use texzi_document::{
@@ -162,6 +162,8 @@ struct PreparedFile {
 struct AppliedFile {
     root: PathBuf,
     path: PathBuf,
+    // The file that made way for this one.
+    replaced: Option<save::SaveFileIdentity>,
     // A receipt can outlive the search, its tabs and the open folder.
     stamp: FileVersion,
     original: Vec<u8>,
@@ -215,6 +217,13 @@ struct Confirmed {
 }
 
 type FileClaims = Rc<RefCell<Vec<(PathBuf, Option<Arc<FileSource>>)>>>;
+
+/// A file that Texzi put in the place of another.
+#[derive(Clone, Copy)]
+struct Publication {
+    at: u64,
+    version: FileVersion,
+}
 
 struct Reservation {
     claims: FileClaims,
@@ -310,7 +319,8 @@ pub(in crate::app_shell) struct Controller {
     feedback: Signal<Vec<(PathBuf, WorkspaceFeedback)>>,
     undo_busy: Signal<bool>,
     claims: FileClaims,
-    published: Rc<RefCell<BTreeSet<String>>>,
+    publications: Rc<RefCell<HashMap<save::SaveFileIdentity, Publication>>>,
+    published: Rc<Cell<u64>>,
 }
 
 impl Controller {
@@ -329,7 +339,8 @@ impl Controller {
             feedback: signal(Vec::new()),
             undo_busy: signal(false),
             claims: Rc::new(RefCell::new(Vec::new())),
-            published: Rc::new(RefCell::new(BTreeSet::new())),
+            publications: Rc::default(),
+            published: Rc::default(),
         }
     }
 
@@ -382,17 +393,40 @@ impl Controller {
         self.undo_busy.get() || matches!(self.stage.get(), Stage::Applying(_))
     }
 
-    /// The caller resolves `canonical` on a worker; this only compares names.
-    pub(in crate::app_shell) fn was_written(&self, path: &Path, canonical: Option<&Path>) -> bool {
-        let paths = self.published.borrow();
-        [Some(path), canonical]
-            .into_iter()
-            .flatten()
-            .any(|path| paths.contains(&path_key(path)))
+    /// Counts the files replaced or restored so far. A closed tab keeps the
+    /// number of its time.
+    pub(in crate::app_shell) fn published(&self) -> u64 {
+        self.published.get()
     }
 
-    fn record_publish(&self, path: &Path) {
-        self.published.borrow_mut().insert(path_key(path));
+    /// What Texzi itself made of the file `from` after `generation`, across any
+    /// number of replacements and undos. The answer names one version of one
+    /// file. It says nothing about paths: the caller must find that version.
+    pub(in crate::app_shell) fn successor(
+        &self,
+        from: save::SaveFileIdentity,
+        generation: u64,
+    ) -> Option<FileVersion> {
+        let publications = self.publications.borrow();
+        let (mut from, mut after, mut found) = (from, generation, None);
+        // Each step is later than the one before, so this ends.
+        while let Some(next) = publications.get(&from).filter(|next| next.at > after) {
+            (from, after, found) = (next.version.identity(), next.at, Some(next.version));
+        }
+        found
+    }
+
+    /// Only a write whose result was read back and identified counts.
+    pub(in crate::app_shell) fn record_publish(
+        &self,
+        from: save::SaveFileIdentity,
+        version: FileVersion,
+    ) {
+        let at = self.published.get() + 1;
+        self.published.set(at);
+        self.publications
+            .borrow_mut()
+            .insert(from, Publication { at, version });
     }
 
     fn claim(
@@ -836,8 +870,10 @@ impl Controller {
                 };
                 let name = display_path(file.path.file_name().map(Path::new).unwrap_or(&file.path));
                 let published = match done {
-                    Ok(()) => {
-                        state.record_publish(&file.path);
+                    Ok(restored) => {
+                        if let Some(version) = restored {
+                            state.record_publish(file.stamp.identity(), version);
+                        }
                         state.update_feedback(&root, |feedback| {
                             feedback.undo = Some(crate::i18n::format(
                                 "replaceFiles.undone",
@@ -869,7 +905,6 @@ impl Controller {
                         false
                     }
                     Err(MutationError::Recovery(proof)) => {
-                        state.record_publish(&file.path);
                         state.update_feedback(&root, |feedback| {
                             feedback.undo = Some(
                                 proof.render(crate::i18n::text("replaceFiles.undo"), &file.path),
@@ -1176,7 +1211,11 @@ impl Controller {
                         .unwrap_or(Err(MutationError::Skipped(Skip::Unavailable)))
                     {
                         Ok(rollback) => {
-                            state.record_publish(&target);
+                            if let Some(file) = &rollback
+                                && let Some(replaced) = file.replaced
+                            {
+                                state.record_publish(replaced, file.stamp);
+                            }
                             outcomes.push(format!(
                                 "{} · {}",
                                 display_path(&target),
@@ -1203,7 +1242,6 @@ impl Controller {
                             skipped.record(reason, hits);
                         }
                         Err(MutationError::Recovery(proof)) => {
-                            state.record_publish(&target);
                             recovery.push(proof.render(crate::i18n::text("find.replace"), &target));
                         }
                     }
@@ -1600,6 +1638,7 @@ fn write_file(
     if !fresh.is_same_file(&identity) || identity.verify_path(&path).is_err() {
         return Err(Skip::Changed.into());
     }
+    let replaced = fresh.save_identity().ok();
     // Atomic replacement changes the file identity, so take the new one from
     // the write itself. Without it nothing can prove what an undo would hit.
     let wrote = completed_write(
@@ -1610,6 +1649,7 @@ fn write_file(
     Ok(stamp.map(|stamp| AppliedFile {
         root: root.to_owned(),
         path,
+        replaced,
         stamp,
         original,
         written: next,
@@ -1634,13 +1674,18 @@ fn written_version(
     .then_some(version)
 }
 
-fn restore_file(open: &[PathBuf], file: &AppliedFile) -> Result<(), MutationError> {
+/// Returns the version now at the path, unless that cannot be proven.
+fn restore_file(
+    open: &[PathBuf],
+    file: &AppliedFile,
+) -> Result<Option<FileVersion>, MutationError> {
     let AppliedFile {
         root,
         path,
         stamp,
         original,
         written,
+        ..
     } = file;
     if !below_root(root, path) {
         return Err(Skip::Changed.into());
@@ -1652,11 +1697,11 @@ fn restore_file(open: &[PathBuf], file: &AppliedFile) -> Result<(), MutationErro
     if fresh.version().ok() != Some(*stamp) || fresh.verify_path(path).is_err() {
         return Err(Skip::Changed.into());
     }
-    completed_write(
+    let wrote = completed_write(
         save::write_from(path, original, Some(&fresh), path, &fresh, written),
         post_replace_recovery,
-    )
-    .map(|_| ())
+    )?;
+    Ok(wrote.and_then(|identity| written_version(path, identity, original)))
 }
 
 #[cfg(test)]
@@ -1862,6 +1907,7 @@ mod tests {
         let applied = AppliedFile {
             root: tree.0.clone(),
             path: path.clone(),
+            replaced: None,
             stamp,
             original: original.to_vec(),
             written: next.to_vec(),
@@ -1874,8 +1920,36 @@ mod tests {
         // The file that was written can still be undone once it is back.
         fs::remove_file(&path).unwrap();
         fs::rename(&aside, &path).unwrap();
-        restore_file(&[], &applied).unwrap();
+        let restored = restore_file(&[], &applied).unwrap().unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
+        assert_ne!(restored.identity(), stamp.identity());
+    }
+
+    #[test]
+    fn only_the_files_texzi_put_there_later_succeed_a_closed_one() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let tree = Tree::new();
+        let version = |name: &str| {
+            let path = tree.0.join(name);
+            fs::write(&path, name).unwrap();
+            FileSource::open(&path).unwrap().version().unwrap()
+        };
+        let [a, b, c, stranger] = ["a", "b", "c", "stranger"].map(version);
+        let controller = Controller::new();
+        assert!(controller.successor(a.identity(), 0).is_none());
+        controller.record_publish(a.identity(), b);
+        // Closed after that write: its own file was already another one.
+        let closed = controller.published();
+        assert!(controller.successor(a.identity(), closed).is_none());
+        assert_eq!(controller.successor(a.identity(), 0), Some(b));
+        controller.record_publish(b.identity(), c);
+        assert_eq!(controller.successor(a.identity(), 0), Some(c));
+        assert_eq!(controller.successor(b.identity(), closed), Some(c));
+        // Another file at the same path is no link of this chain.
+        controller.record_publish(stranger.identity(), a);
+        assert_eq!(controller.successor(a.identity(), 0), Some(c));
+        assert!(controller.successor(c.identity(), 0).is_none());
     }
 
     thread_local! {
@@ -1919,6 +1993,7 @@ mod tests {
         let applied = |path: &Path, identity: &Arc<FileSource>, bytes: u8| AppliedFile {
             root: root.clone(),
             path: path.to_owned(),
+            replaced: None,
             stamp: identity.version().unwrap(),
             original: vec![bytes],
             written: vec![bytes + 1],
@@ -2012,6 +2087,7 @@ mod tests {
             fs::write(&path, b"after").unwrap();
             AppliedFile {
                 root: root.to_owned(),
+                replaced: None,
                 stamp: FileSource::open(&path).unwrap().version().unwrap(),
                 path,
                 original: b"before".to_vec(),
@@ -2026,10 +2102,6 @@ mod tests {
             applied(&parent, from_parent.clone()),
             applied(&child, from_child.clone()),
         ]);
-        assert!(!controller.was_written(&from_parent, None));
-        controller.record_publish(&from_parent);
-        assert!(controller.was_written(&PathBuf::from(display_path(&from_parent)), None));
-        assert!(!controller.was_written(&from_child, None));
         controller.update_feedback(&parent, |feedback| {
             feedback.apply = Some("父根初次应用".into());
             feedback.undo = Some("父根撤回回执".into());

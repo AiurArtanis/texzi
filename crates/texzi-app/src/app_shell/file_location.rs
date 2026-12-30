@@ -26,8 +26,8 @@ use windows_sys::Win32::{
     },
 };
 
-use super::save_status::same_path;
-use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
+use super::{file_release, save_status::same_path};
+use texzi_document::files::paged::FileSource;
 
 const MAX_PATH_UNITS: usize = 32_768;
 
@@ -194,9 +194,11 @@ impl FileLocation {
 
     /// What can recognize the file again without holding its folder. This does
     /// no I/O: [`Self::close`] fills in the link count when it runs.
-    pub(super) fn remember(&self, path: &Path) -> ClosedLocation {
+    /// `generation` tells Texzi's later writes from the earlier ones.
+    pub(super) fn remember(&self, path: &Path, generation: u64) -> ClosedLocation {
         ClosedLocation {
             path: path.to_owned(),
+            generation,
             identity: self.identity,
             sole_name: self.sole_name.clone(),
         }
@@ -302,6 +304,8 @@ impl FileLocation {
 #[derive(Clone)]
 pub(super) struct ClosedLocation {
     pub(super) path: PathBuf,
+    /// The last replacement Texzi had published when the tab closed.
+    pub(super) generation: u64,
     identity: FileIdentity,
     // An ID alone cannot tell which of several hard links the tab had open.
     // Unset until the release has finished, which counts as unknown.
@@ -317,7 +321,15 @@ impl ClosedLocation {
     /// above it. The returned pin is the handle whose identity was checked, so
     /// no other file can take the name in between. None means the file was
     /// replaced, deleted or recycled, or that nothing proves it is the same.
-    pub(super) fn reopen(&self) -> Option<(PathBuf, FileLocation)> {
+    ///
+    /// Any step can wait for the device. `go` is asked in between, so a check
+    /// that was given up on opens nothing more, and `held` learns where the
+    /// handles are before they open.
+    pub(super) fn reopen(
+        &self,
+        held: &file_release::Held,
+        go: &dyn Fn() -> bool,
+    ) -> Option<(PathBuf, FileLocation)> {
         match open_shared(&self.path) {
             Ok(file) => {
                 let pin = FileLocation::from_open(file, &self.path).ok()?;
@@ -327,18 +339,24 @@ impl ClosedLocation {
             Err(_) => return None,
         }
         // A dangling link still owns the old name.
-        if self.sole_name.get() != Some(&true) || std::fs::symlink_metadata(&self.path).is_ok() {
+        if self.sole_name.get() != Some(&true)
+            || !go()
+            || std::fs::symlink_metadata(&self.path).is_ok()
+            || !go()
+        {
             return None;
         }
+        held.anywhere();
         let path = final_path(&self.open_by_id().ok()?).ok()?;
+        held.at(&path);
         let recycled = path.components().any(|part| {
             matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case("$Recycle.Bin"))
         });
-        if recycled {
+        if recycled || !go() {
             return None;
         }
         let file = open_shared(&path).ok()?;
-        if link_count(&file).ok()? != 1 {
+        if link_count(&file).ok()? != 1 || !go() {
             return None;
         }
         let pin = FileLocation::from_open(file, &path).ok()?;
@@ -398,26 +416,20 @@ impl ClosedLocation {
     }
 }
 
-/// Whether `path` still holds the file a tab was reading, when the tab had no
-/// pin to remember. Some volumes report no identity at all; there, and only
-/// there, the saved bytes decide.
-pub(super) fn unchanged_since_read(
-    path: &Path,
-    identity: Option<SaveFileIdentity>,
-    saved: &[u8],
-) -> Option<FileSource> {
-    let file = FileSource::open(path).ok()?;
-    let same = match (identity, file.save_identity().ok()) {
-        (Some(before), Some(now)) => before == now,
-        (None, None) => {
-            file.len == saved.len() as u64
-                && file
-                    .complete_bytes(file.len, &std::sync::atomic::AtomicBool::new(false))
-                    .is_ok_and(|bytes| bytes == saved)
-        }
-        _ => false,
-    };
-    (same && file.verify_path(path).is_ok()).then_some(file)
+/// One open file: a reader of it and, where Windows can identify it, its pin.
+/// Both are the same object, whatever the path names a moment later.
+pub(super) struct Target {
+    pub(super) file: FileSource,
+    pub(super) pin: Option<FileLocation>,
+}
+
+impl Target {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let open = File::open(path)?;
+        let file = FileSource::from_file(open.try_clone()?)?;
+        let pin = FileLocation::from_open(open, path).ok();
+        Ok(Self { file, pin })
+    }
 }
 
 fn link_count(file: &File) -> io::Result<u32> {
@@ -540,9 +552,13 @@ mod tests {
         let moved = root.join("新目录");
         let pin = FileLocation::pin(&original).unwrap();
         assert!(fs::rename(&folder, &moved).is_err());
-        let closed = pin.remember(&original);
+        let closed = pin.remember(&original, 0);
         pin.close();
-        let resolve = || closed.reopen().map(|(path, _)| path);
+        let releases = file_release::Releases::default();
+        let resolve = || {
+            let held = releases.check(&original).unwrap();
+            closed.reopen(&held, &|| true).map(|(path, _)| path)
+        };
         assert_eq!(resolve(), Some(original.clone()));
         fs::rename(&folder, &moved).unwrap();
         assert_eq!(

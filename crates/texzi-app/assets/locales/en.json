@@ -1294,6 +1294,7 @@
   "shell.cannotOpenFile": "Cannot open file",
   "shell.cannotOpenFolder": "Cannot open folder",
   "release.late": "{path} is still closing. The folder above it cannot be renamed yet.",
+  "release.stalled": "{path} could not be released yet. Texzi will try again.",
   "shell.reopenTimedOut": "The disk did not answer in time. Try again later.",
   "shell.reopenedDetachedTitle": "File no longer matches",
   "shell.reopenedDetached": "Cannot confirm that “{path}” is still the file this tab had open. The text is kept as an untitled draft, and later changes to that file will not touch it. Nothing on disk was changed.",

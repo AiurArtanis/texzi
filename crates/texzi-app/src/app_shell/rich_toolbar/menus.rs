@@ -242,7 +242,7 @@ impl Menu {
                 self.shortcut(id)
             };
             rows = rows.child(row(
-                icon,
+                shell_glyph(icon, 16.),
                 crate::i18n::text(label).into(),
                 suffix,
                 disabled,
@@ -317,14 +317,15 @@ impl Menu {
                     }
                 },
             );
+            // The current style keeps its icon and level ink. The check goes to
+            // the end of the row, as in the block menu.
+            let icon = if level == 0 {
+                shell_glyph("markdown-doc", 16.)
+            } else {
+                crate::origami_icons::heading_glyph(level, 16.)
+            };
             rows = rows.child(row(
-                if current == Some(u64::from(level)) {
-                    "check-confirm"
-                } else if level == 0 {
-                    "markdown-doc"
-                } else {
-                    "heading"
-                },
+                icon,
                 name,
                 format!("Ctrl+{level}"),
                 false,
@@ -376,7 +377,7 @@ impl Menu {
                 kind
             };
             rows = rows.child(row(
-                icon,
+                shell_glyph(icon, 16.),
                 crate::i18n::text(label).into(),
                 String::new(),
                 !self.doc.gate.can_block_action(&request, action),
@@ -398,11 +399,14 @@ impl Menu {
             let id = action.command_id().unwrap();
             let menu = self.clone();
             rows = rows.child(row(
-                if i == 14 {
-                    "move-line-up"
-                } else {
-                    "move-line-down"
-                },
+                shell_glyph(
+                    if i == 14 {
+                        "move-line-up"
+                    } else {
+                        "move-line-down"
+                    },
+                    16.,
+                ),
                 crate::i18n::text(label).into(),
                 self.shortcut(Some(id)),
                 format_unavailable(&self.shell, &self.doc, id).is_some(),
@@ -439,7 +443,7 @@ fn separator() -> impl IntoElement {
 }
 #[allow(clippy::too_many_arguments)]
 fn row(
-    icon: &'static str,
+    icon: Svg,
     name: String,
     key: String,
     disabled: bool,
@@ -466,12 +470,7 @@ fn row(
                 .gap(px(6.))
                 .min_h(px(28.))
                 .text_size(px(12.))
-                .child(
-                    view()
-                        .w(px(16.))
-                        .flex_shrink_0()
-                        .child(shell_glyph(icon, 16.)),
-                )
+                .child(view().w(px(16.)).flex_shrink_0().child(icon))
                 .child(text(name).flex_1().min_w(px(0.)))
                 .child(reason.map(|why| {
                     text(why)
@@ -479,10 +478,7 @@ fn row(
                         .text_color(secondary_foreground)
                         .flex_1()
                 }))
-                .child(
-                    (checked == Some(true) && icon != "check-confirm")
-                        .then(|| shell_glyph("check-confirm", 13.)),
-                )
+                .child((checked == Some(true)).then(|| shell_glyph("check-confirm", 13.)))
                 .child(
                     text(key)
                         .text_size(px(11.))
@@ -491,4 +487,95 @@ fn row(
                 ),
         )
         .on_select(move |_: &()| run())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, NodeId, Size,
+        element::{Environment, Os, Root},
+    };
+    use std::collections::HashMap;
+
+    #[component]
+    fn ParagraphFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let doc = shell.add_with_mode(
+            crate::editor_owner::NativeView::fixture("### 小节\n"),
+            Some(r"C:\texzi-test\paragraph-menu.md".into()),
+            Some(true),
+        );
+        let menu = Rc::new(Menu {
+            shell,
+            doc,
+            second: false,
+            page: signal(Some(Page::Paragraph)),
+            request: signal(None),
+            target: RefCell::new(None),
+        });
+        nsh_base::menu()
+            .open(|| Some(true))
+            .trigger(view())
+            .child(dynamic(move || Some(menu.paragraph())))
+    }
+
+    #[test]
+    fn every_heading_level_keeps_its_ink_in_the_paragraph_menu() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let size = Size::new(px(600.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(
+            &Root::new::<ParagraphFixture>(|| ()).tokens(crate::origami::initial_tokens()),
+        );
+        let mut labels: HashMap<NodeId, String> = HashMap::new();
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut icons: Vec<(NodeId, String)> = Vec::new();
+        for _ in 0..8 {
+            core.run_component_tasks();
+            for item in core.commit().into_iter().flat_map(|batch| batch.items) {
+                match item {
+                    MountItem::ViewProps { id, props } => {
+                        if let Some(label) = props.accessibility.label {
+                            labels.insert(id, label.to_string());
+                        }
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Canvas { id, drawing } => {
+                        icons.retain(|(old, _)| *old != id);
+                        icons.push((id, format!("{drawing:?}")));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let tokens = crate::origami::initial_tokens();
+        for level in 1..=6 {
+            let name = crate::i18n::format("block.heading", &[("level", &level)]);
+            let row = *labels.iter().find(|(_, label)| **label == name).unwrap().0;
+            let drawn: Vec<_> = icons
+                .iter()
+                .filter(|(id, _)| {
+                    std::iter::successors(Some(*id), |id| parents.get(id).copied())
+                        .any(|id| id == row)
+                })
+                .collect();
+            // The current level also has its check, and still its own icon.
+            assert_eq!(drawn.len(), if level == 3 { 2 } else { 1 }, "H{level}");
+            let ink = tokens.color(&format!("outline-h{level}")).unwrap().light;
+            let ink = format!("{:?}", nsh_core::Color::from(ink));
+            let tinted = drawn.iter().filter(|(_, art)| art.contains(&ink)).count();
+            assert_eq!(tinted, 1, "H{level} {ink}");
+        }
+    }
 }

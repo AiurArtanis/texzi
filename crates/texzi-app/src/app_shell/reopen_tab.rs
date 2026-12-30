@@ -1,74 +1,151 @@
 //! Reopen the last closed tab.
 //!
 //! A closed tab holds no file, so its path may name another file by now. The
-//! check runs on a worker and returns the very handle it checked. Only then is
-//! the tab published, already bound and pinned. Without that proof the text
+//! check runs on a worker and hands over the very objects it checked. Only then
+//! is the tab published, already bound and pinned. Without that proof the text
 //! comes back as an untitled draft: a tab that kept the old path would let the
 //! regular disk check replace its text with a stranger's.
+//!
+//! The check holds a release ticket from before its first handle until the last
+//! one is closed or belongs to an open tab. Given up on, it opens nothing more,
+//! cannot answer any more, and still counts as holding the folder.
 use super::*;
-use file_location::{ClosedLocation, FileLocation};
+use file_location::{ClosedLocation, FileLocation, Target};
+use opening::Opened;
 use std::time::Duration;
-use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
+use texzi_document::files::{
+    paged::{FileSource, FileVersion},
+    save::SaveFileIdentity,
+};
 
 const CHECK_LIMIT: Duration = Duration::from_secs(5);
+/// How often a waiting request looks whether the window is free again.
+const RETRY: Duration = Duration::from_millis(50);
+
+/// Lets a test act on the worker, right before and right after a check.
+#[cfg(test)]
+pub(super) type Probe = Box<dyn Fn(Stage) + Send>;
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stage {
+    Before,
+    After,
+}
 
 /// What a named tab is recognized by. Collected on the UI thread.
 struct Known {
     path: PathBuf,
-    location: Option<ClosedLocation>,
-    identity: Option<SaveFileIdentity>,
-    saved: Option<Arc<[u8]>>,
+    /// None for a tab that kept only its path.
+    text: Option<Text>,
 }
 
-struct Binding {
-    path: PathBuf,
-    // None on a volume that reports no usable identity.
-    pin: Option<FileLocation>,
-    file: FileSource,
+struct Text {
+    location: Option<ClosedLocation>,
+    /// The file the text was read from or last saved to.
+    identity: Option<SaveFileIdentity>,
+    /// The version that Texzi itself has put in that file's place since. Only
+    /// for a tab without changes of its own.
+    successor: Option<FileVersion>,
+}
+
+enum Found {
+    /// The same file, maybe under a new path.
+    Same {
+        path: PathBuf,
+        pin: Option<FileLocation>,
+        file: FileSource,
+    },
+    /// The file to show instead of the closed tab: Texzi's own later version,
+    /// or whatever a tab without text names now.
+    Opened(Opened),
+    Picture(PathBuf),
+    Unproven,
+    Failed(String),
 }
 
 struct Checked {
-    canonical: Result<PathBuf, String>,
-    // Whatever has the old name now, to respect a running replacement.
-    occupant: Option<FileSource>,
-    binding: Option<Binding>,
+    // Dropped in this order: the handles, then the report that they are gone.
+    found: Found,
+    held: file_release::Held,
+}
+
+/// Ends the check when its answer is no longer wanted: after the time limit, or
+/// when the window and with it the waiting task goes away.
+struct Wanted(Arc<AtomicBool>);
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Known {
-    fn bind(&self) -> Option<Binding> {
-        if let Some(location) = &self.location {
-            let (path, pin) = location.reopen()?;
-            let file = pin.source().ok()?;
-            return Some(Binding {
-                path,
-                pin: Some(pin),
-                file,
+    fn check(&self, held: file_release::Held, stop: &AtomicBool) -> Checked {
+        let found = self
+            .find(&held, stop)
+            .unwrap_or_else(|error| match self.text {
+                Some(_) => Found::Unproven,
+                None => Found::Failed(error),
             });
-        }
-        let file =
-            file_location::unchanged_since_read(&self.path, self.identity, self.saved.as_deref()?)?;
-        let pin = FileLocation::pin(&self.path).ok();
-        // The pin is a second open. It must have reached the same object.
-        if let Some(pin) = &pin
-            && !pin.source().is_ok_and(|pinned| pinned.is_same_file(&file))
-        {
-            return None;
-        }
-        Some(Binding {
-            path: self.path.clone(),
-            pin,
-            file,
-        })
+        Checked { found, held }
     }
 
-    fn check(&self, releases: &file_release::Releases) -> Checked {
+    /// Every step may wait for the device, so each asks first whether anyone
+    /// still wants to know.
+    fn find(&self, held: &file_release::Held, stop: &AtomicBool) -> Result<Found, String> {
+        let go = || !stop.load(Ordering::Acquire);
+        let late = || crate::i18n::format("release.late", &[("path", &display_path(&self.path))]);
         // The link count that permits following a rename comes from the release.
-        releases.wait(&self.path, file_release::LIMIT);
-        Checked {
-            canonical: self.path.canonicalize().map_err(|error| error.to_string()),
-            occupant: FileSource::open(&self.path).ok(),
-            binding: self.bind(),
+        // An earlier check of this file that is still stuck ends this one too.
+        if !held.alone(&self.path, file_release::LIMIT) || !go() {
+            return Err(late());
         }
+        let Some(text) = &self.text else {
+            let path = self
+                .path
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            if viewer::supports(&path) {
+                return Ok(Found::Picture(path));
+            }
+            if !go() {
+                return Err(late());
+            }
+            let target = Target::open(&path).map_err(|error| error.to_string())?;
+            return Opened::read(path, target, None, false, stop).map(Found::Opened);
+        };
+        if let Some(location) = &text.location {
+            if let Some((path, pin)) = location.reopen(held, &go) {
+                let file = pin.source().map_err(|error| error.to_string())?;
+                return Ok(Found::Same {
+                    path,
+                    pin: Some(pin),
+                    file,
+                });
+            }
+        } else if let Some(identity) = text.identity {
+            let target = Target::open(&self.path).map_err(|error| error.to_string())?;
+            if target.file.save_identity().is_ok_and(|now| now == identity) {
+                return Ok(Found::Same {
+                    path: self.path.clone(),
+                    pin: target.pin,
+                    file: target.file,
+                });
+            }
+        }
+        let Some(successor) = text.successor.filter(|_| go()) else {
+            return Ok(Found::Unproven);
+        };
+        let target = Target::open(&self.path).map_err(|error| error.to_string())?;
+        if !target.file.version().is_ok_and(|now| now == successor) || !go() {
+            return Ok(Found::Unproven);
+        }
+        let opened = Opened::read(self.path.clone(), target, None, false, stop)?;
+        // The name must still lead to the version whose text was just read.
+        Ok(match opened.file.verify_path(&self.path) {
+            Ok(()) if go() => Found::Opened(opened),
+            _ => Found::Unproven,
+        })
     }
 }
 
@@ -79,144 +156,249 @@ impl Shell {
             self.reopening.set(Some(waiting + 1));
             return;
         }
-        let Some(closed) = self.closed.borrow_mut().pop() else {
+        let untitled = matches!(
+            self.closed.borrow().last(),
+            Some(ClosedTab::Document(doc)) if doc.path.get_untracked().is_none()
+        );
+        if untitled && !self.reopening_must_wait() {
+            if let Some(ClosedTab::Document(doc)) = self.closed.borrow_mut().pop() {
+                self.publish_reopened(&doc);
+            }
+            return;
+        }
+        if self.closed.borrow().is_empty() {
             self.notice
                 .set(crate::i18n::text("shell.noClosedTabs").into());
             return;
+        }
+        self.reopening.set(Some(0));
+        let shell = self.clone();
+        self.owner.run(|| {
+            spawn(async move {
+                loop {
+                    while shell.reopening_must_wait() && !shell.leaving.get() {
+                        nsh_core::element::timer(RETRY).await;
+                    }
+                    if shell.leaving.get() {
+                        break;
+                    }
+                    if !shell.reopen_next().await {
+                        continue;
+                    }
+                    match shell.reopening.get() {
+                        Some(waiting) if waiting > 0 => shell.reopening.set(Some(waiting - 1)),
+                        _ => break,
+                    }
+                }
+                shell.reopening.set(None);
+            });
+        });
+    }
+
+    /// A question is open, or the present tabs are being saved, handed over or
+    /// recorded. A tab that appeared now would change what the user is asked
+    /// about, or be missing from what is written.
+    fn reopening_must_wait(&self) -> bool {
+        self.modal.get()
+            || self.handoff_pending.get_untracked()
+            || self.saving_explicitly.get()
+            || session_recovery::recording(self)
+            || self.current().is_some_and(|doc| doc.gate.busy())
+    }
+
+    /// Reopen one tab. False means that it went back, to be checked again when
+    /// the window is free: an answer is never kept, as it would hold the file.
+    async fn reopen_next(self: &Rc<Self>) -> bool {
+        let Some(closed) = self.closed.borrow_mut().pop() else {
+            self.reopening.set(Some(0));
+            self.notice
+                .set(crate::i18n::text("shell.noClosedTabs").into());
+            return true;
         };
         let known = match &closed {
             ClosedTab::Document(doc) => {
                 let Some(path) = doc.path.get_untracked() else {
                     self.publish_reopened(doc);
-                    return;
+                    return true;
                 };
+                let location = self.closed_file_locations.borrow_mut().remove(&doc.id);
+                let identity = doc.source.save_baseline_identity();
                 Known {
                     path,
-                    location: self.closed_file_locations.borrow_mut().remove(&doc.id),
-                    identity: doc.source.save_baseline_identity(),
-                    saved: doc.source.recovery_format().1,
+                    text: Some(Text {
+                        successor: self.successor(doc, location.as_ref()),
+                        location,
+                        identity,
+                    }),
                 }
             }
             ClosedTab::File(path) => Known {
                 path: path.clone(),
-                location: None,
-                identity: None,
-                saved: None,
+                text: None,
             },
         };
         let known = Arc::new(known);
-        self.reopening.set(Some(0));
-        let shell = self.clone();
-        self.owner.run(|| {
-            spawn(async move {
-                let (subject, releases) = (known.clone(), shell.releases.clone());
-                let checked =
-                    file_release::bounded(CHECK_LIMIT, move || subject.check(&releases)).await;
-                shell.finish_reopening(closed, known, checked);
-                let waiting = shell.reopening.take().unwrap_or(0);
-                for _ in 0..waiting {
-                    shell.reopen_closed_tab();
+        // The ticket comes before the thread, so no folder move slips between.
+        let Some(held) = self.releases.check(&known.path) else {
+            self.keep_closed(closed, &known);
+            nsh_core::element::timer(RETRY).await;
+            return false;
+        };
+        let wanted = Wanted(Arc::default());
+        let checked = {
+            let (known, stop) = (known.clone(), wanted.0.clone());
+            #[cfg(test)]
+            let probe = self.reopen_probe.take();
+            file_release::bounded(CHECK_LIMIT, move || {
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    probe(Stage::Before);
                 }
-            });
-        });
+                let checked = known.check(held, &stop);
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    probe(Stage::After);
+                }
+                checked
+            })
+            .await
+        };
+        drop(wanted);
+        if self.leaving.get() || self.reopening_must_wait() {
+            self.keep_closed(closed, &known);
+            self.let_go(checked);
+            return false;
+        }
+        self.finish_reopening(closed, &known, checked)
+    }
+
+    /// Texzi's own later version of the file a clean closed tab showed.
+    fn successor(&self, doc: &Document, location: Option<&ClosedLocation>) -> Option<FileVersion> {
+        if doc.needs_close_confirmation() {
+            return None;
+        }
+        self.folder_replace
+            .successor(doc.source.save_baseline_identity()?, location?.generation)
+    }
+
+    /// Close what the check opened, on a worker, and report it.
+    fn let_go(&self, checked: Option<Checked>) {
+        if let Some(Checked { found, held }) = checked {
+            self.releases.finish(held, move || drop(found));
+        }
     }
 
     /// Back on the UI thread. Tabs and replacements may have changed meanwhile.
+    /// This only compares and publishes what the worker has opened.
     fn finish_reopening(
         self: &Rc<Self>,
         closed: ClosedTab,
-        known: Arc<Known>,
+        known: &Known,
         checked: Option<Checked>,
-    ) {
-        let (canonical, occupant, binding) = match checked {
-            Some(checked) => (checked.canonical, checked.occupant, checked.binding),
-            None => (
-                Err(crate::i18n::text("shell.reopenTimedOut").into()),
-                None,
-                None,
-            ),
+    ) -> bool {
+        let file = match checked.as_ref().map(|checked| &checked.found) {
+            Some(Found::Same { file, .. }) => Some(file),
+            Some(Found::Opened(opened)) => Some(&*opened.file),
+            _ => None,
         };
-        let reserved = self.handoff_pending.get()
-            || self.folder_replace.reserves(&known.path, occupant.as_ref())
-            || binding
-                .as_ref()
-                .is_some_and(|found| self.folder_replace.reserves(&found.path, Some(&found.file)));
-        if reserved {
+        let path = match checked.as_ref().map(|checked| &checked.found) {
+            Some(Found::Same { path, .. } | Found::Picture(path)) => path,
+            Some(Found::Opened(opened)) => &opened.path,
+            _ => &known.path,
+        };
+        if self.folder_replace.reserves(&known.path, None)
+            || self.folder_replace.reserves(path, file)
+        {
             self.keep_closed(closed, known);
+            self.let_go(checked);
             self.notice
                 .set(crate::i18n::text("shell.waitForCrossFileReplacementThisFileLabel").into());
-            return;
+            return true;
         }
-        let doc = match &closed {
-            ClosedTab::Document(doc) => doc.clone(),
-            ClosedTab::File(_) => {
-                if let Err(error) = canonical.and_then(|path| self.open_canonical_file(path)) {
-                    self.keep_closed(closed, known);
-                    self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
+        let Some(Checked { found, held }) = checked else {
+            // The late answer closes its own handles and never gets here.
+            match &closed {
+                ClosedTab::Document(doc) => self.reopen_detached(&doc.clone(), closed, known),
+                ClosedTab::File(_) => {
+                    self.reopen_failed(closed, known, crate::i18n::text("shell.reopenTimedOut"))
                 }
-                return;
             }
+            return true;
         };
-        // Texzi itself wrote this path since. The clean tab shows that result.
-        if !doc.needs_close_confirmation()
-            && self
-                .folder_replace
-                .was_written(&known.path, canonical.as_deref().ok())
-        {
-            let view = session_recovery::EditorView::capture(&doc);
-            if let Err(error) =
-                canonical.and_then(|path| self.open_canonical_with_view(path, Some(view)))
-            {
-                self.keep_closed(closed, known);
-                self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
+        match (&closed, found) {
+            (ClosedTab::Document(doc), Found::Same { path, pin, file }) => {
+                let doc = doc.clone();
+                let shown = save_status::opened_document(self, &path)
+                    .or_else(|| self.document_of(pin.as_ref()?));
+                if let Some(shown) = shown {
+                    // One file, one tab. Text never saved still comes back.
+                    if doc.needs_close_confirmation() {
+                        self.reopen_detached(&doc, closed, known);
+                    } else {
+                        self.show_instead(&shown, &path);
+                    }
+                    self.releases.finish(held, move || drop((pin, file)));
+                    return true;
+                }
+                // Path and pin first: the tab is never listed with a stale path.
+                let moved = path != known.path;
+                if moved {
+                    bookmarks::moved(self, &known.path, &path);
+                    doc.path.set(Some(path.clone()));
+                }
+                self.track_file_location(doc.id, &path, pin);
+                self.publish_reopened(&doc);
+                if moved {
+                    self.bind_saved_path(&doc, &path);
+                }
+                self.releases.finish(held, move || drop(file));
             }
-            return;
-        }
-        let Some(Binding { path, pin, file }) = binding else {
-            self.reopen_detached(closed, &doc, known);
-            return;
-        };
-        drop(file);
-        let already_open = save_status::opened_document(self, &path).is_some()
-            || pin.as_ref().is_some_and(|pin| {
-                let tracked = self.tracked_file_locations.borrow();
-                self.docs.with_untracked(|docs| {
-                    docs.iter().any(|open| {
-                        tracked
-                            .get(&open.id)
-                            .is_some_and(|entry| entry.pinned.same_directory_entry(pin))
-                    })
-                })
-            });
-        if already_open {
-            // One file, one tab. Text that was never saved still comes back.
-            if doc.needs_close_confirmation() {
-                self.reopen_detached(closed, &doc, known);
-            } else if let Err(error) = self.open_canonical_file(path) {
-                self.keep_closed(closed, known);
-                self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
+            (_, Found::Opened(opened)) => {
+                let shown = save_status::opened_document(self, &opened.path)
+                    .or_else(|| self.document_of(opened.pin.as_ref()?));
+                if let Some(shown) = shown {
+                    self.show_instead(&shown, &opened.path);
+                    self.releases.finish(held, move || drop(opened));
+                    return true;
+                }
+                let view = match &closed {
+                    ClosedTab::Document(doc) => Some(session_recovery::EditorView::capture(doc)),
+                    ClosedTab::File(_) => None,
+                };
+                let file = opened.file.clone();
+                if let Err(error) = self.show_opened(opened, view, false) {
+                    self.reopen_failed(closed, known, &error);
+                }
+                self.releases.finish(held, move || drop(file));
             }
-            return;
+            (ClosedTab::Document(doc), _) => {
+                // A replacement or undo finished during the check. Look again.
+                let successor = self.successor(doc, known.location());
+                if successor != known.text.as_ref().and_then(|text| text.successor) {
+                    self.keep_closed(closed, known);
+                    return false;
+                }
+                self.reopen_detached(&doc.clone(), closed, known);
+            }
+            (ClosedTab::File(_), Found::Picture(path)) => viewer::open(self, path),
+            (ClosedTab::File(_), Found::Failed(error)) => {
+                self.reopen_failed(closed, known, &error);
+            }
+            (ClosedTab::File(_), Found::Same { .. } | Found::Unproven) => {
+                unreachable!("only a tab with text is compared with its file")
+            }
         }
-        // Path and pin first: the document is never listed with a stale path.
-        let moved = path != known.path;
-        if moved {
-            bookmarks::moved(self, &known.path, &path);
-            doc.path.set(Some(path.clone()));
-        }
-        if let Some(pinned) = pin {
-            self.tracked_file_locations.borrow_mut().insert(
-                doc.id,
-                TrackedFileLocation {
-                    path: path.clone(),
-                    pinned: Arc::new(pinned),
-                },
-            );
-        }
-        self.publish_reopened(&doc);
-        if moved {
-            self.bind_saved_path(&doc, &path);
-        }
+        true
+    }
+
+    fn show_instead(self: &Rc<Self>, shown: &Document, path: &Path) {
+        self.remember(path);
+        self.focus_open_document(shown.id);
+    }
+
+    fn reopen_failed(self: &Rc<Self>, closed: ClosedTab, known: &Known, error: &str) {
+        self.keep_closed(closed, known);
+        self.explain(crate::i18n::text("shell.cannotReopenFile"), error);
     }
 
     pub(super) fn publish_reopened(self: &Rc<Self>, doc: &Rc<Document>) {
@@ -234,14 +416,10 @@ impl Shell {
 
     /// Keep the text without its file. The draft has no path, saved bytes or
     /// identity left, so neither the disk check nor Save can reach the old name.
-    fn reopen_detached(self: &Rc<Self>, closed: ClosedTab, doc: &Rc<Document>, known: Arc<Known>) {
+    fn reopen_detached(self: &Rc<Self>, doc: &Rc<Document>, closed: ClosedTab, known: &Known) {
         let source = match self.owner.run(|| session_recovery::detached_copy(doc)) {
             Ok(source) => source,
-            Err(error) => {
-                self.keep_closed(closed, known);
-                self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
-                return;
-            }
+            Err(error) => return self.reopen_failed(closed, known, &error),
         };
         let view = session_recovery::EditorView::capture(doc);
         view.restore_source(&source);
@@ -261,14 +439,20 @@ impl Shell {
         );
     }
 
-    fn keep_closed(&self, closed: ClosedTab, known: Arc<Known>) {
+    fn keep_closed(&self, closed: ClosedTab, known: &Known) {
         if let ClosedTab::Document(doc) = &closed
-            && let Some(location) = &known.location
+            && let Some(location) = known.location()
         {
             self.closed_file_locations
                 .borrow_mut()
                 .insert(doc.id, location.clone());
         }
         self.closed.borrow_mut().push(closed);
+    }
+}
+
+impl Known {
+    fn location(&self) -> Option<&ClosedLocation> {
+        self.text.as_ref()?.location.as_ref()
     }
 }

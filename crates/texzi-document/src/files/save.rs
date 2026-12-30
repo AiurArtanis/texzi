@@ -24,7 +24,7 @@ use windows_sys::Win32::{
 };
 
 /// The Windows volume and 128-bit file ID of a specific on-disk version.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SaveFileIdentity {
     pub volume: u64,
     pub file: [u8; 16],

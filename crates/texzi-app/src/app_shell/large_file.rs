@@ -779,10 +779,11 @@ pub(super) fn show_current_page(shell: &Shell) {
 }
 
 impl Shell {
-    pub(super) fn open_byte_preview(
+    pub(super) fn show_byte_preview(
         self: &Rc<Self>,
         path: PathBuf,
         source: Arc<FileSource>,
+        pin: Option<file_location::FileLocation>,
         preview: BytePreview,
     ) -> Rc<Document> {
         self.remember(&path);
@@ -798,12 +799,13 @@ impl Shell {
                 PagingSettings::for_shell(self),
             );
             file.show_byte_preview(preview);
-            self.make_document(
+            self.make_pinned_document(
                 id,
                 NativeView::reader_placeholder(),
                 Some(path),
                 Some(file),
                 false,
+                pin,
             )
         });
         self.show_new(doc.clone());
@@ -818,9 +820,35 @@ impl Shell {
         restored_view: Option<session_recovery::EditorView>,
         restored_draft: Option<session_recovery::Draft>,
     ) -> Rc<Document> {
+        let pin = file_location::FileLocation::pin(&path).ok();
+        let pages = pages::has_record(&path);
+        self.show_large(
+            path,
+            source,
+            pin,
+            pages,
+            limited_encoding,
+            restored_view,
+            restored_draft,
+        )
+    }
+
+    /// `pin` and `pages` were read together with `source`, so the UI thread
+    /// needs nothing more from the disk.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_large(
+        self: &Rc<Self>,
+        path: PathBuf,
+        source: Arc<FileSource>,
+        pin: Option<file_location::FileLocation>,
+        pages: bool,
+        limited_encoding: Option<Encoding>,
+        restored_view: Option<session_recovery::EditorView>,
+        restored_draft: Option<session_recovery::Draft>,
+    ) -> Rc<Document> {
         let size = source.len;
         let prefs = PagingSettings::for_shell(self);
-        let recover_pages = restored_draft.is_none() && pages::has_record(&path);
+        let recover_pages = restored_draft.is_none() && pages;
         let automatic = !recover_pages && prefs.auto_import(size, restored_draft.is_some());
         self.remember(&path);
         let id = self.next.get();
@@ -845,12 +873,13 @@ impl Shell {
             if let Some(encoding) = limited_encoding {
                 large.mark_line_limit(self.owner, encoding);
             }
-            let doc = self.make_document(
+            let doc = self.make_pinned_document(
                 id,
                 NativeView::reader_placeholder(),
                 Some(path),
                 Some(large.clone()),
                 false,
+                pin,
             );
             (doc, large)
         });

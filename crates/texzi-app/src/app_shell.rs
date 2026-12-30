@@ -22,6 +22,7 @@ mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+mod opening;
 mod reading;
 mod reopen_tab;
 use sidebar_search::results;
@@ -800,6 +801,10 @@ struct Shell {
     releases: file_release::Releases,
     // Reopen requests waiting for the running one. None when idle.
     reopening: Cell<Option<usize>>,
+    #[cfg(test)]
+    reopen_probe: RefCell<Option<reopen_tab::Probe>>,
+    // The window is going away. Nothing may enter its tabs or record any more.
+    leaving: Cell<bool>,
     writing_modes: writing_modes::State,
     split_down: Signal<bool>,
     preferred_split: Signal<bool>,
@@ -1377,6 +1382,9 @@ impl Shell {
             closed_file_locations: RefCell::default(),
             releases: file_release::Releases::default(),
             reopening: Cell::new(None),
+            #[cfg(test)]
+            reopen_probe: RefCell::default(),
+            leaving: Cell::new(false),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
             preferred_split: signal(false),
@@ -1921,6 +1929,21 @@ impl Shell {
         large: Option<Rc<LargeFile>>,
         start_rich: bool,
     ) -> Rc<Document> {
+        let pin = path
+            .as_deref()
+            .and_then(|named| file_location::FileLocation::pin(named).ok());
+        self.make_pinned_document(id, source, path, large, start_rich, pin)
+    }
+    /// `pin` was opened together with the content, so this does no file I/O.
+    fn make_pinned_document(
+        &self,
+        id: u64,
+        source: Rc<NativeView>,
+        path: Option<PathBuf>,
+        large: Option<Rc<LargeFile>>,
+        start_rich: bool,
+        pin: Option<file_location::FileLocation>,
+    ) -> Rc<Document> {
         let untitled_number = path.is_none().then(|| {
             let number = self.next_untitled.get();
             self.next_untitled.set(number + 1);
@@ -1941,7 +1964,7 @@ impl Shell {
         let controls = self.owner.run(|| RichControlSet::new(&gate, &source));
         let wrap = self.owner.run(|| signal(None));
         if let Some(named) = path.get_untracked() {
-            self.pin_file_location(id, &named);
+            self.track_file_location(id, &named, pin);
         }
         Rc::new(Document {
             id,
@@ -2000,6 +2023,7 @@ impl Shell {
                 .iter()
                 .any(|entry| matches!(entry, ClosedTab::Document(doc) if doc.id == *id))
         };
+        let generation = self.folder_replace.published();
         let mut remembered = self.closed_file_locations.borrow_mut();
         self.tracked_file_locations
             .borrow_mut()
@@ -2008,7 +2032,7 @@ impl Shell {
                     return true;
                 }
                 if reopenable(id) {
-                    remembered.insert(*id, entry.pinned.remember(&entry.path));
+                    remembered.insert(*id, entry.pinned.remember(&entry.path, generation));
                 }
                 let pinned = entry.pinned.clone();
                 self.releases.close(&entry.path, move || pinned.close());
@@ -2041,9 +2065,13 @@ impl Shell {
     }
 
     fn pin_file_location(&self, id: u64, path: &Path) {
+        self.track_file_location(id, path, file_location::FileLocation::pin(path).ok());
+    }
+
+    fn track_file_location(&self, id: u64, path: &Path, pin: Option<file_location::FileLocation>) {
         let mut locations = self.tracked_file_locations.borrow_mut();
-        match file_location::FileLocation::pin(path) {
-            Ok(pinned) => {
+        match pin {
+            Some(pinned) => {
                 locations.insert(
                     id,
                     TrackedFileLocation {
@@ -2052,7 +2080,7 @@ impl Shell {
                     },
                 );
             }
-            Err(_) => {
+            None => {
                 locations.remove(&id);
             }
         }
@@ -2486,90 +2514,61 @@ impl Shell {
         if self.folder_replace.reserves(&path, None) || self.handoff_pending.get() {
             return Err(crate::i18n::text("shell.waitForReplacementUndoOrThisFile").into());
         }
-        let opened = save_status::opened_document(self, &path).or_else(|| {
-            let destination = file_location::FileLocation::pin(&path).ok()?;
-            let tracked = self.tracked_file_locations.borrow();
-            self.docs.with(|docs| {
-                docs.iter()
-                    .find(|doc| {
-                        tracked
-                            .get(&doc.id)
-                            .is_some_and(|entry| entry.pinned.same_directory_entry(&destination))
-                    })
-                    .cloned()
-            })
-        });
-        if let Some(doc) = opened {
-            if texzi_document::files::paged::FileSource::open(&path)
-                .is_ok_and(|file| self.folder_replace.reserves(&path, Some(&file)))
-            {
-                return Err(crate::i18n::text("shell.waitForCrossFileReplacementThisFile").into());
-            }
-            self.remember(&path);
-            if !self.focus_open_document(doc.id) {
-                return Err(crate::i18n::text("shell.thisWindowCannotSwitchTabsRightNow").into());
-            }
-            return Ok(doc);
-        }
-        let file =
-            texzi_document::files::paged::FileSource::open(&path).map_err(|e| e.to_string())?;
-        if self.folder_replace.reserves(&path, Some(&file)) {
+        let named = save_status::opened_document(self, &path);
+        let target = match (file_location::Target::open(&path), &named) {
+            (Ok(target), _) => Some(target),
+            // A tab whose file is gone or locked can still be shown.
+            (Err(_), Some(_)) => None,
+            (Err(error), None) => return Err(error.to_string()),
+        };
+        if target
+            .as_ref()
+            .is_some_and(|target| self.folder_replace.reserves(&path, Some(&target.file)))
+        {
             return Err(crate::i18n::text("shell.waitForCrossFileReplacementThisFile").into());
         }
-        if file.len >= LARGE_BYTES
-            || large_file::pages::has_record(&path)
-            || restored_view.is_some()
-                && session_recovery::restoring_archived_original(self, self.next.get(), &path)
-        {
-            return Ok(self.open_large(path, Arc::new(file), None, restored_view, None));
-        }
-        let prepared = match crate::editor_owner::PreparedFile::from_source(
-            &file,
-            LARGE_BYTES - 1,
-            &AtomicBool::new(false),
-            encoding,
-        ) {
-            Ok(prepared) => prepared,
-            Err(crate::editor_owner::PrepareError::LineLimit(encoding)) => {
-                return Ok(self.open_large(
+        let pin = target.as_ref().and_then(|target| target.pin.as_ref());
+        let shown = named.or_else(|| self.document_of(pin?));
+        match (shown, target) {
+            (Some(doc), _) => {
+                self.remember(&path);
+                if !self.focus_open_document(doc.id) {
+                    return Err(
+                        crate::i18n::text("shell.thisWindowCannotSwitchTabsRightNow").into(),
+                    );
+                }
+                Ok(doc)
+            }
+            (None, Some(target)) => {
+                let archived = restored_view.is_some()
+                    && session_recovery::restoring_archived_original(self, self.next.get(), &path);
+                let opened = opening::Opened::read(
                     path,
-                    Arc::new(file),
-                    Some(encoding),
-                    restored_view,
-                    None,
-                ));
+                    target,
+                    encoding,
+                    archived,
+                    &AtomicBool::new(false),
+                )?;
+                self.show_opened(opened, restored_view, defer_restored_rich)
             }
-            Err(crate::editor_owner::PrepareError::BytePreview(preview)) => {
-                return Ok(self.open_byte_preview(path, Arc::new(file), preview));
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        let source = self.owner.run(|| prepared.attach())?;
-        if let Some(view) = &restored_view {
-            view.restore_source(&source);
+            (None, None) => unreachable!("an unreadable file without a tab is an error"),
         }
-        let defer_rich = defer_restored_rich
-            && restored_view
-                .as_ref()
-                .is_some_and(session_recovery::EditorView::can_defer_rich)
-            && self.initial_markdown_rich(Some(&path), source.disk_len(), Some(true));
-        self.remember(&path);
-        let doc = self.add_with_mode(
-            source,
-            Some(path),
-            restored_view.as_ref().map(|view| view.rich && !defer_rich),
-        );
-        if let Some(view) = restored_view {
-            if defer_rich {
-                view.restore_in_mode(&doc, true);
-                doc.restoring_rich.set(true);
-                doc.pending_mode.set(Some(true));
-            } else {
-                view.restore_view(&doc);
-            }
-        }
-        Ok(doc)
     }
+
+    /// The tab that shows exactly this directory entry, under any spelling.
+    fn document_of(&self, pin: &file_location::FileLocation) -> Option<Rc<Document>> {
+        let tracked = self.tracked_file_locations.borrow();
+        self.docs.with(|docs| {
+            docs.iter()
+                .find(|doc| {
+                    tracked
+                        .get(&doc.id)
+                        .is_some_and(|entry| entry.pinned.same_directory_entry(pin))
+                })
+                .cloned()
+        })
+    }
+
     fn open_folder(self: &Rc<Self>, path: &Path) {
         match resolve_workspace_root(path) {
             Ok(path) => self.show_folder(path),
@@ -3137,12 +3136,8 @@ impl Shell {
             self.confirm_paged_close(doc, true);
             return;
         }
-        let dirty = self.docs.with(|ds| {
-            ds.iter()
-                .filter(|d| d.needs_close_confirmation())
-                .map(|d| d.name())
-                .collect::<Vec<_>>()
-        });
+        let unsaved = self.unsaved_tabs();
+        let dirty: Vec<_> = unsaved.iter().map(|(_, _, name)| name.clone()).collect();
         if dirty.is_empty() {
             self.finish_close(false);
             return;
@@ -3179,6 +3174,9 @@ impl Shell {
                 move |result| {
                     use nsh_platform_windows::RecoveredDraftChoice::{Discard, KeepDrafts};
                     match result {
+                        Ok(Some(KeepDrafts | Discard)) if !s.only_unsaved(&unsaved) => {
+                            s.close_window()
+                        }
                         Ok(Some(KeepDrafts)) => s.close_with_drafts(),
                         Ok(Some(Discard)) => s.finish_close(true),
                         Ok(_) => s.restore_editor_focus(),
@@ -3212,11 +3210,39 @@ impl Shell {
                     .show()
             },
             move |result| match result.ok().and_then(|r| r.action).as_deref() {
+                Some("discard") if !s.only_unsaved(&unsaved) => s.close_window(),
                 Some("discard") => s.finish_close(true),
                 _ => s.restore_editor_focus(),
             },
         );
     }
+
+    fn unsaved_tabs(&self) -> Vec<(u64, Option<u64>, String)> {
+        self.docs.with(|docs| {
+            docs.iter()
+                .filter(|doc| doc.needs_close_confirmation())
+                .map(|doc| (doc.id, doc.source.dirty_revision(), doc.name()))
+                .collect()
+        })
+    }
+
+    /// An answer covers the tabs and revisions its question named. Anything
+    /// unsaved beyond those needs a question of its own.
+    fn only_unsaved(&self, asked: &[(u64, Option<u64>, String)]) -> bool {
+        self.unsaved_tabs().iter().all(|(id, revision, _)| {
+            asked
+                .iter()
+                .any(|(known, at, _)| known == id && at == revision)
+        })
+    }
+
+    /// Nothing still under way, such as a tab being reopened, may change the
+    /// tabs or the recovery record after this.
+    fn close_for_good(&self) {
+        self.leaving.set(true);
+        self.window.close();
+    }
+
     fn close_with_drafts(self: &Rc<Self>) {
         let shell = self.clone();
         self.modal.set(true);
@@ -3227,7 +3253,7 @@ impl Shell {
                 let result = session_recovery::finish_retaining_drafts(&shell).await;
                 shell.modal.set(false);
                 match result {
-                    Ok(()) => shell.window.close(),
+                    Ok(()) => shell.close_for_good(),
                     Err(error) => {
                         shell.notice.set(crate::i18n::format(
                             "shell.draftFailed",
@@ -3241,14 +3267,14 @@ impl Shell {
     }
     fn finish_close(self: &Rc<Self>, discard_dirty: bool) {
         match session_recovery::finish(self, discard_dirty) {
-            Ok(()) => self.window.close(),
+            Ok(()) => self.close_for_good(),
             Err(error) if discard_dirty => self.explain(
                 crate::i18n::text("shell.cannotUpdateRecoveryRecord"),
                 &error.to_string(),
             ),
             Err(error) => {
                 log::warn!("关闭时未能写入会话记录：{error}");
-                self.window.close();
+                self.close_for_good();
             }
         }
     }

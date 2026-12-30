@@ -873,6 +873,15 @@ pub(super) fn restoring_archived_original(shell: &Shell, preview: u64, path: &Pa
     })
 }
 
+/// A close or a retained draft is being written from the present tabs.
+pub(super) fn recording(shell: &Shell) -> bool {
+    shell
+        .session
+        .borrow()
+        .as_ref()
+        .is_some_and(|session| session.closing_with_drafts.get())
+}
+
 pub(super) fn retain_limited_draft(shell: &Rc<Shell>, doc: &Document, reason: &str) {
     let Some(session) = shell.session.borrow().clone() else {
         return;

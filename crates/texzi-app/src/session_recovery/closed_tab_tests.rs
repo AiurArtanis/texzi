@@ -1201,6 +1201,48 @@ fn discard_excludes_the_draft_from_the_record_and_the_real_reopen_shortcut() {
 }
 
 #[test]
+fn an_answer_about_closing_covers_only_the_changes_it_named() {
+    let title = "关闭前保留未保存内容";
+    let mut workbench = Workbench::new();
+    let before = workbench.in_shell(|shell| {
+        // Without a recovery record the only choice is to discard.
+        shell.session.replace(None);
+        shell.close_window();
+        tabs(shell)
+    });
+    let first = workbench.await_dialog(title, None);
+    // Meanwhile a clean tab changes, as a tab that came back would.
+    workbench.in_shell(|shell| {
+        let doc = tab(shell, NEIGHBOR);
+        let snap = doc.source.snapshot().unwrap();
+        doc.source
+            .edit(
+                snap.revision,
+                snap.view_epoch,
+                vec![(0..0, "X".into())],
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(1, 1)],
+                },
+                ExternalEditKind::Other,
+            )
+            .unwrap();
+    });
+    workbench.choose(first, "放弃并关闭");
+    let second = workbench.await_dialog(title, None);
+    let (now, leaving) = workbench.in_shell(|shell| (tabs(shell), shell.leaving.get()));
+    assert_eq!(now.len(), before.len());
+    assert!(!leaving, "the new change was never asked about");
+    workbench.choose(second, "放弃并关闭");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !workbench.shell.leaving.get() {
+        assert!(Instant::now() < deadline, "the window never closed");
+        let _ = workbench.pump();
+    }
+    workbench.assert_original_files();
+}
+
+#[test]
 fn failed_real_recovery_write_keeps_the_two_live_drafts_and_neighbour_untouched() {
     let mut workbench = Workbench::new();
     let before = fs::read(&workbench.disk.path).unwrap();

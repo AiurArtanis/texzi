@@ -1294,6 +1294,7 @@
   "shell.cannotOpenFile": "无法打开文件",
   "shell.cannotOpenFolder": "无法打开文件夹",
   "release.late": "{path} 仍在释放，暂时无法给它的上级文件夹改名。",
+  "release.stalled": "暂时无法释放 {path}，Texzi 会自动重试。",
   "shell.reopenTimedOut": "磁盘没有及时响应，请稍后重试。",
   "shell.reopenedDetachedTitle": "原文件无法重新关联",
   "shell.reopenedDetached": "无法确认“{path}”仍是这个标签原来打开的文件。原有文字已保留为未命名草稿，该文件以后的变化不会影响它。磁盘上的文件没有改动。",

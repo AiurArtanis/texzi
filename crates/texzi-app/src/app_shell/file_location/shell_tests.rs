@@ -1,4 +1,4 @@
-use super::super::{ClosedTab, Document, Shell, render_shell, save_status};
+use super::super::{ClosedTab, Document, Shell, render_shell, reopen_tab::Stage, save_status};
 use super::fixture_directory;
 use nsh_base::editor::{EditorApi, ExternalDocument};
 use nsh_core::{
@@ -11,9 +11,17 @@ use nsh_core::{
 use std::{
     cell::RefCell,
     fs,
+    path::Path,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, channel},
+    },
     time::{Duration, Instant},
+};
+use texzi_document::files::{
+    paged::FileSource,
+    save::{self, SaveFileIdentity},
 };
 
 thread_local! {
@@ -807,4 +815,242 @@ fn a_closed_note_with_pictures_frees_the_parent_folder() {
     bench.close(doc.id);
     bench.assert_parent_is_free();
     bench.finish();
+}
+
+/// Texzi's folder replacement, down to the record it leaves.
+fn replace_as_texzi(bench: &mut Bench, path: &Path, from: SaveFileIdentity, text: &str) {
+    let source = FileSource::open_for_writeback(path).unwrap();
+    let before = fs::read(path).unwrap();
+    let next = text.as_bytes();
+    let wrote = save::write_from(path, next, Some(&source), path, &source, &before)
+        .unwrap()
+        .expect("the volume reports identities");
+    let version = FileSource::open(path).unwrap().version().unwrap();
+    assert_eq!(version.identity(), wrote);
+    bench.act(move |shell| shell.folder_replace.record_publish(from, version));
+}
+
+fn identity(path: &Path) -> SaveFileIdentity {
+    FileSource::open(path).unwrap().save_identity().unwrap()
+}
+
+#[test]
+fn a_clean_tab_follows_texzis_own_replacements_and_no_one_elses() {
+    let mut bench = Bench::new("reopen-published");
+    let path = bench.folder().join("正文.txt");
+
+    // Replaced twice since the tab closed: it shows the result, bound to it.
+    let doc = bench.open("正文.txt", "原文");
+    let first = identity(&path);
+    bench.close(doc.id);
+    replace_as_texzi(&mut bench, &path, first, "替换一");
+    let second = identity(&path);
+    replace_as_texzi(&mut bench, &path, second, "替换二");
+    let expected = path.clone();
+    bench.reopen();
+    let id = bench.act(move |shell| {
+        let doc = shell.current().unwrap();
+        assert_eq!(doc.source.text().unwrap(), "替换二");
+        assert_eq!(doc.path.get(), Some(expected));
+        assert!(!doc.source.is_dirty().unwrap() && !shell.modal.get());
+        doc.id
+    });
+
+    // The name was written by Texzi before. That says nothing about the file
+    // another program puts there now, before or after one more replacement.
+    bench.close(id);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "别人的文字").unwrap();
+    bench.reopen();
+    bench.assert_detached("替换二");
+    bench.act(|shell| shell.modal.set(false));
+
+    let doc = bench.open("另一篇.txt", "另一篇");
+    let path = bench.folder().join("另一篇.txt");
+    bench.close(doc.id);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "别人的文字").unwrap();
+    let stranger = identity(&path);
+    replace_as_texzi(&mut bench, &path, stranger, "改过的别人的文字");
+    bench.reopen();
+    bench.assert_detached("另一篇");
+    bench.finish();
+}
+
+#[test]
+fn a_later_version_of_a_published_file_is_not_the_published_one() {
+    let mut bench = Bench::new("reopen-version");
+    let path = bench.folder().join("正文.txt");
+    let doc = bench.open("正文.txt", "原文");
+    let first = identity(&path);
+    bench.close(doc.id);
+    replace_as_texzi(&mut bench, &path, first, "替换");
+    // Same file, other bytes, written in place by another program.
+    fs::write(&path, "别人接着改的文字").unwrap();
+    bench.reopen();
+    bench.assert_detached("原文");
+    bench.finish();
+}
+
+/// Let the test decide when the worker may start its check.
+fn hold_check(bench: &mut Bench) -> (Receiver<()>, Sender<()>) {
+    let (started, ready) = channel();
+    let (go, wait) = channel::<()>();
+    bench.act(move |shell| {
+        shell.reopen_probe.replace(Some(Box::new(move |stage| {
+            if stage == Stage::Before {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            }
+        })));
+    });
+    (ready, go)
+}
+
+#[test]
+fn a_check_past_its_limit_holds_the_folder_and_never_publishes() {
+    let mut bench = Bench::new("reopen-late");
+    let doc = bench.open("正文.txt", "原文");
+    bench.close(doc.id);
+    let (ready, go) = hold_check(&mut bench);
+    bench.act(|shell| shell.reopen_closed_tab());
+    bench.pump();
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let base = bench.base.clone();
+    assert!(!bench.shell.releases.wait(&base, Duration::ZERO));
+    let (core, keys) = (&mut bench.core, &mut bench.keys);
+    wait_for_reopening(core, &bench.shell, keys);
+    bench.assert_detached("原文");
+    // The user has the text. The worker still counts, for as long as it runs.
+    assert!(!bench.shell.releases.wait(&base, Duration::from_millis(50)));
+    let count = bench.act(|shell| shell.docs.with(Vec::len));
+    go.send(()).unwrap();
+    bench.released();
+    for _ in 0..5 {
+        bench.pump();
+    }
+    bench.assert_detached("原文");
+    assert_eq!(bench.act(|shell| shell.docs.with(Vec::len)), count);
+    bench.assert_parent_is_free();
+    bench.finish();
+}
+
+#[test]
+fn reopening_waits_for_an_open_question_and_ends_with_the_window() {
+    let mut bench = Bench::new("reopen-modal");
+    for close_window in [false, true] {
+        let doc = bench.open("正文.txt", "原文");
+        let id = doc.id;
+        bench.close(id);
+        let (ready, go) = hold_check(&mut bench);
+        bench.act(|shell| shell.reopen_closed_tab());
+        bench.pump();
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        // A question about the present tabs opens during the check.
+        bench.act(|shell| shell.modal.set(true));
+        go.send(()).unwrap();
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            bench.pump();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let listed =
+            move |shell: &Rc<Shell>| shell.docs.with(|docs| docs.iter().any(|doc| doc.id == id));
+        assert!(!bench.act(listed));
+        assert_eq!(bench.shell.closed.borrow().len(), 1);
+        // The answer was not kept: nothing holds the folder meanwhile.
+        bench.released();
+        bench.assert_parent_is_free();
+        bench.act(move |shell| {
+            shell.leaving.set(close_window);
+            shell.modal.set(false);
+        });
+        let (core, keys) = (&mut bench.core, &mut bench.keys);
+        wait_for_reopening(core, &bench.shell, keys);
+        assert_eq!(bench.act(listed), !close_window);
+        if !close_window {
+            bench.act(move |shell| {
+                let doc = shell.current().unwrap();
+                assert_eq!((doc.id, doc.path.get().is_some()), (id, true));
+            });
+            bench.close(id);
+            bench.act(|shell| drop(shell.closed.borrow_mut().pop()));
+        }
+    }
+    bench.finish();
+}
+
+#[test]
+fn detached_drafts_come_back_one_question_at_a_time() {
+    let mut bench = Bench::new("reopen-questions");
+    for name in ["甲.txt", "乙.txt"] {
+        let doc = bench.open(name, name);
+        bench.close(doc.id);
+        fs::remove_file(bench.folder().join(name)).unwrap();
+    }
+    bench.act(|shell| (0..2).for_each(|_| shell.reopen_closed_tab()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !bench.shell.modal.get() {
+        assert!(Instant::now() < deadline);
+        bench.pump();
+    }
+    for _ in 0..40 {
+        bench.pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    bench.assert_detached("乙.txt");
+    assert_eq!(bench.shell.closed.borrow().len(), 1);
+    bench.act(|shell| shell.modal.set(false));
+    let (core, keys) = (&mut bench.core, &mut bench.keys);
+    wait_for_reopening(core, &bench.shell, keys);
+    bench.assert_detached("甲.txt");
+    bench.finish();
+}
+
+#[test]
+fn the_ui_shows_what_the_worker_opened_and_never_asks_the_path_again() {
+    // A tab without text, a clean tab replaced by Texzi, and a plain reopen.
+    for case in 0..3 {
+        let mut bench = Bench::new("reopen-handover");
+        let path = bench.folder().join("正文.txt");
+        let doc = bench.open("正文.txt", "原文");
+        let first = identity(&path);
+        bench.close(doc.id);
+        let expected = match case {
+            0 => {
+                let path = path.clone();
+                bench.act(move |shell| {
+                    shell.closed.replace(vec![ClosedTab::File(path)]);
+                });
+                "原文"
+            }
+            1 => {
+                replace_as_texzi(&mut bench, &path, first, "替换");
+                "替换"
+            }
+            _ => "原文",
+        };
+        // After the check, before the UI hears of it, the name changes hands.
+        let (swapped, aside) = (path.clone(), bench.folder().join("旧稿.txt"));
+        let (done, ready) = channel();
+        bench.act(move |shell| {
+            shell.reopen_probe.replace(Some(Box::new(move |stage| {
+                if stage == Stage::After {
+                    fs::rename(&swapped, &aside).unwrap();
+                    fs::write(&swapped, "别人的文字").unwrap();
+                    done.send(()).unwrap();
+                }
+            })));
+        });
+        bench.reopen();
+        ready.try_recv().unwrap();
+        bench.act(move |shell| {
+            let doc = shell.current().unwrap();
+            assert_eq!(doc.source.text().unwrap(), expected, "case {case}");
+            let tracked = shell.tracked_file_locations.borrow();
+            let pin = &tracked[&doc.id].pinned;
+            assert!(!pin.still_identifies(&path), "the pin is the checked file");
+        });
+        bench.finish();
+    }
 }

@@ -762,13 +762,21 @@ async fn execute(
                 (src, entry, name, moving)
             };
             let dest = parent.path.join(&name);
-            if moving && src.folder {
-                // A tab closed a moment ago may still hold a file in here.
-                s.await_release(&src.path).await?;
-                if !src.matches(&src.path) {
+            // A tab closed a moment ago may still hold a file in here. The
+            // claim lasts until the closed tabs know the new path as well.
+            let _claim = if moving && src.folder {
+                let claim = s.await_release(&src.path).await?;
+                let check = src.clone();
+                if !blocking(move || check.matches(&check.path))
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
                     return Err(changed());
                 }
-            }
+                Some(claim)
+            } else {
+                None
+            };
             if s.folder_replace.reserves_inside(&dest)
                 || (moving && !can_mutate(s, &src))
                 || save_status::opened_document(s, &dest).is_some()
@@ -864,9 +872,11 @@ async fn execute(
             {
                 return Err(changed());
             }
-            if entry.folder {
-                s.await_release(&entry.path).await?;
-            }
+            let _claim = if entry.folder {
+                Some(s.await_release(&entry.path).await?)
+            } else {
+                None
+            };
             let check = entry.clone();
             blocking(move || check.check_tree())
                 .await
