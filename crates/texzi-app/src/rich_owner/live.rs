@@ -621,6 +621,17 @@ impl RichOwner {
             .borrow()
             .focused()
             .map(|focus| focus.place.clone());
+        if text == " "
+            && let Some(plan) = self.leader(&place, caret)
+        {
+            if let Err(error) = self.commit_plan(&current, plan, InputKind::Structural) {
+                self.status.set(error);
+            }
+            return true;
+        }
+        let shown = text;
+        let spaced = self.spaced(&place, caret, text);
+        let text = spaced.as_deref().unwrap_or(text);
         let reply = {
             let p = self.projection.borrow();
             match &place {
@@ -714,8 +725,71 @@ impl RichOwner {
             self.pending_tag
                 .set(Some((self.revision.get_untracked(), head)));
         }
-        slash::follow_typed(self, text);
+        slash::follow_typed(self, shown);
         true
+    }
+
+    /// Typed text with its spaces between Chinese and Latin, if the reader
+    /// wants them. The ordinary display has a rule of its own.
+    fn spaced(&self, place: &Option<Place>, caret: Caret, text: &str) -> Option<String> {
+        let wanted = self.auto_cjk_spacing.get() && self.live.source.get();
+        let words = match place {
+            Some(Place::Leaf { kind, .. }) => matches!(
+                kind,
+                Kind::Paragraph | Kind::Heading { .. } | Kind::Item | Kind::Table
+            ),
+            Some(Place::Row { .. }) => false,
+            Some(Place::Blank { .. }) | None => true,
+        };
+        if !wanted || !words || text.contains('\n') {
+            return None;
+        }
+        let p = self.projection.borrow();
+        let range = caret.range();
+        let start = p.source[..range.start].rfind('\n').map_or(0, |at| at + 1);
+        let end = p.source[range.end..]
+            .find('\n')
+            .map_or(p.source.len(), |at| range.end + at);
+        // Only the ends of the lines count if the selection has more of them.
+        let line = [&p.source[start..range.start], &p.source[range.end..end]].concat();
+        let at = range.start - start;
+        texzi_markdown::spacing::typed(&line, at..at, text)
+    }
+
+    /// A blank behind a sign that an input method wrote in full width, or
+    /// behind a short one, at the start of a paragraph.
+    fn leader(&self, place: &Option<Place>, caret: Caret) -> Option<Plan> {
+        let Some(Place::Leaf {
+            kind: Kind::Paragraph,
+            lines,
+        }) = place
+        else {
+            return None;
+        };
+        if !self.live.source.get() || !caret.empty() {
+            return None;
+        }
+        let p = self.projection.borrow();
+        let line = lines.first()?;
+        let sign = line.start..caret.head;
+        let mut written = texzi_markdown::typing::spelled(p.source.get(sign.clone())?)?;
+        let front = &p.source[..line.start];
+        let front = &front[front.rfind('\n').map_or(0, |at| at + 1)..];
+        let marker = front.trim_end().rsplit([' ', '\t', '>']).next();
+        let in_item = marker.is_some_and(|sign| {
+            let number = sign.strip_suffix(['.', ')']).unwrap_or_default();
+            matches!(sign, "-" | "*" | "+")
+                || !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if in_item && let Some(rest) = written.strip_prefix("- [") {
+            // The item has a marker and only needs the box.
+            written = format!("[{rest}");
+        }
+        written.push(' ');
+        Some(Plan {
+            caret: Caret::at(sign.start + written.len()),
+            edits: vec![(sign, written)],
+        })
     }
 }
 

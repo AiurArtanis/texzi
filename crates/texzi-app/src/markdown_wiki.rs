@@ -33,7 +33,7 @@ pub(crate) trait WikiTarget {
 
 impl WikiTarget for WikiLink {
     fn parts(&self) -> (&str, &str) {
-        quiet_core::markdown::wiki_parts(self.authored_target())
+        texzi_markdown::wiki::target_parts(self.authored_target())
     }
 
     fn heading(&self) -> Option<&str> {

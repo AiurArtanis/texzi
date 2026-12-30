@@ -183,38 +183,7 @@ fn wiki_picture_named_paragraphs_load_own_pixels_and_keep_original_bytes() {
 }
 
 #[test]
-fn wiki_picture_quiet_oracle_and_unnamed_literal_document() {
-    let f = Fixture::new();
-    let folder = f.0.join("east");
-    let mut q =
-        quiet_core::markdown::parse_file(RAW.trim_start_matches('\u{feff}'), "article", None);
-    quiet_core::markdown::wiki_images(&mut q.blocks, &folder, None);
-    let rows: Vec<_> = q
-        .blocks
-        .iter()
-        .map(|b| match &b.kind {
-            quiet_core::model::BlockKind::Image {
-                src,
-                width,
-                caption,
-                ..
-            } => format!(
-                "image {:?} {:?} {:?}",
-                Path::new(src).file_name().unwrap(),
-                width,
-                caption
-            ),
-            _ => format!("{:?}", b.text.text),
-        })
-        .collect();
-    eprintln!("quiet ordered blocks {rows:?}");
-    assert!(rows[1].contains("Some(120.0) None") && rows[2].contains("None None"));
-    assert!(rows.iter().any(|s| s.contains("![[missing.png]]")));
-    assert!(rows.iter().any(|s| s.contains("![[notes.pdf]]")));
-    // The original importer drops inline marks/escapes before wiki_walk.
-    // Keep the actual authored syntax editable in Texzi.
-    assert!(rows[5].starts_with("image") && rows[6].starts_with("image"));
-    assert!(rows[7].contains("![[") && !rows[7].starts_with("image"));
+fn wiki_pictures_of_an_unnamed_document_stay_literal() {
     let manager = crate::rich_projection::manager();
     let p = Projection::parse(manager.schema(), RAW.trim_start_matches('\u{feff}').into()).unwrap();
     assert!(image_positions(&p.doc).is_empty());

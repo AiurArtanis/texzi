@@ -1,5 +1,5 @@
-//! Map Quiet’s topmost selected task blocks to the corresponding GFM markers.
-use super::{BlockKind, EditorState, Transaction, session};
+//! The topmost selected task items and their GFM markers.
+use super::{EditorState, Transaction};
 use nsh_base::rich_editor::model::ResolvedPos;
 use std::collections::BTreeMap;
 
@@ -48,7 +48,7 @@ fn targets(state: &EditorState) -> Vec<(usize, bool)> {
         if start < covered {
             continue;
         }
-        // Upstream selects only the outer item when both it and a child are touched.
+        // An outer item stands for its children when both are touched.
         covered = end;
         if let Some(done) = checked {
             tasks.push((start, done));
@@ -64,13 +64,8 @@ pub(crate) fn can_toggle_tasks(state: &EditorState) -> bool {
 pub(crate) fn toggle_selected(state: &EditorState) -> Option<Transaction> {
     let mut tr = state.tr();
     for (start, done) in targets(state) {
-        let mut core = session(BlockKind::Todo { done }, "", 0);
-        let id = core.doc.blocks[0].id;
-        core.toggle_todo(id);
-        let BlockKind::Todo { done } = core.doc.blocks[0].kind else {
-            return None;
-        };
-        tr.set_node_attribute(start, "checked", done.into()).ok()?;
+        tr.set_node_attribute(start, "checked", (!done).into())
+            .ok()?;
     }
     if !tr.doc_changed() {
         return None;

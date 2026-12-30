@@ -1,14 +1,10 @@
-//! Reorder sibling blocks by identity. Quiet owns the operation; source ranges
-//! carry the untouched author spelling and Store owns the single history entry.
+//! Reorder sibling blocks by identity. Source ranges carry the untouched author
+//! spelling and Store owns the single history entry.
 use super::{
     EditorState, EditorStateConfig, ExternalDocument, Node, Projection, RichOwner,
     restored_selection, selection_matches,
 };
 use nsh_base::rich_editor::model::{Fragment, ResolvedPos};
-use quiet_core::{
-    editor::core::Core,
-    model::{Block, BlockKind, Document, RichText},
-};
 use std::ops::Range;
 
 #[cfg(test)]
@@ -44,46 +40,6 @@ fn child_at<'a>(mut node: &'a Node, path: &[usize]) -> Option<&'a Node> {
         node = node.maybe_child(index)?;
     }
     Some(node)
-}
-
-// Convert only participating siblings. Quiet needs their real block kinds
-// and identity; labels, inline marks and child byte ranges stay in the source.
-fn quiet_sibling(node: &Node, parent: &Node, raw: Option<&str>) -> Option<Block> {
-    let kind = match node.ty().name() {
-        "paragraph" => BlockKind::Text,
-        "heading" => BlockKind::Heading {
-            level: node.attrs().get("level")?.as_u64()?.try_into().ok()?,
-            seq_auto: false,
-        },
-        "codeBlock" => BlockKind::Code {
-            lang: node
-                .attrs()
-                .get("language")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned(),
-            caption: None,
-            wrap: false,
-            show_code: false,
-        },
-        "horizontalRule" => BlockKind::Divider,
-        "taskItem" => BlockKind::Todo {
-            done: node.attrs().get("checked")?.as_bool()?,
-        },
-        "listItem" if parent.ty().name() == "orderedList" => BlockKind::Ordered { seq: None },
-        "listItem" => BlockKind::Bullet,
-        // A single NSH list wrapper represents as many Quiet siblings as it
-        // has items. Do not move an entire multi-item list in place of one.
-        "bulletList" | "orderedList" | "taskList" if node.child_count() == 1 => {
-            return quiet_sibling(node.child(0), node, raw);
-        }
-        "bulletList" | "orderedList" | "taskList" => return None,
-        _ => {
-            let mut blocks = quiet_core::markdown::parse_file(raw?, "", None).blocks;
-            return (blocks.len() == 1).then(|| blocks.remove(0));
-        }
-    };
-    Some(Block::new(kind, RichText::plain(node.text_content())))
 }
 
 impl Siblings {
@@ -135,43 +91,11 @@ impl Siblings {
 
     fn plan(&self, p: &Projection) -> Option<(Range<usize>, Range<usize>, Node)> {
         let parent = child_at(&p.doc, &self.path)?;
-        let start = self.first.min(self.other);
-        let end = self.last.max(self.other);
-        let blocks: Vec<_> = (start..=end)
-            .map(|i| {
-                let raw = self
-                    .path
-                    .is_empty()
-                    .then(|| &p.source[p.blocks[i].source.clone()]);
-                quiet_sibling(parent.child(i), parent, raw)
-            })
-            .collect::<Option<_>>()?;
-        let ids: Vec<_> = blocks.iter().map(|b| b.id).collect();
-        let mut core = Core::new(Document {
-            blocks,
-            ..Default::default()
-        });
-        core.select_blocks(ids[self.first - start], ids[self.last - start]);
-        let selected = core.selected_blocks();
-        if selected != ids[self.first - start..=self.last - start] {
-            return None;
-        }
-        let down = self.other > self.last;
-        let target = if down {
-            *selected.first()?
-        } else {
-            *selected.last()?
-        };
-        core.move_block(ids[self.other - start], target, !down);
         let mut children = parent.content().children().to_vec();
-        let originals = &parent.content().children()[start..=end];
-        let slots: std::collections::HashMap<_, _> =
-            ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-        if core.doc.blocks.len() != originals.len() {
-            return None;
-        }
-        for (output, moved) in children[start..=end].iter_mut().zip(&core.doc.blocks) {
-            *output = originals[*slots.get(&moved.id)?].clone();
+        if self.other > self.last {
+            children.get_mut(self.first..=self.other)?.rotate_right(1);
+        } else {
+            children.get_mut(self.other..=self.last)?.rotate_left(1);
         }
         let mut updated = parent.copy(Fragment::from(children));
         for depth in (0..self.path.len()).rev() {

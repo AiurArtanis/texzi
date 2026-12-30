@@ -1,6 +1,5 @@
-//! Quiet's Select All stops depend on selection coverage and containing blocks,
-//! not the spelling or number of bytes in the document. Give its Core a bounded
-//! witness for those relationships, then use the real NSH node boundaries.
+//! Select All widens in steps: the text of the block, the table cell, the
+//! table, the document. Each press takes the next step that adds something.
 use nsh_base::rich_editor::{
     model::ResolvedPos,
     state::{
@@ -8,10 +7,6 @@ use nsh_base::rich_editor::{
         TransactionOrigin,
     },
     tables::CellSelection,
-};
-use quiet_core::{
-    editor::core::{Core, Pos, Selection as QuietSelection},
-    model::{Block, BlockKind, Document, RichText, Table, TableCell},
 };
 
 pub(super) fn command(
@@ -61,75 +56,28 @@ fn next(state: &EditorState) -> Selection {
         return whole();
     }
 
-    // Two proxy characters distinguish no text, a partial selection, and a
-    // completely selected text block, including reversed/inline selections.
-    let has_text = from.parent().content().size() > 0;
-    let first = Block::text(if has_text { "ab" } else { "" });
-    let first_id = first.id;
-    let mut scope = vec![first];
-    let last_id = if in_one {
-        first_id
-    } else {
-        let last = Block::text("b");
-        let id = last.id;
-        scope.push(last);
-        id
-    };
-    let mut table_id = None;
-    let mut cell_ids = Vec::new();
-    let root_block = if let Some(d) = cell {
-        // An extra sibling is enough to distinguish a selection of some
-        // blocks from one already spanning the entire cell.
-        if from.index(d) > 0 || to.index(d) + 1 < from.node(d).child_count() {
-            scope.push(Block::text(""));
-        }
-        cell_ids.extend(scope.iter().map(|b| b.id));
-        let table = Table {
-            col_widths: vec![Table::DEFAULT_WIDTH],
-            header_rows: 0,
-            header_col: false,
-            rows: vec![vec![TableCell {
-                blocks: scope,
-                ..TableCell::empty()
-            }]],
-        };
-        let table = Block::new(BlockKind::Table(table), RichText::default());
-        table_id = Some(table.id);
-        table
-    } else {
-        scope.remove(0)
-    };
-    let mut blocks = vec![root_block];
-    if doc.child_count() > 1 || cell.map_or(from.depth > 1, |d| d > 3) {
-        blocks.push(Block::text(""));
+    let text = from.parent().content().size();
+    let covered = from.parent_offset == 0 && to.parent_offset == text;
+    if in_one && text > 0 && !covered {
+        return TextSelection::create(doc, from.start(from.depth), Some(from.end(from.depth)));
     }
-    let mut core = Core::new(Document {
-        blocks,
-        ..Default::default()
-    });
-    let full_text =
-        in_one && from.parent_offset == 0 && to.parent_offset == from.parent().content().size();
-    core.sel = QuietSelection {
-        anchor: Pos::new(first_id, 0),
-        head: Pos::new(last_id, if full_text && has_text { 2 } else { 0 }),
-    };
-    core.select_all();
-    let ids = core.block_sel_ids();
-    if ids.is_empty() {
-        if in_one && has_text && core.sel.head.offset == 2 {
-            return TextSelection::create(doc, from.start(from.depth), Some(from.end(from.depth)));
-        }
-        return current.clone();
-    }
-    if let (Some(d), Some(table)) = (cell, table_id) {
-        if ids == [table] {
-            return NodeSelection::create(doc, from.before(d - 2));
-        }
-        if ids == cell_ids {
+    if let Some(d) = cell {
+        // A cell with one paragraph is that paragraph; the table comes next.
+        let blocks = from.node(d).child_count();
+        let whole_cell = from.index(d) == 0
+            && from.parent_offset == 0
+            && to.index(d) + 1 == blocks
+            && to.parent_offset == to.parent().content().size();
+        if blocks > 1 && !whole_cell {
             let start = doc.resolve(from.start(d)).expect("cell start in document");
             let end = doc.resolve(from.end(d)).expect("cell end in document");
             return TextSelection::between(&start, &end, Some(1));
         }
+        return NodeSelection::create(doc, from.before(d - 2));
+    }
+    // A document of one block has nothing more to take in.
+    if in_one && doc.child_count() == 1 && from.depth == 1 {
+        return current.clone();
     }
     whole()
 }

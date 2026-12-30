@@ -6,7 +6,6 @@
 use super::{marked, run_case};
 use crate::editor_owner::NativeView;
 use nsh_base::editor::ExternalDocument;
-use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use std::rc::Rc;
 

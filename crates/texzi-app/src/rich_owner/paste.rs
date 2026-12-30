@@ -8,7 +8,6 @@ use nsh_base::rich_editor::{
     model::{Attrs, Fragment, ResolvedPos},
     tables::CellSelection,
 };
-use nsh_core::prelude::*;
 use texzi_document::InputKind;
 use texzi_markdown::edit::{self, Caret, Outcome, Plan};
 
@@ -93,7 +92,8 @@ impl RichOwner {
             }
         }
         let row = self.in_row();
-        let Some(markdown) = incoming(&state, text, html, row) else {
+        let indent = self.settings(&[]).tab_width;
+        let Some(markdown) = incoming(&state, text, html, row, indent) else {
             return false;
         };
         let caret = Caret { anchor, head };
@@ -157,7 +157,13 @@ fn in_cell(pos: &ResolvedPos) -> bool {
 }
 
 /// The Markdown to insert, or `None` if another way knows better.
-fn incoming(state: &EditorState, text: &str, html: &str, row: bool) -> Option<String> {
+fn incoming(
+    state: &EditorState,
+    text: &str,
+    html: &str,
+    row: bool,
+    indent: usize,
+) -> Option<String> {
     let selection = state.selection();
     if selection.resolved_from().parent().ty().spec().code {
         return (!text.is_empty()).then(|| lines(text));
@@ -172,7 +178,7 @@ fn incoming(state: &EditorState, text: &str, html: &str, row: bool) -> Option<St
     if html.is_empty() {
         return plain(state, text);
     }
-    match quiet_clipboard::external(text, html)? {
+    match quiet_clipboard::external(text, html, indent)? {
         quiet_clipboard::External::Restated => plain(state, text),
         quiet_clipboard::External::Markdown(markdown) => Some(markdown),
     }

@@ -1,5 +1,6 @@
-//! Quiet's explicit whole-document spacing command. The Store receives only
-//! ASCII-space insertions at parser-owned original byte boundaries.
+//! Spaces between Chinese and Latin text for the whole document. The Store
+//! receives only ASCII-space insertions at parser-owned original byte
+//! boundaries.
 use crate::rich_projection::Projection;
 use markdown::{ParseOptions, mdast};
 use nsh_base::rich_editor::{
@@ -30,7 +31,7 @@ fn textblock(node: &Node, start: usize, positions: &mut Vec<usize>) -> Option<Re
         visible.push_str(node.child(i).text().unwrap_or("\u{fffc}"));
         ends.push(visible.len());
     }
-    let gaps = quiet_core::spacing::gaps(&visible, |a, b| {
+    let gaps = texzi_markdown::spacing::gaps(&visible, |a, b| {
         let left = node.child(ends.partition_point(|&end| end <= a));
         let right = node.child(ends.partition_point(|&end| end <= b));
         left.text().is_none()
@@ -195,7 +196,7 @@ pub(super) fn transaction(state: &EditorState, p: &Projection) -> Result<Transac
         tr.replace_with(block.start, block.end, block.content)
             .map_err(|e| e.to_string())?;
     }
-    // Quiet keeps an endpoint exactly on a gap before the inserted space.
+    // An endpoint exactly on a gap stays before the inserted space.
     let selection = if state.selection().as_text().is_some() {
         let map = |pos| pos + positions.partition_point(|&at| at < pos);
         TextSelection::create(

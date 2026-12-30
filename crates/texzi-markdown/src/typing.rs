@@ -88,6 +88,7 @@ pub struct Pair {
 }
 
 impl Pair {
+    /// The text between the delimiters, if the closing one ends at `end`.
     pub fn inner(&self, end: usize) -> Range<usize> {
         self.open + self.width..end - self.width
     }
@@ -108,23 +109,20 @@ fn styles(sign: char, width: usize) -> Option<&'static [Style]> {
 
 /// The pair that ends with `before`, the text up to the caret with the sign
 /// that was just typed. `next` is the character behind the caret. `takes`
-/// refuses text that is code or that has these styles already.
-pub fn pair(
-    before: &str,
-    next: Option<char>,
-    takes: impl Fn(Range<usize>, &[Style]) -> bool,
-) -> Option<Pair> {
+/// refuses a pair around code, or around text that has its styles already.
+pub fn pair(before: &str, next: Option<char>, takes: impl Fn(&Pair) -> bool) -> Option<Pair> {
     let sign = before.chars().next_back()?;
     let free = |ch: Option<char>| {
         ch.is_none_or(|ch| ch.is_whitespace() || "，。；：！？、）】》”’".contains(ch))
     };
     (1..=3).rev().find_map(|width| {
         let styles = styles(sign, width)?;
-        let mark = &before[before.len().checked_sub(width)?..];
+        let end = before.len().checked_sub(width)?;
+        // Behind a short sign this may be inside a longer character.
+        let mark = before.get(end..)?;
         if !mark.chars().all(|ch| ch == sign) {
             return None;
         }
-        let end = before.len() - width;
         let open = before[..end].rfind(mark)?;
         let inner = &before[open + width..end];
         let left = before[..open].chars().next_back();
@@ -135,11 +133,12 @@ pub fn pair(
             && !inner.ends_with(sign)
             && left != Some(sign)
             && (!alone || free(left) && free(next));
-        (closes && takes(open + width..end, styles)).then_some(Pair {
+        let pair = Pair {
             open,
             width,
             styles,
-        })
+        };
+        (closes && takes(&pair)).then_some(pair)
     })
 }
 
@@ -184,10 +183,13 @@ mod tests {
 
     #[test]
     fn a_pair_needs_equal_ends_and_text_that_touches_the_first() {
-        let find = |text: &str, next| pair(text, next, |_, _| true).map(|p| (p.open, p.width));
+        let find = |text: &str, next| pair(text, next, |_| true).map(|p| (p.open, p.width));
         assert_eq!(find("a **b**", None), Some((2, 2)));
         assert_eq!(find("a *b*", None), Some((2, 1)));
         assert_eq!(find("***b***", None), Some((0, 3)));
+        assert_eq!(find("**犬*", None), None);
+        assert_eq!(find("**犬**", None), Some((0, 2)));
+        assert_eq!(find("*𠮷*", None), Some((0, 1)));
         assert_eq!(find("**b*", None), None);
         assert_eq!(find("** b**", None), None);
         assert_eq!(find("****", None), None);
@@ -199,9 +201,6 @@ mod tests {
         assert_eq!(find("（中，_b_", Some('。')), Some(("（中，".len(), 1)));
         assert_eq!(find("~b~", Some('c')), None);
         // What is code or styled already takes no more of it.
-        assert_eq!(
-            pair("**b**", None, |_, styles| styles != [Style::Bold]),
-            None
-        );
+        assert_eq!(pair("**b**", None, |p| p.styles != [Style::Bold]), None);
     }
 }

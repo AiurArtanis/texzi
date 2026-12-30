@@ -259,25 +259,21 @@ fn late_clipboard_result_cannot_edit_a_changed_selection_or_another_view() {
 #[test]
 fn large_flat_html_remains_eligible_and_deep_markdown_retains_its_text() {
     let html = "<p>line</p>".repeat(300);
-    assert_eq!(
-        quiet_core::paste::external_html_to_blocks(&html, 256)
-            .unwrap()
-            .len(),
-        300
-    );
-    assert!(
-        quiet_core::paste::external_html_to_blocks("<div><div><b>x</b></div></div>", 2).is_none()
-    );
+    let clip = Clip::read(&html).unwrap().markdown(4).unwrap();
+    assert_eq!(clip.lines().filter(|line| *line == "line").count(), 300);
+    let deep = format!("{}<b>x</b>", "<div>".repeat(300));
+    assert!(Clip::read(&deep).is_none());
 
     let nested = (0..80)
         .map(|i| format!("{}- L{i}", "  ".repeat(i)))
         .collect::<Vec<_>>()
         .join("\n");
-    let blocks = quiet_core::paste::markdown_to_blocks(&nested, Default::default());
-    let plain = Document {
-        blocks,
-        ..Default::default()
-    }
-    .plain_text();
+    let manager = crate::rich_projection::manager();
+    let parsed = MarkdownFormat::default().parse_fragment(manager.schema(), &nested);
+    let plain = parsed
+        .unwrap()
+        .iter()
+        .map(Node::text_content)
+        .collect::<String>();
     assert!(plain.contains("L0") && plain.contains("L79"), "{plain}");
 }

@@ -3,8 +3,7 @@
 use super::{Block, Projection};
 use markdown::mdast;
 use nsh_base::rich_editor::{
-    formats::DocFormat,
-    model::{Fragment, Node, ResolvedPos, Schema},
+    model::{Node, ResolvedPos},
     state::{EditorState, Transaction},
     transform::{ReplaceAroundStep, ReplaceStep, Step},
 };

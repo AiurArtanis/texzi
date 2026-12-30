@@ -122,3 +122,87 @@ fn a_formula_typed_at_the_start_of_a_paragraph_becomes_one() {
         steps.into()
     });
 }
+
+/// The setting for spaces between Chinese and Latin, in the source display.
+fn spaced(id: &str, before: &str, typed: &[&str], after: &str) {
+    let (raw, (start, end)) = marked(before);
+    let steps: Vec<_> = typed.iter().map(|text| json!({"text": text})).collect();
+    let case = json!({
+        "id": id, "source": raw, "caretByte": start, "endByte": end, "live": true,
+        "switchFromSource": true, "autoCjkSpacing": true, "steps": steps, "final": after,
+    });
+    for eol in ["\n", "\r\n"] {
+        run_case(&case, eol);
+    }
+}
+
+#[test]
+fn typed_text_gets_its_spaces_in_the_active_block() {
+    spaced(
+        "250-spaces",
+        "用¦。\n\nEND",
+        &["i", "Phone", "拍了3张", " ", "a"],
+        "用 iPhone 拍了 3 张 a。\n\nEND",
+    );
+    for (id, before, typed, after) in [
+        ("bold", "**A中**¦ x\n", "B", "**A中** B x\n"),
+        ("in-bold", "**A中¦文**\n", "B", "**A中 B文**\n"),
+        ("heading", "## 邻¦。\n", "2", "## 邻 2。\n"),
+        ("item", "- 邻¦。\n", "2", "- 邻 2。\n"),
+        ("quote", "> 邻¦。\n", "2", "> 邻 2。\n"),
+        (
+            "cell",
+            "| H |\n| :----- |\n| 邻¦。 |\n",
+            "2",
+            "| H |\n| :----- |\n| 邻 2。 |\n",
+        ),
+        ("blank", "甲\n\n¦\n\n乙\n", "用B", "甲\n\n用 B\n\n乙\n"),
+        ("replace", "中‹旧字›外\n", "A", "中 A外\n"),
+        // Text that belongs together stays as it is typed.
+        ("code", "`a¦z`\n", "中", "`a中z`\n"),
+        ("link", "[a¦z](<x> 'T')\n", "中", "[a中z](<x> 'T')\n"),
+        ("target", "[a](./中¦)\n", "b", "[a](./中b)\n"),
+        ("wiki", "[[中¦]]\n", "b", "[[中b]]\n"),
+        ("fence", "~~~rs\na¦\n~~~\n", "中", "~~~rs\na中\n~~~\n"),
+    ] {
+        spaced(&format!("250-spaces-{id}"), before, &[typed], after);
+    }
+}
+
+#[test]
+fn a_composition_gets_its_spaces_when_it_is_done() {
+    let case = json!({
+        "id": "250-spaces-ime", "source": "A|。\n\n[邻](u 'T')", "live": true,
+        "autoCjkSpacing": true, "bom": true, "final": "A 中文 B 文。\n\n[邻](u 'T')",
+        "steps": [
+            {"composing":true,"value":"zhong","unpublished":true},
+            {"sink":"中文B文","unpublished":true},
+            {"composing":false,"value":"","ownUndo":true},
+        ],
+    });
+    run_case(&case, "\r\n");
+}
+
+#[test]
+fn a_full_width_sign_starts_a_block_like_the_plain_one() {
+    for (id, before, after) in [
+        ("heading", "＃＃¦标题\n", "## ¦标题\n"),
+        ("bullet", "－¦项\n", "- ¦项\n"),
+        ("dash", "——¦项\n", "- ¦项\n"),
+        ("number", "3。¦项\n", "3. ¦项\n"),
+        ("quote", "》¦引\n", "> ¦引\n"),
+        ("task", "【】¦做\n", "- [ ] ¦做\n"),
+        ("item-task", "- []¦做\n", "- [ ] ¦做\n"),
+        ("in-quote", "> ＃¦标题\n", "> # ¦标题\n"),
+        // Not at the start of the paragraph, or no leader at all.
+        ("inside", "甲 ＃¦乙\n", "甲 ＃ ¦乙\n"),
+        ("seven", "＃＃＃＃＃＃＃¦乙\n", "＃＃＃＃＃＃＃ ¦乙\n"),
+        ("second-line", "甲\n＃¦乙\n", "甲\n＃ ¦乙\n"),
+    ] {
+        live(
+            &format!("250-leader-{id}"),
+            before,
+            json!([{"text":" ","source":after,"ownUndo":true}]),
+        );
+    }
+}

@@ -1,14 +1,12 @@
-//! Quiet spaces only gaps inside the committed input. Keep the neighbouring
-//! token for URL/email recognition and the host's original marks for writeback.
+//! Only gaps at and inside the committed input get a space. The neighbouring
+//! words tell whether the input continues an address, and the host's original
+//! marks go into the writeback.
 use super::inline::byte_offset;
 use nsh_base::rich_editor::{
     model::{Fragment, Mark, Node, Slice},
     state::{EditorState, Transaction, TransactionOrigin},
 };
-use quiet_core::{
-    editor::core::{Core, Pos, Selection},
-    model::{Block, BlockKind, Document, Marks, RichText},
-};
+use texzi_markdown::spacing;
 
 type Run<'a> = (&'a str, &'a [Mark]);
 
@@ -52,16 +50,12 @@ fn neighbours(parent: &Node, pos: usize, left: bool) -> Option<Vec<Run<'_>>> {
     Some(runs)
 }
 
-fn spacing_marks(marks: &[Mark]) -> Marks {
-    Marks {
-        code: marks.iter().any(|m| m.ty.name() == "code"),
-        link: marks
-            .iter()
-            .find(|m| m.ty.name() == "link")
-            .and_then(|m| m.attrs.get("href")?.as_str())
-            .map(str::to_owned),
-        ..Default::default()
-    }
+/// Whether one code span or one link holds both of two characters.
+fn joined(left: &[Mark], right: &[Mark]) -> bool {
+    let find = |marks: &[Mark], name: &str| marks.iter().find(|m| m.ty.name() == name).cloned();
+    let link = |marks: &[Mark]| find(marks, "link")?.attrs.get("href").cloned();
+    find(left, "code").is_some() && find(right, "code").is_some()
+        || link(left).is_some_and(|href| link(right) == Some(href))
 }
 
 pub(super) fn transaction(state: &EditorState, from: usize, typed: &str) -> Option<Transaction> {
@@ -74,9 +68,9 @@ pub(super) fn transaction(state: &EditorState, from: usize, typed: &str) -> Opti
     let internal = typed
         .chars()
         .zip(typed.chars().skip(1))
-        .any(|(a, b)| quiet_core::spacing::wants_space(a, b));
+        .any(|(a, b)| spacing::wants_space(a, b));
     if !internal {
-        if !quiet_core::spacing::is_han(first) && !first.is_ascii_alphanumeric() {
+        if !spacing::is_han(first) && !first.is_ascii_alphanumeric() {
             return None;
         }
         let p = at.parent_offset;
@@ -86,7 +80,7 @@ pub(super) fn transaction(state: &EditorState, from: usize, typed: &str) -> Opti
         if !preceding
             .chars()
             .next_back()
-            .is_some_and(|c| quiet_core::spacing::wants_space(c, first))
+            .is_some_and(|c| spacing::wants_space(c, first))
         {
             return None;
         }
@@ -108,59 +102,37 @@ pub(super) fn transaction(state: &EditorState, from: usize, typed: &str) -> Opti
     let marks = parent.maybe_child(i)?.marks();
     let left = neighbours(parent, start, true)?;
     let right = neighbours(parent, end.parent_offset, false)?;
-    let mut rich = RichText::default();
-    for &(s, m) in &left {
-        rich.push(s, spacing_marks(m));
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    for &(run, marks) in left.iter().chain([&(typed, marks)]).chain(&right) {
+        text.push_str(run);
+        runs.push((text.len(), marks));
     }
-    let base = rich.len();
-    rich.push(typed, spacing_marks(marks));
-    let typed_end = rich.len();
-    for (s, m) in right {
-        rich.push(s, spacing_marks(m));
-    }
-    let block = Block::new(BlockKind::Text, rich);
-    let pos = Pos::new(block.id, typed_end);
-    let mut core = Core::new(Document {
-        blocks: vec![block],
-        ..Default::default()
-    });
-    core.sel = Selection::caret(pos);
-    if !core.space_typed(typed.len()) {
-        return None;
-    }
-    let spaced = core
-        .doc
-        .blocks
-        .first()?
-        .text
-        .text
-        .get(base..core.sel.head.offset)?;
+    let marks_at = |at: usize| runs[runs.partition_point(|&(end, _)| end <= at)].1;
+    let base: usize = left.iter().map(|(run, _)| run.len()).sum();
+    let gaps = spacing::gaps(&text, |a, b| joined(marks_at(a), marks_at(b)));
+    let mut gaps = gaps
+        .into_iter()
+        .filter(|gap| (base..base + typed.len()).contains(gap))
+        .map(|gap| gap - base)
+        .peekable();
+    gaps.peek()?;
     // This is the only new payload. Author text outside the typed selection
     // never enters the replacement. Generated spaces drop link/code marks.
-    let mut target = spaced.chars().peekable();
     let mut parts = Vec::new();
     let mut chunk = 0;
-    for (byte, expected) in typed.char_indices() {
-        if target.peek() == Some(&' ') && expected != ' ' {
-            target.next();
-            if chunk < byte {
-                parts.push(state.schema().text(&typed[chunk..byte], marks.to_vec()));
-            }
-            let inherited = if byte == 0 { left.last()?.1 } else { marks };
-            let space_marks = inherited
-                .iter()
-                .filter(|m| !matches!(m.ty.name(), "link" | "code"))
-                .cloned()
-                .collect();
-            parts.push(state.schema().text(" ", space_marks));
-            chunk = byte;
+    for gap in gaps {
+        if chunk < gap {
+            parts.push(state.schema().text(&typed[chunk..gap], marks.to_vec()));
         }
-        if target.next()? != expected {
-            return None;
-        }
-    }
-    if target.next().is_some() {
-        return None;
+        let inherited = if gap == 0 { left.last()?.1 } else { marks };
+        let around = inherited
+            .iter()
+            .filter(|m| !matches!(m.ty.name(), "link" | "code"))
+            .cloned()
+            .collect();
+        parts.push(state.schema().text(" ", around));
+        chunk = gap;
     }
     parts.push(state.schema().text(&typed[chunk..], marks.to_vec()));
     let mut tr = state.tr();

@@ -1,65 +1,36 @@
-//! Adapt Quiet's inline trigger and active marks to NSH UTF-16 positions.
+//! Typed delimiters that close a style, in the ordinary display.
 use nsh_base::rich_editor::{
     model::{Attrs, Fragment, Mark, Schema},
     state::{EditorState, TextSelection, Transaction, TransactionOrigin},
 };
-use quiet_core::{
-    editor::core::{Core, Pos, Selection},
-    model::{Block, BlockKind, Document, Marks, RichText},
-};
+use std::ops::Range;
+use texzi_markdown::typing::{self, Style};
 
-fn from_host(marks: &[Mark]) -> Option<Marks> {
-    let mut result = Marks::default();
-    for mark in marks {
-        match mark.ty.name() {
-            "bold" => result.bold = true,
-            "italic" => result.italic = true,
-            "strike" => result.strike = true,
-            "underline" => result.underline = true,
-            "code" => result.code = true,
-            "link" => result.link = Some(mark.attrs.get("href")?.as_str()?.to_owned()),
-            _ => return None,
-        }
+fn style_name(style: Style) -> &'static str {
+    match style {
+        Style::Bold => "bold",
+        Style::Italic => "italic",
+        Style::Strike => "strike",
+        Style::Underline => "underline",
+        Style::Code => "code",
     }
-    Some(result)
 }
 
-fn to_host(schema: &Schema, marks: &Marks) -> Option<Vec<Mark>> {
-    if marks.inline.is_some() || marks.text_color.is_some() || marks.bg_color.is_some() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (active, name) in [
-        (marks.bold, "bold"),
-        (marks.italic, "italic"),
-        (marks.strike, "strike"),
-        (marks.underline, "underline"),
-        (marks.code, "code"),
-    ] {
-        if active {
-            out.push(schema.mark(name, None).ok()?);
-        }
-    }
-    if let Some(href) = &marks.link {
-        let mut attrs = Attrs::new();
-        attrs.insert("href".into(), href.clone().into());
-        out.push(schema.mark("link", Some(attrs)).ok()?);
-    }
-    Some(Mark::set_from(out))
-}
-
-fn rich(content: &Fragment, schema: &Schema) -> Option<RichText> {
-    let mut rich = RichText::default();
-    for i in 0..content.child_count() {
-        let child = content.child(i);
-        let marks = from_host(child.marks())?;
-        // Keep titled links, custom attributes and inline atoms on the host path.
-        if to_host(schema, &marks)?.as_slice() != child.marks() {
-            return None;
-        }
-        rich.push(child.text()?, marks);
-    }
-    Some(rich)
+/// Titled links, custom attributes and inline objects stay on the host path.
+fn plain_marks(schema: &Schema, marks: &[Mark]) -> bool {
+    marks.iter().all(|mark| {
+        let attrs = match mark.ty.name() {
+            "bold" | "italic" | "strike" | "underline" | "code" => None,
+            "link" => match mark.attrs.get("href") {
+                Some(href) => Some(Attrs::from([("href".into(), href.clone())])),
+                None => return false,
+            },
+            _ => return false,
+        };
+        schema
+            .mark(mark.ty.name(), attrs)
+            .is_ok_and(|plain| &plain == mark)
+    })
 }
 
 /// NSH's marks_across drops a non-inclusive mark at its right edge. An
@@ -138,9 +109,9 @@ pub(super) fn byte_offset(text: &str, units: usize) -> Option<usize> {
     (left == 0).then_some(text.len())
 }
 
-/// Quiet's single-delimiter shortcut would consume a literal backtick in
-/// the middle of a double-delimited span. Only consider a single unmarked
-/// text run. A triple prefix remains available to the fence input rule.
+/// A single delimiter would consume a literal backtick in the middle of a
+/// double-delimited span. Only consider a single unmarked text run. A triple
+/// prefix remains available to the fence input rule.
 fn double_tick(
     owner: &super::super::RichOwner,
     state: &EditorState,
@@ -223,6 +194,8 @@ fn double_tick(
     Some(tr)
 }
 
+/// The delimiter pair that `typed` closes. The source keeps both delimiters
+/// where they were typed; the view shows their text in the style.
 pub(super) fn shortcut(
     id: u64,
     state: &EditorState,
@@ -239,105 +212,71 @@ pub(super) fn shortcut(
     if !matches!(parent.ty().name(), "paragraph" | "heading") || parent.content().size() > 8192 {
         return None;
     }
-    let before = parent.content().cut(0, at.parent_offset);
     if typed == "`"
         && let Some(owner) = super::super::owner(id)
         && let Some(tr) = double_tick(&owner, state, from)
     {
         return Some(tr);
     }
-    let mut text = rich(&before, state.schema())?;
+    let schema = state.schema();
+    let before = parent.content().cut(0, at.parent_offset);
+    let mut text = String::new();
+    let mut runs: Vec<(Range<usize>, &[Mark])> = Vec::new();
+    for child in before.iter() {
+        if !plain_marks(schema, child.marks()) {
+            return None;
+        }
+        let start = text.len();
+        text.push_str(child.text()?);
+        runs.push((start..text.len(), child.marks()));
+    }
     let byte = text.len();
-    if !text.text.contains(typed) {
+    if !text.contains(typed) {
         return None;
     }
-    let before_text = text.text.clone();
-    // Quiet tests the next character for underscore/tilde boundaries. Later
-    // nodes stay in their original host representation, including link titles.
-    let suffix = parent.content().text_between(
-        at.parent_offset,
-        parent.content().size(),
-        None,
-        Some("\u{fffc}"),
-    );
-    if let Some(next) = suffix.chars().next() {
-        text.push(&next.to_string(), Marks::default());
-    }
-    let block = Block::new(BlockKind::Text, text);
-    let pos = Pos::new(block.id, byte);
-    let mut core = Core::new(Document {
-        blocks: vec![block],
-        ..Default::default()
-    });
-    core.sel = Selection::caret(pos);
-    if let Some(marks) = state.stored_marks() {
-        core.pending_marks = Some(from_host(marks)?);
-    }
-    core.insert_text(typed);
-    let converted = core.markdown_inline_shortcut();
-    if !converted {
-        return None;
-    }
-    let after = &core.doc.blocks.first()?.text;
-    let head = after
-        .text
-        .get(..core.sel.head.offset)?
-        .encode_utf16()
-        .count();
-    let mut nodes = Vec::new();
-    for (range, marks) in after.spans() {
-        nodes.push(
-            state
-                .schema()
-                .text(&after.text[range], to_host(state.schema(), marks)?),
-        );
-    }
-    let fragment = Fragment::from(nodes);
-    let first = before
-        .find_diff_start(&fragment, 0)?
-        .min(at.parent_offset)
-        .min(head);
+    text.push_str(typed);
+    // Underscores and tildes depend on the next character. Later nodes stay in
+    // their original host representation, including link titles.
+    let next = parent
+        .content()
+        .text_between(
+            at.parent_offset,
+            parent.content().size(),
+            None,
+            Some("\u{fffc}"),
+        )
+        .chars()
+        .next();
+    let touched = |range: Range<usize>| {
+        runs.iter()
+            .filter(move |(run, _)| run.start < range.end && range.start < run.end)
+    };
+    let has =
+        |marks: &[Mark], style: &Style| marks.iter().any(|m| m.ty.name() == style_name(*style));
+    let pair = typing::pair(&text, next, |pair| {
+        let inner = pair.inner(text.len());
+        let code = typed != "`" && touched(pair.open..inner.end).any(|(_, m)| has(m, &Style::Code));
+        // Text that is styled this way already stays as it is.
+        let styled = touched(inner).all(|(_, m)| pair.styles.iter().all(|style| has(m, style)));
+        !code && !styled
+    })?;
+    let (open, width) = (pair.open, pair.width);
+    let inner = pair.inner(text.len());
+    let close = inner.end;
     let start = at.start(at.depth);
-    let mut tr = state.tr();
-    tr.replace_with(start + first, from, fragment.cut(first, head))
-        .ok()?;
-    tr.set_selection(TextSelection::create(tr.doc(), start + head, None));
-    if let Some(marks) = core.pending_marks.as_ref() {
-        tr.set_stored_marks(Some(to_host(state.schema(), marks)?));
-    }
-    let mut meta = serde_json::json!({"key":"inputRules","from":from,"to":from,"text":typed,"alreadyInserted":false});
-    // The official core removed exactly one matching delimiter run on
-    // each side. Pass its locations; never reserialize the body between.
-    let removed = before_text
-        .len()
-        .checked_add(typed.len())?
-        .checked_sub(core.sel.head.offset)?;
-    let width = removed / 2;
-    if !(1..=3).contains(&width) || width * 2 != removed {
-        return None;
-    }
-    let close = byte.checked_sub(width - 1)?;
-    let marker = typed.repeat(width);
-    let open = before_text.get(..close)?.rfind(&marker)?;
+    let host = |byte: usize| start + text[..byte].encode_utf16().count();
     // A visible escape is user text. Do not let either shortcut engine
     // consume a protected asterisk or format across the backslash.
-    let escaped = |at: usize| {
-        before_text[..at]
-            .bytes()
-            .rev()
-            .take_while(|b| *b == b'\\')
-            .count()
-            % 2
-            == 1
-    };
+    let escaped = |at: usize| text[..at].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
     let authored_escape = typed == "`"
         && super::super::owner(id).is_some_and(|owner| {
             let projection = owner.projection.borrow();
-            let right = start + before_text[..open + width].encode_utf16().count();
-            projection.source_position(right).is_some_and(|end| {
-                let raw = &projection.source[..end];
-                raw.ends_with("\\`") || raw.ends_with("&#96;")
-            })
+            projection
+                .source_position(host(open + width))
+                .is_some_and(|end| {
+                    let raw = &projection.source[..end];
+                    raw.ends_with("\\`") || raw.ends_with("&#96;")
+                })
         });
     if authored_escape || matches!(typed, "*" | "`") && (escaped(open) || escaped(close)) {
         let mut literal = state.tr();
@@ -345,15 +284,31 @@ pub(super) fn shortcut(
         literal.set_origin(TransactionOrigin::Input);
         return Some(literal);
     }
-    if before_text.get(close..byte)? != typed.repeat(width - 1)
-        || !after.text.starts_with(&before_text[..open])
-    {
-        return None;
+    let mut nodes = Vec::new();
+    for (run, marks) in touched(inner.clone()) {
+        let part = run.start.max(inner.start)..run.end.min(inner.end);
+        let mut marks = marks.to_vec();
+        for style in pair.styles {
+            marks.push(schema.mark(style_name(*style), None).ok()?);
+        }
+        marks.dedup();
+        nodes.push(schema.text(&text[part], Mark::set_from(marks)));
     }
-    let host = |p: usize| start + before_text[..p].encode_utf16().count();
-    meta["quietDelimiter"] =
-        serde_json::json!([host(open), host(open + width), host(close), marker]);
-    tr.set_meta("inputRule$", meta);
+    let mut tr = state.tr();
+    tr.replace_with(host(open), from, Fragment::from(nodes))
+        .ok()?;
+    let caret = host(open) + text[inner].encode_utf16().count();
+    tr.set_selection(TextSelection::create(tr.doc(), caret, None));
+    // Text typed behind the closing delimiter is outside the style.
+    tr.set_stored_marks(Some(Vec::new()));
+    debug_assert_eq!(close + width, byte + typed.len());
+    tr.set_meta(
+        "inputRule$",
+        serde_json::json!({
+            "key": "inputRules", "from": from, "to": from, "text": typed, "alreadyInserted": false,
+            "quietDelimiter": [host(open), host(open + width), host(close), typed.repeat(width)]
+        }),
+    );
     tr.set_origin(TransactionOrigin::Input);
     Some(tr)
 }

@@ -6,7 +6,6 @@ use crate::{
     rich_owner::ModeGate,
 };
 use nsh_base::editor::ExternalDocument;
-use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
 const URL: &str = "https://a.test/file";

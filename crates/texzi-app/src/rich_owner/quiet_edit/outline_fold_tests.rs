@@ -868,7 +868,7 @@ fn outline_fold_progressive_select_all_preserves_whole_document_ownership() {
 }
 
 #[test]
-fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
+fn outline_fold_tells_emoji_callouts_from_regular_quotes() {
     let cases = [
         ("✅", "Check", false),
         ("🌙", "Moon", false),
@@ -880,24 +880,13 @@ fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
         raw.push_str(&format!("> {prefix} Note\n>\n> ## {title}\n>\n> body\n\n"));
     }
     raw.push_str("# End\n");
-    let oracle = quiet_core::editor::core::Core::new(quiet_core::markdown::parse_file(
-        &raw, "fixture", None,
-    ));
     with_doc(&raw, |w| {
         for (prefix, title, foldable) in cases {
-            let inside = quiet_core::editor::core::units(&oracle.doc)
-                .into_iter()
-                .find(|u| oracle.text_of(u.id).is_some_and(|t| t.text == title))
-                .unwrap();
-            assert_eq!(oracle.can_fold(inside.id), foldable, "Quiet {prefix}");
             let count = w.named(&format!("折叠正文 · {title}")).len();
             assert_eq!(
                 count,
                 if foldable { 2 } else { 0 },
-                "{prefix} {title}: Quiet foldable={foldable}"
-            );
-            eprintln!(
-                "Markdown {prefix:?}: Quiet can_fold={foldable}; two mounted Texzi panes expose {count} disclosures"
+                "{prefix} {title}: foldable={foldable}"
             );
         }
         assert_eq!(w.named("折叠正文 · End").len(), 2);

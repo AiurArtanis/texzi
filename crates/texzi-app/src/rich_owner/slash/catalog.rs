@@ -1,4 +1,5 @@
-//! Quiet 0.2.1 Markdown menu names and match terms (src/editor/menus.rs, MIT).
+//! The slash menu. Its search terms come from Quiet.md 0.2.1
+//! (src/editor/menus.rs, MIT, see docs/tx00/licenses/Quiet-MIT.txt).
 use super::{SlashItem, SlashKind, SlashKind::*};
 
 impl SlashKind {

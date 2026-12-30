@@ -170,7 +170,7 @@ pub(super) fn import_with_source_edits(
     // only its opening bracket in the disposable importer input.
     if let mdast::Node::Paragraph(p) = node
         && let Some(mdast::Node::Text(text)) = p.children.first()
-        && quiet_core::paste::footnote_def(&text.value).is_some()
+        && texzi_markdown::footnote::definition(&text.value).is_some()
         && source.as_bytes().get(p.position.as_ref()?.start.offset) == Some(&b'[')
     {
         let at = p.position.as_ref()?.start.offset;

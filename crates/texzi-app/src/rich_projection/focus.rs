@@ -1198,7 +1198,7 @@ fn spelled(
             while range.start < range.end && blank.binary_search(&(range.end - 1)).is_ok() {
                 range.end -= 1;
             }
-            !range.is_empty()
+            range.start < range.end
         });
     }
     let inline_start = units.len();

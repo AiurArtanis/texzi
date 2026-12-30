@@ -38,6 +38,20 @@ impl WikiLink {
     }
 }
 
+/// The page of a target and the heading in it. Of nested headings the last one
+/// counts, and a block mark (`#^id`) names no heading.
+pub fn target_parts(target: &str) -> (&str, &str) {
+    let target = target.split('|').next().unwrap_or_default();
+    let (page, anchors) = target.split_once('#').unwrap_or((target, ""));
+    let heading = anchors.rsplit('#').next().unwrap_or_default().trim();
+    let heading = if heading.starts_with('^') {
+        ""
+    } else {
+        heading
+    };
+    (page.trim(), heading)
+}
+
 #[derive(Default)]
 pub struct WikiIndex {
     links: Vec<WikiLink>,
@@ -164,5 +178,24 @@ fn first_text_start(node: &Node) -> Option<usize> {
             node.position().map(|p| p.start.offset)
         }
         _ => node.children()?.iter().find_map(first_text_start),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_parts;
+
+    #[test]
+    fn a_target_names_a_page_and_a_heading() {
+        for (target, parts) in [
+            ("Page", ("Page", "")),
+            ("Page|别名", ("Page", "")),
+            ("Page#Outer#Inner|a", ("Page", "Inner")),
+            ("Page#^block", ("Page", "")),
+            ("#Here", ("", "Here")),
+            ("a/b/Page ", ("a/b/Page", "")),
+        ] {
+            assert_eq!(target_parts(target), parts, "{target}");
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! Formulas between dollar signs. GFM leaves `$` to the application: a pair is
 //! a formula when it stands free on both sides and does not read as an amount.
+use markdown::{ParseOptions, mdast::Node};
 use std::ops::Range;
 
 /// What stands for an object, such as a finished formula, in the text of a
@@ -69,6 +70,40 @@ pub fn starts_with(text: &str, before: Option<char>) -> Option<Pair> {
     })
 }
 
+/// Whether a text has a finished formula outside of its code.
+pub fn is_in(text: &str) -> bool {
+    fn any(node: &Node, text: &str) -> bool {
+        let Some(at) = node.position().map(|at| at.start.offset..at.end.offset) else {
+            return false;
+        };
+        match node {
+            // A block of its own runs to the end of the text if it is not closed.
+            Node::Math(_) => text[at]
+                .trim_end()
+                .rsplit_once('\n')
+                .is_some_and(|(_, last)| last.trim().starts_with("$$")),
+            Node::InlineMath(_) => {
+                starts_with(&text[at.start..], text[..at.start].chars().next_back()).is_some()
+            }
+            _ => node
+                .children()
+                .into_iter()
+                .flatten()
+                .any(|node| any(node, text)),
+        }
+    }
+    let mut options = ParseOptions::gfm();
+    options.constructs.math_flow = true;
+    options.constructs.math_text = true;
+    text.contains('$')
+        && markdown::to_mdast(text, &options).is_ok_and(|tree| {
+            tree.children()
+                .into_iter()
+                .flatten()
+                .any(|node| any(node, text))
+        })
+}
+
 /// While a line is typed only blanks and Chinese punctuation set a pair free.
 fn typed(text: &str, open: usize, close: usize, sign: &str) -> Option<Pair> {
     let free = |ch: Option<char>| {
@@ -110,7 +145,7 @@ pub fn around(text: &str, caret: usize) -> Option<Pair> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pair, around, closed, starts_with, tex};
+    use super::{Pair, around, closed, is_in, starts_with, tex};
 
     #[test]
     fn a_doubled_backslash_is_one_before_a_command() {
@@ -143,6 +178,21 @@ mod tests {
             ("x$", None),
         ] {
             assert_eq!(starts_with(text, before), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_text_has_a_formula_only_outside_of_code_and_if_it_is_closed() {
+        for text in [
+            "$$\nx\n$$",
+            "> $$x$$",
+            "存储。$1{,}000 / 30 = 33$。",
+            "```\na\n```\n$x$",
+        ] {
+            assert!(is_in(text), "{text}");
+        }
+        for text in ["$$\nx", "costs $5", "```\n$x$\n```", "`$x$`", "x"] {
+            assert!(!is_in(text), "{text}");
         }
     }
 

@@ -1,4 +1,4 @@
-//! Apply Quiet's boundary and currency rules to one small mounted textblock.
+//! Formulas typed between dollar signs in one small mounted textblock.
 //! Only an actual accepted text-input change arms deferred conversion. Pasting
 //! and moving past an existing escaped dollar pair never arm it.
 use super::{RichOwner, projection};
@@ -6,12 +6,9 @@ use nsh_base::rich_editor::{
     model::{Fragment, Node},
     state::{EditorState, TextSelection, Transaction, TransactionOrigin},
 };
-use quiet_core::{
-    editor::core::{Core, EQUATION, Pos, Selection},
-    model::{Block, BlockKind, Document, Marks, RichText},
-};
 use serde_json::json;
 use std::ops::Range;
+use texzi_markdown::formula;
 
 pub(in crate::rich_owner) const ARM: &str = "texzi.quiet.equation.armed";
 pub(in crate::rich_owner) const FINISH: &str = "texzi.quiet.equation.finish";
@@ -41,73 +38,52 @@ fn paired(doc: &Node, at: usize, leave: Option<(usize, usize)>) -> Option<Pair> 
     if !matches!(parent.ty().name(), "heading" | "paragraph") || parent.content().size() > 8192 {
         return None;
     }
-    let mut rich = RichText::default();
+    let mut text = String::new();
+    let mut code = Vec::new();
     for node in parent.content().iter() {
-        let marks = Marks {
-            code: node.marks().iter().any(|m| m.ty.name() == "code"),
-            ..Default::default()
-        };
-        rich.push(node.text().unwrap_or(EQUATION), marks);
-    }
-    if !rich.text.contains('$') {
-        return None;
+        let from = text.len();
+        match node.text() {
+            Some(words) => text.push_str(words),
+            None => text.push(formula::OBJECT),
+        }
+        if node.marks().iter().any(|m| m.ty.name() == "code") {
+            code.push(from..text.len());
+        }
     }
     let start = at - resolved.parent_offset;
-    let caret = byte(&rich.text, resolved.parent_offset)?;
-    let before = rich.text.clone();
-    let block = Block::new(BlockKind::Text, rich);
-    let id = block.id;
-    let mut core = Core::new(Document {
-        blocks: vec![block],
-        ..Default::default()
-    });
-    core.sel = Selection::caret(Pos::new(id, caret));
-    let immediate = core.markdown_inline_shortcut();
-    if !immediate {
-        let point = |p: usize| {
-            Pos::new(
-                id,
-                p.checked_sub(start)
-                    .and_then(|n| byte(&before, n))
-                    .unwrap_or(0),
-            )
-        };
-        core.sel = match leave {
-            Some((a, h)) => Selection {
-                anchor: point(a),
-                head: point(h),
-            },
-            None => Selection::caret(Pos::new(id, 0)),
-        };
-        if !core.equation_on_leave() {
+    let caret = byte(&text, resolved.parent_offset)?;
+    let outside_code = |pair: &formula::Pair| {
+        let apart =
+            |code: &Range<usize>| code.end <= pair.range.start || pair.range.end <= code.start;
+        code.iter().all(apart)
+    };
+    let closed = formula::closed(&text, caret).filter(outside_code);
+    let immediate = closed.is_some();
+    let pair = match closed {
+        Some(pair) => pair,
+        None => formula::around(&text, caret).filter(outside_code)?,
+    };
+    if let Some((anchor, head)) = leave
+        && !immediate
+        && anchor == head
+    {
+        // The caret only moved between the two signs.
+        let head = head.checked_sub(start).and_then(|units| byte(&text, units));
+        let around = head.and_then(|head| formula::around(&text, head));
+        if around.is_some_and(|other| other.range.start == pair.range.start) {
             return None;
         }
     }
-    let after = &core.doc.blocks[0].text.text;
-    let offset = before
-        .char_indices()
-        .zip(after.chars())
-        .find(|((_, a), b)| a != b)?
-        .0
-        .0;
-    let latex = core.equation_source(Pos::new(id, offset))?;
-    let end = offset.checked_add(
-        before
-            .len()
-            .checked_add(EQUATION.len())?
-            .checked_sub(after.len())?,
-    )?;
-    let rich_at = |i| before.get(..i).map(|s| start + s.encode_utf16().count());
-    let visible = before.get(offset..end)?.to_owned();
-    let display = offset == 0
-        && end == before.len()
+    let visible = text[pair.range.clone()].to_owned();
+    let display = pair.range == (0..text.len())
         && visible.starts_with("$$")
         && parent.ty().name() == "paragraph"
         && resolved.depth == 1;
+    let rich_at = |byte: usize| start + text[..byte].encode_utf16().count();
     Some(Pair {
-        rich: rich_at(offset)?..rich_at(end)?,
+        rich: rich_at(pair.range.start)..rich_at(pair.range.end),
+        latex: formula::tex(&text[pair.body]),
         visible,
-        latex,
         immediate,
         display,
     })
@@ -172,7 +148,7 @@ pub(in crate::rich_owner) fn on_input(
     let Some(pair) = paired(tr.doc(), caret, None) else {
         // At column zero a bare second dollar would already be a GFM
         // unclosed display fence. Keep this freshly typed line editable until
-        // Quiet sees a real closing pair. A reopened escaped line has no token.
+        // there is a real closing pair. A reopened escaped line has no token.
         let pos = state.doc().resolve(at).ok()?;
         if pos.depth != 1
             || parent.ty().name() != "paragraph"
