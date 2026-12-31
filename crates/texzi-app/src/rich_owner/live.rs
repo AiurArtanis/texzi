@@ -351,7 +351,7 @@ impl RichOwner {
         let current = self.current()?;
         p.plainly(|p| {
             let mut config = EditorStateConfig::new(state.schema().clone())
-                .doc(p.doc.clone())
+                .doc_like(p.doc.clone(), &state)
                 .plugins(state.plugins().to_vec());
             if let Some(selection) = mode_selection(p, &current.selections) {
                 config = config.selection(selection);

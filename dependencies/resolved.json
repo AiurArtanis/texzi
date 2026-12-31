@@ -36,7 +36,7 @@
     "vendor/nsh-base/Cargo.toml": "c55f2e86308eae31ec3146e5a7497ade2ebcbe872272c14abf95aa7dae90b4bf",
     "vendor/nsh-base/LICENSE-APACHE": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
     "vendor/nsh-base/NOTICE-two-face-syntaxes.md": "afcfb536e62c5f78af45aad96498f658e8494f151ae0835440f3be5a91c2b00b",
-    "vendor/nsh-base/TEXZI-PATCH.md": "ebf5362ef3abf8d7bee1ccebbc4c8c7a415f75d76896a995b6db985d41851ff0",
+    "vendor/nsh-base/TEXZI-PATCH.md": "d8a6e0244f979b315822fb33598a253ed8842d0f178ec19444237c1789ae3e5d",
     "vendor/nsh-base/UPSTREAM-MANIFEST.json": "a3d2cd344e041f6a03a5ed66af1b5ac7758f4a82ea2ac1d1ca04176d0beecb98",
     "vendor/nsh-base/fonts/katex.LICENSE.txt": "9e327347eb2b3604ccc0ddc40d93be2702b9d0e22075ee43036a75f84af5a343",
     "vendor/nsh-base/fonts/katex.pack.zst": "cc869361cac9709b15db9874c1183f3b04675f8b43cbf9978a04c5b76fc2cc99",

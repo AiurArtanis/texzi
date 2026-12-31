@@ -23,6 +23,9 @@ pub struct EditorStateConfig {
     /// The document; by default the schema's top node, filled with the
     /// least content it needs.
     pub doc: Option<Node>,
+    /// A document that is known to be valid, such as that of another state.
+    /// The nodes that the new one shares with it are not checked again.
+    pub valid_doc: Option<Node>,
     /// The selection; by default at the document's start.
     pub selection: Option<Selection>,
     /// The stored marks.
@@ -39,6 +42,7 @@ impl EditorStateConfig {
         Self {
             schema,
             doc: None,
+            valid_doc: None,
             selection: None,
             stored_marks: None,
             plugins: Vec::new(),
@@ -50,6 +54,12 @@ impl EditorStateConfig {
     pub fn doc(mut self, doc: Node) -> Self {
         self.doc = Some(doc);
         self
+    }
+
+    /// The same with a document that shares nodes with that of `state`.
+    pub fn doc_like(mut self, doc: Node, state: &EditorState) -> Self {
+        self.valid_doc = Some(state.doc().clone());
+        self.doc(doc)
     }
 
     /// The same with `selection`.
@@ -106,8 +116,9 @@ fn index_plugins(plugins: &[Plugin]) -> Result<HashMap<PluginKey, usize>, StateE
     Ok(index)
 }
 
-fn check(doc: &Node) -> Result<(), StateError> {
-    doc.check()
+fn check(doc: &Node, valid: Option<&Node>) -> Result<(), StateError> {
+    valid
+        .map_or_else(|| doc.check(), |valid| doc.check_since(valid))
         .map_err(|error| StateError::Invalid(error.to_string()))
 }
 
@@ -124,7 +135,7 @@ impl EditorState {
                 .create_and_fill(Default::default(), Fragment::empty(), Vec::new())
                 .ok_or_else(|| StateError::Invalid("the top node cannot be filled".into()))?,
         };
-        check(&doc)?;
+        check(&doc, config.valid_doc.as_ref())?;
         let selection = config
             .selection
             .clone()
@@ -282,7 +293,7 @@ impl EditorState {
             return Err(StateError::MismatchedTransaction);
         }
         if tr.doc_changed() {
-            check(tr.doc())?;
+            check(tr.doc(), Some(&self.0.doc))?;
         }
         let selection = tr.selection();
         let stored_marks = if selection.cursor().is_some() {
@@ -317,6 +328,7 @@ impl EditorState {
         let config = EditorStateConfig {
             schema: self.0.schema.clone(),
             doc: Some(self.0.doc.clone()),
+            valid_doc: None,
             selection: Some(self.0.selection.clone()),
             stored_marks: self.0.stored_marks.clone(),
             plugins: plugins.clone(),

@@ -388,6 +388,16 @@ a paste into another draft keeps its spelling (#326, #328, #334, #335).
 already, with the same reader as `parse`. Each block is no longer written out
 and parsed again, which lost the context that decides tab-indented items.
 
+## Checks of a changed document (#129, #226)
+
+`EditorState` checks a new document against the schema for every transaction.
+Nodes never change, so `Node::check_since` takes the ones that the document
+before has as well and checks only the new ones, with everything above them.
+Before, each key read all nodes of the document, and once more where the
+application makes a state of its own beside the one in the view: that one can
+say with `EditorStateConfig::doc_like` where its nodes come from. Check
+`a_check_beside_a_valid_document_finds_what_a_complete_one_finds`.
+
 ## Source shown at the caret (#330)
 
 Decorations can draw what a Markdown source shows around the caret without
