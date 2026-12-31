@@ -99,6 +99,13 @@ fn enter_splits_paragraphs_without_touching_other_bytes() {
             ("**bo|ld** x", "**bo**\n\n**|ld** x"),
             ("__*ab|cd*__", "__*ab*__\n\n__*|cd*__"),
             ("`ab|cd`", "`ab`\n\n`|cd`"),
+            // Spaces keep a backtick apart from the delimiters.
+            ("x `` a`|b `` y", "x `` a` ``\n\n`` |b `` y"),
+            ("` a|b `", "` a `\n\n` |b `"),
+            ("**`` a|`b ``**", "**`` a ``**\n\n**`` |`b ``**"),
+            ("`` |a` ``", "\n\n|`` a` ``"),
+            ("``a`|b``", "not mine"),
+            ("``a|`b``", "not mine"),
             ("**a |b**", "**a** \n\n**|b**"),
             ("**|a**", "\n\n|**a**"),
             ("**a|**", "**a**\n\n|"),

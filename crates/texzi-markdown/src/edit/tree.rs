@@ -615,7 +615,12 @@ impl<'a> Document<'a> {
                             .bytes()
                             .take_while(|&b| b == b'`')
                             .count();
-                        outer.start + ticks..outer.end - ticks
+                        let (start, end) = (outer.start + ticks, outer.end - ticks);
+                        // One space at each end belongs to the delimiters.
+                        let raw = &self.source[start..end];
+                        let padded =
+                            raw.starts_with(' ') && raw.ends_with(' ') && !raw.trim().is_empty();
+                        start + usize::from(padded)..end - usize::from(padded)
                     }
                     mdast::Node::Break(_) => break 'descend,
                     // A bare address is ordinary text to divide.

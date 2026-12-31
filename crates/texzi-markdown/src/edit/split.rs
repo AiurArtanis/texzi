@@ -86,6 +86,12 @@ fn cut(doc: &Document, leaf: usize, at: usize) -> Result<Cut, Decline> {
         close.insert_str(0, &doc.source[inner.end..outer.end]);
         open.push_str(&doc.source[outer.start..inner.start]);
     }
+    // Code without spaces inside its delimiters cannot end beside a backtick.
+    if close.starts_with('`') && doc.source[..left].ends_with('`')
+        || open.ends_with('`') && doc.source[right..].starts_with('`')
+    {
+        return Err(Decline::NotMine);
+    }
     if !close.is_empty() {
         // Closing delimiters cannot follow a space, opening ones cannot
         // precede it. The spaces stay, outside the marks.
