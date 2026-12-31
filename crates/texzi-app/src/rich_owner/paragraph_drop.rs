@@ -2,7 +2,7 @@
 //! slices with their original EOLs and provenance instead of printing nodes.
 use super::{
     EditorState, ExternalDocument, ExternalSnapshot, Projection, RichOwner, Transaction,
-    TransactionOrigin, selection_matches,
+    TransactionOrigin, Unfinished, selection_matches,
 };
 use nsh_base::rich_editor::transform::ReplaceStep;
 
@@ -13,7 +13,7 @@ impl RichOwner {
         old: &EditorState,
         next: &EditorState,
         transactions: &[Transaction],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Unfinished> {
         let [tr] = transactions else { return Ok(false) };
         if tr.origin() != Some(&TransactionOrigin::Drop)
             || tr.get_meta("uiEvent").and_then(|v| v.as_str()) != Some("drop")
@@ -256,7 +256,8 @@ impl RichOwner {
         drop(p);
         let applied = self
             .native
-            .move_source_block(current.revision, current.view_epoch, plan)?;
+            .move_source_block(current.revision, current.view_epoch, plan)
+            .map_err(Unfinished::Rejected)?;
         verified.generated_spaces = self
             .native
             .generated_heading_spaces(applied.snapshot.revision);

@@ -1,7 +1,7 @@
 //! A paste as source: the clipboard's Markdown goes in at the caret the way it
 //! is spelled, and everything around it stays. Table matrices, native slices
 //! and other targets without a plain place in the source keep their own ways.
-use super::{EditorState, RichOwner, quiet_clipboard};
+use super::{EditorState, RichOwner, prepared::Unfinished, quiet_clipboard};
 use nsh_base::rich_editor::{
     extensions::link,
     formats::MarkdownFormat,
@@ -112,7 +112,7 @@ impl RichOwner {
                 edits: vec![(caret.range(), text.to_owned())],
             };
             if let Err(error) = self.commit_plan(&current, plan, InputKind::Paste) {
-                self.status.set(error);
+                self.status.set(error.into());
             }
             return true;
         }
@@ -145,10 +145,16 @@ impl RichOwner {
                 }
                 true
             }
-            Err(error) => {
-                // Nothing was written; the fitted paste may still work.
+            Err(Unfinished::NotTaken(error)) => {
+                // The Store was not asked; the fitted paste may still work.
                 log::info!("source paste passed on: {error}");
                 false
+            }
+            // A second way would paste into a text that is no longer the one
+            // it was meant for, or once more into the one that has it already.
+            Err(error) => {
+                self.status.set(error.into());
+                true
             }
         }
     }

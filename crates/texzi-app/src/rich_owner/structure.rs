@@ -2,7 +2,8 @@
 //! text and selection; this module commits its plan once and shows the result.
 use super::{
     EditorState, ExternalDocument, ExternalSelections, ExternalSnapshot, Projection, RichOwner,
-    mode_selection, prepared,
+    mode_selection,
+    prepared::{self, Unfinished},
 };
 use nsh_base::rich_editor::{
     extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
@@ -141,68 +142,67 @@ impl RichOwner {
     }
 
     /// Deletes text where only the source says what that does to its line.
-    pub(super) fn erase_source(&self, range: Range<usize>) -> bool {
-        let Some(current) = self.current() else {
-            return false;
-        };
+    /// `None` if there is no such way.
+    pub(super) fn erase_source(&self, range: Range<usize>) -> Option<Result<(), Unfinished>> {
+        let current = self.current()?;
         let outcome = edit::erase(&self.projection.borrow().source, range);
         let Ok(Outcome::Edit(plan)) = outcome else {
-            return false;
+            return None;
         };
-        self.commit_plan(&current, plan, texzi_document::InputKind::Typing)
-            .is_ok()
+        Some(self.commit_plan(&current, plan, texzi_document::InputKind::Typing))
     }
 
     /// Deletes the selected text of several blocks after the rendered text had
     /// no way to do it. `tr` is what it tried.
-    pub(super) fn erase_across(&self, state: &EditorState, tr: &Transform) -> bool {
+    pub(super) fn erase_across(
+        &self,
+        state: &EditorState,
+        tr: &Transform,
+    ) -> Option<Result<(), Unfinished>> {
         let (from, to) = (state.selection().from(), state.selection().to());
         let text = |node: &Node, from, to| node.text_between(from, to, None, Some("\u{fffc}"));
         let (old, end) = (state.doc(), state.doc().content().size());
         let rest = text(old, 0, from) + &text(old, to, end);
         if rest != text(tr.doc(), 0, tr.doc().content().size()) {
-            return false;
+            return None;
         }
-        let Some(current) = self.current().filter(|_| tr.doc_changed()) else {
-            return false;
-        };
+        let current = self.current().filter(|_| tr.doc_changed())?;
         let &[(anchor, head)] = current.selections.ranges.as_slice() else {
-            return false;
+            return None;
         };
         if !self.shows(state, &current.selections) {
-            return false;
+            return None;
         }
         let range = Caret { anchor, head }.range();
         let outcome = edit::erase_across(&self.projection.borrow().source, range);
-        let Ok(Outcome::Edit(plan)) = outcome else {
-            return false;
-        };
-        !self.takes_protected(&plan)
-            && self
-                .commit_plan(&current, plan, texzi_document::InputKind::Structural)
-                .is_ok()
+        self.commit_outcome(&current, outcome)
     }
 
     /// Makes the text at the caret one with that beside it after the rendered
     /// text had no way to do it, as in a quote, an item or beside further lines.
-    pub(super) fn join_texts(&self, backward: bool) -> bool {
-        let Some(current) = self.current() else {
-            return false;
-        };
+    pub(super) fn join_texts(&self, backward: bool) -> Option<Result<(), Unfinished>> {
+        let current = self.current()?;
         let &[(anchor, head)] = current.selections.ranges.as_slice() else {
-            return false;
+            return None;
         };
         if anchor != head || !self.shows(&self.session.state(), &current.selections) {
-            return false;
+            return None;
         }
         let outcome = edit::join(&self.projection.borrow().source, head, backward);
-        let Ok(Outcome::Edit(plan)) = outcome else {
-            return false;
-        };
-        !self.takes_protected(&plan)
-            && self
-                .commit_plan(&current, plan, texzi_document::InputKind::Structural)
-                .is_ok()
+        self.commit_outcome(&current, outcome)
+    }
+
+    fn commit_outcome(
+        &self,
+        current: &ExternalSnapshot,
+        outcome: edit::Reply,
+    ) -> Option<Result<(), Unfinished>> {
+        match outcome {
+            Ok(Outcome::Edit(plan)) if !self.takes_protected(&plan) => {
+                Some(self.commit_plan(current, plan, texzi_document::InputKind::Structural))
+            }
+            _ => None,
+        }
     }
 
     /// In the ordinary display a new line goes on in the style of the text
@@ -266,14 +266,15 @@ impl RichOwner {
         })
     }
 
-    /// One Store transaction for one plan. The projection is parsed before the
-    /// write, so a source this view cannot show is never committed from here.
+    /// One Store transaction for one plan. All that can fail comes before the
+    /// write: a source this view cannot show is never committed from here. Only
+    /// a receipt that does not fit is left to go wrong behind it.
     pub(super) fn commit_plan(
         &self,
         current: &ExternalSnapshot,
         plan: Plan,
         kind: texzi_document::InputKind,
-    ) -> Result<(), String> {
+    ) -> Result<(), Unfinished> {
         let session = self.session.clone();
         let old = session.state();
         let after = ExternalSelections {
@@ -306,6 +307,7 @@ impl RichOwner {
                 tr.ensure_marks(marks);
             }
             tr.scroll_into_view();
+            let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
             let scope = plan.edits.iter().map(|edit| edit.0.clone()).collect();
             let previous = self.selection_checkpoint(old.selection());
             let binding = self.change_base(current)?;
@@ -320,18 +322,24 @@ impl RichOwner {
                 kind,
             ) {
                 Ok(update) => update,
-                Err(prepared::Failure::Rejected(error)) => return Err(error),
+                Err(prepared::Failure::NotTaken(error)) => {
+                    return Err(Unfinished::NotTaken(error));
+                }
+                Err(prepared::Failure::Rejected(error)) => {
+                    return Err(Unfinished::Rejected(error));
+                }
                 Err(prepared::Failure::Accepted) => {
                     drop(p);
-                    return Err(self.recover_accepted("正文已提交，回执与预期不符"));
+                    let error = self.recover_accepted("正文已提交，回执与预期不符");
+                    return Err(Unfinished::Written(error));
                 }
             };
             if let Some((token, witness)) = previous {
                 self.record_selection(token, witness);
             }
-            ((projected, tr), update)
+            ((projected, next, applied), update)
         };
-        let (projected, tr) = projected;
+        let (projected, next, applied) = projected;
         self.native
             .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
         self.record_literal_notes(&projected.literal_footnotes);
@@ -339,7 +347,6 @@ impl RichOwner {
         if kind == texzi_document::InputKind::Structural {
             self.reset_slash();
         }
-        let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         let shown = *next.doc() == projected.doc;
         self.publish_edit(&session, &update.snapshot, projected, next, &applied, None);
         if !shown {
@@ -347,11 +354,10 @@ impl RichOwner {
             self.redraw(&session.state(), &update.snapshot.selections, None);
         }
         let state = session.state();
-        if self.shows(&state, &update.snapshot.selections) {
+        // Without a caret position for that exact byte the Store takes the one
+        // that is shown, or the shown one stands for its own.
+        if self.shows(&state, &update.snapshot.selections) || self.activate().is_err() {
             self.lend_caret(&state, &update.snapshot.selections);
-        } else {
-            // This view has no caret position for that exact byte.
-            self.activate()?;
         }
         self.pending_equation.set(None);
         self.equation_prefix.set(None);

@@ -179,6 +179,9 @@ pub(super) fn replay(
         let stage = format!("step-{}", i + 1);
         let dirty_before = prior["dirty"].clone();
         let before_depth = prior["undos"].as_u64().unwrap();
+        if step["loseReceipt"] == true {
+            crate::rich_owner::LOSE_RECEIPT.set(true);
+        }
         let now = if let Some(args) = step.get("equation") {
             act(Command::Equation(args.clone()))
         } else if let Some(args) = step.get("slash") {

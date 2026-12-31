@@ -20,6 +20,8 @@ mod paste;
 mod pasted_images;
 pub(crate) use pasted_images::relative_href;
 mod prepared;
+#[cfg(test)]
+pub(crate) use prepared::LOSE_RECEIPT;
 mod quiet_clipboard;
 mod quiet_edit;
 pub(crate) use quiet_edit::list_indentation;
@@ -57,6 +59,7 @@ use nsh_base::{
     },
 };
 use nsh_core::prelude::*;
+use prepared::Unfinished;
 #[cfg(all(test, windows))]
 pub(crate) use slash::tests::test_slash_action;
 pub(crate) use slash::verified_edits as slash_edits;
@@ -576,22 +579,39 @@ impl RichOwner {
     }
 
     fn dispatch(&self, session: &EditorSession, tr: Transaction) -> Result<(), String> {
+        Ok(self.dispatch_once(session, tr)?)
+    }
+
+    /// One change of the text at most. The other ways to delete are for what
+    /// the Store did not take, and the first that reaches it is the last one.
+    fn dispatch_once(&self, session: &EditorSession, tr: Transaction) -> Result<(), Unfinished> {
         let erased = self.erased_text(&tr);
         let across = structure::across_blocks(&session.state()).then(|| tr.clone());
         let joins = tr.doc_changed().then(|| self.live.joins.take()).flatten();
         let mut result = self.dispatch_unsettled(session, tr);
-        if result.is_err()
-            && (erased.is_some_and(|range| self.erase_source(range))
-                || across.is_some_and(|tr| self.erase_across(&session.state(), &tr))
-                || joins.is_some_and(|backward| self.join_texts(backward)))
-        {
-            result = Ok(());
+        let ways: [&dyn Fn() -> Option<Result<(), Unfinished>>; 3] = [
+            &|| self.erase_source(erased.clone()?),
+            &|| self.erase_across(&session.state(), across.as_ref()?),
+            &|| self.join_texts(joins?),
+        ];
+        for way in ways {
+            if !matches!(result, Err(Unfinished::NotTaken(_))) {
+                break;
+            }
+            match way() {
+                None | Some(Err(Unfinished::NotTaken(_))) => {}
+                Some(end) => result = end,
+            }
         }
         self.settle();
         result
     }
 
-    fn dispatch_unsettled(&self, session: &EditorSession, tr: Transaction) -> Result<(), String> {
+    fn dispatch_unsettled(
+        &self,
+        session: &EditorSession,
+        tr: Transaction,
+    ) -> Result<(), Unfinished> {
         // Read ProseMirror's pointer metadata before a selection can trigger a
         // transaction rewrite, such as finalizing an inline equation.
         if tr
@@ -612,7 +632,7 @@ impl RichOwner {
         &self,
         session: &EditorSession,
         mut tr: Transaction,
-    ) -> Result<(), String> {
+    ) -> Result<(), Unfinished> {
         let mut current = self.native.snapshot()?;
         if current.revision != self.revision.get_untracked()
             || current.view_epoch != self.epoch.get()
@@ -933,12 +953,17 @@ impl RichOwner {
                         texzi_document::InputKind::Typing,
                     ) {
                         Ok(update) => update,
-                        Err(prepared::Failure::Rejected(error)) => return Err(error),
+                        Err(prepared::Failure::NotTaken(error)) => {
+                            return Err(Unfinished::NotTaken(error));
+                        }
+                        Err(prepared::Failure::Rejected(error)) => {
+                            return Err(Unfinished::Rejected(error));
+                        }
                         Err(prepared::Failure::Accepted) => {
                             drop(p);
-                            return Err(self.recover_accepted(
+                            return Err(Unfinished::Written(self.recover_accepted(
                                 "文字输入已提交，回执与预期不符；自动格式未执行",
-                            ));
+                            )));
                         }
                     };
                     current = accepted.snapshot;
@@ -987,18 +1012,22 @@ impl RichOwner {
                 Ok(update) => update,
                 Err(prepared::Failure::Accepted) => {
                     drop(p);
-                    return Err(self.recover_accepted("正文已提交，回执与预期不符"));
+                    let error = self.recover_accepted("正文已提交，回执与预期不符");
+                    return Err(Unfinished::Written(error));
                 }
-                Err(prepared::Failure::Rejected(error)) => {
+                Err(prepared::Failure::NotTaken(error)) if typed_fallback.is_none() => {
+                    return Err(Unfinished::NotTaken(error));
+                }
+                Err(prepared::Failure::NotTaken(error) | prepared::Failure::Rejected(error)) => {
                     if let Some((typed_state, typed_applied, typed_projection)) = typed_fallback {
                         drop(p);
-                        let live = self.native.snapshot()?;
+                        let live = self.native.snapshot().map_err(Unfinished::Written)?;
                         if live.revision != current.revision
                             || live.view_epoch != current.view_epoch
                         {
-                            return Err(self.recover_accepted(&format!(
+                            return Err(Unfinished::Written(self.recover_accepted(&format!(
                                 "文字输入已提交，原文或选区随后已变化；自动格式未执行：{error}"
-                            )));
+                            ))));
                         }
                         self.publish_edit(
                             session,
@@ -1008,9 +1037,11 @@ impl RichOwner {
                             &typed_applied,
                             None,
                         );
-                        return Err(format!("已保留文字输入；自动格式未执行：{error}"));
+                        return Err(Unfinished::Written(format!(
+                            "已保留文字输入；自动格式未执行：{error}"
+                        )));
                     }
-                    return Err(error);
+                    return Err(Unfinished::Rejected(error));
                 }
             };
             if let Some((token, witness)) = previous_selection {
@@ -1109,7 +1140,8 @@ impl RichOwner {
             && let Some(at) = arm
             && let Some(tr) = equations::typed::finish(self, &session.state(), at)
         {
-            return self.dispatch(session, tr);
+            let end = self.dispatch_once(session, tr);
+            return end.map_err(Unfinished::after_an_edit);
         }
         Ok(())
     }

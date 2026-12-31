@@ -37,6 +37,39 @@ fn a_cell_shows_its_own_source_and_a_typed_bar_is_text() {
     );
 }
 
+/// C04. The Store has the text already when its receipt does not fit. Another
+/// way to paste or to delete would do it a second time.
+#[test]
+fn an_accepted_edit_with_a_lost_receipt_is_never_written_again() {
+    for live in [true, false] {
+        for (source, step, raw) in [
+            ("A|B\n\nC", json!({"matrixPaste":{"text":"x"}}), "AxB\n\nC"),
+            (
+                "A|B\n\nC",
+                json!({"matrixPaste":{"text":"p\n\nq"}}),
+                "Ap\n\nqB\n\nC",
+            ),
+            ("AB|CD\n\nE", json!({"key":"backspace"}), "ACD\n\nE"),
+            ("AB|CD\n\nE", json!({"key":"delete"}), "ABD\n\nE"),
+            ("A‹BC›D\n\nE", json!({"key":"delete"}), "AD\n\nE"),
+            ("AB|CD\n\nE", json!({"text":"x"}), "ABxCD\n\nE"),
+            ("AB|CD\n\nE", json!({"key":"enter"}), "AB\n\nCD\n\nE"),
+        ] {
+            let (text, (start, end)) = marked(source);
+            let mut step = step;
+            step["loseReceipt"] = json!(true);
+            step["raw"] = json!(raw);
+            step["undos"] = json!(1);
+            step["statusContains"] = json!("已提交");
+            let case = json!({
+                "id": format!("C04 {live} {source:?} {raw:?}"), "source": text, "caretByte": start, "endByte": end, "live": live,
+                "switchFromSource": true, "steps": [step], "final": raw,
+            });
+            run_case(&case, "\n");
+        }
+    }
+}
+
 /// C08. `goto_line::tests::source_edits` has the same for the source view.
 #[test]
 fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {

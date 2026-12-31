@@ -454,7 +454,7 @@ impl RichOwner {
         match reply {
             Ok(Outcome::Edit(mut plan)) => {
                 plan.caret = Caret::at(plan.caret.head - back);
-                self.commit_plan(&current, plan, InputKind::Structural)
+                Ok(self.commit_plan(&current, plan, InputKind::Structural)?)
             }
             Err(Decline::Refused(reason)) => Err(reason.into()),
             _ => Err("此处不能保真插入该内容，原文未变".into()),
@@ -849,7 +849,7 @@ impl RichOwner {
             && let Some(plan) = self.leader(&place, caret)
         {
             if let Err(error) = self.commit_plan(&current, plan, InputKind::Structural) {
-                self.status.set(error);
+                self.status.set(error.into());
             }
             return true;
         }
@@ -955,7 +955,7 @@ impl RichOwner {
         };
         let head = plan.caret.head;
         if let Err(error) = self.commit_plan(&current, plan, kind) {
-            self.status.set(error);
+            self.status.set(error.into());
             return true;
         }
         if open {
