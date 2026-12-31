@@ -97,6 +97,16 @@ def capture(p,r,x,g):
                     exit=101,receipt=k,outcome='first-key-refused',errors=['publication refused'],
                     before=states['open']['raw'],after=states['step-1']['raw'],checks=0,stages=2,
                     changed=states['open']['raw']!=states['step-1']['raw'],status=[states['step-1']['status']])
+    if r['exit']==101 and 'save-final' not in states and 'expected one independent undo record' in err:
+        # Since 0.8.0 every blank begins an undo step (#149, #330). A locked case that types one
+        # and asks for a single step ends there. Its text is kept, and the report lists it.
+        typed=x['steps'][len(states)-2].get('text','') if r['action']=='sequence' else ''
+        need(list(states)==['open']+[f'step-{i}' for i in range(1,len(states))] and ' ' in typed.strip(),k,'undo step')
+        last=states[f'step-{len(states)-1}']
+        return dict(group=g,case=x['id'],action=r['action'],level=r['level'],eol=r['eol'],
+                    exit=101,receipt=k,outcome='undo-split',errors=['one undo step for each word'],
+                    before=states['open']['raw'],after=last['raw'],checks=0,stages=len(states),
+                    changed=states['open']['raw']!=last['raw'],status=[last['status']])
     if out=='source-position-unmapped':
         need(not events and ('exact source caret' in err or 'exact selection end' in err),k,'unmapped')
     elif g=='cases':
