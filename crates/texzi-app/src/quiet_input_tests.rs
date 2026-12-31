@@ -324,6 +324,9 @@ pub(crate) fn run_observed_case(
     let mut elapsed = std::time::Duration::ZERO;
     let mut timings = Vec::new();
     let mut through_commit = Vec::new();
+    // What the platform's input holds. A key that the editor has no use for
+    // leaves it alone, and the next text is added to it.
+    let mut held = None;
     macro_rules! event {
         ($node:expr,$kind:expr,$p:expr) => {{
             let payload = $p;
@@ -334,8 +337,15 @@ pub(crate) fn run_observed_case(
             timings.push(duration.as_micros());
             assert!(handled);
             core.run_component_tasks();
-            let _ = core.commit();
+            let batch = core.commit();
             through_commit.push(start.elapsed().as_micros());
+            for item in batch.into_iter().flat_map(|batch| batch.items) {
+                if let MountItem::InputValue { id, text, .. } = item
+                    && id == sink
+                {
+                    held = Some(text);
+                }
+            }
         }};
     }
     macro_rules! change {
@@ -454,7 +464,9 @@ pub(crate) fn run_observed_case(
                         EventKind::KeyCommand,
                         EventPayload::Value(PayloadValue::Number(binding as f64))
                     );
-                    sink_value.clear();
+                    if let Some(value) = held.take() {
+                        sink_value = value;
+                    }
                 }
                 Command::History(undo) => {
                     owner!(move |_: &NativeView, g: &ModeGate| g.shell_history(undo).unwrap());

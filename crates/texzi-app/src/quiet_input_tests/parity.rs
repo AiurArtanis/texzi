@@ -71,7 +71,8 @@ pub(super) fn observe(source: &NativeView, gate: &ModeGate) -> Value {
 
 pub(super) fn observe_for_replay(source: &NativeView, gate: &ModeGate, exact_keys: bool) -> Value {
     let mut state = observe(source, gate);
-    if exact_keys {
+    // A replayed fixture also reports where the caret is in the source.
+    if exact_keys || std::env::var_os("TEXZI_PARITY_INPUT").is_some() {
         let selection = gate.selection_view().snapshot().unwrap().selections;
         state["keySourceSelection"] =
             json!({"primary":selection.primary, "ranges":selection.ranges});
