@@ -472,7 +472,9 @@ impl RichEditorApi {
             return;
         }
         *self.rv.external_decorations.borrow_mut() = ranges;
-        if self.rv.sync_decorations(&self.rv.st.borrow()) {
+        let decorated = self.rv.sync_decorations(&self.rv.st.borrow());
+        if decorated {
+            self.rv.sync_marks();
             self.rv.deco_rev.update(|revision| *revision += 1);
         }
     }

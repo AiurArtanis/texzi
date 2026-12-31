@@ -207,6 +207,33 @@ impl Tree {
     }
 }
 
+/// What the decorations say about one block.
+#[derive(Default, PartialEq)]
+pub(crate) struct BlockMarks {
+    /// The attributes of its node decorations.
+    pub(crate) node: Vec<crate::rich_editor::model::Attrs>,
+    /// The decorations of its text, whose content starts at position 1 here.
+    pub(crate) text: Vec<Decoration>,
+}
+
+impl BlockMarks {
+    /// A text attribute of a node decoration.
+    pub(crate) fn attr(&self, key: &str) -> Option<String> {
+        let found = self.node.iter().find_map(|attrs| attrs.get(key)?.as_str());
+        found.map(str::to_owned)
+    }
+}
+
+/// Tells each block of its own decorations only. A long table has one block
+/// per cell, and a key usually changes the decorations of one.
+#[derive(Default)]
+pub(crate) struct Marked {
+    /// Each mounted view has a signal of its own, and a number.
+    signals: rustc_hash::FxHashMap<u64, Vec<(u64, Signal<Option<Rc<BlockMarks>>>)>>,
+    views: u64,
+    now: rustc_hash::FxHashMap<u64, Rc<BlockMarks>>,
+}
+
 type BlockActive = (bool, bool);
 type BlockRects = Vec<Bounds<Points>>;
 
@@ -395,6 +422,7 @@ pub(crate) struct Rv {
     pub(crate) geo: Rc<RefCell<Geometry>>,
     pub(crate) decorations: Rc<RefCell<Vec<Decoration>>>,
     pub(super) external_decorations: Rc<RefCell<Vec<Decoration>>>,
+    marked: Rc<RefCell<Marked>>,
     pub(super) external_outline: Signal<Option<(std::ops::Range<usize>, Hsla)>>,
     pub(super) external_points: Signal<Rc<[(usize, Hsla)]>>,
     /// The document changed: the blocks.
@@ -514,6 +542,7 @@ impl Rv {
             geo: Rc::default(),
             decorations: Rc::default(),
             external_decorations: Rc::default(),
+            marked: Rc::default(),
             external_outline: signal(None),
             external_points: signal(Rc::from([])),
             doc_rev: signal(0),
@@ -579,6 +608,7 @@ impl Rv {
         rv.sync_tree(&state);
         rv.restore_collapsed_blocks(&state);
         rv.sync_decorations(&state);
+        rv.sync_marks();
         rv.sync_active_blocks();
         rv.connect();
         rv
@@ -819,7 +849,11 @@ impl Rv {
             self.sync_tree(&state);
             self.doc_rev.update(|r| *r += 1);
         }
-        if self.sync_decorations(&state) {
+        let decorated = self.sync_decorations(&state);
+        if doc_changed || decorated {
+            self.sync_marks();
+        }
+        if decorated {
             self.deco_rev.update(|r| *r += 1);
         }
         let selection_changed = doc_changed
@@ -972,6 +1006,75 @@ impl Rv {
 
     pub(crate) fn block_pos(&self, id: u64) -> Option<usize> {
         self.tree.borrow().pos(id)
+    }
+
+    /// The decorations of one block, as long as it is mounted.
+    pub(crate) fn watch_marks(&self, id: u64) -> ReadSignal<Option<Rc<BlockMarks>>> {
+        let mut marked = self.marked.borrow_mut();
+        let sig = signal(marked.now.get(&id).cloned());
+        marked.views += 1;
+        let view = marked.views;
+        marked.signals.entry(id).or_default().push((view, sig));
+        let marked = self.marked.clone();
+        cleanup(move || {
+            let signals = &mut marked.borrow_mut().signals;
+            if let Some(views) = signals.get_mut(&id) {
+                views.retain(|&(other, _)| other != view);
+                if views.is_empty() {
+                    signals.remove(&id);
+                }
+            }
+        });
+        sig.read_only()
+    }
+
+    /// Hands the decorations out to their blocks.
+    pub(super) fn sync_marks(&self) {
+        let mut next: rustc_hash::FxHashMap<u64, BlockMarks> = Default::default();
+        {
+            let decorations = self.decorations.borrow();
+            let (tree, geo, state) = (self.tree.borrow(), self.geo.borrow(), self.st.borrow());
+            for d in decorations.iter() {
+                if let crate::rich_editor::state::DecorationKind::Node { attrs } = &d.kind {
+                    let node = state.doc().node_at(d.from);
+                    if node.is_some_and(|node| d.from + node.node_size() == d.to)
+                        && let Some(id) = tree.id_at(d.from)
+                    {
+                        next.entry(id).or_default().node.push(attrs.clone());
+                    }
+                    continue;
+                }
+                let texts = &geo.text_order;
+                let first = texts.partition_point(|&(start, _)| start <= d.from);
+                let texts = texts[first.saturating_sub(1)..].iter();
+                for &(start, id) in texts.take_while(|&&(start, _)| start <= d.to) {
+                    let mut own = d.clone();
+                    own.from = d.from.max(start) - start + 1;
+                    own.to = d.to - start + 1;
+                    next.entry(id).or_default().text.push(own);
+                }
+            }
+        }
+        let mut changed = Vec::new();
+        {
+            let mut marked = self.marked.borrow_mut();
+            let next: rustc_hash::FxHashMap<_, _> = next
+                .into_iter()
+                .map(|(id, marks)| (id, Rc::new(marks)))
+                .collect();
+            for id in marked.now.keys().chain(next.keys()) {
+                if marked.now.get(id) != next.get(id)
+                    && let Some(views) = marked.signals.get(id)
+                {
+                    let marks = next.get(id);
+                    changed.extend(views.iter().map(|&(_, sig)| (sig, marks.cloned())));
+                }
+            }
+            marked.now = next;
+        }
+        for (sig, marks) in changed {
+            sig.set(marks);
+        }
     }
 
     pub(crate) fn watch_block(&self, id: u64) -> ReadSignal<(bool, bool)> {

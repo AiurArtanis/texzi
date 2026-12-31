@@ -659,6 +659,8 @@ impl Rv {
         self.block_heights_rev.update(|r| *r += 1);
         self.block_layout.update(|v| *v += 1);
         self.sync_tree(state);
+        // Hidden text has no place, so its decorations were held back.
+        self.sync_marks();
         self.doc_rev.update(|v| *v += 1);
         self.layout_rev.update(|v| *v += 1);
     }

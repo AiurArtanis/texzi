@@ -20,7 +20,7 @@ use nsh_core::{
 use serde_json::Value;
 
 use super::{
-    controller::{BlockItem, Rv},
+    controller::{BlockItem, BlockMarks, Rv},
     geometry::{DOC, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorClasses},
@@ -919,6 +919,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     }
     let (class_rv, layout_rv) = (rv.clone(), rv.clone());
     let active = rv.watch_block(id);
+    let marks = rv.watch_marks(id);
     // A node view's slot is framed in its block (`slot`): the block's ref
     // measures it there, and its size, which changes when the view's own
     // parts around the slot do, has it measured again.
@@ -988,13 +989,9 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         .app_class(move || {
             let it = item.get();
             let (selected, focused) = active.get();
-            class_rv.deco_rev.get();
-            let decorations = if class_rv.decorations.borrow().is_empty() {
-                Vec::new()
-            } else {
-                class_rv.doc_rev.get();
-                node_decoration_classes(&class_rv, &it)
-            };
+            let decorations = marks.get().map_or_else(Vec::new, |marks| {
+                marks.node.iter().filter_map(class_of).collect()
+            });
             props.classes.with(|c| {
                 let mut list = parts::node_classes(c, &it.node);
                 if it.parent == DOC
@@ -1565,15 +1562,15 @@ fn roman(mut n: u64) -> String {
 /// would round the indent below a number's width. The view draws it; the
 /// document has no marker.
 fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoElement {
+    let marks = rv.watch_marks(item.get_untracked().id);
     dynamic(move || {
         rv.doc_rev.get();
-        rv.deco_rev.get();
         let it = item.get();
         // A node decoration can spell the marker out.
-        let spelled = node_decoration(&rv, &it, "data-marker");
-        let ink = spelled
-            .as_ref()
-            .and(node_decoration(&rv, &it, "data-marker-class"));
+        let marks = marks.get();
+        let attr = |key| marks.as_ref().and_then(|marks| marks.attr(key));
+        let spelled = attr("data-marker");
+        let ink = spelled.as_ref().and(attr("data-marker-class"));
         let label = match spelled {
             Some(label) => label,
             None => marker_text(&rv, &it, terminal)?,
@@ -1652,54 +1649,18 @@ fn first_line_class(class: &str) -> bool {
         || matches!(utility, "italic" | "not-italic")
 }
 
-/// The classes node decorations give the block (`class` of their
-/// attributes).
-fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
-    let Some(pos) = rv.block_pos(it.id) else {
-        return Vec::new();
-    };
-    let end = pos + it.node.node_size();
-    rv.decorations
-        .borrow()
-        .iter()
-        .filter(|d| d.from == pos && d.to == end)
-        .filter_map(|d| match &d.kind {
-            DecorationKind::Node { attrs } => class_of(attrs),
-            _ => None,
-        })
-        .collect()
-}
-
-/// A text attribute that a node decoration gives the block.
-fn node_decoration(rv: &Rv, it: &BlockItem, key: &str) -> Option<String> {
-    let decorations = rv.decorations.borrow();
-    if decorations.is_empty() {
-        return None;
-    }
-    let pos = rv.block_pos(it.id)?;
-    let end = pos + it.node.node_size();
-    decorations
-        .iter()
-        .filter(|d| d.from == pos && d.to == end)
-        .find_map(|d| match &d.kind {
-            DecorationKind::Node { attrs } => attrs.get(key)?.as_str().map(str::to_owned),
-            _ => None,
-        })
-}
-
 /// What a node decoration draws in front of a textblock, outside of its text:
 /// a bar for its whole height (`data-bar`, a class) and a label on the first
 /// line (`data-label`). The text does not move, and pointers pass through.
-fn hanging(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
+fn hanging(marks: ReadSignal<Option<Rc<BlockMarks>>>) -> impl IntoElement {
     dynamic(move || {
-        rv.deco_rev.get();
-        rv.doc_rev.get();
-        let it = item.get();
-        let bar = node_decoration(&rv, &it, "data-bar")?;
-        let label = node_decoration(&rv, &it, "data-label");
-        let class = node_decoration(&rv, &it, "data-label-class");
+        let marks = marks.get()?;
+        let bar = marks.attr("data-bar")?;
+        let label = marks.attr("data-label");
+        let class = marks.attr("data-label-class");
         // How far the bar is from the text, or from the label.
-        let gap = node_decoration(&rv, &it, "data-bar-gap")
+        let gap = marks
+            .attr("data-bar-gap")
             .and_then(|gap| gap.parse().ok())
             .unwrap_or(5.0);
         Some(
@@ -1731,14 +1692,10 @@ fn hanging(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
 
 /// What the app draws below a textblock's text (`data-footer`). It takes room
 /// in the block. Pointers pass through to the text.
-fn footer(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
+fn footer(rv: Rv, marks: ReadSignal<Option<Rc<BlockMarks>>>) -> impl IntoElement {
     let session = rv.session.clone();
     // Views stay as long as the value does, whatever is typed.
-    let value = computed(move || {
-        rv.deco_rev.get();
-        rv.doc_rev.get();
-        node_decoration(&rv, &item.get(), "data-footer")
-    });
+    let value = computed(move || marks.get()?.attr("data-footer"));
     dynamic(move || {
         let value = value.get()?;
         let draw = session.block_footer()?;
@@ -2033,8 +1990,9 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
         (NEXT.fetch_add(1, Ordering::Relaxed), *observe)
     });
     let inline_rv = rv.clone();
+    let marks = rv.watch_marks(id);
     let content = computed(move || {
-        inline_rv.deco_rev.get();
+        let own = marks.get();
         let it = item.get();
         if let Some((token, observe)) = probe {
             let state = inline_rv.st.borrow();
@@ -2054,17 +2012,16 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
             observe(token, location);
         }
         let composition = inline_rv.composition.get();
-        let has_decos = !inline_rv.decorations.borrow().is_empty();
-        let start = if has_decos || composition.is_some() {
+        // Only a composition is at a place of the document. The decorations
+        // of a block count from its own start.
+        let (start, decorations) = if composition.is_some() {
+            inline_rv.deco_rev.get();
             inline_rv.doc_rev.get();
-            inline_rv.block_pos(id).unwrap_or(0) + 1
+            let start = inline_rv.block_pos(id).unwrap_or(0) + 1;
+            let end = start + it.node.content().size();
+            (start, inline_rv.decorations_in(start, end))
         } else {
-            1
-        };
-        let decorations = if has_decos {
-            inline_rv.decorations_in(start, start + it.node.content().size())
-        } else {
-            Vec::new()
+            (1, own.map_or_else(Vec::new, |own| own.text.clone()))
         };
         let head = composition
             .as_ref()
@@ -2178,9 +2135,9 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
     let body = view()
         .relative()
         .child(selection_rects(sel_rv.clone(), rects))
-        .child((!terminal).then(|| hanging(sel_rv.clone(), item)))
+        .child((!terminal).then(|| hanging(marks)))
         .child(text)
-        .child((!terminal).then(|| footer(sel_rv.clone(), item)))
+        .child((!terminal).then(|| footer(sel_rv.clone(), marks)))
         .child(dynamic(move || {
             let current = sel_rv.external_outline.get();
             let points = sel_rv.external_points.get();

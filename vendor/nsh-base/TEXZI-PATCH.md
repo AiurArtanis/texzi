@@ -398,6 +398,14 @@ node decoration may carry `data-marker` for a list item and `data-bar`,
 and take no pointer events, so the text keeps its place. Offsets in the
 shaped text are mapped by the existing runs. Check `rich_owner::live_marks`.
 
+Each mounted block hears of its own decorations only (`Rv::watch_marks`), and
+the decorations of its text count from its own start. Before, a single
+decoration made every block look at all of them after every edit, which is one
+view per cell in a table. A composition still uses document positions. The
+decorations are handed out when the view is made, after each change and when a
+fold opens, because folded text has no place until then. Check
+`reading_column_tests::mark_reach`.
+
 `EditorSession::set_block_footer` gives the application the value of a node
 decoration's `data-footer` and draws what it returns below the block's text.
 It takes room in the block and passes pointers through. The view stays while

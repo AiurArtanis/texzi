@@ -9,6 +9,7 @@ use std::{collections::HashMap, time::Instant};
 mod editing_work;
 mod image_preview;
 mod image_rhythm;
+mod mark_reach;
 mod source_scale;
 mod table_500;
 
