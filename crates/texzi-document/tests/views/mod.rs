@@ -116,14 +116,14 @@ fn ex02_cross_view_and_logical_mode_shared_history() {
 fn merged_typing_save_fence_keeps_intermediate_token_reachable() {
     let (mut st, s, a, _) = setup("");
     let one = type_text(&mut st, a.id, "a", 0).snapshot;
-    let saved = type_text(&mut st, a.id, "b", 749).snapshot;
+    let saved = type_text(&mut st, a.id, "b", 899).snapshot;
     assert_eq!(st.history_depth(s.doc).unwrap(), (1, 0));
     assert_ne!(one.token, saved.token);
     let capture = st
         .begin_save(s.doc, TargetKey("logical-fixture".into()), "guard".into())
         .unwrap();
-    type_text(&mut st, a.id, "c", 750);
-    type_text(&mut st, a.id, "d", 751);
+    type_text(&mut st, a.id, "c", 900);
+    type_text(&mut st, a.id, "d", 901);
     assert_eq!(st.history_depth(s.doc).unwrap(), (2, 0));
     complete(&mut st, &capture);
     assert!(st.dirty(s.doc).unwrap());
@@ -148,9 +148,9 @@ fn merged_typing_save_fence_keeps_intermediate_token_reachable() {
 fn navigation_cross_view_paste_ime_and_time_fences() {
     let (mut st, s, a, b) = setup("");
     type_text(&mut st, a.id, "a", 0);
-    type_text(&mut st, a.id, "b", 750);
+    type_text(&mut st, a.id, "b", 899);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 1);
-    type_text(&mut st, a.id, "c", 1501);
+    type_text(&mut st, a.id, "c", 1799);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 2);
     type_text(&mut st, a.id, "d", 100);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 3); // backwards clock cannot merge
@@ -173,6 +173,36 @@ fn navigation_cross_view_paste_ime_and_time_fences() {
     type_text(&mut st, a.id, "y", 105);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 10);
 }
+/// #330. A blank begins a step of its own, and the next word goes along with it.
+#[test]
+fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {
+    for (typed, steps) in [
+        ("ab cd", vec!["ab", ""]),
+        ("a  b", vec!["a ", "a", ""]),
+        ("中文\u{3000}字\u{a0}x", vec!["中文\u{3000}字", "中文", ""]),
+        ("a\tb", vec!["a", ""]),
+        (" a", vec![""]),
+    ] {
+        let (mut st, s, a, _) = setup("");
+        for (i, ch) in typed.chars().enumerate() {
+            type_text(&mut st, a.id, &ch.to_string(), i as u64);
+        }
+        let text = |st: &Store| st.snapshot(s.doc).unwrap().body.source().to_string();
+        assert_eq!(text(&st), typed);
+        for step in &steps {
+            let a = st.view(a.id).unwrap();
+            st.undo_view(a.id, a.epoch).unwrap();
+            assert_eq!(&text(&st), step, "{typed:?}");
+        }
+        assert_eq!(st.history_depth(s.doc).unwrap().0, 0);
+        for step in steps.iter().rev().skip(1).copied().chain([typed]) {
+            let a = st.view(a.id).unwrap();
+            st.redo_view(a.id, a.epoch).unwrap();
+            assert_eq!(text(&st), step, "{typed:?}");
+        }
+    }
+}
+
 #[test]
 fn illegal_selection_after_origin_or_stale_epoch_does_not_publish() {
     let (mut st, s, a, b) = setup("猫😀");

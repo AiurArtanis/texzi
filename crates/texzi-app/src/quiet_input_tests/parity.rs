@@ -235,6 +235,7 @@ pub(super) fn replay(
             "sourceRanges",
             "raw",
             "cellRectangle",
+            "undos",
         ] {
             if let Some(expected) = step.get(field)
                 && &now[field] != expected

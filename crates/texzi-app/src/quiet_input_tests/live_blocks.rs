@@ -37,6 +37,33 @@ fn a_cell_shows_its_own_source_and_a_typed_bar_is_text() {
     );
 }
 
+/// C08. `goto_line::tests::source_edits` has the same for the source view.
+#[test]
+fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {
+    for (source, typed) in [
+        ("|\n\nEnd", "ab cd ef"),
+        ("甲|", "一二 三四 x"),
+        ("- a|", "b c d"),
+        ("甲¦\n乙", " a b"),
+    ] {
+        let (text, (at, _)) = marked(source);
+        let types = |ch: char| json!({"text": ch.to_string()});
+        let mut steps: Vec<Value> = typed.chars().map(types).collect();
+        let blanks = typed.match_indices(' ').map(|(stop, _)| stop);
+        let mut stops: Vec<usize> = [0].into_iter().chain(blanks).collect();
+        stops.dedup();
+        for stop in stops.into_iter().rev() {
+            let raw = format!("{}{}{}", &text[..at], &typed[..stop], &text[at..]);
+            steps.push(json!({"undo": true, "raw": raw}));
+        }
+        let case = json!({
+            "id": "C08", "source": text, "caretByte": at, "live": true,
+            "switchFromSource": true, "steps": steps, "final": text,
+        });
+        run_case(&case, "\n");
+    }
+}
+
 /// #234. The new row takes the alignment of its columns, or the view would not
 /// show what the source says.
 #[test]

@@ -798,8 +798,16 @@ pub(crate) fn run_observed_case(
         let depth = source.inspect(|s, v| s.history_depth(s.view(v).unwrap().doc).unwrap().0);
         assert!(depth > 0);
         if converts && first_undo.is_none() {
+            // #330: each blank begins a step of the typing. Behind `#` and `-`
+            // it is an entity until the conversion, and goes on with them.
+            let typing = match typed.as_deref() {
+                Some("> ") => 2,
+                Some("[ ] ") => 3,
+                _ => 1,
+            };
             assert_eq!(
-                depth, 2,
+                depth,
+                typing + 1,
                 "typing and conversion are independent history entries"
             );
         }

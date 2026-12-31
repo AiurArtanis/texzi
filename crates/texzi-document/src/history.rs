@@ -1451,7 +1451,9 @@ pub(crate) struct MergeState {
     end: usize,
     token: StateToken,
 }
-pub const INPUT_MERGE_WINDOW_MS: u64 = 750;
+/// What is typed with a shorter pause than this is one step of the history,
+/// word by word.
+pub const INPUT_MERGE_WINDOW_MS: u64 = 900;
 pub const INPUT_MERGE_MAX_BYTES: usize = 64 * 1024;
 fn typing_cursor(
     _s: &Snapshot,
@@ -1518,7 +1520,9 @@ fn merge_candidate(
         && last.new == s.token
         && d.redo.is_empty()
         && v.tick_ms >= previous.tick_ms
-        && v.tick_ms - previous.tick_ms <= INPUT_MERGE_WINDOW_MS
+        && v.tick_ms - previous.tick_ms < INPUT_MERGE_WINDOW_MS
+        // A blank begins the step of the word behind it.
+        && !forward[0].text.contains(char::is_whitespace)
         && forward[0].range.start == previous.end
         && before.selections.len() == 1
         && before.selections[0].range() == (previous.end..previous.end)
