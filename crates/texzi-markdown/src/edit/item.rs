@@ -100,6 +100,20 @@ pub(super) fn shift_lines(
     }
 }
 
+/// The same for lines that leave the item, inside the containers around the
+/// list at `level`.
+pub(super) fn move_lines(
+    doc: &Document,
+    (item, level): (usize, usize),
+    from: usize,
+    shift: isize,
+    draft: &mut Draft,
+) {
+    for line in indented_lines(doc, item, level, from) {
+        shift_line(doc, line, shift, draft);
+    }
+}
+
 /// Rewrites one item's indentation and marker, and moves its lines along.
 /// `level` is a list whose outer containers stay in front.
 struct Move<'a> {

@@ -749,7 +749,7 @@ impl<'a, 'b> Items<'a, 'b> {
             return first_accepted(doc, &expected, [draft]);
         }
         // In the middle: Enter divides the item, then the new ones go between.
-        let Outcome::Edit(plan) = split::run(doc, leaf, at, super::Command::Enter)? else {
+        let Outcome::Edit(plan) = split::run(doc, leaf, at)? else {
             return Err(Decline::NotMine);
         };
         let divided = plan.apply(doc.source);

@@ -164,8 +164,52 @@ fn prefix(source: &str, line: usize) -> String {
     }
 }
 
-/// One more line.
+/// Enter where nothing follows in a quote leaves it: its lines without text
+/// lose the marker. Anywhere else there is one more line.
 pub(super) fn enter(doc: &Document, at: usize) -> Reply {
+    let gap = Gap::at(doc, at).ok_or(Decline::NotMine)?;
+    match doc.spot(at) {
+        Some(Spot::Blank(quote))
+            if gap.below.is_none() && doc.blocks[quote].kind == Kind::Quote =>
+        {
+            leave_quote(doc, quote, &gap)
+        }
+        _ => more(doc, at),
+    }
+}
+
+fn leave_quote(doc: &Document, quote: usize, gap: &Gap) -> Reply {
+    let source = doc.source;
+    let mut draft = Draft::new(Place::Written { edit: 0, offset: 0 });
+    for (i, line) in gap.lines.iter().enumerate() {
+        let start = line_start(source, line.start);
+        let mut from = doc.prefix_end(quote, start);
+        if i == gap.current {
+            let place = Place::Written { edit: i, offset: 0 };
+            (draft.anchor, draft.head) = (place, place);
+        } else {
+            from = start + source[start..from].trim_end_matches([' ', '\t']).len();
+        }
+        draft.replace(from..line_end(source, start), "");
+    }
+    super::settle(doc, &rows::of(doc), [draft], None)
+}
+
+/// Takes back the break between a text and a line that has none yet.
+pub(super) fn close_line(doc: &Document, at: usize) -> Reply {
+    let gap = Gap::at(doc, at).ok_or(Decline::NotMine)?;
+    let above = gap
+        .above
+        .filter(|_| gap.current == 0)
+        .ok_or(Decline::NotMine)?;
+    Ok(Outcome::Edit(Plan {
+        edits: vec![(above..line_end(doc.source, at), String::new())],
+        caret: Caret::at(above),
+    }))
+}
+
+/// One more line.
+pub(super) fn more(doc: &Document, at: usize) -> Reply {
     Gap::at(doc, at).ok_or(Decline::NotMine)?;
     let line = line_start(doc.source, at);
     let end = line_end(doc.source, at);

@@ -1022,3 +1022,468 @@ fn the_line_that_an_item_left_behind_goes_with_the_next_key() {
         &[("- A\n|\n- C", "- A\n- |C"), ("A\n|\nB", "select A\n\n|B")],
     );
 }
+
+#[test]
+fn a_soft_break_is_one_line_break_everywhere_in_a_text() {
+    check(
+        Command::SoftBreak,
+        &[
+            ("A|B", "A\n|B"),
+            ("A|\n\nEnd", "A\n|\n\nEnd"),
+            ("A |\n\nEnd", "A \n|\n\nEnd"),
+            ("A| \n\nEnd", "A \n|\n\nEnd"),
+            ("**A|**", "**A**\n|"),
+            ("A|\nB", "A\n|\nB"),
+            ("A\n|B", "A\n\n|B"),
+            ("Top\n\n|A", "Top\n\n\n|A"),
+            ("- A|\n- B", "- A\n  |\n- B"),
+            ("1. A|\n   - B", "1. A\n   |\n   - B"),
+            ("- [ ] A|", "- [ ] A\n  |"),
+            ("> A|\n\nEnd", "> A\n> |\n\nEnd"),
+            ("> |A", ">\n> |A"),
+            ("- A\n\n  > B|", "- A\n\n  > B\n  > |"),
+            ("## A|\n\nB", "## A\n|\n\nB"),
+            ("## |A", "\n## |A"),
+            ("---|\n\nB", "---\n|\n\nB"),
+            ("A‹B›C", "A\n|C"),
+            ("- A‹b\n\nc›D", "- A\n  |D"),
+            // A marker cannot stay behind alone, and a heading is one line.
+            ("- |A\n- B", "not mine"),
+            ("## A|B", "not mine"),
+            ("A|\n===", "not mine"),
+        ],
+    );
+    let open = |before: &str, command| {
+        let settings = Settings {
+            open_line: true,
+            ..Settings::default()
+        };
+        run_marked(before, command, settings)
+    };
+    for (before, undone, enter) in [
+        ("A\n|\n\nEnd", "A|\n\nEnd", "A\n\n|\n\nEnd"),
+        ("A\n|\nB", "A|\nB", "A\n\n|B"),
+        ("- A\n  |\n- B", "- A|\n- B", "- A\n- |\n- B"),
+        ("> A\n> |", "> A|", "> A\n>\n> |"),
+    ] {
+        assert_eq!(open(before, Command::Backspace), undone, "{before:?}");
+        assert_eq!(open(before, Command::Enter), enter, "{before:?}");
+    }
+}
+
+#[test]
+fn enter_on_the_last_empty_line_of_a_quote_leaves_it() {
+    check(
+        Command::Enter,
+        &[
+            ("> A\n>\n> |\n\nB", "> A\n\n|\n\nB"),
+            ("> A\n> |", "> A\n|"),
+            ("> A\n>|\n>\n\nB", "> A\n|\n\n\nB"),
+            ("T\n\n> |\n\nB", "T\n\n|\n\nB"),
+            (">   |", "|"),
+            ("T\n>|\nB", "T\n|\nB"),
+            ("> A\n>\n> |\n- B", "> A\n\n|\n- B"),
+            // Only the innermost quote, inside of what is around it.
+            ("> > A\n> >\n> > |", "> > A\n>\n> |"),
+            ("> > A\n> >\n> > |\n> B", "> > A\n>\n> |\n> B"),
+            ("> > |", "> |"),
+            ("- A\n\n  > B\n  >\n  > |\n- C", "- A\n\n  > B\n\n  |\n- C"),
+            ("> - A\n> |", "> - A\n|"),
+            // Between two texts of the quote there is one more line.
+            ("> A\n>\n> |\n>\n> B", "> A\n>\n> \n> |\n>\n> B"),
+            ("> |\n> B", "> \n> |\n> B"),
+        ],
+    );
+    check(
+        Command::SoftBreak,
+        &[
+            ("> A\n>\n> |\n\nB", "> A\n>\n> \n> |\n\nB"),
+            ("> |", "> \n> |"),
+        ],
+    );
+}
+
+#[test]
+fn a_selection_into_another_container_goes_and_joins_the_text_at_its_ends() {
+    check(
+        Command::Delete,
+        &[
+            // From text into a list, and out of one.
+            ("al‹pha\n\n- ga›mma\n- delta", "al|mma\n- delta"),
+            (
+                "al‹pha\n\n- ga›mma\n  - child\n- delta",
+                "al|mma\n- child\n- delta",
+            ),
+            ("al‹pha\n\n1. ga›mma\n2. delta", "al|mma\n\n2. delta"),
+            ("al‹pha\n\n- [ ] ga›mma\n\nEnd", "al|mma\n\nEnd"),
+            (
+                "- al‹pha\n- omega\n\nga›mma\ndelta\n\nEnd",
+                "- al|mma\n  delta\n\nEnd",
+            ),
+            ("1. al‹pha\n   - child\n\nga›mma", "1. al|mma"),
+            // Quotes.
+            ("al‹pha\n\n> ga›mma\n>\n> delta", "al|mma\n\n> delta"),
+            (
+                "> al‹pha\n>\n> > ga›mma\n> >\n> > delta",
+                "> al|mma\n>\n> > delta",
+            ),
+            (
+                "> - al‹pha\n\n> ga›mma\n>\n> delta",
+                "> - al|mma\n>\n> delta",
+            ),
+            ("> al‹pha\n>\n> omega\n\nga›mma\ndelta", "> al|mma\n> delta"),
+            ("> al‹pha\n\n- ga›mma\n- delta", "> al|mma\n- delta"),
+            // Between two kinds of lists, and between levels of one.
+            ("- al‹pha\n\n1. ga›mma\n2. delta", "- al|mma\n2. delta"),
+            (
+                "- zeta\n  - al‹pha\n- ga›mma\n- delta",
+                "- zeta\n  - al|mma\n- delta",
+            ),
+            ("- al‹pha\n  - ga›mma\n  - delta", "- al|mma\n  - delta"),
+            (
+                "- al‹pha\n  - ga›mma\n    - child\n  - delta",
+                "- al|mma\n  - child\n  - delta",
+            ),
+            (
+                "- zeta\n  - al‹pha\n- ga›mma\n  - child",
+                "- zeta\n  - al|mma\n    - child",
+            ),
+            // The rest of a list stays on its level, if there still is one.
+            (
+                "- zeta\n  - eta\n    - al‹pha\n- beta\n  - ga›mma\n    - child\n  - delta\n- omega",
+                "- zeta\n  - eta\n    - al|mma\n      - child\n  - delta\n- omega",
+            ),
+            (
+                "- al‹pha\n  - zeta\n    - ga›mma\n      - child\n    - delta\n  - omega",
+                "- al|mma\n  - child\n  - delta\n  - omega",
+            ),
+            // Headings give up their markers, and take text of one line.
+            ("## al‹pha\n\n- ga›mma\n- delta", "## al|mma\n- delta"),
+            ("- al‹pha\n\n## ga›mma ##\n\nEnd", "- al|mma\n\nEnd"),
+            ("- al‹pha\n\nga›mma\n===\n\nEnd", "- al|mma\n\nEnd"),
+            // The other lines of the last block come along.
+            ("al‹pha\n\n**ga›mma**\ndelta", "al|**mma**\ndelta"),
+            ("## al‹pha\n\nga›mma\ndelta", "## al|mma\ndelta"),
+            ("al‹pha\n===\n\nga›mma\n\nEnd", "al|mma\n===\n\nEnd"),
+            (
+                "alpha\nom‹ega\n\nga›mma\n---\n\nEnd",
+                "alpha\nom|mma\n\nEnd",
+            ),
+            // Marks that are cut close, and equal ones go on as one.
+            ("**al‹pha**\n\n- ga›mma", "**al**|mma"),
+            ("al ‹pha\n\n- _ga›mma_ x", "al |_mma_ x"),
+            ("**al‹pha**\n\n- **ga›mma**", "**al|mma**"),
+            ("al‹pha\n\n- ga›**mma** `c`", "al|**mma** `c`"),
+            // Underscores would no longer be marks behind a letter, and an
+            // asterisk of the first text would find one in the second.
+            ("al‹pha\n\n- ga ›__mma__", "not mine"),
+            ("2 *3‹\n\n- ga›4* 5", "not mine"),
+            // A line that was lazy stays as it is.
+            ("1. al‹pha\n   - ga›mma\ndelta", "1. al|mma\ndelta"),
+            // Whole texts leave an empty place.
+            ("- ‹alpha\n\ngamma›\n\nEnd", "- |\n\nEnd"),
+            ("‹alpha\n\n- gamma›\n- delta", "|\n- delta"),
+            ("- ‹alpha\n\ngamma›\ndelta", "- |delta"),
+            // Inside a word an underscore is text.
+            ("al‹pha\n\n- _ga›mma_ x", "not mine"),
+            // The rendered text joins equal containers.
+            ("al‹pha\n\nga›mma", "not mine"),
+            ("- al‹pha\n- ga›mma", "not mine"),
+            ("> al‹pha\n>\n> ga›mma", "not mine"),
+        ],
+    );
+    // The text of a block is not the block with its marker.
+    for source in [
+        "‹- alpha\n\ngamma›",
+        "‹## alpha\n\n- gamma›",
+        "‹```\nalpha\n```\n\ngamma›",
+    ] {
+        let actual = run_marked(source, Command::Delete, Settings::default());
+        assert_eq!(actual, "not mine", "{source:?}");
+    }
+    // Code, tables and formulas do not take part.
+    for object in [
+        "```\nga›mma\n```",
+        "$$\nga›mma\n$$",
+        "<div>ga›mma</div>",
+        "    ga›mma",
+    ] {
+        let actual = run_marked(
+            &format!("al‹pha\n\n{object}"),
+            Command::Delete,
+            Settings::default(),
+        );
+        assert!(
+            actual.starts_with("refused 选区有一端在表格"),
+            "{object:?} {actual}"
+        );
+    }
+    let (source, range) = between("al‹pha\n\n| ga›mma |\n|---|");
+    let caret = Caret {
+        anchor: range.start,
+        head: range.end,
+    };
+    let reply = run(&source, caret, Command::Delete, Settings::default());
+    assert!(matches!(reply, Err(Decline::Refused(_))), "{reply:?}");
+}
+
+#[test]
+fn typing_enter_and_paste_over_such_a_selection_are_one_plan() {
+    let result = |before: &str, reply: Reply| match reply {
+        Ok(Outcome::Edit(plan)) => {
+            assert!(plan.edits.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+            let (source, _) = marked(before);
+            show(&plan.apply(&source), plan.caret)
+        }
+        other => format!("{other:?}"),
+    };
+    for (before, typed) in [
+        ("al‹pha\n\n- ga›mma\n- delta", "alx|mma\n- delta"),
+        ("**al‹pha**\n\n- ga›mma", "**alx|**mma"),
+        ("- ‹alpha\n\ngamma›", "- x|"),
+    ] {
+        let (source, caret) = marked(before);
+        assert_eq!(result(before, type_over(&source, caret, "x")), typed);
+    }
+    check(
+        Command::Enter,
+        &[
+            ("al‹pha\n\n- ga›mma\n- delta", "al\n\n|mma\n- delta"),
+            ("- al‹pha\n- omega\n\nga›mma", "- al\n- |mma"),
+            ("- al‹pha\n- ga›mma\n- delta", "- al\n- |mma\n- delta"),
+            ("1. al‹pha\n2. ga›mma\n3. delta", "1. al\n2. |mma\n3. delta"),
+            (
+                "- zeta\n  - al‹pha\n- beta\n  - ga›mma\n  - delta",
+                "- zeta\n  - al\n  - |mma\n  - delta",
+            ),
+            ("> al‹pha\n>\n> ga›mma", "> al\n>\n> |mma"),
+            // A heading is divided into two, as without a selection.
+            (
+                "## al‹pha\n\n- ga›mma\n- delta",
+                "## al\n\n## |mma\n- delta",
+            ),
+            ("## al‹pha\n\n- gamma›\n- delta", "## al\n\n|\n- delta"),
+            ("## ‹alpha\n\n- ga›mma\n- delta", "\n\n## |mma\n- delta"),
+            (
+                "al‹pha\n===\n\n- ga›mma\n- delta",
+                "al\n===\n\n|mma\n===\n- delta",
+            ),
+            ("al‹pha\n\nga›mma", "not mine"),
+        ],
+    );
+    for (before, text, after) in [
+        ("al‹pha\n\n- ga›mma\n- delta", "x y", "alx y|mma\n- delta"),
+        (
+            "- al‹pha\n\nga›mma\n\nEnd",
+            "x\n\ny",
+            "- alx\n\n  y|mma\n\nEnd",
+        ),
+        ("- al‹pha\n\nga›mma", "- x\n- y", "- al\n- x\n- y|\n- mma"),
+    ] {
+        let (source, caret) = marked(before);
+        assert_eq!(
+            result(before, paste(&source, caret, text)),
+            after,
+            "{before:?}"
+        );
+    }
+}
+
+#[test]
+fn two_plans_are_one_plan_for_the_first_text() {
+    let source = "one two three\nfour five\n";
+    let plan = |edits: &[(Range<usize>, &str)], caret| Plan {
+        edits: edits
+            .iter()
+            .map(|(r, t)| (r.clone(), (*t).to_owned()))
+            .collect(),
+        caret: Caret::at(caret),
+    };
+    let first = plan(&[(4..7, "2 and 2"), (14..18, "")], 9);
+    let middle = first.apply(source);
+    assert_eq!(middle, "one 2 and 2 three\n five\n");
+    for next in [
+        plan(&[(0..3, "1")], 0),
+        plan(&[(4..5, "x"), (9..19, "y")], 3),
+        plan(&[(11..11, "!"), (middle.len()..middle.len(), "end")], 4),
+        plan(&[(0..middle.len(), "")], 0),
+    ] {
+        let after = next.apply(&middle);
+        let both = first.clone().then(source, next.clone());
+        assert_eq!(both.apply(source), after, "{next:?}");
+        assert_eq!(both.caret, next.caret);
+        assert!(both.edits.windows(2).all(|w| w[0].0.end < w[1].0.start));
+    }
+}
+
+/// Random documents with only small letters in their text, none of them in a
+/// marker.
+struct Generator(u64);
+
+impl Generator {
+    fn below(&mut self, bound: u64) -> u64 {
+        // The constants of Knuth's MMIX generator.
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % bound
+    }
+
+    fn word(&mut self) -> String {
+        let letters: String = (0..1 + self.below(4))
+            .map(|_| char::from(b'a' + self.below(26) as u8))
+            .collect();
+        match self.below(9) {
+            0 => format!("**{letters}**"),
+            1 => format!("_{letters}_"),
+            2 => format!("`{letters}`"),
+            3 => format!("~~{letters} **{letters}**~~"),
+            4 => format!("[{letters}](#)"),
+            _ => letters,
+        }
+    }
+
+    fn line(&mut self) -> String {
+        let words: Vec<_> = (0..1 + self.below(3)).map(|_| self.word()).collect();
+        words.join(" ")
+    }
+
+    fn block(&mut self, depth: u64) -> Vec<String> {
+        match self.below(if depth == 0 { 6 } else { 10 }) {
+            0..3 => (0..1 + self.below(2)).map(|_| self.line()).collect(),
+            3 => vec![format!(
+                "{} {}",
+                "#".repeat(1 + self.below(3) as usize),
+                self.line()
+            )],
+            4 => vec![self.line(), "===".into()],
+            5 if self.below(3) == 0 => vec!["```".into(), self.line(), "```".into()],
+            5 => vec!["| ".to_owned() + &self.line() + " | |", "|---|---|".into()],
+            6 => self
+                .blocks(depth - 1)
+                .into_iter()
+                .map(|line| {
+                    if line.is_empty() {
+                        ">".into()
+                    } else {
+                        format!("> {line}")
+                    }
+                })
+                .collect(),
+            _ => self.list(depth - 1),
+        }
+    }
+
+    fn list(&mut self, depth: u64) -> Vec<String> {
+        let kind = self.below(3);
+        let loose = self.below(3) == 0;
+        let mut lines = Vec::new();
+        for i in 0..1 + self.below(3) {
+            let marker = match kind {
+                0 => "- ".to_owned(),
+                1 => format!("{}. ", i + 1),
+                _ => "- [ ] ".into(),
+            };
+            let column = if kind == 1 { 3 } else { 2 };
+            if loose && i > 0 {
+                lines.push(String::new());
+            }
+            let mut own = vec![self.line()];
+            if depth > 0 && self.below(3) == 0 {
+                if self.below(2) == 0 {
+                    own.push(String::new());
+                    own.extend(self.block(depth));
+                } else {
+                    own.extend(self.list(depth - 1));
+                }
+            }
+            for (n, line) in own.into_iter().enumerate() {
+                lines.push(match n {
+                    0 => format!("{marker}{line}"),
+                    _ if line.is_empty() => line,
+                    _ => format!("{}{line}", " ".repeat(column)),
+                });
+            }
+        }
+        lines
+    }
+
+    fn blocks(&mut self, depth: u64) -> Vec<String> {
+        let mut lines = self.block(depth);
+        for _ in 0..self.below(3) {
+            lines.push(String::new());
+            lines.extend(self.block(depth));
+        }
+        lines
+    }
+}
+
+/// What was selected goes, and no letter around it, whatever holds the text.
+/// `TEXZI_EDIT_SEED` and `TEXZI_EDIT_DOCUMENTS` make a longer run.
+#[test]
+fn an_edit_across_blocks_loses_nothing_but_the_selection() {
+    let letters =
+        |text: &str| -> String { text.chars().filter(char::is_ascii_lowercase).collect() };
+    let number = |name: &str, usual: u64| {
+        std::env::var(name).map_or(usual, |value| value.parse().expect("a number"))
+    };
+    let documents = number("TEXZI_EDIT_DOCUMENTS", 250);
+    let mut generator = Generator(number("TEXZI_EDIT_SEED", 80));
+    let (mut edited, mut refused) = (0, 0);
+    for _ in 0..documents {
+        let mut source = generator.blocks(3).join("\n");
+        source.push_str("\n\n");
+        source.push_str(&generator.blocks(3).join("\n"));
+        source.push('\n');
+        let places: Vec<_> = source
+            .char_indices()
+            .filter(|(_, ch)| ch.is_ascii_lowercase())
+            .map(|(at, _)| at + generator.below(2) as usize)
+            .collect();
+        let pick = |n: u64| places[n as usize % places.len()];
+        let (a, b) = (
+            pick(generator.below(1 << 20)),
+            pick(generator.below(1 << 20)),
+        );
+        let caret = Caret { anchor: a, head: b };
+        let range = caret.range();
+        let (before, after) = (
+            letters(&source[..range.start]),
+            letters(&source[range.end..]),
+        );
+        let one = |reply: Reply| match reply {
+            Ok(Outcome::Edit(plan)) => Some((plan.apply(&source), plan.caret)),
+            _ => None,
+        };
+        let settings = Settings::default();
+        for (name, reply, typed) in [
+            ("Delete", run(&source, caret, Command::Delete, settings), ""),
+            ("Enter", run(&source, caret, Command::Enter, settings), ""),
+            (
+                "Shift+Enter",
+                run(&source, caret, Command::SoftBreak, settings),
+                "",
+            ),
+            ("typing", type_over(&source, caret, "xyz"), "xyz"),
+            ("paste", paste(&source, caret, "xyz\n\nxyz"), "xyzxyz"),
+        ] {
+            let Some((text, at)) = one(reply) else {
+                refused += 1;
+                continue;
+            };
+            edited += 1;
+            assert!(at.empty(), "{name} {source:?} {range:?} {text:?}");
+            assert_eq!(
+                (letters(&text[..at.head]), letters(&text[at.head..])),
+                (format!("{before}{typed}"), after.clone()),
+                "{name} {source:?} {range:?} {text:?}"
+            );
+        }
+    }
+    println!("{edited} edited, {refused} left to others");
+    assert!(
+        edited > documents,
+        "{edited} edited, {refused} left to others"
+    );
+}

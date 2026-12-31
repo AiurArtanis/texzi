@@ -19,6 +19,7 @@ impl RichOwner {
         Settings {
             tab_width: self.tab_width.get(),
             rows,
+            open_line: false,
         }
     }
 

@@ -13,6 +13,7 @@ mod gap;
 mod item;
 mod paste;
 mod rows;
+mod span;
 mod split;
 #[cfg(test)]
 mod tests;
@@ -56,6 +57,9 @@ pub struct Settings<'a> {
     /// Starts of the blank lines that the view shows around the caret. Empty
     /// if it only shows what it always does.
     pub rows: &'a [usize],
+    /// The caret's line has no text, but belongs to the paragraph around it. A
+    /// soft break behind a text begins such a line.
+    pub open_line: bool,
 }
 
 impl Default for Settings<'_> {
@@ -63,6 +67,7 @@ impl Default for Settings<'_> {
         Self {
             tab_width: 2,
             rows: &[],
+            open_line: false,
         }
     }
 }
@@ -91,6 +96,69 @@ pub struct Plan {
 impl Plan {
     pub fn apply(&self, source: &str) -> String {
         splice(source, &self.edits)
+    }
+
+    /// This plan and another one for the text it leaves, as one.
+    fn then(self, source: &str, next: Plan) -> Plan {
+        #[derive(Clone)]
+        enum Piece {
+            Kept(Range<usize>),
+            New(String),
+        }
+        let mut middle = Vec::new();
+        let mut at = 0;
+        for (range, text) in self.edits {
+            middle.push(Piece::Kept(at..range.start));
+            middle.push(Piece::New(text));
+            at = range.end;
+        }
+        middle.push(Piece::Kept(at..source.len()));
+        let slice = |wanted: Range<usize>| {
+            let mut at = 0;
+            let mut found = Vec::new();
+            for piece in &middle {
+                let len = match piece {
+                    Piece::Kept(range) => range.len(),
+                    Piece::New(text) => text.len(),
+                };
+                let (from, to) = (wanted.start.max(at), wanted.end.min(at + len));
+                if from < to {
+                    let (from, to) = (from - at, to - at);
+                    found.push(match piece {
+                        Piece::Kept(range) => Piece::Kept(range.start + from..range.start + to),
+                        Piece::New(text) => Piece::New(text[from..to].to_owned()),
+                    });
+                }
+                at += len;
+            }
+            found
+        };
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        for (range, text) in next.edits {
+            pieces.extend(slice(at..range.start));
+            pieces.push(Piece::New(text));
+            at = range.end;
+        }
+        pieces.extend(slice(at..usize::MAX));
+        pieces.push(Piece::Kept(source.len()..source.len()));
+        let mut edits = Vec::new();
+        let (mut at, mut new) = (0, String::new());
+        for piece in pieces {
+            match piece {
+                Piece::New(text) => new.push_str(&text),
+                Piece::Kept(range) => {
+                    if at < range.start || !new.is_empty() {
+                        edits.push((at..range.start, std::mem::take(&mut new)));
+                    }
+                    at = range.end;
+                }
+            }
+        }
+        Plan {
+            edits,
+            caret: next.caret,
+        }
     }
 
     /// Where the start of a line is afterwards, unless the line goes.
@@ -137,16 +205,63 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
         Command::Indent => return item::indent(&doc, caret, settings),
         Command::Outdent => return item::outdent(&doc, caret),
         Command::Backspace | Command::Delete if !caret.empty() => {
-            return boundary::replace_blocks(&doc, range, None);
+            return boundary::replace_blocks(&doc, range.clone(), None)
+                .or_else(|reason| across(&doc, range, "", reason));
+        }
+        Command::Enter if !caret.empty() => {
+            // The rendered text divides plain paragraphs itself.
+            if span::alike(&doc, &range)? && !span::contained(&doc, &range)? {
+                return Err(Decline::NotMine);
+            }
+            let gone = span::replace(&doc, range, "")?;
+            return followed(source, gone, |text, caret| {
+                let settings = Settings {
+                    rows: &[],
+                    ..settings
+                };
+                run(text, caret, command, settings).or_else(|reason| {
+                    let doc = Document::parse(text, Dialect::Editor).map_err(|_| reason)?;
+                    split::heading(&doc, caret.head).map_err(|_| reason)
+                })
+            });
+        }
+        Command::SoftBreak if !caret.empty() => {
+            let gone =
+                paste::erase(&doc, range.clone()).or_else(|_| span::replace(&doc, range, ""))?;
+            return followed(source, gone, |text, caret| {
+                run(text, caret, command, Settings::default())
+            });
+        }
+        Command::Enter | Command::Backspace
+            if settings.open_line
+                && let Ok(closed) = gap::close_line(&doc, range.start) =>
+        {
+            if command == Command::Backspace {
+                return Ok(closed);
+            }
+            return followed(source, closed, |text, caret| {
+                let settings = Settings {
+                    rows: &[],
+                    open_line: false,
+                    ..settings
+                };
+                run(text, caret, command, settings)
+            });
         }
         _ if !caret.empty() => return Err(Decline::NotMine),
         _ => {}
     }
     match (doc.spot(range.start).ok_or(Decline::NotMine)?, command) {
-        (Spot::Leaf(leaf), Command::Enter | Command::SoftBreak)
-            if doc.blocks[leaf].kind == Kind::Paragraph =>
+        (Spot::Leaf(leaf), Command::Enter) if doc.blocks[leaf].kind == Kind::Paragraph => {
+            split::run(&doc, leaf, range.start)
+        }
+        (Spot::Leaf(leaf), Command::SoftBreak)
+            if matches!(
+                doc.blocks[leaf].kind,
+                Kind::Paragraph | Kind::Heading { .. } | Kind::Rule
+            ) =>
         {
-            split::run(&doc, leaf, range.start, command)
+            split::soft_break(&doc, leaf, range.start)
         }
         (Spot::Leaf(leaf), Command::Enter) if doc.blocks[leaf].kind == Kind::Rule => {
             split::beside_rule(&doc, leaf, range.start)
@@ -168,7 +283,8 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
         (Spot::Leaf(leaf), Command::Delete) => boundary::delete(&doc, leaf, range.start),
         (Spot::EmptyItem(item), Command::Enter) => item::leave_empty(&doc, item, true),
         (Spot::EmptyItem(item), Command::Backspace) => item::leave_empty(&doc, item, false),
-        (Spot::Blank(_), Command::Enter | Command::SoftBreak) => gap::enter(&doc, range.start),
+        (Spot::Blank(_), Command::Enter) => gap::enter(&doc, range.start),
+        (Spot::Blank(_), Command::SoftBreak) => gap::more(&doc, range.start),
         (Spot::Blank(_), Command::Backspace) => gap::backspace(&doc, range.start, settings.rows),
         (Spot::Blank(_), Command::Delete) => gap::delete(&doc, range.start, settings.rows),
         _ => Err(Decline::NotMine),
@@ -222,7 +338,36 @@ fn insert(source: &str, caret: Caret, text: &str, blocks: bool) -> Reply {
         return Err(Decline::NotMine);
     }
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
-    paste::run(&doc, caret, text, blocks)
+    match paste::run(&doc, caret, text, blocks) {
+        Err(Decline::NotMine) if !caret.empty() => {
+            let gone = across(&doc, caret.range(), "", Decline::NotMine)?;
+            followed(source, gone, |source, caret| {
+                insert(source, caret, text, blocks)
+            })
+        }
+        reply => reply,
+    }
+}
+
+/// A selection from one kind of container into another. The rendered text
+/// joins what is in the same ones, so `otherwise` stands for that.
+fn across(doc: &Document, range: Range<usize>, text: &str, otherwise: Decline) -> Reply {
+    if otherwise != Decline::NotMine || text.contains('\n') || span::alike(doc, &range)? {
+        return Err(otherwise);
+    }
+    span::replace(doc, range, text)
+}
+
+/// One plan for an edit and what the next command makes of its result.
+fn followed(source: &str, first: Outcome, next: impl FnOnce(&str, Caret) -> Reply) -> Reply {
+    let Outcome::Edit(first) = first else {
+        return Err(Decline::NotMine);
+    };
+    let text = first.apply(source);
+    match next(&text, first.caret)? {
+        Outcome::Edit(next) => Ok(Outcome::Edit(first.then(source, next))),
+        Outcome::Select(_) => Err(Decline::NotMine),
+    }
 }
 
 /// Removes selected text of one block, as it is spelled.
@@ -234,10 +379,12 @@ pub fn erase(source: &str, range: Range<usize>) -> Reply {
     paste::erase(&doc, range)
 }
 
-/// Text typed over a list that is selected as an object, markers included.
+/// Text typed over a list that is selected as an object, markers included, or
+/// over a selection from one kind of container into another.
 pub fn type_over(source: &str, caret: Caret, text: &str) -> Reply {
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
     boundary::replace_blocks(&doc, caret.range(), Some(text))
+        .or_else(|reason| across(&doc, caret.range(), text, reason))
 }
 
 /// Whether the range is a complete list with its markers, rather than a

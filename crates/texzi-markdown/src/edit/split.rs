@@ -1,9 +1,9 @@
 //! Enter and Shift+Enter inside a paragraph.
 use super::{
-    Command, Decline, Draft, Place, Reply, rows,
+    Decline, Draft, Place, Reply, rows,
     rows::{NEW, Row, Step, StepKind},
     settle,
-    tree::{Document, Kind, column, is_blank, line_end, line_start},
+    tree::{Document, Kind, Spot, column, is_blank, line_end, line_start},
 };
 
 /// Where a paragraph is divided. The text between `left` and `right` is an
@@ -18,15 +18,67 @@ struct Cut {
     lines: (usize, usize),
 }
 
-pub(super) fn run(doc: &Document, leaf: usize, at: usize, command: Command) -> Reply {
-    if command == Command::SoftBreak {
-        return soft_break(doc, leaf, at);
-    }
+pub(super) fn run(doc: &Document, leaf: usize, at: usize) -> Reply {
     let cut = cut(doc, leaf, at)?;
     match doc.blocks[leaf].parent {
         Some(item) if doc.blocks[item].kind == Kind::Item => split_item(doc, leaf, item, &cut, at),
         _ => split_paragraph(doc, leaf, &cut),
     }
+}
+
+/// Enter in a heading, as the rendered text has it: both halves are headings
+/// of its level, and behind the text a paragraph begins.
+pub(super) fn heading(doc: &Document, at: usize) -> Reply {
+    let Some(Spot::Leaf(leaf)) = doc.spot(at) else {
+        return Err(Decline::NotMine);
+    };
+    let Kind::Heading { setext, .. } = doc.blocks[leaf].kind else {
+        return Err(Decline::NotMine);
+    };
+    let cut = cut(doc, leaf, at)?;
+    let (left, right) = halves(doc, leaf, &cut);
+    let blank = |lines: &[String]| lines.iter().all(|line| is_blank(line));
+    let source = doc.source;
+    let region = doc.region(leaf);
+    let line = line_start(source, region[0].start);
+    let prefix = doc.continuation(leaf, line);
+    let empty = prefix.trim_end_matches([' ', '\t']);
+    let mut expected = rows::of(doc);
+    let i = expected
+        .iter()
+        .position(|row| row.block == leaf)
+        .ok_or(Decline::NotMine)?;
+    let mut draft = Draft::new(Place::Kept { at, after: true });
+    if blank(&left) {
+        let start = doc.prefix_end(leaf, line);
+        draft.replace(start..start, format!("\n{empty}\n{prefix}"));
+        return settle(doc, &expected, [draft], None);
+    }
+    let mut marker = &source[doc.prefix_end(leaf, line)..region[0].start];
+    let mut separator = String::new();
+    if setext {
+        let below = line_start(source, doc.last_line_end(leaf));
+        let underline = &source[doc.prefix_end(leaf, below)..doc.last_line_end(leaf)];
+        separator = format!("\n{prefix}{underline}");
+    }
+    let mut second = expected[i].clone();
+    expected[i].lines = left;
+    if blank(&right) {
+        if setext {
+            return Err(Decline::NotMine);
+        }
+        marker = "";
+    } else {
+        second.lines = right;
+        expected.insert(i + 1, second);
+    }
+    write(
+        &mut draft,
+        doc,
+        &cut,
+        &format!("{separator}\n{empty}\n{prefix}{marker}"),
+    );
+    settle(doc, &expected, [draft], None)
 }
 
 /// Enter on a rule, which has no text to divide: a blank line above it, or
@@ -306,32 +358,69 @@ fn split_item(doc: &Document, leaf: usize, item: usize, cut: &Cut, at: usize) ->
     settle(doc, &expected, drafts, None)
 }
 
-fn soft_break(doc: &Document, leaf: usize, at: usize) -> Reply {
+/// One line break where the caret is. At the end of a line the new one has no
+/// text yet; `Settings::open_line` tells what belongs to it later.
+pub(super) fn soft_break(doc: &Document, leaf: usize, at: usize) -> Reply {
+    let source = doc.source;
     let region = doc.region(leaf);
     let line = region
         .iter()
-        .position(|r| at <= line_end(doc.source, r.start))
+        .position(|r| at <= line_end(source, r.start))
         .ok_or(Decline::NotMine)?;
-    let at = at.clamp(region[line].start, region[line].end);
-    let mut expected = rows::of(doc);
-    let row = expected
-        .iter_mut()
-        .find(|row| row.block == leaf)
-        .ok_or(Decline::NotMine)?;
-    let (left, right) = (
-        doc.source[region[line].start..at].to_owned(),
-        doc.source[at..region[line].end]
-            .trim_start_matches([' ', '\t'])
-            .to_owned(),
-    );
-    if is_blank(&left) || is_blank(&right) {
-        // A break beside an edge is not paragraph text yet. The caller keeps
-        // it as an unfinished line until something is typed.
-        return Err(Decline::NotMine);
+    let text = region[line].clone();
+    let mut at = at.clamp(text.start, text.end);
+    // At the inner edge of a mark, the whole mark stays on one side.
+    if let Some(marks) = doc.inline_wrappers(leaf, at) {
+        for (outer, inner) in marks.into_iter().rev() {
+            if at <= inner.start {
+                at = outer.start;
+            } else if at >= inner.end {
+                at = outer.end;
+            }
+        }
     }
-    row.lines.splice(line..=line, [left, right]);
-    let prefix = doc.continuation(leaf, line_start(doc.source, at));
-    let mut draft = Draft::new(Place::Kept { at, after: true });
-    draft.replace(at..at, format!("\n{prefix}"));
+    let (left, right) = (&source[text.start..at], &source[at..text.end]);
+    let last = line + 1 == region.len();
+    let mut expected = rows::of(doc);
+    let i = expected
+        .iter()
+        .position(|row| row.block == leaf)
+        .ok_or(Decline::NotMine)?;
+    let start = line_start(source, at);
+    let prefix = doc.continuation(leaf, start);
+    let mut parted = None;
+    let (place, written);
+    if is_blank(right) || right == "\\" && !last {
+        // Authored trailing spaces stay with the text they follow.
+        (place, written) = (text.end, format!("\n{prefix}"));
+        parted = (!last).then_some(line + 1);
+    } else if is_blank(left) {
+        let parent = doc.blocks[leaf].parent;
+        if line == 0 && parent.is_some_and(|i| doc.first_paragraph(i) == Some(leaf)) {
+            // Its marker would stay behind alone.
+            return Err(Decline::NotMine);
+        }
+        let empty = prefix.trim_end_matches([' ', '\t']);
+        (place, written) = (start, format!("{empty}\n"));
+        parted = (line > 0).then_some(line);
+    } else {
+        let halves = [left, right.trim_start_matches([' ', '\t'])];
+        expected[i]
+            .lines
+            .splice(line..=line, halves.map(str::to_owned));
+        (place, written) = (at, format!("\n{prefix}"));
+    }
+    if let Some(line) = parted {
+        let mut second = expected[i].clone();
+        second.lines.drain(..line);
+        second.absorbed = false;
+        expected[i].lines.truncate(line);
+        expected.insert(i + 1, second);
+    }
+    let mut draft = Draft::new(Place::Kept {
+        at: at.max(place),
+        after: true,
+    });
+    draft.replace(place..place, written);
     settle(doc, &expected, [draft], None)
 }
