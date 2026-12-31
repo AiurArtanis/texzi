@@ -378,12 +378,7 @@ fn collect_item_sources(
 /// Empty paragraphs have no text units. Record their two local coordinates while
 /// importing the list, so hit testing and sibling shifts never parse the document.
 /// Structural commands still obtain their own strict GFM witnesses.
-pub(super) fn index_empty_items(
-    blocks: &mut [Block],
-    source: &str,
-    imported: &mdast::Node,
-    frontmatter: bool,
-) {
+pub(super) fn index_empty_items(blocks: &mut [Block], source: &str, imported: &mdast::Node) {
     fn needs_anchor(block: &Block) -> bool {
         if block.opaque || !(list_name(&block.node) || block.node.ty().name() == "blockquote") {
             return false;
@@ -397,22 +392,7 @@ pub(super) fn index_empty_items(
     }
 
     let mut pending = blocks.iter_mut().filter(|b| needs_anchor(b)).peekable();
-    if pending.peek().is_none() {
-        return;
-    }
-    // The rich importer additionally enables math and may have consumed a
-    // header or rewritten footnotes. Never infer GFM item spans from those.
-    let gfm;
-    let tree = if frontmatter || source.contains('$') || source.contains("[^") {
-        let Some(parsed) = source_lists(source) else {
-            return;
-        };
-        gfm = parsed;
-        &gfm
-    } else {
-        imported
-    };
-    let Some(children) = tree.children() else {
+    let Some(children) = imported.children() else {
         return;
     };
     for node in children {
@@ -428,6 +408,25 @@ pub(super) fn index_empty_items(
         }
         let Some(block) = pending.next_if(|b| b.source.start == start) else {
             continue;
+        };
+        // The rich importer reads formulas and footnotes as well. Never infer
+        // GFM item spans from those: read the lines of such a block alone.
+        let line = source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let own = &source[line..block.source.end];
+        let parsed;
+        let (node, source, start) = if own.contains('$') || own.contains("[^") {
+            let Some(tree) = source_lists(own) else {
+                continue;
+            };
+            parsed = tree;
+            let at = start - line;
+            let same = |node: &&mdast::Node| node.position().is_some_and(|p| p.start.offset == at);
+            let Some(node) = parsed.children().and_then(|nodes| nodes.iter().find(same)) else {
+                continue;
+            };
+            (node, own, at)
+        } else {
+            (node, source, start)
         };
         let mut offsets = Vec::new();
         empty_items(node, &block.node, 0, source, &mut |pos, byte| {

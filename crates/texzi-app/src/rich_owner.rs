@@ -400,7 +400,7 @@ impl RichOwner {
         let (projected, selection) = if let Some(pair) = local {
             pair
         } else {
-            let mut p = Projection::parse_session(previous.schema(), source, notes, pending)?;
+            let mut p = self.projection.borrow().follow(source, notes, pending)?;
             p.generated_spaces = spaces;
             if let &[(anchor, head)] = current.selections.ranges.as_slice() {
                 self.place(&mut p, anchor, head, &[]);
@@ -1125,13 +1125,12 @@ impl RichOwner {
                     return;
                 }
                 let state = self.session.state();
-                match Projection::parse_session(
-                    state.schema(),
+                let followed = self.projection.borrow().follow(
                     u.snapshot.rope.to_string(),
                     self.history_literal_notes(),
                     self.native.pending_break(u.snapshot.revision),
-                )
-                .and_then(|mut p| {
+                );
+                match followed.and_then(|mut p| {
                     p.generated_spaces = self.native.generated_heading_spaces(u.snapshot.revision);
                     if let &[(anchor, head)] = u.snapshot.selections.ranges.as_slice() {
                         self.place(&mut p, anchor, head, &self.recorded_rows());

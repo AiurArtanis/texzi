@@ -170,12 +170,7 @@ pub(super) fn project(
         block.list_empty_offsets = None;
         if kind == BlockKind::List {
             block.source = 0..paragraph.len();
-            super::list_items::index_empty_items(
-                std::slice::from_mut(block),
-                paragraph,
-                &ast,
-                false,
-            );
+            super::list_items::index_empty_items(std::slice::from_mut(block), paragraph, &ast);
         }
     }
     blocks[index].source = span.start..span.start + paragraph.len();
@@ -401,16 +396,8 @@ mod tests {
                 let src = format!("{context}Alphabet\n\n- first\n- \n\nTail").replace('\n', eol);
                 ITEM_SOURCE_INPUT.set((0, 0));
                 let old = Projection::parse(&schema, src.clone()).unwrap();
-                // Math, metadata and footnotes deliberately take the separate
-                // source-list dialect once when importing an actual empty item.
-                assert_eq!(
-                    ITEM_SOURCE_INPUT.take(),
-                    if context.is_empty() {
-                        (0, 0)
-                    } else {
-                        (1, src.len())
-                    }
-                );
+                // Math, metadata and footnotes elsewhere do not matter.
+                assert_eq!(ITEM_SOURCE_INPUT.take(), (0, 0));
                 let anchor = src.find("- \n").or_else(|| src.find("- \r\n")).unwrap() + 2;
                 let before = old.rich_position(anchor).unwrap();
                 let mut expected = src;
@@ -442,6 +429,18 @@ mod tests {
                 assert_eq!(oracle.rich_position(anchor + 3), Some(moved));
                 assert_eq!(oracle.source_position(moved), Some(anchor + 3));
             }
+        }
+        // A list with a formula or a footnote of its own takes the separate
+        // source-list dialect once, for its own lines.
+        for item in ["$x$", "a[^n]"] {
+            let list = format!("  - {item}\n  - ");
+            let src = format!("Alphabet\n\n{list}\n\nTail\n\n[^n]: note\n");
+            ITEM_SOURCE_INPUT.set((0, 0));
+            let old = Projection::parse(&schema, src.clone()).unwrap();
+            assert_eq!(ITEM_SOURCE_INPUT.take(), (1, list.len()));
+            let anchor = src.find("  - \n").unwrap() + 4;
+            let caret = old.rich_position(anchor).unwrap();
+            assert_eq!(old.source_position(caret), Some(anchor));
         }
     }
 

@@ -211,11 +211,7 @@ impl RichOwner {
             let p = self.projection.borrow();
             let source = plan.apply(&p.source);
             let notes = moved_notes(&p.literal_footnotes, &plan.edits);
-            let mut projected = if notes.is_empty() {
-                Projection::parse_for_view(old.schema(), source, None)?
-            } else {
-                Projection::parse_with_literal_notes(old.schema(), source, notes)?
-            };
+            let mut projected = p.follow(source, notes, None)?;
             projected.carry_generated_spaces(&p, &plan.edits);
             let marks = (kind == texzi_document::InputKind::Structural)
                 .then(|| self.marks_for_new_text(&old))

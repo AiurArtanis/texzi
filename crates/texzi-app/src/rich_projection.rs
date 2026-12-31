@@ -42,6 +42,7 @@ mod quote_edges;
 pub(crate) use heading_spaces::GeneratedSpaces;
 pub(crate) mod image_width;
 mod list_items;
+pub(crate) mod local_parse;
 mod local_patch;
 #[path = "markdown_wiki.rs"]
 pub(crate) mod markdown_wiki;
@@ -1032,7 +1033,7 @@ impl Projection {
         literal_footnotes: Vec<usize>,
         pending: Option<PendingBreak>,
     ) -> Result<Self, String> {
-        Self::parse_notes(schema, source, literal_footnotes, false, pending)
+        Self::parse_notes(schema, source, literal_footnotes, false, pending, true)
     }
     fn parse_notes(
         schema: &Schema,
@@ -1040,6 +1041,7 @@ impl Projection {
         mut literal_footnotes: Vec<usize>,
         verify_transaction: bool,
         pending_break: Option<PendingBreak>,
+        from_start: bool,
     ) -> Result<Self, String> {
         let trace =
             std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -1049,6 +1051,7 @@ impl Projection {
         let ast_started = trace.then(std::time::Instant::now);
         let mut header = schema
             .node_type(FRONTMATTER_NODE)
+            .filter(|_| from_start)
             .and_then(|_| frontmatter::read(&source));
         let mut options = parse_options();
         options.constructs.frontmatter = header.is_some();
@@ -1300,7 +1303,7 @@ impl Projection {
                 table_cells: Default::default(),
             });
         }
-        list_items::index_empty_items(&mut blocks, &source, &tree, options.constructs.frontmatter);
+        list_items::index_empty_items(&mut blocks, &source, &tree);
         let doc = root(schema, blocks.iter().map(|b| b.node.clone()).collect())?;
         doc.check().map_err(message)?;
         if let (Some(ast), Some(import)) = (ast_started, import_started) {

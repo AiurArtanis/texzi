@@ -272,7 +272,7 @@ impl super::Projection {
     pub(crate) fn parse_live(next: &Node, raw: String) -> Result<Self, String> {
         #[cfg(test)]
         super::FULL_PARSE_COUNT.set(super::FULL_PARSE_COUNT.get() + 1);
-        let parsed = Self::parse_notes(next.ty().schema(), raw, Vec::new(), true, None)?;
+        let parsed = Self::parse_notes(next.ty().schema(), raw, Vec::new(), true, None, true)?;
         if &parsed.doc == next || !parsed.source.contains("[^") {
             return Ok(parsed);
         }
@@ -306,7 +306,7 @@ impl super::Projection {
         if literal.is_empty() {
             return Ok(parsed);
         }
-        Self::parse_notes(next.ty().schema(), parsed.source, literal, true, None)
+        Self::parse_notes(next.ty().schema(), parsed.source, literal, true, None, true)
     }
 
     /// Source-driven commands (for example a link properties form) construct
@@ -440,9 +440,15 @@ pub(crate) mod tests {
         let m = super::super::manager();
         // The importer still recognizes these two genuine spans (and no
         // escaped or code spelling) before resolving their editability.
-        let recognized =
-            super::super::Projection::parse_notes(m.schema(), raw.clone(), Vec::new(), true, None)
-                .unwrap();
+        let recognized = super::super::Projection::parse_notes(
+            m.schema(),
+            raw.clone(),
+            Vec::new(),
+            true,
+            None,
+            true,
+        )
+        .unwrap();
         let mut ids = Vec::new();
         recognized.doc.descendants(&mut |n, _, _, _| {
             if let Some(id) = id_of_reference(n) {

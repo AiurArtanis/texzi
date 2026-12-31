@@ -351,7 +351,12 @@ pub(crate) fn run_observed_case(
         let mut sink_value = String::new();
         let mut step = 0;
         parity::replay(case, &file, eol, &original, |command| {
-            let before = observer.map(|_| crate::rich_projection::FULL_PARSE_COUNT.get());
+            // Changed blocks that are read again count like a complete import.
+            let reads = || {
+                use crate::rich_projection::{FULL_PARSE_COUNT, local_parse::FOLLOWED};
+                FULL_PARSE_COUNT.get() + FOLLOWED.get().0
+            };
+            let before = observer.map(|_| reads());
             use parity::Command;
             match command {
                 Command::Equation(args) => {
@@ -473,7 +478,7 @@ pub(crate) fn run_observed_case(
             }
             if let (Some(observe), Some(before)) = (observer, before) {
                 eprintln!("PARITY_CHECK seed={id} eol={eol:?} step={step}");
-                let count = crate::rich_projection::FULL_PARSE_COUNT.get() - before;
+                let count = reads() - before;
                 owner!(move |s: &NativeView, g: &ModeGate| observe(s, g, step, count));
                 step += 1;
             }

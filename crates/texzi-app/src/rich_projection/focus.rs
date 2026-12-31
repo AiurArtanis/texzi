@@ -113,6 +113,16 @@ impl Projection {
         self.focus.as_ref().map_or(&self.doc, |focus| &focus.doc)
     }
 
+    /// The blocks of the ordinary display.
+    pub(super) fn plain_blocks(&self) -> Vec<&Block> {
+        let Some(focus) = self.focused() else {
+            return self.blocks.iter().collect();
+        };
+        let (before, shown) = self.blocks.split_at(focus.at);
+        let behind = &shown[focus.shown..];
+        before.iter().chain(&focus.blocks).chain(behind).collect()
+    }
+
     /// Whether a selection stays in the place that is already shown.
     pub(crate) fn holds_focus(&self, anchor: usize, head: usize) -> bool {
         self.focused().is_some_and(|focus| {
