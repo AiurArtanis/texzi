@@ -302,6 +302,163 @@ fn every_spelling_of_a_text_has_its_places() {
     }
 }
 
+/// A part of the markup is text in the source at the caret, and Ctrl+C and Ctrl+X
+/// take just that. They took nothing of an address, and with one letter of a
+/// formula or of the address of an image they took all of it.
+#[test]
+fn what_is_selected_in_the_shown_source_is_what_goes_to_the_clipboard() {
+    for (before, copied, after) in [
+        ("P [甲](‹http://x.y›) d", "http://x.y", "P [甲](¦) d"),
+        ("P $x‹y›z$ d", "y", "P $x¦z$ d"),
+        ("P ![al](‹p.png›) d", "p.png", "P ![al](¦) d"),
+        ("P ‹**›ab** d", "**", "P ¦ab** d"),
+        ("P ‹\\›*甲 d", "\\", "P ¦*甲 d"),
+        ("‹# ›甲", "# ", "¦甲"),
+        ("```‹js›\nab\n```", "js", "```¦\nab\n```"),
+        ("P <b>‹甲›</b> d", "甲", "P <b>¦</b> d"),
+        ("| a\\‹|b› | c |\n|-|-|", "|b", "| a\\¦ | c |\n|-|-|"),
+        ("‹[甲](http://x›.y) d", "[甲](http://x", "¦.y) d"),
+        ("P ‹a $x›y$ d", "a $x", "P ¦y$ d"),
+        // With all the markup at its ends the rendered text stands for it.
+        ("‹# 甲›\n\n乙", "甲", "¦\n\n乙"),
+        ("‹**甲** 乙›\n\n丙", "甲 乙", "¦\n\n丙"),
+        ("- 甲\n- ‹[乙](u) `丙`›", "乙 丙", "- 甲\n- ¦"),
+        // The ordinary display has these as well, with their styles.
+        ("P **‹甲乙›** d", "甲乙", "P **¦** d"),
+        ("P 甲‹乙›丙 d", "乙", "P 甲¦丙 d"),
+        ("P [甲‹乙›](u) d", "乙", "P [甲¦](u) d"),
+        // #60: a blank stays a blank, at both ends of the text.
+        ("‹甲› **乙** 丙", "甲", " ¦**乙** 丙"),
+        ("甲 ‹**乙** 丙›", "乙 丙", "甲 ¦"),
+    ] {
+        let copies = json!({"key": "ctrl+c", "clipboard": copied, "source": before});
+        let cuts = json!({"key": "ctrl+x", "clipboard": copied, "source": after});
+        live(before, before, json!([copies, cuts]));
+        // A cut takes what the Backspace key takes.
+        live(
+            before,
+            before,
+            json!([{"key": "backspace", "source": after}]),
+        );
+    }
+    // A list that is selected as one object goes with its markers.
+    for (before, after) in [
+        ("甲\n\n‹- 乙›\n\n丙", "甲¦\n\n丙"),
+        ("甲\n\n‹- 乙 [丙](u)\n- 丁›", "甲¦"),
+        ("‹- 乙\n- 丙›\n\n丁", "¦丁"),
+    ] {
+        for key in ["ctrl+x", "delete"] {
+            live(
+                before,
+                before,
+                json!([{"key": key, "source": after, "ownUndo": true}]),
+            );
+        }
+    }
+}
+
+/// A rule, a fence and the line below a heading show as text. What was pasted
+/// there went into the block beside it.
+#[test]
+fn a_paste_goes_to_the_caret_in_every_line_that_shows() {
+    for (before, after) in [
+        ("甲\n\n-¦--\n\n乙", "甲\n\n-x¦--\n\n乙"),
+        ("甲\n\n---¦\n\n乙", "甲\n\n---x¦\n\n乙"),
+        ("甲\n==¦=\n\n乙", "甲\n==x¦=\n\n乙"),
+        ("```¦js\n甲\n```", "```x¦js\n甲\n```"),
+        ("```js\n甲\n``¦`", "```js\n甲\n``x¦`"),
+        ("¦$a$ 乙", "x¦$a$ 乙"),
+        ("1. 甲\n¦\n   乙", "1. 甲\n\nx¦\n\n   乙"),
+    ] {
+        for paste in [
+            json!({"matrixPaste": {"text": "x"}}),
+            json!({"plainPaste": "x"}),
+        ] {
+            let mut paste = paste;
+            paste["source"] = json!(after);
+            paste["ownUndo"] = json!(true);
+            live(&format!("line {before:?}"), before, json!([paste]));
+        }
+    }
+}
+
+/// An address that is pasted beside text becomes a link that shows it. Inside of
+/// shown markup it is the address that the link or the image has from now on.
+#[test]
+fn an_address_pasted_into_shown_markup_stays_an_address() {
+    let new = "https://a.b/c?d=e";
+    let titled = format!("<a href=\"{new}\">题</a>");
+    for html in ["", titled.as_str()] {
+        for (before, after) in [
+            ("P [甲](¦) d", "P [甲](%¦) d"),
+            ("P [甲](‹http://x.y›) d", "P [甲](%¦) d"),
+            ("![甲](‹p.png›)\n乙", "![甲](%¦)\n乙"),
+            ("> [甲](http://‹x.y› \"t\")", "> [甲](http://%¦ \"t\")"),
+            ("| [甲](‹u›) | c |\n|-|-|", "| [甲](%¦) | c |\n|-|-|"),
+        ] {
+            let after = after.replace('%', new);
+            let paste = json!({"matrixPaste": {"text": new, "html": html}, "source": after, "ownUndo": true});
+            live(before, before, json!([paste]));
+        }
+    }
+    // Beside the markup it is prose.
+    for (before, after) in [
+        ("P [甲](u)¦", "P [甲](u)[%](%)¦"),
+        ("P ¦**乙**", "P [%](%)¦**乙**"),
+    ] {
+        let after = after.replace('%', new);
+        let paste = json!({"matrixPaste": {"text": new}, "source": after, "ownUndo": true});
+        live(before, before, json!([paste]));
+    }
+}
+
+/// A key that the text has no use for leaves the caret on its side of a mark.
+#[test]
+fn a_shortcut_of_the_window_does_not_move_the_caret() {
+    for (before, after) in [
+        ("P *乙¦*", "P *乙x¦*"),
+        ("# 甲 `乙¦`", "# 甲 `乙x¦`"),
+        ("[¦甲](u) 乙", "[x¦甲](u) 乙"),
+    ] {
+        let steps = json!([{"key": "ctrl+s", "source": before}, {"text": "x", "source": after}]);
+        live(&format!("shortcut {before:?}"), before, steps);
+    }
+}
+
+/// Ctrl+Shift+V gets its text later, when the source at the caret shows again.
+/// With any markup in front of the caret nothing came.
+#[test]
+fn a_plain_paste_goes_to_the_caret_in_the_shown_source() {
+    for (before, text, after) in [
+        ("P **a** b¦", "x", "P **a** bx¦"),
+        ("P **a** ‹b› c", "x *y*", "P **a** x \\*y\\*¦ c"),
+        ("P **a** b¦\n\nQ", "x\ny", "P **a** bx\n\ny¦\n\nQ"),
+        ("P **a** b ¦\n\nQ", "# x", "P **a** b # x¦\n\nQ"),
+        ("- **a**\n- ¦", "# x", "- **a**\n- \\# x¦"),
+        ("P\n\n¦\n\nQ", "# x\n- y", "P\n\n\\# x\n\n\\- y¦\n\nQ"),
+        (
+            "| **a** b¦ | c |\n|-|-|",
+            "x|y",
+            "| **a** bx\\|y¦ | c |\n|-|-|",
+        ),
+        // In markup and in code nothing is escaped.
+        (
+            "P [**甲**](‹u›) d",
+            "http://x.y/*",
+            "P [**甲**](http://x.y/*¦) d",
+        ),
+        ("```\nab¦\n```", "*x*\n- y", "```\nab*x*\n- y¦\n```"),
+        ("P $x‹y›$", "\\alpha_1", "P $x\\alpha_1¦$"),
+        // At the edge of a mark it stays on its side.
+        ("P *乙¦*", "x", "P *乙x¦*"),
+        ("P **乙**¦ 丙", "x", "P **乙**x¦ 丙"),
+        ("[¦甲](u) 乙", "x", "[x¦甲](u) 乙"),
+    ] {
+        let paste = json!({"plainPaste": text, "source": after, "ownUndo": true});
+        live(&format!("plain {before:?}"), before, json!([paste]));
+    }
+}
+
 /// C08. `goto_line::tests::source_edits` has the same for the source view.
 #[test]
 fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {

@@ -429,6 +429,20 @@ pub(crate) fn run_observed_case(
                     clipboard::cut_cells(&mut core, &keys, tsv);
                     sink_value.clear();
                 }
+                Command::Clip(key, text) => {
+                    assert_eq!(clipboard::text(&mut core, &keys, key), text, "{key}");
+                    sink_value.clear();
+                }
+                Command::PlainPaste(text) => {
+                    let id = clipboard::read_plain(&mut core, &keys);
+                    let answer = vec![
+                        ("id", PayloadValue::Number(id as f64)),
+                        ("has", PayloadValue::Bool(true)),
+                        ("text", PayloadValue::Str(text.to_owned())),
+                    ];
+                    event!(ROOT_ID, EventKind::Clipboard, EventPayload::Map(answer));
+                    sink_value.clear();
+                }
                 Command::MatrixPaste(payload) => {
                     let mut paste = PasteEvent::new(payload["text"].as_str().unwrap_or_default());
                     paste.html = payload["html"].as_str().unwrap_or_default().to_owned();

@@ -194,6 +194,34 @@ impl RichOwner {
         self.commit_outcome(&current, outcome)
     }
 
+    /// Deletes whole blocks that are selected with their markers, as one object.
+    /// False if nothing like that is selected.
+    pub(super) fn erase_blocks(&self) -> bool {
+        let Some(current) = self.current() else {
+            return false;
+        };
+        let outcome = {
+            let p = self.projection.borrow();
+            let &[(anchor, head)] = current.selections.ranges.as_slice() else {
+                return false;
+            };
+            if !whole_blocks(&p, &current.selections) {
+                return false;
+            }
+            let caret = Caret { anchor, head };
+            edit::run(&p.source, caret, Command::Delete, self.settings(&[]))
+        };
+        match self.commit_outcome(&current, outcome) {
+            None => false,
+            Some(end) => {
+                if let Err(reason) = end {
+                    self.status.set(reason.into());
+                }
+                true
+            }
+        }
+    }
+
     fn commit_outcome(
         &self,
         current: &ExternalSnapshot,

@@ -1,5 +1,5 @@
 //! Quiet's explicit Markdown copy, implemented over the current workbench source.
-use super::{EditorState, ExternalDocument, ModeGate, Projection, RichOwner};
+use super::{EditorState, ExternalDocument, ModeGate, Projection, RichOwner, selection_matches};
 use nsh_core::prelude::set_clipboard;
 use texzi_document::Body;
 
@@ -20,6 +20,52 @@ impl RichOwner {
     /// The same for the next paste in this editor, if it can go by that.
     pub(super) fn own_clip_of(&self, state: &EditorState) -> Option<String> {
         self.clipped(|p, body| p.own_clip(state, body)).ok()?
+    }
+
+    /// The selection in the source at the caret, if the ordinary display cannot
+    /// stand for it. A part of an address, of a formula or of the markup is text
+    /// here, and nothing or the whole object there. With all of the markup at
+    /// its ends the rendered text says the same, such as that of a heading.
+    pub(super) fn only_in_source(&self) -> Option<String> {
+        let current = self.current()?;
+        let &[(anchor, head)] = current.selections.ranges.as_slice() else {
+            return None;
+        };
+        let edges = {
+            let p = self.projection.borrow();
+            let focus = p.focused()?;
+            let extent = focus.place.extent();
+            [focus.prefix.start, extent.start, extent.end]
+        };
+        if anchor == head || self.is_in_ordinary() {
+            return None;
+        }
+        let rendered = self.plain_context(|state, p| {
+            let selection = state.selection();
+            let ends = [(anchor, selection.anchor()), (head, selection.head())];
+            let stands = |(byte, pos)| edges.contains(&byte) || p.rich_position(byte) == Some(pos);
+            !selection.empty() && !p.is_opaque_at(head) && ends.into_iter().all(stands)
+        });
+        if rendered == Some(true) {
+            return None;
+        }
+        let range = anchor.min(head)..anchor.max(head);
+        self.clipped(|_, body| body.source_spelling(range).ok_or(STALE.into()))
+            .ok()
+    }
+
+    /// Whether the ordinary display has this selection as well, in text that can
+    /// be edited there.
+    pub(super) fn is_in_ordinary(&self) -> bool {
+        let Some(current) = self.current() else {
+            return false;
+        };
+        let same = self.plain_context(|state, p| {
+            let ends = current.selections.ranges.iter();
+            selection_matches(p, state, &current.selections)
+                && !ends.clone().any(|&(_, head)| p.is_opaque_at(head))
+        });
+        same == Some(true)
     }
 
     fn clipped<T>(

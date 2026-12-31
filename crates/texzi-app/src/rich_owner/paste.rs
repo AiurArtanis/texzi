@@ -1,7 +1,10 @@
 //! A paste as source: the clipboard's Markdown goes in at the caret the way it
 //! is spelled, and everything around it stays. Table matrices, native slices
 //! and other targets without a plain place in the source keep their own ways.
-use super::{EditorState, RichOwner, prepared::Unfinished, quiet_clipboard};
+use super::{
+    EditorState, RichOwner, live::ordinary_spelling, prepared::Unfinished, quiet_clipboard,
+};
+use crate::rich_projection::focus::Place;
 use nsh_base::rich_editor::{
     extensions::link,
     formats::MarkdownFormat,
@@ -9,7 +12,7 @@ use nsh_base::rich_editor::{
     tables::CellSelection,
 };
 use texzi_document::InputKind;
-use texzi_markdown::edit::{self, Caret, Decline, Outcome, Plan};
+use texzi_markdown::edit::{self, Caret, Decline, Outcome, Plan, tree::Kind};
 
 #[cfg(all(test, windows))]
 mod tests;
@@ -65,8 +68,68 @@ fn lines(text: &str) -> String {
 }
 
 impl RichOwner {
+    /// A paste of the text alone, as it reads: a character that would be markup
+    /// is written with its escape. In code, in shown markup and in a row that is
+    /// open as source each character is what it is.
+    pub(super) fn paste_plain(&self, text: &str) -> bool {
+        self.engage();
+        let text = lines(text);
+        let state = self.session.state();
+        let place = self.projection.borrow().focused().map(|focus| {
+            let code = matches!(
+                &focus.place,
+                Place::Leaf { kind, .. } if matches!(kind, Kind::Code { .. } | Kind::Html)
+            );
+            code || matches!(focus.place, Place::Row { .. })
+        });
+        let Some(verbatim) = place else {
+            return self.session.paste_text(&text);
+        };
+        let verbatim = verbatim || self.in_markup(&state);
+        let written = if verbatim {
+            text.clone()
+        } else {
+            // Beside text less has to be escaped than at the start of a line.
+            let schema = state.schema();
+            let spell = |text: &str| ordinary_spelling(schema, text, &[]).0;
+            let beside = state.selection().resolved_from().parent_offset > 0;
+            let texts = text.split('\n').filter(|line| !line.trim().is_empty());
+            let spelled = texts.enumerate().map(|(i, line)| match i == 0 && beside {
+                true => spell(&format!("a{line}")).split_off(1),
+                false => spell(line),
+            });
+            spelled.collect::<Vec<_>>().join("\n\n")
+        };
+        if written.is_empty() || self.write_paste(|_, _, _| Some(Incoming::Text(written))) {
+            self.settle();
+            return true;
+        }
+        // The Store was not asked. The caret is at a marker, beside the text.
+        self.finishing(|| {
+            self.plain();
+            self.session.paste_text(&text)
+        })
+    }
+
     /// Takes a paste if its Markdown has a place in the source as it is.
     pub(super) fn paste(&self, text: &str, html: &str) -> bool {
+        let line = !text.is_empty() && !text.contains(['\r', '\n']);
+        let indent = self.settings(&[]).tab_width;
+        self.write_paste(|state, row, alone| {
+            if line && !row && self.in_markup(state) {
+                // The address of a link, a formula: characters, and no new link.
+                return Some(Incoming::Text(text.to_owned()));
+            }
+            incoming(state, text, html, row, alone, indent)
+        })
+    }
+
+    /// `incoming` hears whether a whole row is open as source, and whether the
+    /// place has a line for itself.
+    fn write_paste(
+        &self,
+        incoming: impl FnOnce(&EditorState, bool, bool) -> Option<Incoming>,
+    ) -> bool {
         let Some(current) = self.current() else {
             return false;
         };
@@ -92,10 +155,9 @@ impl RichOwner {
             }
         }
         let row = self.in_row();
-        let indent = self.settings(&[]).tab_width;
         let caret = Caret { anchor, head };
         let alone = edit::has_line_alone(&self.projection.borrow().source, caret.range());
-        let Some(incoming) = incoming(&state, text, html, row, alone, indent) else {
+        let Some(incoming) = incoming(&state, row, alone) else {
             return false;
         };
         let (Incoming::Text(markdown) | Incoming::Blocks(markdown)) = &incoming;
@@ -128,6 +190,27 @@ impl RichOwner {
                 edit::paste_blocks(&self.projection.borrow().source, caret, text)
             }
         };
+        // One line goes in as if it was typed. A rule, a fence and the line below
+        // a heading are text while they show, and an empty line is a place.
+        let outcome = match outcome {
+            Err(Decline::NotMine) if !markdown.contains('\n') => {
+                let p = self.projection.borrow();
+                match p.focused().map(|focus| &focus.place) {
+                    Some(Place::Leaf { kind, .. }) if *kind != Kind::Table => {
+                        let range = caret.range();
+                        Ok(Outcome::Edit(Plan {
+                            caret: Caret::at(range.start + markdown.len()),
+                            edits: vec![(range, markdown.clone())],
+                        }))
+                    }
+                    Some(Place::Blank { .. }) if caret.empty() => {
+                        edit::type_on_blank(&p.source, head, markdown)
+                    }
+                    _ => Err(Decline::NotMine),
+                }
+            }
+            outcome => outcome,
+        };
         let plan = match outcome {
             Ok(Outcome::Edit(plan)) if !self.takes_protected(&plan) => plan,
             Err(Decline::Refused(reason)) => {
@@ -154,6 +237,19 @@ impl RichOwner {
                 true
             }
         }
+    }
+
+    /// Whether the selection is inside of markup, which only this display has.
+    fn in_markup(&self, state: &EditorState) -> bool {
+        let selection = state.selection();
+        let (from, to) = (selection.from(), selection.to());
+        let p = self.projection.borrow();
+        p.focused().is_some_and(|focus| {
+            focus.syntax.iter().any(|markup| match from == to {
+                true => markup.start < from && to < markup.end,
+                false => markup.start <= from && to <= markup.end,
+            })
+        })
     }
 
     /// The exact Markdown of the selection, for the HTML of a copy.

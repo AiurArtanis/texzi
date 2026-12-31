@@ -18,6 +18,7 @@ use nsh_base::rich_editor::{
     transform::{MapResult, Mappable, StepMap},
     view::InputEvent,
 };
+use nsh_core::prelude::set_clipboard;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -59,6 +60,9 @@ pub(super) struct Live {
     busy: Cell<bool>,
     /// The visible caret is only the closest place to the Store's own.
     lent: Cell<bool>,
+    /// The revision and the epoch at which the ordinary display was put back. A
+    /// caret that is still the same one did not come in from elsewhere.
+    rest: Cell<Option<(u64, u64)>>,
     /// The marker of an item that was typed just now, by the state of the text
     /// and its end. Until a space follows it can still become other text.
     marker: Cell<Option<(StateToken, usize)>>,
@@ -278,9 +282,10 @@ impl RichOwner {
             }
             projection.unfocus();
         }
+        let stayed = live.rest.take() == Some((current.revision, current.view_epoch));
         let mut selections = current.selections;
         // At either end of a leaf the caret comes in outside its markup.
-        let end = place.and_then(|_| end_of_text(&state));
+        let end = place.filter(|_| !stayed).and_then(|_| end_of_text(&state));
         if shown
             && let Some(end) = end
             && let Some(at) = projection.beyond_markup(selections.ranges[0].1, end)
@@ -389,6 +394,9 @@ impl RichOwner {
             return;
         };
         self.projection.borrow_mut().unfocus();
+        self.live
+            .rest
+            .set(Some((current.revision, current.view_epoch)));
         self.redraw(&self.session.state(), &current.selections, Some(&outside));
     }
 
@@ -642,6 +650,20 @@ impl RichOwner {
         if !modified && self.leave(event) {
             return true;
         }
+        // What the ordinary display cannot copy or cut is taken as it is shown.
+        let (copy, cut) = (["c", "C"], ["x", "X"]);
+        let cuts = cut.contains(&event.key.as_str());
+        if (cuts || copy.contains(&event.key.as_str()))
+            && event.mod_key
+            && !(event.alt || event.shift)
+            && let Some(text) = self.only_in_source()
+        {
+            drop(set_clipboard(text));
+            if cuts && let Err(reason) = self.edit_source(Command::Delete, false) {
+                self.status.set(reason);
+            }
+            return true;
+        }
         let command = match (event.key.as_str(), event.shift) {
             ("Enter", false) => Some(Command::Enter),
             ("Enter", true) => Some(Command::SoftBreak),
@@ -888,6 +910,26 @@ impl RichOwner {
             self.keep_line_open();
         }
         Ok(true)
+    }
+
+    /// The second half of a cut, behind the copy that needed the ordinary
+    /// display: what is selected in the source at the caret goes like with the
+    /// Delete key. False leaves it to the ordinary display.
+    pub(super) fn erase_shown_source(&self) -> bool {
+        if !self.live.source.get() {
+            return false;
+        }
+        let busy = self.live.busy.replace(false);
+        self.live.engaged.set(true);
+        self.settle();
+        self.live.busy.set(busy);
+        if self.projection.borrow().focused().is_none() {
+            return false;
+        }
+        if let Err(reason) = self.edit_source(Command::Delete, false) {
+            self.status.set(reason);
+        }
+        true
     }
 
     /// Whether something was noted for exactly this state and caret.
@@ -1549,7 +1591,7 @@ fn type_behind(source: &str, at: usize, written: &str, behind: usize) -> edit::R
 /// How ordinary typing writes this text at the start of a paragraph: what
 /// would read as markup there is escaped, and stored marks get delimiters.
 /// Also returns how many of the last bytes only close such a mark.
-fn ordinary_spelling(schema: &Schema, text: &str, marks: &[Mark]) -> (String, usize) {
+pub(super) fn ordinary_spelling(schema: &Schema, text: &str, marks: &[Mark]) -> (String, usize) {
     let spell = || {
         let p = Projection::parse_session(schema, String::new(), Vec::new(), None).ok()?;
         let config = EditorStateConfig::new(schema.clone()).doc(p.doc.clone());

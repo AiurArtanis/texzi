@@ -1,6 +1,6 @@
 //! Translate only the incoming clipboard fragment. The surrounding source,
 //! transaction, resource drops and undo remain owned by the mounted editor.
-use nsh_base::editor::ExternalDocument;
+use nsh_base::editor::{ExternalDocument, ExternalSelections};
 use nsh_base::rich_editor::{
     formats::{MarkdownFormat, slice_from_text},
     model::{Fragment, Node, Slice},
@@ -87,10 +87,16 @@ impl PluginSpec for QuietClipboard {
             .as_custom::<nsh_base::rich_editor::tables::CellSelection>()
             .is_none()
         {
-            // Text of several blocks goes the way that the Delete key takes.
-            return super::structure::across_blocks(state)
-                && super::owner(self.owner)
-                    .is_some_and(|owner| owner.run_structural(state, Command::Delete));
+            // Text of several blocks and a list that is selected as one object go
+            // the way that the Delete key takes, and so does the source at the caret.
+            return super::owner(self.owner).is_some_and(|owner| {
+                let across = super::structure::across_blocks(state);
+                owner.erase_blocks()
+                    || match across {
+                        true => owner.run_structural(state, Command::Delete),
+                        false => owner.erase_shown_source(),
+                    }
+            });
         }
         if let Some(owner) = super::owner(self.owner)
             && !owner.session.composing()
@@ -353,14 +359,15 @@ pub(super) fn external(text: &str, html: &str, indent: usize) -> Option<External
 }
 
 /// A clipboard read is asynchronous. Bind it to the source view and actual
-/// selection that requested it, including when two views share a document.
-#[derive(PartialEq, Eq)]
+/// selection that requested it, including when two views share a document. The
+/// selection is the one of the Store: until the answer comes this view can show
+/// the caret's block in another way, where the same place has another number.
+#[derive(PartialEq)]
 struct PasteDestination {
     owner: u64,
     revision: u64,
     epoch: u64,
-    anchor: usize,
-    head: usize,
+    selections: ExternalSelections,
 }
 
 impl PasteDestination {
@@ -370,13 +377,11 @@ impl PasteDestination {
             return None;
         }
         let source = owner.native.snapshot().ok()?;
-        let state = owner.session.state();
         Some(Self {
             owner: id,
             revision: source.revision,
             epoch: source.view_epoch,
-            anchor: state.selection().anchor(),
-            head: state.selection().head(),
+            selections: source.selections,
         })
     }
 
@@ -384,7 +389,7 @@ impl PasteDestination {
         if text.is_empty() || Self::capture(self.owner).as_ref() != Some(self) {
             return false;
         }
-        super::owner(self.owner).is_some_and(|owner| owner.session.paste_text(text))
+        super::owner(self.owner).is_some_and(|owner| owner.paste_plain(text))
     }
 }
 

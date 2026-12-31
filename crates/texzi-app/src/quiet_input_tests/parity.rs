@@ -37,6 +37,10 @@ pub(super) enum Command<'a> {
     Text(&'a str),
     Key(&'a str),
     CutCells(&'a str),
+    /// A key, and the plain text that it puts on the clipboard.
+    Clip(&'a str, &'a str),
+    /// Ctrl+Shift+V, and the text that the clipboard answers with.
+    PlainPaste(&'a str),
     MatrixPaste(&'a Value),
     Composition(bool, &'a str),
     Sink(&'a str),
@@ -203,6 +207,10 @@ pub(super) fn replay(
             act(Command::History(undo))
         } else if let Some(id) = step["command"].as_str() {
             act(Command::Run(id))
+        } else if let Some(text) = step["plainPaste"].as_str() {
+            act(Command::PlainPaste(text))
+        } else if let Some(text) = step["clipboard"].as_str() {
+            act(Command::Clip(step["key"].as_str().unwrap(), text))
         } else {
             act(Command::Key(step["key"].as_str().unwrap()))
         };

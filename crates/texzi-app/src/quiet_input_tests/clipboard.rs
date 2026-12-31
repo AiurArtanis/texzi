@@ -56,6 +56,16 @@ pub(super) fn markdown_result(core: &mut Core<ApproxTextEngine>) -> String {
     })
 }
 
+/// The plain text that a key puts there.
+pub(super) fn text(core: &mut Core<ApproxTextEngine>, keys: &Keymap, key: &str) -> String {
+    press(core, keys, key);
+    command(core, |cmd| match cmd {
+        Command::SetClipboard(text) => Some(text),
+        Command::SetClipboardItem(item) => Some(item.text),
+        _ => None,
+    })
+}
+
 pub(super) fn cut_cells(core: &mut Core<ApproxTextEngine>, keys: &Keymap, expected: &str) {
     press(core, keys, "ctrl+x");
     let item = command(core, |cmd| match cmd {
