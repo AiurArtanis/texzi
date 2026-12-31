@@ -27,6 +27,7 @@ use std::{
     sync::Arc,
 };
 
+mod composing;
 mod drag_readonly;
 mod multi_input;
 mod table_group_move;

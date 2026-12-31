@@ -3092,7 +3092,7 @@ impl Rv {
 
     /// Sets the `checked` attribute of the task item at `pos`.
     fn set_checked(&self, pos: usize, checked: bool) {
-        if !self.editable() {
+        if !self.editable() || self.pointer_rests() {
             return;
         }
         let state = self.session.state();

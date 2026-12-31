@@ -1673,6 +1673,9 @@ impl Rv {
     pub(crate) fn composition_changed(&self, composing: bool, text: &str) {
         if composing {
             self.cancel_completed_click();
+            self.cancel_handle_drag();
+            self.cancel_table_drag();
+            self.touch_down();
         }
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
@@ -2471,7 +2474,7 @@ impl Rv {
     /// of it would (the paste hooks see it), one undo step, as editors such
     /// as ProseMirror insert dropped text.
     pub(crate) fn drop_text(&self, text: &str, html: &str, page: Point<Points>) {
-        if !self.editable() || (text.is_empty() && html.is_empty()) {
+        if !self.editable() || self.pointer_rests() || (text.is_empty() && html.is_empty()) {
             return;
         }
         let state = self.session.state();
@@ -2592,6 +2595,12 @@ impl Rv {
 
     // Presses.
 
+    /// What an input method composes goes where it was begun. Until it is done
+    /// the pointer changes neither the selection nor the document.
+    pub(super) fn pointer_rests(&self) -> bool {
+        self.session.composing()
+    }
+
     /// A press at `at` in the content box.
     pub(crate) fn press(
         &self,
@@ -2602,6 +2611,9 @@ impl Rv {
         await_mouse_release: bool,
     ) {
         self.cancel_completed_click();
+        if self.pointer_rests() {
+            return self.focus();
+        }
         let kept = self.session.guard(InputEvent::PointerDown { clicks });
         self.focus();
         self.goal_x.set(None);
@@ -3132,7 +3144,7 @@ impl Rv {
     /// block is selected and carried; a release that never moves it keeps
     /// it selected.
     pub(crate) fn drag_block(&self, pos: usize, page: Point<Points>) -> bool {
-        if !self.editable() {
+        if !self.editable() || self.pointer_rests() {
             return false;
         }
         let Some((shift, scroll)) = self.pointer.get() else {
@@ -3165,7 +3177,7 @@ impl Rv {
         };
         // The handle owns the pointer: a table's grip under it (a row's,
         // on the table's left border) does not drag along.
-        self.table_gesture.borrow_mut().take();
+        self.cancel_table_drag();
         self.set_pointer_selection(selection.clone(), false);
         // The press is where the pointer is now; the scroll since the
         // offset was noted moves the content under it.

@@ -615,10 +615,14 @@ impl RichOwner {
     ) -> Result<(), Unfinished> {
         // Read ProseMirror's pointer metadata before a selection can trigger a
         // transaction rewrite, such as finalizing an inline equation.
-        if tr
+        let pointer = tr
             .get_meta("pointer")
-            .is_some_and(|value| value.as_bool() == Some(true))
-        {
+            .is_some_and(|value| value.as_bool() == Some(true));
+        if pointer {
+            if session.composing() {
+                // The composed text belongs to the place where it was begun.
+                return Ok(());
+            }
             return batch(|| {
                 self.apply_transaction(session, tr)?;
                 self.native

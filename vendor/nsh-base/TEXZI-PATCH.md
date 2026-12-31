@@ -410,7 +410,8 @@ unit in place of each character, a widget's spec may have a `text`, and a
 node decoration may carry `data-marker` for a list item and `data-bar`,
 `data-bar-gap` and `data-label` for a textblock. Bar and label are absolute
 and take no pointer events, so the text keeps its place. Offsets in the
-shaped text are mapped by the existing runs. Check `rich_owner::live_marks`.
+shaped text are mapped by the existing runs. Check
+`quiet_input_tests::live_blocks` and `reading_column_tests::mark_reach`.
 
 Each mounted block hears of its own decorations only (`Rv::watch_marks`), and
 the decorations of its text count from its own start. Before, a single
@@ -432,3 +433,13 @@ It takes room in the block and passes pointers through. The view stays while
 the value does, so typing beside it does not load a picture again. Without the
 attribute nothing changes. Check
 `a_picture_stays_in_view_below_its_open_source`.
+
+## Pointer during a composition (#330)
+
+What an input method composes goes where it was begun. Until it is done, a
+press, a drag, a long press, dropped text, a block handle and a check box
+change neither the selection nor the document (`Rv::pointer_rests`), and a
+gesture that was under way when it began is dropped. The press still keeps the
+focus. Before, a press in another paragraph moved the caret, and the committed
+text went there. Check
+`composing::a_press_while_an_input_method_composes_moves_nothing`.

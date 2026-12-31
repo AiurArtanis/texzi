@@ -1184,6 +1184,11 @@ impl Rv {
         ))
     }
 
+    /// Ends a table gesture without any effect.
+    pub(super) fn cancel_table_drag(&self) {
+        self.table_gesture.borrow_mut().take();
+    }
+
     /// Whether a table gesture is under way.
     pub(crate) fn table_dragging(&self) -> bool {
         self.table_gesture.borrow().is_some()

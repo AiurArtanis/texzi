@@ -325,6 +325,9 @@ impl Rv {
     pub(crate) fn long_press(&self, at: Point<Points>, page: Point<Points>) {
         self.touch.forget_tap();
         self.focus();
+        if self.pointer_rests() {
+            return;
+        }
         self.note_pointer(at, page);
         let Some(hit) = self.hit(at) else { return };
         let state = self.session.state();
