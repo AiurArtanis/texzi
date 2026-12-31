@@ -358,6 +358,9 @@ impl<'a> Document<'a> {
     pub fn last_line_end(&self, block: usize) -> usize {
         let mut end = self.blocks[block].span.end;
         let start = self.blocks[block].span.start;
+        if let Some(end) = self.open_fence_end(block) {
+            return end;
+        }
         // Parser spans of containers may include trailing line endings.
         while end > start && self.source.as_bytes()[end - 1] == b'\n' {
             end -= 1;
@@ -378,6 +381,28 @@ impl<'a> Document<'a> {
             end = line - 1;
         }
         end
+    }
+
+    /// Where code ends that no second fence closes, if lines without text are
+    /// at its end. They are code as well, as far as they have the markers of
+    /// what holds it. The last line of a closed one has its fence.
+    fn open_fence_end(&self, block: usize) -> Option<usize> {
+        let code = &self.blocks[block];
+        if code.kind != (Kind::Code { fenced: true }) {
+            return None;
+        }
+        let (start, end) = (code.span.start, code.span.end);
+        // The parser can stop in front of the last line or behind it.
+        let above = self.source[..end].ends_with('\n').then(|| end - 1);
+        [Some(end), above].into_iter().flatten().find_map(|at| {
+            let line = line_start(self.source, at)..line_end(self.source, at);
+            if line.start <= start || !self.blank_line(line.start) {
+                return None;
+            }
+            let markers = self.continuation(block, line_start(self.source, start));
+            let own = self.source[line.clone()].strip_prefix(markers.as_str())?;
+            is_blank(own).then_some(line.end)
+        })
     }
 
     /// End of the outer containers' prefix on the physical line at `line`,
@@ -728,6 +753,38 @@ mod tests {
                 columns,
                 "{source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn an_unclosed_fence_has_the_empty_lines_at_the_end_of_the_text() {
+        for (source, lines) in [
+            ("```\n", vec![0..3, 4..4]),
+            ("```\nAB\n", vec![0..3, 4..6, 7..7]),
+            (
+                "P\n\n~~~\nAB\n  \n\n",
+                vec![3..6, 7..9, 10..12, 13..13, 14..14],
+            ),
+            ("```\nAB", vec![0..3, 4..6]),
+            ("```\n  AB\n  ", vec![0..3, 4..8, 9..11]),
+            // In a quote or an item the markers say how far it goes.
+            ("> ```\n> AB\n> ", vec![2..5, 8..10, 13..13]),
+            ("> ```\n> AB\n> \n\nP", vec![2..5, 8..10, 13..13]),
+            ("> ```\n> AB\n> \n> ", vec![2..5, 8..10, 13..13, 16..16]),
+            ("> ```\n> ", vec![2..5, 8..8]),
+            ("- ```\n  AB\n  ", vec![2..5, 8..10, 13..13]),
+            ("> - ```\n>   AB\n>   ", vec![4..7, 12..14, 19..19]),
+            ("- ```\n  AB\n\n", vec![2..5, 8..10]),
+            // A closed one ends with its fence.
+            ("```\nAB\n```\n\n", vec![0..3, 4..6, 7..10]),
+            ("> ```\n> AB\n> ```\n> \n", vec![2..5, 8..10, 13..16]),
+        ] {
+            let doc = Document::parse(source, Dialect::Editor).unwrap();
+            let is_code = |&leaf: &usize| matches!(doc.blocks[leaf].kind, Kind::Code { .. });
+            let code = doc.leaves().find(is_code).unwrap();
+            assert_eq!(doc.region(code), lines, "{source:?}");
+            let at = lines.last().unwrap().start;
+            assert_eq!(doc.spot(at), Some(Spot::Leaf(code)), "{source:?}");
         }
     }
 

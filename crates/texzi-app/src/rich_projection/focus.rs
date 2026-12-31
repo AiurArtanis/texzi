@@ -615,20 +615,21 @@ impl Projection {
         let source = self.source.as_str();
         let line = line_start(source, low);
         let end = line_end(source, low);
-        let at = self
+        let behind = self
             .blocks
-            .partition_point(|block| block.source.start <= end)
-            .checked_sub(1)?;
+            .partition_point(|block| block.source.start <= end);
+        // A blank line can have a row, which has no source of its own.
+        let real = |block: &Block| !block.source.is_empty();
+        let at = self.blocks[..behind].iter().rposition(real)?;
         let block = &self.blocks[at];
-        if block.frontmatter.is_some()
-            || block.source.is_empty()
-            || line < line_start(source, block.source.start)
-            || high > line_end(source, block.source.end)
-        {
+        if block.frontmatter.is_some() || line < line_start(source, block.source.start) {
             return None;
         }
+        if at + 1 < behind || high > line_end(source, block.source.end) {
+            return self.open_code_display(at, low, high);
+        }
         if block.opaque {
-            return self.raw_display(at);
+            return self.raw_display(at, high);
         }
         let start = line_start(source, block.source.start);
         if block.node.ty().name() == "table" {
@@ -699,6 +700,46 @@ impl Projection {
         }
     }
 
+    /// Code at the end of a block that no second fence closes, with the caret in
+    /// a line without text. The line is a part of the code, though the block as
+    /// it is rendered ends above it, and may leave it a row below.
+    fn open_code_display(&self, at: usize, low: usize, high: usize) -> Option<Display> {
+        let source = self.source.as_str();
+        let block = &self.blocks[at];
+        let start = line_start(source, block.source.start);
+        let last = below_open_code(source, block).filter(|&last| high <= last)?;
+        let doc = fragment(source.get(start..last)?)?;
+        let spot = doc.spot(low.checked_sub(start)?)?;
+        let Spot::Leaf(leaf) = spot else { return None };
+        let kind = doc.blocks[leaf].kind;
+        if doc.spot(high - start) != Some(spot) || !matches!(kind, Kind::Code { .. }) {
+            return None;
+        }
+        let lines = doc.region(leaf).into_iter();
+        let lines: Vec<_> = lines
+            .map(|line| start + line.start..start + line.end)
+            .collect();
+        let end = lines.last()?.end;
+        let mut display = if block.opaque {
+            // The source of the whole block, and these lines.
+            let lines = physical_lines(source, block.source.start..end)?;
+            self.spelled_display(at, Kind::Html, lines, Some(1))?
+        } else {
+            let (front, _) = displayed(&doc, leaf, &block.node)?;
+            self.spelled_display(at, kind, lines, Some(front + 1))?
+        };
+        let rows = self.blocks[at + 1..].iter();
+        let rows = rows.take_while(|row| row.source.is_empty() && row.source.start <= end);
+        let sizes: Vec<_> = rows.map(|row| row.node.node_size()).collect();
+        if !sizes.is_empty() {
+            display.replaced += sizes.len();
+            let outside = display.outside.as_mut()?;
+            outside.shown = display.blocks.first()?.node.node_size();
+            outside.plain = block.node.node_size() + sizes.iter().sum::<usize>();
+        }
+        Some(display)
+    }
+
     /// One cell of a table that is a block of its own. Its row is read with the
     /// two lines at the top alone, because no other row has a say in it.
     fn cell_display(
@@ -733,19 +774,20 @@ impl Projection {
         self.spelled_display(at, Kind::Table, vec![cell], None)
     }
 
-    /// A block that is displayed as source anyway becomes editable.
-    fn raw_display(&self, at: usize) -> Option<Display> {
+    /// A block that is displayed as source anyway becomes editable. It leaves
+    /// out the blanks at its end, which show as soon as the caret is behind them.
+    fn raw_display(&self, at: usize, high: usize) -> Option<Display> {
         let block = &self.blocks[at];
         let raw = self.source.get(block.source.clone())?;
         if block.node.ty().name() != "codeBlock" || block.node.text_content() != raw {
             return None;
         }
-        let mut lines = Vec::new();
-        let mut start = block.source.start;
-        for line in raw.split('\n') {
-            lines.push(start..start + line.len());
-            start += line.len() + 1;
+        if high > block.source.end {
+            let end = line_end(&self.source, block.source.end);
+            let lines = physical_lines(&self.source, block.source.start..end)?;
+            return self.spelled_display(at, Kind::Html, lines, Some(1));
         }
+        let lines = physical_lines(&self.source, block.source.clone())?;
         Some(Display {
             place: Place::Leaf {
                 kind: Kind::Html,
@@ -1713,6 +1755,36 @@ fn lone_marker(
     };
     (marker.end == line_end(doc.source, marker.end) && low >= marker.start && high <= marker.end)
         .then_some((block, marker))
+}
+
+fn physical_lines(source: &str, range: Range<usize>) -> Option<Vec<Range<usize>>> {
+    let mut start = range.start;
+    let lines = source.get(range)?.split('\n').map(|line| {
+        let line = start..start + line.len();
+        start = line.end + 1;
+        line
+    });
+    Some(lines.collect())
+}
+
+/// The end of the lines without text below a block that can have code without a
+/// second fence at its end. Whether they belong to it is for the parser to say.
+fn below_open_code(source: &str, block: &Block) -> Option<usize> {
+    let raw = source.get(block.source.clone())?;
+    if !(raw.contains("```") || raw.contains("~~~"))
+        || matches!(block.node.ty().name(), "paragraph" | "heading" | "table")
+    {
+        return None;
+    }
+    let end = line_end(source, block.source.end);
+    let blank = |byte: &&u8| matches!(byte, b' ' | b'\t' | b'\n' | b'>');
+    let rest = &source.as_bytes()[end..];
+    let to = end + rest.iter().take_while(blank).count();
+    if to == source.len() {
+        Some(to)
+    } else {
+        source[..to].rfind('\n').filter(|&to| to > end)
+    }
 }
 
 /// The text of the table cell around a selection. Its padding is not text,

@@ -341,7 +341,22 @@ pub fn run_verbatim(
         // A list that is only shown as it is written is still a list.
         return Ok(reply);
     }
-    verbatim::run(&doc, lines, caret, command)
+    // And code in it is code. Its next line needs the markers of the item, which
+    // the lines of the list do not tell.
+    let own = match (doc.spot(caret.anchor), doc.spot(caret.head)) {
+        (Some(Spot::Leaf(leaf)), Some(Spot::Leaf(other)))
+            if leaf == other
+                && command != Command::Delete
+                && matches!(
+                    doc.blocks[leaf].kind,
+                    Kind::Code { .. } | Kind::Math | Kind::Html
+                ) =>
+        {
+            Some(doc.region(leaf))
+        }
+        _ => None,
+    };
+    verbatim::run(&doc, own.as_deref().unwrap_or(lines), caret, command)
 }
 
 /// The content between the fences of such a block.

@@ -635,13 +635,24 @@ fn e02_source_retyping_the_same_spelling_does_not_reclaim_a_generated_token() {
 
 #[test]
 fn e02_paste_with_interior_and_trailing_ascii_spaces() {
-    let mut pad = Workpad::new("## H2");
-    pad.key("end");
-    pad.paste(" 甲 乙 ");
-    // #60: the blank is in the source as it is. Text goes on behind it.
-    assert_eq!(pad.sample("pasted heading").raw, "## H2 甲 乙 ");
-    pad.type_chars("新");
-    assert_eq!(pad.save_and_reopen(), "## H2 甲 乙 新".as_bytes());
+    // #60: the blank is in the source as it is, and the caret is behind it. The
+    // workbench shows it there. The rendered heading ends with its last letter.
+    for (live, text, caret) in [(true, "H2 甲 乙 ", 8), (false, "H2 甲 乙", 7)] {
+        let mut pad = Workpad::new("## H2");
+        pad.owner(move |_, _, gate| gate.set_live_source(live));
+        pad.key("end");
+        pad.paste(" 甲 乙 ");
+        let shown = pad.sample("pasted heading with pending tail");
+        assert_eq!(shown.raw, "## H2 甲 乙 ");
+        assert_eq!(shown.blocks, [("heading".to_owned(), text.to_owned())]);
+        assert_eq!(shown.selection, (caret, caret));
+        assert_eq!(shown.source_selection, [(14, 14)]);
+        assert_eq!(shown.history, (1, 0));
+        pad.type_chars("新");
+        let shown = pad.sample("text behind the tail");
+        assert_eq!(shown.blocks[0].1, "H2 甲 乙 新");
+        assert_eq!(pad.save_and_reopen(), "## H2 甲 乙 新".as_bytes());
+    }
 }
 
 #[test]

@@ -151,6 +151,82 @@ fn an_accepted_edit_with_a_lost_receipt_is_never_written_again() {
     }
 }
 
+/// C12. Clearing the last line of an unclosed fence showed that such a line had
+/// no place of its own: the next letter went to the line above, or out of the
+/// item that holds the code.
+#[test]
+fn code_goes_on_in_its_next_line_wherever_it_is() {
+    for (id, before, keys, after) in [
+        // Without a second fence, down to the end of the file.
+        ("open", "```\nAB¦", "⏎x⏎⏎y", "```\nAB\nx\n\ny¦"),
+        (
+            "open-indent",
+            "P\n\n~~~py\n    a¦",
+            "⏎b⏎c",
+            "P\n\n~~~py\n    a\n    b\n    c¦",
+        ),
+        ("open-empty", "```\n¦\n", "x", "```\nx¦\n"),
+        ("open-back", "```\nAB\n\n¦", "⌫⌫C", "```\nABC¦"),
+        (
+            "open-quote",
+            "> ```\n> AB¦",
+            "⏎x⏎⏎y",
+            "> ```\n> AB\n> x\n> \n> y¦",
+        ),
+        (
+            "open-item",
+            "- ```\n  AB¦",
+            "⏎x⏎⏎y",
+            "- ```\n  AB\n  x\n  \n  y¦",
+        ),
+        (
+            "open-both",
+            "> - ```\n>   AB¦",
+            "⏎x⏎y",
+            "> - ```\n>   AB\n>   x\n>   y¦",
+        ),
+        // With one, typed or not, also on the line of the marker.
+        (
+            "item",
+            "P\n\n- ¦",
+            "```⏎x⏎y",
+            "P\n\n- ```\n  x\n  y¦\n  ```",
+        ),
+        (
+            "item-number",
+            "1. ```¦\n   ```",
+            "⏎x⏎y",
+            "1. ```\n   x\n   y¦\n   ```",
+        ),
+        (
+            "item-second",
+            "- a\n- ¦\n- c",
+            "```⏎x",
+            "- a\n- ```\n  x¦\n  ```\n- c",
+        ),
+        ("item-pair", "P\n\n- ¦", "```⌫", "P\n\n- ``¦"),
+        (
+            "quote",
+            "P\n\n> ¦",
+            "```⏎x⏎y",
+            "P\n\n> ```\n> x\n> y¦\n> ```",
+        ),
+        // Below a closed one text is text.
+        ("closed", "```\nAB\n```\n\n¦", "x", "```\nAB\n```\n\nx¦"),
+    ] {
+        let mut steps: Vec<Value> = keys
+            .chars()
+            .map(|ch| match ch {
+                '⏎' => json!({"key": "enter"}),
+                '⌫' => json!({"key": "backspace"}),
+                ch => json!({"text": ch.to_string()}),
+            })
+            .collect();
+        steps.last_mut().unwrap()["source"] = json!(after);
+        live(&format!("C12-{id}"), before, steps.into());
+    }
+}
+
 /// One leaf that could not be read back took the places of all text in its
 /// block, down to the last item of a list. No caret could be there, the view of
 /// the source did not change to this one, and where a key made such a leaf, the

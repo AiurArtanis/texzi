@@ -78,19 +78,43 @@ fn unsupported_highlight_keeps_the_last_equal_as_text() {
 
 #[test]
 fn clearing_visible_text_preserves_authored_padding_and_code_fences() {
-    for (source, expected, path) in [
-        ("  ‹AB›  ", "    ", "doc/paragraph"),
-        ("\t‹AB›", "\t", "doc/paragraph"),
-        ("    ‹字𠀀›\n", "    \n", "doc/paragraph"),
-        ("```js\n‹AB›\n```", "```js\n\n```", "doc/codeBlock"),
-        ("~~~\n‹AB›\n~~~", "~~~\n\n~~~", "doc/codeBlock"),
-        ("```\n‹AB›", "```\n", "doc/codeBlock"),
-        ("```\n‹AB›\n", "```\n\n", "doc/codeBlock"),
+    // The caret stays on its own line, at its own byte. Code shows nothing there
+    // or, with the source at the caret, its fences. A line that has only blanks
+    // left shows these, so that the caret has a place between them.
+    for (source, after, path, code) in [
+        ("  ‹AB›  ", "  ¦  ", "doc/paragraph", None),
+        ("\t‹AB›", "\t¦", "doc/paragraph", None),
+        ("    ‹字𠀀›\n", "    ¦\n", "doc/paragraph", None),
+        (
+            "```js\n‹AB›\n```",
+            "```js\n¦\n```",
+            "doc/codeBlock",
+            Some("```js\n\n```"),
+        ),
+        (
+            "~~~\n‹AB›\n~~~",
+            "~~~\n¦\n~~~",
+            "doc/codeBlock",
+            Some("~~~\n\n~~~"),
+        ),
+        ("```\n‹AB›", "```\n¦", "doc/codeBlock", Some("```\n")),
+        // Without a second fence the last empty line is code as well.
+        ("```\n‹AB›\n", "```\n¦\n", "doc/codeBlock", Some("```\n\n")),
     ] {
-        for reverse in [false, true] {
+        let at = after.find('¦').unwrap();
+        let expected = after.replace('¦', "");
+        let line = expected.lines().next().unwrap_or_default();
+        for (live, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (text, offset) = match code {
+                None => (line, at),
+                Some(fences) if live => (fences, at),
+                Some(_) => ("", 0),
+            };
             replay(json!({
                 "id":"Q-DELETE-BODY", "source":source, "bom":true, "reverseSelection":reverse,
-                "steps":[{"key":"delete","raw":expected,"path":path,"ownUndo":true}],
+                "live":live, "switchFromSource":live,
+                "steps":[{"key":"delete","raw":expected,"source":after,"path":path,
+                    "textContent":text,"offset":offset,"ownUndo":true}],
                 "final":expected
             }));
         }
