@@ -40,6 +40,14 @@ The core uses a read-only Rope snapshot and borrowed text. Windows, NSH, resourc
 6. A position that outlives a caret move counts in the rendered document. Find results, saved reading places, bookmarks and folds are stored that way. `Projection::shown_ranges` and `plain_ranges` convert them by their bytes when they are drawn, `shown_block` and `plain_block` do so for the start of a block.
 7. An image or a formula alone in its paragraph is an object. Enter or a second press on a selected image opens its source in place. Pictures of an open leaf stay in view below it ([previews](../../crates/texzi-app/src/rich_images.rs)), and a diagram with a mistake keeps its last good picture. Nothing is fetched from a remote address for them.
 
+## Copy and paste
+
+An ordinary copy carries the exact Markdown of the selection in an attribute of its HTML. A paste in Texzi uses that, other programs ignore it. [clip](../../crates/texzi-markdown/src/edit/clip.rs) decides what the selection is worth on its own.
+
+- A container around both ends stays behind with its prefix on every line. A quote, item, heading or fence that the selection begins in and leaves comes along with its markers.
+- The clip is read again before it is used. If its first block is no longer what it was, or if it is code or rows without a header, the attribute is left out and the editor's own fragment is pasted.
+- Plain text goes in like in the source view, so one line of it continues the line it lands in. Rendered content keeps its blocks apart: a single heading or item gets a line of its own, and code that was cut inside is closed. A whole heading beside other text is only its text.
+
 ## Adding a query
 
 1. Choose the dialect and the owner of the result. The two fixed dialects have separate lazy results. A new configurable dialect will need an explicit configuration identity and invalidation tests before it can reuse either slot.

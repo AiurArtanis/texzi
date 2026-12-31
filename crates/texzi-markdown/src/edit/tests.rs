@@ -625,6 +625,32 @@ fn pasted_markdown_keeps_every_byte_beside_the_caret() {
 }
 
 #[test]
+fn a_single_block_from_rendered_content_gets_a_line_of_its_own() {
+    for (before, markdown, after) in [
+        ("L|R", "## H", "L\n\n## H|\n\nR"),
+        ("L|", "> q", "L\n\n> q|"),
+        ("L|R", "- a", "L\n\n- a|\n\nR"),
+        ("A\n\n|\n\nZ", "## H", "A\n\n## H|\n\nZ"),
+        ("> L|", "## H", "> L\n>\n> ## H|"),
+        // Code that was cut inside is still a block of its own.
+        ("|", "```rs\nfn", "```rs\nfn|\n```"),
+        ("A\n\n|\n\nZ", "```rs\nfn", "A\n\n```rs\nfn|\n```\n\nZ"),
+        ("L|", "```rs\nfn", "L\n\n```rs\nfn|\n```"),
+        ("> |", "x\n\n~~~\ny", "> x\n>\n> ~~~\n> y|\n> ~~~"),
+        // Text and its marks go on in the line.
+        ("L|R", "**x** y", "L**x** y|R"),
+        ("- L|", "[x](u)", "- L[x](u)|"),
+    ] {
+        let (source, caret) = marked(before);
+        let actual = match paste_blocks(&source, caret, markdown) {
+            Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(actual, after, "{before:?} {markdown:?}");
+    }
+}
+
+#[test]
 fn a_bar_pasted_into_a_cell_is_text_and_a_pasted_table_keeps_its_bars() {
     for (before, text, after) in [
         // #234: the other cells keep their spelling.
@@ -709,6 +735,14 @@ fn erased_text_leaves_the_rest_as_it_is_spelled() {
     }
 }
 
+/// A selection in text that may have bars of its own.
+fn between(text: &str) -> (String, Range<usize>) {
+    let start = text.find('‹').expect("start");
+    let source = text.replacen('‹', "", 1);
+    let end = source.find('›').expect("end");
+    (source.replacen('›', "", 1), start..end)
+}
+
 #[test]
 fn a_copied_selection_keeps_the_markers_of_its_items_and_drops_shared_prefixes() {
     for (before, after) in [
@@ -725,19 +759,96 @@ fn a_copied_selection_keeps_the_markers_of_its_items_and_drops_shared_prefixes()
         ("‹A\n\n- B›", "A\n\n- B"),
         ("- A\n\n  ‹B\n- C›", "B\n- C"),
         ("- ‹A\n\n  B›", "A\n\nB"),
-        // One paragraph or code block of a container.
+        // One paragraph of a container.
         ("- A‹B\n  C›D", "B\nC"),
         ("> ‹A\n> B›", "A\nB"),
-        ("- ```\n  ‹a\n    b›\n  ```", "a\n  b"),
+        // A quote that the selection leaves comes along on every line.
+        ("> ‹A\n\nB›", "> A\n\nB"),
+        ("> A‹B\n> C\n\nD›", "> B\n> C\n\nD"),
+        ("> A\n>\n> ‹B\n> C\n\nD›", "> B\n> C\n\nD"),
+        (">> ‹A\n>\n> B›", "> A\n\nB"),
+        ("> A\n> ‹\n> B\n\nC›", "> \n> B\n\nC"),
+        ("> - ‹A\n> - B\n\nC›", "> - A\n> - B\n\nC"),
+        ("- > ‹A\n  > B\n\nC›", "- > A\n  > B\n\nC"),
+        // An item does if the selection begins in its first block.
+        ("- ‹A\n  b\n\nC›", "- A\n  b\n\nC"),
+        ("- A\n  ‹b\n- C›", "- b\n- C"),
+        ("10. A\n\n    ‹B\n\n    b\n\nC›", "B\n\nb\n\nC"),
+        ("> - A\n>\n>   ‹B\n>   b\n\nC›", "> B\n> b\n\nC"),
+        // The marker of a heading and the fence of code open those blocks.
+        ("# A‹B\n\nC›", "# B\n\nC"),
+        ("> ## ‹A ##\n>\n> B›", "## A ##\n\nB"),
+        ("‹A\n===\n\nB›", "A\n===\n\nB"),
+        ("```rs\na\n‹b\n```\n\nC›", "```rs\nb\n```\n\nC"),
+        ("- ~~~\n  ‹a\n  ~~~\n\nC›", "- ~~~\n  a\n  ~~~\n\nC"),
+        ("> ```\n> ‹a\n> ```\n>\n> C›", "```\na\n```\n\nC"),
+        ("‹```\na\n```\n\nC›", "```\na\n```\n\nC"),
+        ("| ‹a | b |\n|---|---|\n\nC›", "| a | b |\n|---|---|\n\nC"),
+        // Nothing to do.
+        ("A‹B\nC›D", "B\nC"),
+        ("- A‹BC›D", "BC"),
+        ("# A‹B›", "B"),
+        ("| a | ‹b› |\n|---|---|", "b"),
+        ("‹# A\n\nB›", "# A\n\nB"),
+        ("A ‹ › b", " "),
+        ("A ‹**b**› c", "**b**"),
+        // What is shown as source is copied as source.
+        ("‹| a | b |\n|---|---|›\n| c | d |", "| a | b |\n|---|---|"),
+        ("| a | b |\n|---|---|\n‹| c | d |›", "| c | d |"),
+        ("<div>\n‹<b>x</b>›\n</div>", "<b>x</b>"),
     ] {
-        let (source, caret) = marked(before);
-        let range = caret.range();
-        let clip = clip(&source, range.clone()).expect("a prefix or a marker");
+        let (source, range) = between(before);
+        let clip = clip(&source, range.clone()).unwrap_or_else(|| panic!("{before:?}"));
         assert_eq!(clip.apply(&source[range]), after, "{before:?}");
     }
-    for plain in ["A‹B\nC›D", "- A‹BC›D", "```\n‹a\n  b›\n```"] {
-        let (source, caret) = marked(plain);
-        assert_eq!(clip(&source, caret.range()), None);
+    // Code is no Markdown without its fence, and rows need their header.
+    for unfit in [
+        "```\n‹a\n  b›\n```",
+        "- ```\n  a‹b›\n  ```",
+        "    ‹a\n\nB›",
+        "```r‹s\na\n```\n\nB›",
+        "| a | b |\n|---|---|\n| ‹c | d |\n\nE›",
+        // Text that would be a list, a heading or code at the start of a line.
+        "A ‹- b›",
+        "A\n‹2. b›",
+        "A ‹# b\n\nC›",
+        "> A ‹> b›",
+        "A ‹-› b",
+        "A ‹---› b",
+        "Since ‹1986. b›",
+    ] {
+        let (source, range) = between(unfit);
+        assert_eq!(clip(&source, range), None, "{unfit:?}");
+    }
+}
+
+#[test]
+fn a_heading_is_copied_as_one_and_lands_in_text_as_text() {
+    for (before, whole, text) in [
+        ("# |A", "# A", "A"),
+        ("P\n\n##  __A|__ b ##\n\nQ", "##  __A__ b ##", "__A__ b"),
+        ("> - x\n>\n> ### |A\n>\n> y", "### A", "A"),
+        ("> A|\n> b\n> ===", "A\nb\n===", "A\nb"),
+    ] {
+        let (source, caret) = marked(before);
+        let heading = heading_at(&source, caret.head).unwrap();
+        assert_eq!(heading, whole);
+        assert_eq!(heading_text(&heading), Some(text));
+    }
+    assert_eq!(heading_at("A\n\n# B", 0), None);
+    for other in ["A", "# A\n\nB", "- # A", "####### A", "#"] {
+        assert_eq!(heading_text(other), None, "{other:?}");
+    }
+    for (line, alone) in [
+        ("A\n\n‹›\n\nB", true),
+        ("> ‹›", true),
+        ("‹A\nB›", true),
+        ("‹A›B", false),
+        ("- ‹›", false),
+        ("| ‹› |", false),
+    ] {
+        let (source, range) = between(line);
+        assert_eq!(has_line_alone(&source, range), alone, "{line:?}");
     }
 }
 

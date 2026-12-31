@@ -33,33 +33,54 @@ impl Projection {
         !edges.cut
     }
 
-    /// The selection as Markdown that can stand on its own: selected list
-    /// items keep their markers, and the prefixes of a container around the
-    /// whole selection stay behind. Line endings are the authored ones.
+    /// The selection as Markdown that can stand on its own. The blocks that it
+    /// begins in and leaves keep what opens them, and the prefixes of a
+    /// container around all of it stay behind. Code and rows that have no such
+    /// form come as they are. Line endings are the authored ones.
     pub(crate) fn markdown_clip(&self, state: &EditorState, body: &Body) -> Result<String, String> {
-        let selection = state.selection();
         let copied = self.markdown_copy(state, body)?;
+        Ok(self.standing(state, &copied)?.unwrap_or(copied))
+    }
+
+    /// The same for a paste in this editor, where a whole heading stays one.
+    /// `None` if the Markdown would read as something else there.
+    pub(crate) fn own_clip(
+        &self,
+        state: &EditorState,
+        body: &Body,
+    ) -> Result<Option<String>, String> {
+        let selection = state.selection();
+        let (from, to) = (selection.resolved_from(), selection.resolved_to());
+        if selection.as_text().is_some()
+            && !selection.empty()
+            && from.same_parent(&to)
+            && from.parent().ty().name() == "heading"
+            && from.parent_offset == 0
+            && to.parent_offset == to.parent().content().size()
+            && let Some(at) = self.source_position(selection.from())
+            && let Some(heading) = texzi_markdown::edit::heading_at(&self.source, at)
+        {
+            return Ok(Some(heading));
+        }
+        let copied = self.markdown_copy(state, body)?;
+        self.standing(state, &copied)
+    }
+
+    fn standing(&self, state: &EditorState, copied: &str) -> Result<Option<String>, String> {
+        let selection = state.selection();
         if selection.empty()
             || selection.is_all()
             || selection.as_node().is_some()
             || selection.as_custom::<CellSelection>().is_some()
         {
-            return Ok(copied);
+            return Ok(Some(copied.to_owned()));
         }
-        let (Some(from), Some(to)) = (
-            self.source_position(selection.from()),
-            self.source_position(selection.to()),
-        ) else {
-            return Ok(copied);
-        };
-        let lines = copied.matches('\n').count();
-        Ok(
-            match texzi_markdown::edit::clip(&self.source, from.min(to)..from.max(to)) {
-                // Every later line of the copy is a line of the source.
-                Some(clip) if clip.shared.len() == lines => clip.apply(&copied),
-                _ => copied,
-            },
-        )
+        let (range, _) = self.text_span(state)?;
+        let clip = texzi_markdown::edit::clip(&self.source, range);
+        // Every later line of the copy is a line of the source.
+        Ok(clip
+            .filter(|clip| clip.cuts.len() == copied.matches('\n').count())
+            .map(|clip| clip.apply(copied)))
     }
 
     pub(crate) fn markdown_copy(&self, state: &EditorState, body: &Body) -> Result<String, String> {
@@ -114,6 +135,16 @@ impl Projection {
                 .source_spelling(from..to)
                 .ok_or_else(|| UNMAPPED.into());
         }
+        let (range, blocks) = self.text_span(state)?;
+        self.copy_marked_span(body, range, &blocks)
+    }
+
+    /// The bytes between the ends of selected text, and the blocks they are in.
+    fn text_span(&self, state: &EditorState) -> Result<(Range<usize>, Vec<&Block>), String> {
+        let selection = state.selection();
+        let start = selection.resolved_from();
+        let first = start.index(0);
+        let first_block = self.blocks.get(first).ok_or(UNMAPPED)?;
         let end = selection.resolved_to();
         let last = end.index(0);
         let last_block = self.blocks.get(last).ok_or(UNMAPPED)?;
@@ -161,7 +192,7 @@ impl Projection {
         } else {
             vec![first_block, last_block]
         };
-        self.copy_marked_span(body, range, &blocks)
+        Ok((range, blocks))
     }
 
     fn copy_marked_span(

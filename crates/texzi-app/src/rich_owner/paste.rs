@@ -93,12 +93,14 @@ impl RichOwner {
         }
         let row = self.in_row();
         let indent = self.settings(&[]).tab_width;
-        let Some(markdown) = incoming(&state, text, html, row, indent) else {
+        let caret = Caret { anchor, head };
+        let alone = edit::has_line_alone(&self.projection.borrow().source, caret.range());
+        let Some(incoming) = incoming(&state, text, html, row, alone, indent) else {
             return false;
         };
-        let caret = Caret { anchor, head };
+        let (Incoming::Text(markdown) | Incoming::Blocks(markdown)) = &incoming;
         if row {
-            let text = markdown.strip_suffix('\n').unwrap_or(&markdown);
+            let text = markdown.strip_suffix('\n').unwrap_or(markdown);
             let covered = caret.range();
             if text.contains('\n') || self.projection.borrow().source[covered].contains('\n') {
                 self.status
@@ -114,12 +116,16 @@ impl RichOwner {
             }
             return true;
         }
-        let outcome = edit::paste(&self.projection.borrow().source, caret, &markdown);
+        let paste = match incoming {
+            Incoming::Text(_) => edit::paste,
+            Incoming::Blocks(_) => edit::paste_blocks,
+        };
+        let outcome = paste(&self.projection.borrow().source, caret, markdown);
         let Ok(Outcome::Edit(plan)) = outcome else {
             return false;
         };
         let bars = in_cell(state.selection().resolved_from())
-            && edit::escape_bars("", &markdown) != markdown;
+            && edit::escape_bars("", markdown) != *markdown;
         match self.commit_plan(&current, plan, InputKind::Paste) {
             Ok(()) => {
                 if bars {
@@ -140,9 +146,9 @@ impl RichOwner {
         if state.selection().as_custom::<CellSelection>().is_some() || state.selection().empty() {
             return html;
         }
-        match self.markdown_clip_of(state) {
-            Ok(markdown) => stamp(html, &lines(&markdown)),
-            Err(_) => html,
+        match self.own_clip_of(state) {
+            Some(markdown) => stamp(html, &lines(&markdown)),
+            None => html,
         }
     }
 }
@@ -156,31 +162,46 @@ fn in_cell(pos: &ResolvedPos) -> bool {
     })
 }
 
-/// The Markdown to insert, or `None` if another way knows better.
+enum Incoming {
+    /// Text, which can look like Markdown.
+    Text(String),
+    /// Rendered content, written as Markdown.
+    Blocks(String),
+}
+
+/// What to insert, or `None` if another way knows better. `alone` is a place
+/// with a line for itself.
 fn incoming(
     state: &EditorState,
     text: &str,
     html: &str,
     row: bool,
+    alone: bool,
     indent: usize,
-) -> Option<String> {
+) -> Option<Incoming> {
     let selection = state.selection();
+    let plain = || plain(state, text).map(Incoming::Text);
     if selection.resolved_from().parent().ty().spec().code {
-        return (!text.is_empty()).then(|| lines(text));
+        return (!text.is_empty()).then(|| Incoming::Text(lines(text)));
     }
     let cell = !row && (in_cell(selection.resolved_from()) || in_cell(selection.resolved_to()));
     if let Some(own) = stamped(html) {
-        return (!own.is_empty() && !(cell && own.contains('\n'))).then_some(own);
+        // Beside other text a heading is only its text.
+        let own = match edit::heading_text(&own) {
+            Some(text) if !alone => text.to_owned(),
+            _ => own,
+        };
+        return (!own.is_empty() && !(cell && own.contains('\n'))).then(|| Incoming::Blocks(own));
     }
     if cell && (!html.is_empty() || text.contains(['\t', '\r', '\n'])) {
         return None;
     }
     if html.is_empty() {
-        return plain(state, text);
+        return plain();
     }
     match quiet_clipboard::external(text, html, indent)? {
-        quiet_clipboard::External::Restated => plain(state, text),
-        quiet_clipboard::External::Markdown(markdown) => Some(markdown),
+        quiet_clipboard::External::Restated => plain(),
+        quiet_clipboard::External::Markdown(markdown) => Some(Incoming::Blocks(markdown)),
     }
 }
 

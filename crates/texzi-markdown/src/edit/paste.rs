@@ -12,17 +12,45 @@ use super::{
 };
 use std::ops::Range;
 
-pub(super) fn run(doc: &Document, caret: Caret, text: &str) -> Reply {
-    let range = caret.range();
+pub(super) fn run(doc: &Document, caret: Caret, text: &str, blocks: bool) -> Reply {
     if text.is_empty() || text.contains('\r') {
         return Err(Decline::NotMine);
     }
-    let payload = Document::fragment(text).map_err(|_| Decline::NotMine)?;
+    let read = |text| Document::fragment(text).map_err(|_| Decline::NotMine);
+    let payload = Payload {
+        doc: read(text)?,
+        blocks,
+        fence: 0,
+    };
+    let Some(fence) = missing_fence(&payload.doc) else {
+        return place(doc, caret, &payload);
+    };
+    let complete = format!("{text}\n{fence}");
+    let complete = || {
+        let payload = Payload {
+            doc: read(&complete)?,
+            blocks,
+            fence: fence.len(),
+        };
+        place(doc, caret, &payload)
+    };
+    if blocks {
+        // Code from rendered content is complete, wherever it was cut.
+        return complete();
+    }
+    match place(doc, caret, &payload) {
+        Err(Decline::NotMine) => complete(),
+        reply => reply,
+    }
+}
+
+fn place(doc: &Document, caret: Caret, payload: &Payload) -> Reply {
+    let range = caret.range();
     match doc.spot(range.start).ok_or(Decline::NotMine)? {
-        Spot::Blank(container) if caret.empty() => on_blank(doc, container, range.start, &payload),
+        Spot::Blank(container) if caret.empty() => on_blank(doc, container, range.start, payload),
         Spot::Blank(_) => Err(Decline::NotMine),
         Spot::EmptyItem(item) if caret.empty() => {
-            if let Some(items) = Items::of(&payload) {
+            if let Some(items) = Items::of(&payload.doc) {
                 return items.fill(doc, item);
             }
             let head = doc.head(item).ok_or(Decline::NotMine)?;
@@ -31,23 +59,24 @@ pub(super) fn run(doc: &Document, caret: Caret, text: &str) -> Reply {
             } else {
                 " "
             };
-            within(doc, item, head.body..head.body, space, &payload)
+            within(doc, item, head.body..head.body, space, payload)
         }
         Spot::EmptyItem(_) => Err(Decline::NotMine),
         Spot::Leaf(leaf) => match doc.blocks[leaf].kind {
-            Kind::Table => in_cell(doc, leaf, range, text),
+            Kind::Table => in_cell(doc, leaf, range, payload.doc.source),
             Kind::Paragraph | Kind::Heading { .. } => {
                 if caret.empty()
-                    && let Some(items) = Items::of(&payload)
+                    && let Some(items) = Items::of(&payload.doc)
                     && let Some(item) = doc.blocks[leaf]
                         .parent
                         .filter(|&item| doc.first_paragraph(item) == Some(leaf))
                 {
                     return items.beside(doc, leaf, item, range.start);
                 }
-                within(doc, leaf, range, "", &payload)
+                within(doc, leaf, range, "", payload)
             }
-            _ => verbatim(doc, leaf, range, text),
+            _ if payload.fence > 0 => Err(Decline::NotMine),
+            _ => verbatim(doc, leaf, range, payload.doc.source),
         },
     }
 }
@@ -58,11 +87,38 @@ pub(super) fn erase(doc: &Document, range: Range<usize>) -> Reply {
     };
     match doc.blocks[leaf].kind {
         Kind::Paragraph | Kind::Heading { .. } => {
-            let nothing = Document::fragment("").map_err(|_| Decline::NotMine)?;
+            let nothing = Payload {
+                doc: Document::fragment("").map_err(|_| Decline::NotMine)?,
+                blocks: false,
+                fence: 0,
+            };
             within(doc, leaf, range, "", &nothing)
         }
         Kind::Table => Err(Decline::NotMine),
         _ => verbatim(doc, leaf, range, ""),
+    }
+}
+
+/// What is pasted.
+struct Payload<'a> {
+    doc: Document<'a>,
+    /// Its markers are no text.
+    blocks: bool,
+    /// Bytes of a fence that was added as a last line. The caret stays before
+    /// it.
+    fence: usize,
+}
+
+impl Payload<'_> {
+    /// The place behind its own text in what is written. The lines of `text`
+    /// have this prefix.
+    fn end(&self, text: &str, prefix: &str) -> usize {
+        let added = if self.fence > 0 {
+            1 + prefix.len() + self.fence
+        } else {
+            0
+        };
+        text.len() - added
     }
 }
 
@@ -116,7 +172,8 @@ fn missing_fence(payload: &Document) -> Option<String> {
     let close = line(region.last()?);
     let closed =
         region.len() > 1 && close.len() >= fence.len() && close.chars().all(|ch| ch == mark);
-    (!closed).then_some(fence)
+    let line = line_start(payload.source, payload.blocks[last].span.start);
+    (!closed).then(|| payload.continuation(last, line) + &fence)
 }
 
 fn first_accepted(
@@ -133,7 +190,7 @@ fn first_accepted(
     Err(Decline::NotMine)
 }
 
-fn on_blank(doc: &Document, container: usize, at: usize, payload: &Document) -> Reply {
+fn on_blank(doc: &Document, container: usize, at: usize, payload: &Payload) -> Reply {
     let source = doc.source;
     let line = line_start(source, at);
     let end = line_end(source, at);
@@ -151,55 +208,40 @@ fn on_blank(doc: &Document, container: usize, at: usize, payload: &Document) -> 
         .count();
     expected.splice(
         index..index,
-        rooted(doc, payload, &rows::path(doc, container)),
+        rooted(doc, &payload.doc, &rows::path(doc, container)),
     );
     let separator = marker;
-    let body = lines(payload.source, &prefix, end > at);
+    let body = lines(payload.doc.source, &prefix, end > at);
     let start = if own.len() > marker.len() || marker.is_empty() {
         at
     } else {
         line
     };
     let lead = if start == line { prefix.as_str() } else { "" };
-    let fences = [None, missing_fence(payload)];
-    let drafts = fences
-        .iter()
-        .enumerate()
-        .filter(|(i, fence)| *i == 0 || fence.is_some())
-        .flat_map(|(_, fence)| {
-            [(false, false), (true, false), (false, true), (true, true)].map(|gaps| (fence, gaps))
-        })
-        .map(|(fence, (before, after))| {
-            let mut draft = Draft::new(Place::Kept { at, after: true });
-            if before {
-                draft.replace(line..line, format!("{separator}\n"));
-            }
-            let mut text = format!("{lead}{body}");
-            let caret = Place::Written {
-                edit: draft.edits.len(),
-                offset: text.len(),
-            };
-            if let Some(fence) = fence {
-                text.push_str(&format!("\n{prefix}{fence}"));
-            }
-            draft.replace(start..at, text);
-            if after {
-                draft.replace(end..end, format!("\n{separator}"));
-            }
-            (draft.anchor, draft.head) = (caret, caret);
-            draft
-        });
+    let gaps = [(false, false), (true, false), (false, true), (true, true)];
+    let drafts = gaps.into_iter().map(|(before, after)| {
+        let mut draft = Draft::new(Place::Kept { at, after: true });
+        if before {
+            draft.replace(line..line, format!("{separator}\n"));
+        }
+        let text = format!("{lead}{body}");
+        let caret = Place::Written {
+            edit: draft.edits.len(),
+            offset: payload.end(&text, &prefix),
+        };
+        draft.replace(start..at, text);
+        if after {
+            draft.replace(end..end, format!("\n{separator}"));
+        }
+        (draft.anchor, draft.head) = (caret, caret);
+        draft
+    });
     first_accepted(doc, &expected, drafts)
 }
 
 /// Into the text of a paragraph, a heading or an item without text.
-fn within(
-    doc: &Document,
-    leaf: usize,
-    range: Range<usize>,
-    lead: &str,
-    payload: &Document,
-) -> Reply {
+fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &Payload) -> Reply {
+    let payload = &whole.doc;
     let source = doc.source;
     let empty_item = doc.blocks[leaf].kind == Kind::Item;
     // Everything of this block, without its containers' prefixes, as a
@@ -255,8 +297,8 @@ fn within(
     let paragraph = |row: Option<&Row>| {
         row.is_none_or(|row| row.kind == Kind::Paragraph && row.path.is_empty() && !row.absorbed)
     };
-    // One line continues the line it lands in, whatever it would be alone.
-    let inline = !payload.source.contains('\n');
+    // One line of text continues the line it lands in.
+    let inline = !whole.blocks && !payload.source.contains('\n');
     let front =
         text_before && !inline && !paragraph(new.first()) && !payload.source.starts_with('\n');
     let back = text_after && !inline && !paragraph(new.last()) && !payload.source.ends_with('\n');
@@ -320,7 +362,7 @@ fn within(
             text.push_str(&body);
             let caret = Place::Written {
                 edit: 0,
-                offset: text.len(),
+                offset: whole.end(&text, &prefix),
             };
             if let Some(fence) = fence.as_ref().or(open_end.as_ref().filter(|_| close)) {
                 text.push_str(&format!("\n{prefix}{fence}"));

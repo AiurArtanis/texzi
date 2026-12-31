@@ -181,6 +181,8 @@ fn issue_334_and_335_a_document_copied_as_markdown_arrives_byte_for_byte() {
         "A &amp; __b__ \\* [x][id]\n\n[id]: ./a.md\n",
         "- [ ] a\n- [x] b\n  1. c\n",
         "$$\nE=mc^2\n$$\n\n---\n\n尾  \n",
+        // #327: the nine lines of #312, loose and with an empty item.
+        "1. 这是1\n\n2. 这是2\n\n   1. 这是2-1\n   2. \n   3. 这是2-3\n\n3. 这是3",
     ] {
         let (text, html) = crate::quiet_input_tests::copied_as_markdown(source, "\n");
         assert_eq!((text.as_str(), html.as_str()), (source, ""));
@@ -253,17 +255,22 @@ fn issue_328_plain_text_goes_in_as_it_does_in_the_source_view() {
 
 #[test]
 fn issue_329_text_typed_after_a_paste_continues_the_pasted_text() {
-    for (text, typed) in [
-        ("A\n\nB", "A\n\nB!"),
-        ("- A\n- B", "- A\n- B!"),
-        ("A\nB", "A\nB!"),
+    for (text, typed, clip) in [
+        ("A\n\nB", "A\n\nB!", plain("A\n\nB")),
+        ("- A\n- B", "- A\n- B!", plain("- A\n- B")),
+        ("A\nB", "A\nB!", plain("A\nB")),
+        // What the ordinary Copy of this editor brings.
+        ("A\n\nB", "A\n\nB!", both(copied("‹A\n\nB›", "\n"))),
+        ("- A\n- B", "- A\n- B!", both(copied("- ‹A\n- B›", "\n"))),
+        ("## A", "## A!", both(copied("## ‹A›", "\n"))),
+        ("A", "A!", both(copied("‹A›", "\n"))),
     ] {
         for tail in ["K", "KEEP __K__  \n"] {
             for live in [false, true] {
                 let case = json!({
                     "id": "329", "source": format!("|\n\n{tail}"), "live": live,
                     "steps": [
-                        {"matrixPaste": {"text": text}, "ownUndo": true, "raw": format!("{text}\n\n{tail}")},
+                        {"matrixPaste": clip, "ownUndo": true, "raw": format!("{text}\n\n{tail}")},
                         {"undo": true, "raw": format!("\n\n{tail}")},
                         {"undo": false, "raw": format!("{text}\n\n{tail}")},
                         {"text": "!", "raw": format!("{typed}\n\n{tail}")},
@@ -340,5 +347,107 @@ fn text_copied_from_a_quote_or_an_item_leaves_the_container_behind() {
         for eol in BOTH {
             paste("own", "|", &both(copied(source, eol)), expected, NEW);
         }
+    }
+}
+
+/// An ordinary copy, pasted on a line of its own and into a line of text.
+fn copy_and_paste(source: &str, alone: &str, beside: &str) {
+    for eol in BOTH {
+        let clip = both(copied(source, eol));
+        paste("own-alone", "|", &clip, alone, NEW);
+        paste(
+            "own-beside",
+            "L|R\n\nK",
+            &clip,
+            &format!("{beside}\n\nK"),
+            BOTH,
+        );
+    }
+}
+
+#[test]
+fn issue_327_a_copy_that_leaves_a_container_takes_all_of_its_markers_along() {
+    for (source, alone, beside) in [
+        ("> ‹QA\n\nEnd›", "> QA\n\nEnd", "L\n\n> QA\n\nEndR"),
+        ("> ‹A\n> b\n\nC›", "> A\n> b\n\nC", "L\n\n> A\n> b\n\nCR"),
+        ("> A\n>\n> ‹B\n\nC›", "> B\n\nC", "L\n\n> B\n\nCR"),
+        (
+            "> - ‹A\n> - b\n\nC›",
+            "> - A\n> - b\n\nC",
+            "L\n\n> - A\n> - b\n\nCR",
+        ),
+        ("> # ‹A\n>\n> B›", "# A\n\nB", "L\n\n# A\n\nBR"),
+        (
+            "10. A\n\n    ‹B\n\n    b\n\nC›",
+            "B\n\nb\n\nC",
+            "LB\n\nb\n\nCR",
+        ),
+        (
+            "| ‹a | b |\n|---|:-:|\n| c | \\| |\n\nE›",
+            "| a | b |\n|---|:-:|\n| c | \\| |\n\nE",
+            "L\n\n| a | b |\n|---|:-:|\n| c | \\| |\n\nER",
+        ),
+    ] {
+        copy_and_paste(source, alone, beside);
+    }
+}
+
+#[test]
+fn a_whole_heading_stays_one_on_its_own_line_and_is_text_beside_text() {
+    for (source, alone, beside) in [
+        ("## ‹标题›", "## 标题", "L标题R"),
+        ("# __‹A__ b›", "# __A__ b", "L__A__ bR"),
+        ("‹标题›\n====", "标题\n====", "L标题R"),
+        // A part of it is text.
+        ("## 标‹题›", "题", "L题R"),
+        ("# 标‹题\n\n正›文", "# 题\n\n正", "L\n\n# 题\n\n正R"),
+    ] {
+        copy_and_paste(source, alone, beside);
+    }
+}
+
+#[test]
+fn copied_code_is_never_read_as_markdown() {
+    for (source, alone, beside) in [
+        (
+            "```py\nx ‹*a* [b](c)› d\n```",
+            "```py\n*a* [b](c)\n```",
+            "L\\*a\\* \\[b\\]\\(c\\)R",
+        ),
+        (
+            "```rust\nfn ‹a() {}\n```\n\n正文›",
+            "```rust\na() {}\n```\n\n正文",
+            "L\n\n```rust\na() {}\n```\n\n正文R",
+        ),
+        (
+            "正‹文\n\n~~~\n# x› y\n~~~",
+            "文\n\n~~~\n# x\n~~~",
+            "L文\n\n~~~\n# x\n~~~\n\nR",
+        ),
+    ] {
+        copy_and_paste(source, alone, beside);
+    }
+    // A line that begins like a heading goes in as a block of code.
+    let note = both(copied("```py\n‹# note\na * b * c›\n```", "\n"));
+    paste("own-code", "|", &note, "```py\n# note\na * b * c\n```", NEW);
+}
+
+#[test]
+fn text_that_looks_like_a_marker_stays_text() {
+    copy_and_paste("A ‹- b›", "\\- b", "L- bR");
+}
+
+#[test]
+fn one_block_of_another_program_gets_a_line_of_its_own() {
+    for (html, alone, beside) in [
+        ("<h2>标题</h2>", "## 标题", "L\n\n## 标题\n\nR"),
+        ("<blockquote><p>A</p></blockquote>", "> A", "L\n\n> A\n\nR"),
+        ("<ul><li>A</li></ul>", "- A", "L\n\n- A\n\nR"),
+        ("<b>x</b>", "**x**", "L**x**R"),
+    ] {
+        let clip = json!({ "text": "A", "html": html });
+        paste("html-alone", "|", &clip, alone, NEW);
+        let beside = format!("{beside}\n\nK");
+        paste("html-beside", "L|R\n\nK", &clip, &beside, BOTH);
     }
 }

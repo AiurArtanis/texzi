@@ -380,29 +380,33 @@ impl<'a> Document<'a> {
     /// End of the outer containers' prefix on the physical line at `line`,
     /// for a line inside `block`. Missing markers of a lazy line are skipped.
     pub fn prefix_end(&self, block: usize, line: usize) -> usize {
-        let source = self.source.as_bytes();
         let mut containers: Vec<_> = self.ancestors(block).skip(1).collect();
         containers.reverse();
-        let mut at = line;
-        for index in containers {
-            let container = &self.blocks[index];
-            match container.kind {
-                Kind::Quote => {
-                    let mut next = at;
-                    while space(source.get(next)) {
-                        next += 1;
-                    }
-                    if source.get(next) == Some(&b'>') {
-                        at = next + 1;
-                        if source.get(at) == Some(&b' ') {
-                            at += 1;
-                        }
+        containers
+            .into_iter()
+            .fold(line, |at, container| self.prefix_of(container, line, at))
+    }
+
+    /// Where the prefix of one container ends on the line at `line`. Those of
+    /// the containers around it end at `at`.
+    pub(crate) fn prefix_of(&self, container: usize, line: usize, mut at: usize) -> usize {
+        let source = self.source.as_bytes();
+        let container = &self.blocks[container];
+        match container.kind {
+            Kind::Quote => {
+                let mut next = at;
+                while space(source.get(next)) {
+                    next += 1;
+                }
+                if source.get(next) == Some(&b'>') {
+                    at = next + 1;
+                    if source.get(at) == Some(&b' ') {
+                        at += 1;
                     }
                 }
-                Kind::Item => {
-                    let Some(head) = &container.item else {
-                        continue;
-                    };
+            }
+            Kind::Item => {
+                if let Some(head) = &container.item {
                     if head.line == line {
                         at = head.body;
                     } else {
@@ -412,22 +416,22 @@ impl<'a> Document<'a> {
                         }
                     }
                 }
-                Kind::Footnote if container.span.start >= line => {
-                    // `[^id]: ` opens the definition's first line.
-                    if let Some(colon) = self.source[container.span.start..].find("]:") {
-                        at = container.span.start + colon + 2;
-                        while space(source.get(at)) {
-                            at += 1;
-                        }
-                    }
-                }
-                Kind::Footnote => {
-                    while column(self.source, at) < 4 && space(source.get(at)) {
+            }
+            Kind::Footnote if container.span.start >= line => {
+                // `[^id]: ` opens the definition's first line.
+                if let Some(colon) = self.source[container.span.start..].find("]:") {
+                    at = container.span.start + colon + 2;
+                    while space(source.get(at)) {
                         at += 1;
                     }
                 }
-                _ => {}
             }
+            Kind::Footnote => {
+                while column(self.source, at) < 4 && space(source.get(at)) {
+                    at += 1;
+                }
+            }
+            _ => {}
         }
         at
     }

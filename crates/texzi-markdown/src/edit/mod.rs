@@ -19,7 +19,7 @@ mod tests;
 pub mod tree;
 mod verbatim;
 
-pub use clip::{Clip, clip};
+pub use clip::{Clip, clip, has_line_alone, heading_at, heading_text};
 pub use gap::{Gap, rows as blank_rows};
 pub use paste::escape_bars;
 use tree::{Dialect, Document, Kind, Spot};
@@ -202,13 +202,24 @@ pub fn type_on_blank(source: &str, at: usize, text: &str) -> Reply {
     gap::type_text(&doc, at, text)
 }
 
-/// Markdown from elsewhere at the caret or over a selection.
+/// Text from elsewhere at the caret or over a selection. A single line goes on
+/// in the line it lands in, whatever it would be alone.
 pub fn paste(source: &str, caret: Caret, text: &str) -> Reply {
+    insert(source, caret, text, false)
+}
+
+/// The same for rendered content that was written as Markdown. Its markers are
+/// no text, so a single heading or item gets a line of its own.
+pub fn paste_blocks(source: &str, caret: Caret, markdown: &str) -> Reply {
+    insert(source, caret, markdown, true)
+}
+
+fn insert(source: &str, caret: Caret, text: &str, blocks: bool) -> Reply {
     if source.get(caret.range()).is_none() {
         return Err(Decline::NotMine);
     }
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
-    paste::run(&doc, caret, text)
+    paste::run(&doc, caret, text, blocks)
 }
 
 /// Removes selected text of one block, as it is spelled.

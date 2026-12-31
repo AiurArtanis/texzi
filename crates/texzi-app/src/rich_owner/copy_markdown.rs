@@ -1,6 +1,7 @@
 //! Quiet's explicit Markdown copy, implemented over the current workbench source.
-use super::{EditorState, ExternalDocument, ModeGate, RichOwner};
+use super::{EditorState, ExternalDocument, ModeGate, Projection, RichOwner};
 use nsh_core::prelude::set_clipboard;
+use texzi_document::Body;
 
 pub(crate) const ID: &str = "texzi.markdown.copyMarkdown";
 const STALE: &str = "文档或选区已变化，请重新复制";
@@ -12,7 +13,19 @@ impl RichOwner {
     }
 
     /// The exact Markdown of a selection that this view shows.
-    pub(super) fn markdown_clip_of(&self, state: &EditorState) -> Result<String, String> {
+    fn markdown_clip_of(&self, state: &EditorState) -> Result<String, String> {
+        self.clipped(|p, body| p.markdown_clip(state, body))
+    }
+
+    /// The same for the next paste in this editor, if it can go by that.
+    pub(super) fn own_clip_of(&self, state: &EditorState) -> Option<String> {
+        self.clipped(|p, body| p.own_clip(state, body)).ok()?
+    }
+
+    fn clipped<T>(
+        &self,
+        read: impl FnOnce(&Projection, &Body) -> Result<T, String>,
+    ) -> Result<T, String> {
         if self.native.is_composing() || self.session.composing() {
             return Err(COMPOSING.into());
         }
@@ -26,7 +39,7 @@ impl RichOwner {
         if body.revision.0 != snapshot.revision {
             return Err(STALE.into());
         }
-        self.projection.borrow().markdown_clip(state, &body.body)
+        read(&self.projection.borrow(), &body.body)
     }
 
     pub(super) fn send_markdown_clip(&self) -> Result<(), String> {

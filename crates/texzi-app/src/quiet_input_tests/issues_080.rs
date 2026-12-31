@@ -273,6 +273,11 @@ fn issue_323_the_last_character_of_a_tab_indented_child_can_go() {
             "enter",
             "1. A\n\t1. B\n\t2. \n\t3. |CD\n\t3. E\n2. F",
         ),
+        (
+            "1. A\n\t1. B\n\t2. CD|\n\t3. E\n2. F",
+            "tab",
+            "1. A\n\t1. B\n\t\t1. CD|\n\t3. E\n2. F",
+        ),
     ] {
         keys("323", before, &[(key, after)]);
     }
@@ -448,6 +453,12 @@ fn issue_318_an_item_that_was_not_edited_stays_an_item_for_every_reader() {
         // Only the number 1 can follow text directly.
         ("P|\n1. A\n2. B\n\nQ", "delete", "P|\n\nA\n\n2. B\n\nQ"),
         ("P|\n1. A\n1. B\n\nQ", "delete", "P|\n\nA\n1. B\n\nQ"),
+        // The children of a later item stay its children.
+        (
+            "1. A\n2. |B\n3. C\n   - D\n4. E",
+            "backspace",
+            "1. A\n\n|B\n\n3. C\n   - D\n4. E",
+        ),
     ] {
         keys("318", before, &[(key, after)]);
     }
@@ -532,6 +543,37 @@ fn issue_312_indenting_and_returning_restores_the_numbers_every_time() {
             ("shift+tab", back),
         ],
     );
+    let list = |second: &str| NESTED.replace("   2. ¦", second);
+    let (back, there) = (list("   2. 这是2-2|"), list("      1. 这是2-2|"));
+    keys(
+        "312-loop-nested",
+        &back,
+        &[
+            ("tab", &there),
+            ("shift+tab", &back),
+            ("tab", &there),
+            ("shift+tab", &back),
+        ],
+    );
+}
+
+#[test]
+fn issue_312_two_enters_in_the_middle_make_an_item_and_leave_it() {
+    for (before, item, left) in [
+        (
+            "1. A\n2. B|\n3. C",
+            "1. A\n2. B\n3. |\n3. C",
+            "1. A\n2. B\n|\n3. C",
+        ),
+        ("- A\n- B|\n- C", "- A\n- B\n- |\n- C", "- A\n- B\n|\n- C"),
+        (
+            "- [ ] A\n- [ ] B|\n- [ ] C",
+            "- [ ] A\n- [ ] B\n- [ ] |\n- [ ] C",
+            "- [ ] A\n- [ ] B\n|\n- [ ] C",
+        ),
+    ] {
+        keys("312-twice", before, &[("enter", item), ("enter", left)]);
+    }
 }
 
 #[test]
