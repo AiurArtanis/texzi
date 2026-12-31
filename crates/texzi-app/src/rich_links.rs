@@ -283,39 +283,37 @@ pub(crate) fn resolved_target(
 
 struct CachedLinks {
     doc: Node,
+    /// The language of the hints.
+    language: crate::i18n::Language,
     decorations: DecorationSet,
-    // An explicit link may have no decoration because the source resolver
-    // or the opener rejected it. Either must be consulted on a new root.
-    link_free: bool,
+    /// For each block of the document.
+    blocks: Vec<BlockLinks>,
+}
+
+/// What a block adds, by positions from its own start. A block that stays the
+/// same does not have to be looked through again.
+#[derive(Clone)]
+struct BlockLinks {
+    links: Arc<[Decoration]>,
+    /// The source resolver or the opener did not take an explicit link. Either
+    /// can do so for the next document, and has to be asked again.
+    pending: bool,
 }
 
 impl CachedLinks {
-    /// Automatic detection is confined to one textblock. If no previous
-    /// block contributed even a candidate, no sibling range needs rebasing.
-    fn changed_paragraph<'a>(&self, doc: &'a Node) -> Option<(&'a Node, usize)> {
-        if !self.link_free || doc.child_count() < 2 || doc.child_count() != self.doc.child_count() {
-            return None;
-        }
-        let mut changed = None;
-        let mut pos = 0;
-        for (old, new) in self.doc.content().iter().zip(doc.content().iter()) {
+    /// How many blocks at the start and at the end are still the same.
+    fn unchanged(&self, doc: &Node) -> (usize, usize) {
+        let (old, new) = (self.doc.content(), doc.content());
+        let same = |(old, new): &(&Node, &Node)| {
             #[cfg(test)]
             decoration_tests::compared();
-            if old.ptr_eq(new) {
-                if changed.is_none() {
-                    pos += new.node_size();
-                }
-            } else if changed.is_some()
-                || old.ty().name() != "paragraph"
-                || new.ty().name() != "paragraph"
-                || !new.is_textblock()
-            {
-                return None;
-            } else {
-                changed = Some((new, pos));
-            }
-        }
-        changed
+            old.ptr_eq(new)
+        };
+        let before = old.iter().zip(new.iter()).take_while(same).count();
+        let rest = self.doc.child_count().min(doc.child_count()) - before;
+        let (old, new) = (old.children().iter().rev(), new.children().iter().rev());
+        let behind = old.zip(new).take(rest).take_while(same).count();
+        (before, behind)
     }
 }
 
@@ -334,8 +332,48 @@ fn scan_document(
     marked_source: &MarkedSource<'_>,
     previous: Option<&CachedLinks>,
 ) -> CachedLinks {
+    let count = doc.child_count();
+    let language = crate::i18n::current();
+    let previous = previous.filter(|cache| cache.language == language);
+    let (before, behind) = previous.map_or((0, 0), |cache| cache.unchanged(doc));
+    let mut blocks = Vec::with_capacity(count);
+    let mut decorations = Vec::new();
+    let mut pos = 0;
+    for (i, node) in doc.content().iter().enumerate() {
+        let known = previous.and_then(|cache| match i {
+            _ if i < before => cache.blocks.get(i),
+            _ if i >= count - behind => cache.blocks.get(i + cache.blocks.len() - count),
+            _ => None,
+        });
+        let block = match known.filter(|known| !known.pending) {
+            Some(known) => known.clone(),
+            None => scan_block(doc, node, pos, can_open, marked_source),
+        };
+        decorations.extend(block.links.iter().map(|link| Decoration {
+            from: pos + link.from,
+            to: pos + link.to,
+            ..link.clone()
+        }));
+        blocks.push(block);
+        pos += node.node_size();
+    }
+    CachedLinks {
+        doc: doc.clone(),
+        language,
+        decorations: DecorationSet::create(doc, decorations),
+        blocks,
+    }
+}
+
+fn scan_block(
+    doc: &Node,
+    block: &Node,
+    start: usize,
+    can_open: &dyn Fn(&LinkTarget) -> bool,
+    marked_source: &MarkedSource<'_>,
+) -> BlockLinks {
     let mut result = Vec::new();
-    let mut explicit = false;
+    let mut pending = false;
     let mut add = |target: LinkTarget| {
         let title = target
             .title
@@ -356,8 +394,8 @@ fn scan_document(
             attrs.push(("class".into(), Value::from(LINK_CLASS)));
         }
         result.push(Decoration::inline(
-            target.range.start,
-            target.range.end,
+            target.range.start - start,
+            target.range.end - start,
             attrs.into_iter().collect(),
         ));
     };
@@ -373,16 +411,20 @@ fn scan_document(
             for child in node.content().iter() {
                 let end = at + child.node_size();
                 if child.marks().iter().any(|mark| mark.ty.name() == "link") {
-                    explicit = true;
                     let mut next = at;
                     while next < end {
                         let Some(target) = resolved_target(doc, next, marked_source) else {
+                            pending = true;
                             break;
                         };
                         let past = target.range.end;
-                        if target.range.start == next && target.label.is_some() && can_open(&target)
-                        {
-                            add(target);
+                        if target.range.start == next && target.label.is_some() {
+                            if can_open(&target) {
+                                add(target);
+                            } else {
+                                // An address that nothing opens stays one.
+                                pending |= target.address().is_ok();
+                            }
                         }
                         next = past;
                     }
@@ -393,15 +435,12 @@ fn scan_document(
         }
         true
     };
-    if let Some((node, pos)) = previous.and_then(|cache| cache.changed_paragraph(doc)) {
-        visit(node, pos);
-    } else {
-        doc.descendants(&mut |node, pos, _, _| visit(node, pos));
+    if visit(block, start) {
+        block.descendants(&mut |node, pos, _, _| visit(node, start + 1 + pos));
     }
-    CachedLinks {
-        doc: doc.clone(),
-        link_free: !explicit && result.is_empty(),
-        decorations: DecorationSet::create(doc, result),
+    BlockLinks {
+        links: result.into(),
+        pending,
     }
 }
 

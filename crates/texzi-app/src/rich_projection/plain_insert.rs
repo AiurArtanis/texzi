@@ -219,6 +219,7 @@ fn rebuilt(
         footnote_index: Default::default(),
         resources: Default::default(),
         authored_resources: Default::default(),
+        link_names: Default::default(),
         literal_footnotes,
         unbound_atoms: Vec::new(),
         pending_break: None,

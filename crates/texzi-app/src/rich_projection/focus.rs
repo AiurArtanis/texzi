@@ -14,6 +14,18 @@ use texzi_markdown::edit::{
 /// edit and the text is laid out in parts (#129).
 const LONG_PLAIN_TEXT: usize = 1 << 16;
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes were read to find places.
+    pub(crate) static PLACE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn fragment(text: &str) -> Option<Document<'_>> {
+    #[cfg(test)]
+    PLACE_BYTES.set(PLACE_BYTES.get() + text.len());
+    Document::fragment(text).ok()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
     /// The text of one leaf, one range per physical line, without the
@@ -454,7 +466,7 @@ impl Projection {
         }
         let start = line_start(source, block.source.start);
         let raw = source.get(start..line_end(source, block.source.end))?;
-        let doc = Document::fragment(raw).ok()?;
+        let doc = fragment(raw)?;
         let Spot::Leaf(leaf) = doc.spot(at.checked_sub(start)?)? else {
             return None;
         };
@@ -561,8 +573,12 @@ impl Projection {
         if block.node.ty().name() == "table" {
             return self.cell_display(at, start, line.max(start)..end, low, high);
         }
-        let doc =
-            Document::fragment(source.get(start..line_end(source, block.source.end))?).ok()?;
+        if block.node.ty().name() == "paragraph"
+            && is_long_plain_text(source, start..end, &block.node)
+        {
+            return None;
+        }
+        let doc = fragment(source.get(start..line_end(source, block.source.end))?)?;
         let spot = doc.spot(low - start)?;
         if doc.spot(high - start) != Some(spot) {
             return None;
@@ -641,7 +657,7 @@ impl Projection {
             own = text.len();
             text.push_str(source.get(row.clone())?);
         }
-        let doc = Document::fragment(&text).ok()?;
+        let doc = fragment(&text)?;
         let place = own + low - row.start;
         let Spot::Leaf(leaf) = doc.spot(place)? else {
             return None;
@@ -778,15 +794,9 @@ impl Projection {
         {
             return None;
         }
-        if size > LONG_PLAIN_TEXT
-            && matches!(kind, Kind::Paragraph)
+        if matches!(kind, Kind::Paragraph)
             && lines.len() == 1
-            && old.child_count() == 1
-            && old.child(0).marks().is_empty()
-            && old
-                .child(0)
-                .text()
-                .is_some_and(|text| source[first.clone()].trim_end() == text.trim_end())
+            && is_long_plain_text(source, first.clone(), old)
         {
             return None;
         }
@@ -909,6 +919,12 @@ impl Projection {
     fn blank_display(&self, at: usize, rows: &[usize]) -> Option<Display> {
         let source = self.source.as_str();
         let line = line_start(source, at)..line_end(source, at);
+        if !source[line.clone()]
+            .trim_matches([' ', '\t', '>'])
+            .is_empty()
+        {
+            return None;
+        }
         // Only the blocks around the line decide; parse no more than those.
         // The ordinary rows of blank lines are among them, without a source.
         let mut after = self
@@ -943,7 +959,7 @@ impl Projection {
                 .get(after)
                 .map_or(source.len(), |block| line_end(source, block.source.end)),
         };
-        let doc = Document::fragment(source.get(from..to)?).ok()?;
+        let doc = fragment(source.get(from..to)?)?;
         let gap = Gap::at(&doc, at - from)?;
         let first = self.blocks[..after]
             .iter()
@@ -1283,6 +1299,7 @@ fn blank(block: &Block) -> Block {
         list_item_offsets: Default::default(),
         list_empty_offsets: None,
         table_cells: Default::default(),
+        links: Default::default(),
     }
 }
 
@@ -1497,6 +1514,17 @@ fn spelled(
         },
         syntax,
     ))
+}
+
+/// Text of one line that is written as it is shown, and so long that a second
+/// copy of it for every key would be felt.
+fn is_long_plain_text(source: &str, line: Range<usize>, shown: &Node) -> bool {
+    shown.content().size() > LONG_PLAIN_TEXT
+        && shown.child_count() == 1
+        && shown.child(0).marks().is_empty()
+        && shown.child(0).text().is_some_and(|text| {
+            !text.contains('\n') && source[line].trim_matches([' ', '\t']) == text.trim_end()
+        })
 }
 
 /// A block whose positions in `old` are spelled out as `added` new ones.

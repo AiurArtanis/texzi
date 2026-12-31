@@ -91,14 +91,16 @@ fn last_host_letter_across_marks_and_neighbor_utf16_shift_match_full_scan() {
     let (moved, rescan, _) = observe(&live, &shifted);
     assert_eq!(moved, observe(&links(), &shifted).0);
     assert_eq!(moved.find(None, None)[0].from, start + 2);
-    assert_eq!(rescan.nodes, 3);
+    // A link keeps its place in a block that only moved.
+    assert_eq!(rescan.nodes, 1);
     assert_eq!(observe(&live, &shifted).1, Work::default());
     assert_eq!(
         work,
         Work {
             nodes: 1,
             bytes: 9,
-            pairs: 3
+            // The changed one from both sides.
+            pairs: 4
         }
     );
 }
@@ -153,7 +155,8 @@ fn a_second_changed_sibling_structure_or_view_cannot_reuse_a_negative_result() {
     split.split(2, 1, None).unwrap();
     let split = mid.apply(split).unwrap();
     let (current, work, _) = observe(&right, &split);
-    assert_eq!(work.nodes, 3);
+    // The two halves; the paragraph below did not change.
+    assert_eq!(work.nodes, 2);
     assert_eq!(current, observe(&links(), &split).0);
 }
 

@@ -4,7 +4,7 @@
 //! samples, keeps every round and compares two builds. The short test guards the
 //! counts, which are the same on every machine.
 use super::*;
-use crate::rich_projection::{FULL_PARSE_COUNT, local_parse::FOLLOWED};
+use crate::rich_projection::{FULL_PARSE_COUNT, focus::PLACE_BYTES, local_parse::FOLLOWED};
 use nsh_core::{
     AttachmentAlignments, AttributedText, EventPayload, PayloadValue, TextEngine, TextLayout,
     TextLine, ViewKind,
@@ -74,7 +74,9 @@ impl TextEngine for WorkEngine {
 /// partial ones.
 fn reads() -> [usize; 3] {
     let (count, bytes) = FOLLOWED.get();
-    [FULL_PARSE_COUNT.get(), count, bytes]
+    // Finding the links of a text can read all of it as well.
+    let (links, forms) = crate::rich_projection::Projection::link_parse_counts();
+    [FULL_PARSE_COUNT.get() + links + forms, count, bytes]
 }
 
 #[derive(Clone)]
@@ -446,7 +448,10 @@ fn measure_editing_work() {
 
 #[test]
 fn a_key_in_a_long_text_reads_and_shapes_only_its_neighbourhood() {
-    let paragraph = |i: usize| format!("第 {i} 段 **粗体** and {}\n\n", "x".repeat(40));
+    let paragraph = |i: usize| {
+        let link = if i % 3 == 0 { "[链接](other.md)" } else { "" };
+        format!("第 {i} 段 **粗体** and {} {link}\n\n", "x".repeat(40))
+    };
     let text: String = (0..600).map(paragraph).collect();
     for near in [0, 300, 599] {
         let start = text.find(&format!("第 {near} 段")).unwrap();
@@ -516,6 +521,7 @@ fn a_key_in_a_very_long_paragraph_stays_a_local_edit() {
         "Above\n\n{}\n\nBelow\n",
         "word and more ".repeat(6_000).trim_end()
     );
+    PLACE_BYTES.set(0);
     let work = measure(Case {
         at: text.len() / 2 + 1,
         text,
@@ -536,4 +542,7 @@ fn a_key_in_a_very_long_paragraph_stays_a_local_edit() {
         );
         assert!(round.shaped.laid_out < 12, "{context}");
     }
+    // Neither does the caret's place need one.
+    let bytes = PLACE_BYTES.get();
+    assert!(bytes < 1_000, "{bytes}");
 }

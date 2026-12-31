@@ -450,6 +450,9 @@ fn table_chains(seeds: std::ops::Range<u64>) -> (usize, usize) {
             let (count, bytes) = followed(|| {
                 current = current.follow(text, Vec::new(), None).unwrap();
             });
+            for block in current.blocks.iter().filter(|block| !block.opaque) {
+                current.block_links(block);
+            }
             short += usize::from(count == 1 && bytes * 2 < current.source.len());
             total += 1;
         }
@@ -479,6 +482,10 @@ fn chains(seeds: std::ops::Range<u64>) -> (usize, usize) {
             for _ in 0..6 {
                 let text = edited(&mut dice, &current.source);
                 current = current.follow(text, Vec::new(), None).unwrap();
+                // Each block compares its links with those of the whole text.
+                for block in current.blocks.iter().filter(|block| !block.opaque) {
+                    current.block_links(block);
+                }
                 total += 1;
             }
         }

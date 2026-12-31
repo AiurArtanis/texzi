@@ -19,6 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod authored_gap_tests;
 mod block_deletion;
 mod block_handles;
+mod block_links;
 mod block_styles;
 mod code_actions;
 mod comparison;
@@ -112,6 +113,7 @@ pub struct Block {
     list_item_offsets: ListItemOffsetCache,
     list_empty_offsets: Option<Arc<[(usize, usize)]>>,
     table_cells: OnceLock<Arc<[table_rows::EmptyCell]>>,
+    links: block_links::Cache,
 }
 impl Block {
     pub(crate) fn unique_text_source(&self, relative: usize) -> Option<usize> {
@@ -177,6 +179,7 @@ pub struct Projection {
     footnote_index: OnceCell<texzi_markdown::references::FootnoteIndex>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
     authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
+    link_names: OnceCell<block_links::Names>,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
     // Only while verifying a transaction which still contains note atoms
@@ -1144,6 +1147,7 @@ impl Projection {
                     list_item_offsets: Default::default(),
                     list_empty_offsets: None,
                     table_cells: Default::default(),
+                    links: Default::default(),
                 });
                 continue;
             }
@@ -1269,6 +1273,7 @@ impl Projection {
                 list_item_offsets: Default::default(),
                 list_empty_offsets: None,
                 table_cells: Default::default(),
+                links: Default::default(),
                 node,
                 opaque,
                 frontmatter: None,
@@ -1345,6 +1350,7 @@ impl Projection {
                 list_item_offsets: Default::default(),
                 list_empty_offsets: None,
                 table_cells: Default::default(),
+                links: Default::default(),
             });
         }
         list_items::index_empty_items(&mut blocks, &source, &tree);
@@ -1386,6 +1392,7 @@ impl Projection {
             footnote_index: Default::default(),
             resources: OnceCell::new(),
             authored_resources: Default::default(),
+            link_names: Default::default(),
             literal_footnotes,
             unbound_atoms,
             pending_break,
@@ -1577,6 +1584,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
         list_item_offsets: Default::default(),
         list_empty_offsets: None,
         table_cells: Default::default(),
+        links: Default::default(),
     })
 }
 
