@@ -228,7 +228,7 @@ pub fn definition(id: &str) -> &'static Value {
             json!({
                 "id": TAB_DISPLAY_WIDTH, "category": "编辑器",
                 "name": "Tab 显示宽度",
-                "description": "按 1、2 或 4 列显示制表符。不会修改文本或调整输入缩进。",
+                "description": "按 1、2 或 4 列显示制表符，富文本列表每级的缩进也按它。不会改写已有文本。",
                 "type": "enum",
                 "options": options,
                 "default": 2,

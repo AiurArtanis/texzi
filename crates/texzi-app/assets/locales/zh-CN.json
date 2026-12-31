@@ -1146,7 +1146,7 @@
   "setting.editor.minimap.name": "组内大纲与缩略图",
   "setting.editor.minimap.option.left": "左侧",
   "setting.editor.minimap.option.right": "右侧",
-  "setting.editor.tabDisplayWidth.description": "按 1、2 或 4 列显示制表符。不会修改文本或调整输入缩进。",
+  "setting.editor.tabDisplayWidth.description": "按 1、2 或 4 列显示制表符，富文本列表每级的缩进也按它。不会改写已有文本。",
   "setting.editor.tabDisplayWidth.name": "Tab 显示宽度",
   "setting.editor.wordWrap.code.description": "控制其他语法高亮语言的软换行。极长行保护可以临时关闭并给出状态提示。",
   "setting.editor.wordWrap.code.name": "代码自动换行",

@@ -11,7 +11,12 @@ pub(super) fn classes(shell: &Shell, doc: &Document, size: f32, zen: bool) -> Ri
         .map(|value| SharedString::from(value.to_owned()));
     let spacing = shell.preference(settings::LIST_SPACING);
     let numbered = shell.preference(settings::HEADING_NUMBERS) == true;
-    apply_rhythm(&mut classes, size, spacing.as_str().unwrap_or("moderate"));
+    apply_rhythm(
+        &mut classes,
+        size,
+        spacing.as_str().unwrap_or("moderate"),
+        shell.tab_display_width(),
+    );
     if (numbered || spacing != "loose")
         && let Some(snapshot) = doc.source.body_snapshot()
     {
@@ -28,7 +33,7 @@ pub(super) fn classes(shell: &Shell, doc: &Document, size: f32, zen: bool) -> Ri
     classes
 }
 
-fn apply_rhythm(classes: &mut RichEditorClasses, size: f32, spacing: &str) {
+fn apply_rhythm(classes: &mut RichEditorClasses, size: f32, spacing: &str, tab: u32) {
     let (leading, item, nested, paragraph) = match spacing {
         "compact" => (1.38, 3., 4., 8.),
         "loose" => (1.65, 10., 10., 12.),
@@ -54,10 +59,16 @@ fn apply_rhythm(classes: &mut RichEditorClasses, size: f32, spacing: &str) {
         contexts.insert("documentParagraph".into(), gap("mb", paragraph));
         contexts.insert(
             "nestedList".into(),
-            format!("{} {} mb-0", gap("pl", 20.), gap("mt", nested)),
+            format!("{} {} mb-0", gap("pl", list_step(tab)), gap("mt", nested)),
         );
         contexts.insert("subsequentListParagraph".into(), gap("mt", paragraph));
     }
+}
+
+/// How far a list is indented in another one, by the display width of a tab
+/// (#349): 20, 26 and 38 for 1, 2 and 4. There is always room for the marker.
+fn list_step(tab: u32) -> f32 {
+    14. + 6. * tab as f32
 }
 
 /// Count siblings of the actual parent. Skipped levels never synthesize ancestors.

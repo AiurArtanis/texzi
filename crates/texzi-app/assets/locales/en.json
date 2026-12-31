@@ -1146,7 +1146,7 @@
   "setting.editor.minimap.name": "Outline and minimap",
   "setting.editor.minimap.option.left": "Left",
   "setting.editor.minimap.option.right": "Right",
-  "setting.editor.tabDisplayWidth.description": "Display tab stops every 1, 2 or 4 columns. Text and indentation rules stay unchanged.",
+  "setting.editor.tabDisplayWidth.description": "Show tab stops every 1, 2 or 4 columns, and indent each level of a rich list to match. Existing text is never rewritten.",
   "setting.editor.tabDisplayWidth.name": "Tab display width",
   "setting.editor.wordWrap.code.description": "Soft-wrap other syntax-highlighted languages. Very long lines can temporarily disable wrapping.",
   "setting.editor.wordWrap.code.name": "Wrap code",

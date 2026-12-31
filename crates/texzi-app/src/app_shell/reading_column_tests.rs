@@ -763,6 +763,15 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
         assert!(prefs.apply(settings::LIST_SPACING, None, Some("compact".into())))
     });
     let compact = measure_layout(&mut core);
+    // One level is as wide as the setting says, at once (#349).
+    for (tab, step) in [(1, 20.), (4, 38.), (2, 26.)] {
+        let prefs = shell.settings.clone();
+        inspect(&mut core, move || {
+            assert!(prefs.apply(settings::TAB_DISPLAY_WIDTH, None, Some(tab.into())))
+        });
+        let indent = measure_layout(&mut core)[5];
+        assert!((indent - step * 1.5).abs() <= 0.5, "{tab}: {indent}");
+    }
     assert!(compact[0] < enlarged[0] && compact[1] < enlarged[1] && compact[2] < enlarged[2]);
     assert_eq!(compact[5], enlarged[5]);
     assert!(
@@ -791,7 +800,7 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
             "nested list left indent",
         ]
         .into_iter()
-        .zip(actual.into_iter().zip([5.0, 11.0, 6.0, 0.0, 11.0, 20.0]))
+        .zip(actual.into_iter().zip([5.0, 11.0, 6.0, 0.0, 11.0, 26.0]))
         {
             assert!(
                 (actual - expected * scale).abs() <= 0.5,
