@@ -109,31 +109,55 @@ fn mounted(
 }
 
 fn until_picture(core: &mut TestCore) -> (NodeId, NodeId) {
+    picture_and_items(core).0
+}
+
+fn picture_and_items(core: &mut TestCore) -> ((NodeId, NodeId), Vec<MountItem>) {
     let (mut stage, mut picture) = (None, None);
+    let mut items = Vec::new();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        settle_layout(core, |m| match m {
-            MountItem::ViewProps { id, props }
-                if props.test_id.as_deref() == Some("texzi.viewer.stage") =>
-            {
-                stage = Some(id)
+        settle_layout(core, |m| {
+            match &m {
+                MountItem::ViewProps { id, props }
+                    if props.test_id.as_deref() == Some("texzi.viewer.stage") =>
+                {
+                    stage = Some(*id)
+                }
+                MountItem::Image {
+                    id,
+                    source: Some(src),
+                    ..
+                } if src.data.as_ref().is_some_and(|d| d.rgba().is_some()) => picture = Some(*id),
+                _ => {}
             }
-            MountItem::Image {
-                id,
-                source: Some(src),
-                ..
-            } if src.data.as_ref().is_some_and(|d| d.rgba().is_some()) => picture = Some(id),
-            _ => {}
+            items.push(m);
         });
         if let (Some(stage), Some(pic)) = (stage, picture) {
-            return (stage, pic);
+            return ((stage, pic), items);
         }
         std::thread::sleep(Duration::from_millis(15));
     }
     panic!("no preview {stage:?}/{picture:?}")
 }
 
-fn zoom_and_restore(core: &mut TestCore, stage: NodeId, pic: NodeId) {
+/// The control of the picture that shows all of it.
+fn fit_control(core: &mut TestCore, items: &[MountItem]) -> NodeId {
+    let fit = inspect(core, || tr("viewer.fit"));
+    let controls = items.iter().filter_map(|item| match item {
+        MountItem::ViewProps { id, props }
+            if props.accessibility.label.as_deref() == Some(fit)
+                && props.accessibility.role == nsh_core::AccessibilityRole::Button =>
+        {
+            Some(*id)
+        }
+        _ => None,
+    });
+    controls.last().expect("a control that fits the picture")
+}
+
+/// `fit` is for a picture in the text, where a second press opens its source.
+fn zoom_and_restore(core: &mut TestCore, stage: NodeId, pic: NodeId, fit: Option<NodeId>) {
     let view = core.measure(stage).unwrap();
     let original = core.measure(pic).unwrap().frame;
     assert!(original.size.width.0 > 1. && original.size.height.0 > 1.);
@@ -151,16 +175,17 @@ fn zoom_and_restore(core: &mut TestCore, stage: NodeId, pic: NodeId) {
     let before = (position.x.0 - original.origin.x.0) / original.size.width.0;
     let after = (position.x.0 - larger.origin.x.0) / larger.size.width.0;
     assert!((before - after).abs() < 0.01);
-    assert!(core.component_event(
-        stage,
-        EventKind::Press,
-        &EventPayload::Press(nsh_core::PressEvent {
-            position,
-            page_position: view.page + position,
-            modifiers: Default::default(),
-            clicks: 2,
-        })
-    ));
+    let twice = EventPayload::Press(nsh_core::PressEvent {
+        position,
+        page_position: view.page + position,
+        modifiers: Default::default(),
+        clicks: 2,
+    });
+    let (target, press) = match fit {
+        Some(fit) => (fit, EventPayload::None),
+        None => (stage, twice),
+    };
+    assert!(core.component_event(target, EventKind::Press, &press));
     settle_layout(core, |_| {});
     assert_eq!(core.measure(pic).unwrap().frame, original);
 }
@@ -197,7 +222,7 @@ fn replacing_a_preview_never_edits_the_note_and_explicit_link_is_one_undo() {
                 }
             });
             let (stage, pic) = until_picture(core);
-            zoom_and_restore(core, stage, pic);
+            zoom_and_restore(core, stage, pic, None);
             let a = s.clone();
             let copy = decode::load(&valid).unwrap().0;
             inspect(core, move || {
@@ -205,7 +230,7 @@ fn replacing_a_preview_never_edits_the_note_and_explicit_link_is_one_undo() {
             });
             let (full_stage, full_pic) = until_picture(core);
             assert_ne!(full_stage, stage);
-            zoom_and_restore(core, full_stage, full_pic);
+            zoom_and_restore(core, full_stage, full_pic, None);
             let a = s.clone();
             inspect(core, move || {
                 assert!(a.viewer.expanded());
@@ -297,7 +322,8 @@ fn embedded_diagram_drag_moves_the_zoomed_image_without_selecting_prose() {
         "前面的正文\n\n~~~mermaid\nflowchart LR\n A[开始] --> B[完成]\n~~~\n\n后面的正文\n";
     fs::write(&path, source).unwrap();
     mounted(path.clone(), true, false, |core, s, _| {
-        let (stage, pic) = until_picture(core);
+        let ((stage, pic), items) = picture_and_items(core);
+        let fit = fit_control(core, &items);
         let view = core.measure(stage).unwrap();
         let original = core.measure(pic).unwrap().frame;
         let position = point(view.frame.size.width * 0.4, view.frame.size.height * 0.5);
@@ -373,16 +399,8 @@ fn embedded_diagram_drag_moves_the_zoomed_image_without_selecting_prose() {
             );
             assert_eq!(snapshot(core), before);
         }
-        assert!(core.component_event(
-            stage,
-            EventKind::Press,
-            &EventPayload::Press(nsh_core::PressEvent {
-                position,
-                page_position: view.page + position,
-                modifiers: Default::default(),
-                clicks: 2,
-            })
-        ));
+        // A second press opens the source (#330), so the control shows all of it.
+        assert!(core.component_event(fit, EventKind::Press, &EventPayload::None));
         settle_layout(core, |_| {});
         assert_eq!(core.measure(pic).unwrap().frame, original);
         assert_eq!(snapshot(core), before);
@@ -405,8 +423,9 @@ fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
         let source = format!("{prefix}{fence}\n\n后文\n");
         fs::write(&path, &source).unwrap();
         mounted(path.clone(), true, dark, |core, s, _| {
-            let (stage, pic) = until_picture(core);
-            zoom_and_restore(core, stage, pic);
+            let ((stage, pic), items) = picture_and_items(core);
+            let fit = fit_control(core, &items);
+            zoom_and_restore(core, stage, pic, Some(fit));
             let expected = source.clone();
             let fence = fence.replace("\r\n", "\n");
             let start = prefix.replace("\r\n", "\n").len();
@@ -451,6 +470,247 @@ fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
         });
         assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// C06, #330. The first press selects the diagram. Enter, a second press and
+/// the button open its source, and its size has the wheel and the controls.
+#[test]
+fn a_press_selects_a_diagram_and_the_next_step_opens_its_source() {
+    use nsh_core::{PayloadValue, ROOT_ID, keymap::Keystroke};
+
+    let root = sample_dir();
+    let path = root.join("object.md");
+    let body = "flowchart LR\n A[开始] --> B[完成]";
+    let fence = format!("~~~mermaid\n{body}\n~~~");
+    let source = format!("前文\n\n{fence}\n\n后文");
+    let start = source.find(&fence).unwrap();
+    let (range, first) = (start..start + fence.len(), start + "~~~mermaid\n".len());
+    fs::write(&path, &source).unwrap();
+    mounted(path.clone(), true, false, |core, s, initial| {
+        let (seen, mut items) = picture_and_items(core);
+        // The card is made anew when the source opens or closes.
+        let seen = Cell::new(seen);
+        let settle = |core: &mut TestCore, items: &mut Vec<MountItem>| {
+            settle_layout(core, |item| {
+                let (stage, picture) = seen.get();
+                match &item {
+                    MountItem::ViewProps { id, props }
+                        if props.test_id.as_deref() == Some("texzi.viewer.stage") =>
+                    {
+                        seen.set((*id, picture))
+                    }
+                    MountItem::Image {
+                        id,
+                        source: Some(src),
+                        ..
+                    } if src.data.as_ref().is_some_and(|d| d.rgba().is_some()) => {
+                        seen.set((stage, *id))
+                    }
+                    _ => {}
+                }
+                items.push(item);
+            });
+        };
+        let input = initial.iter().find_map(|item| match item {
+            MountItem::Create {
+                id,
+                kind: nsh_core::ViewKind::Input,
+            } => Some(*id),
+            _ => None,
+        });
+        assert!(core.component_event(input.unwrap(), EventKind::Focus, &EventPayload::None));
+        settle(core, &mut items);
+        let keys = items.iter().rev().find_map(|item| match item {
+            MountItem::Keymap(keys) => Some(keys.clone()),
+            _ => None,
+        });
+        let keys = keys.expect("the keys of the focused editor");
+        let shell = s.clone();
+        let doc = inspect(core, move || shell.current().unwrap());
+        // Whether an object is selected, where, and what its block shows.
+        let look = |core: &mut TestCore| {
+            let (doc, source) = (doc.clone(), source.clone());
+            inspect(core, move || {
+                let state = doc.gate.session().state();
+                let rich = doc.gate.selection_view().snapshot().unwrap();
+                assert_eq!(doc.source.text().unwrap(), source);
+                assert_eq!(rich.revision, 0);
+                assert_eq!(doc.gate.status.get_untracked(), "");
+                (
+                    state.selection().as_node().is_some(),
+                    rich.selections.ranges[0],
+                    state.doc().child(1).text_content(),
+                )
+            })
+        };
+        let items = RefCell::new(items);
+        let press = |core: &mut TestCore, clicks: u32| {
+            for clicks in 1..=clicks {
+                let stage = seen.get().0;
+                let position = point(px(40.), px(40.));
+                let press = nsh_core::PressEvent {
+                    position,
+                    page_position: core.measure(stage).unwrap().page + position,
+                    modifiers: Default::default(),
+                    clicks,
+                };
+                assert!(core.component_event(stage, EventKind::Press, &EventPayload::Press(press)));
+                settle(core, &mut items.borrow_mut());
+            }
+        };
+        let key = |core: &mut TestCore, key: &str| {
+            let stroke = Keystroke::parse_with(key, false).unwrap();
+            let command = keys.find(stroke, true, false);
+            let command = command.fired().unwrap_or_else(|| panic!("no key {key}"));
+            let command = EventPayload::Value(PayloadValue::Number(command as f64));
+            assert!(core.component_event(ROOT_ID, EventKind::KeyCommand, &command));
+            settle(core, &mut items.borrow_mut());
+        };
+        let selected = (true, (range.start, range.end), body.to_owned());
+        let open = (false, (first, first), fence.clone());
+        let picture = core.measure(seen.get().1).unwrap().frame.size;
+
+        press(core, 1);
+        assert_eq!(look(core), selected);
+        key(core, "enter");
+        assert_eq!(look(core), open);
+        // The picture below the open source is only a preview.
+        press(core, 2);
+        assert_eq!(look(core), open);
+        key(core, "escape");
+        assert_eq!(look(core).2, body);
+        press(core, 2);
+        assert_eq!(look(core), open);
+        key(core, "escape");
+
+        // The size of the picture is not touched by any of this.
+        assert_eq!(core.measure(seen.get().1).unwrap().frame.size, picture);
+        let at = point(px(40.), px(40.));
+        let wheel = nsh_core::WheelEvent::new(
+            at,
+            core.measure(seen.get().0).unwrap().page + at,
+            nsh_core::WheelDelta::Lines(point(0., -3.)),
+            Default::default(),
+        );
+        assert!(core.component_event(seen.get().0, EventKind::Wheel, &EventPayload::Wheel(wheel)));
+        settle_layout(core, |_| {});
+        let larger = core.measure(seen.get().1).unwrap().frame.size;
+        assert!(larger.width > picture.width);
+        press(core, 1);
+        assert_eq!(look(core), selected);
+        assert_eq!(core.measure(seen.get().1).unwrap().frame.size, larger);
+        let fit = fit_control(core, &items.borrow());
+        assert!(core.component_event(fit, EventKind::Press, &EventPayload::None));
+        settle_layout(core, |_| {});
+        assert_eq!(core.measure(seen.get().1).unwrap().frame.size, picture);
+        assert_eq!(look(core), selected);
+
+        // A press that is older than the text, or meant for another block, and
+        // one while an input method composes do nothing.
+        let (d, r) = (doc.clone(), range.clone());
+        inspect(core, move || {
+            for (revision, range) in [(1, r.clone()), (0, 0..6), (0, r.start..r.end - 1)] {
+                assert!(d.gate.select_diagram(revision, range.clone()).is_err());
+                assert!(d.gate.edit_mermaid_block(revision, range).is_err());
+            }
+        });
+        key(core, "left");
+        assert!(!look(core).0);
+        let input = input.unwrap();
+        let compose = |core: &mut TestCore, on: bool| {
+            let state = vec![
+                ("composing", PayloadValue::Bool(on)),
+                ("text", PayloadValue::Str("zhong".into())),
+            ];
+            let state = EventPayload::Map(state);
+            assert!(core.component_event(input, EventKind::CompositionChange, &state));
+            settle_layout(core, |_| {});
+        };
+        let before = look(core);
+        compose(core, true);
+        press(core, 2);
+        let d = doc.clone();
+        inspect(core, move || {
+            assert!(d.gate.status.get_untracked().contains("组合"));
+            d.gate.status.set(String::new());
+        });
+        assert_eq!(look(core), before);
+        compose(core, false);
+        press(core, 1);
+        assert_eq!(look(core), selected);
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// C11. A diagram that comes to the place of a deleted one has no picture yet.
+#[test]
+fn a_new_diagram_never_shows_the_picture_of_the_one_before_it() {
+    let root = sample_dir();
+    let path = root.join("other.md");
+    let good = "~~~mermaid\nflowchart LR\n A --> B\n~~~";
+    let wrong = "~~~mermaid\nflowchart LR\n C -->[\n~~~";
+    fs::write(&path, format!("前文\n\n{good}\n\n后文")).unwrap();
+    mounted(path.clone(), true, false, |core, s, _| {
+        until_picture(core);
+        let doc = inspect(core, move || s.current().unwrap());
+        let write = |core: &mut TestCore, from: &'static str, to: &'static str| {
+            let doc = doc.clone();
+            inspect(core, move || {
+                let source = doc.source.sibling_source().unwrap();
+                let now = source.snapshot().unwrap();
+                let at = now.rope.to_string().find(from).unwrap();
+                let after = nsh_base::editor::ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(0, 0)],
+                };
+                let edits = vec![(at..at + from.len(), to.into())];
+                let kind = texzi_document::InputKind::Structural;
+                source
+                    .edit_scoped(now.revision, now.view_epoch, edits, after, kind)
+                    .unwrap();
+                source.notify();
+            });
+        };
+        let invalid = inspect(core, || tr("viewer.invalid"));
+        // What the card has when it says what is wrong with the text.
+        let watch = |core: &mut TestCore| {
+            let (mut kept, mut said) = (false, false);
+            let start = Instant::now();
+            while !said && start.elapsed() < Duration::from_secs(5) {
+                settle_layout(core, |item| match item {
+                    MountItem::ViewProps { props, .. }
+                        if props.test_id.as_deref() == Some("texzi.mermaid.kept") =>
+                    {
+                        kept = true;
+                    }
+                    MountItem::Text { text, .. } if text.text.contains(invalid) => said = true,
+                    _ => {}
+                });
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(said);
+            kept
+        };
+        // A mistake in the diagram itself keeps the picture.
+        write(core, "A --> B", "A -->[");
+        assert!(watch(core));
+        write(core, "A -->[", "A --> B");
+        until_picture(core);
+        // Deleted, and another one begins at the same byte.
+        write(core, "~~~mermaid\nflowchart LR\n A --> B\n~~~\n\n", "");
+        settle_layout(core, |_| {});
+        write(
+            core,
+            "后文",
+            "~~~mermaid\nflowchart LR\n C -->[\n~~~\n\n后文",
+        );
+        assert!(!watch(core));
+        let d = doc.clone();
+        let expected = format!("前文\n\n{wrong}\n\n后文");
+        inspect(core, move || assert_eq!(d.source.text().unwrap(), expected));
+    });
     fs::remove_dir_all(root).unwrap();
 }
 

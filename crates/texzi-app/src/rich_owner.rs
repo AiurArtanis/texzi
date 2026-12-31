@@ -2,6 +2,7 @@
 mod block_actions;
 pub(crate) use block_actions::RichBlockAction;
 mod copy_markdown;
+mod diagrams;
 pub(crate) use copy_markdown::ID as COPY_MARKDOWN;
 mod equations;
 mod find;
@@ -12,6 +13,7 @@ mod footnotes;
 #[cfg(all(test, windows))]
 pub(crate) use footnotes::activate_test_reference;
 mod live;
+pub(crate) use diagrams::is_diagram;
 pub(crate) use live::RowOffer;
 mod live_marks;
 mod paragraph_drop;
@@ -95,6 +97,8 @@ pub struct RichOwner {
     live: live::Live,
     /// What the shell has to offer for the table row at the caret, once.
     row_offer: Signal<Option<RowOffer>>,
+    /// Pictures of diagrams are drawn, and make objects of them.
+    diagrams: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
@@ -247,6 +251,7 @@ impl RichOwner {
         plugins.push(wiki::plugin(id));
         plugins.push(tags::plugin(id));
         plugins.push(live_marks::plugin(id));
+        plugins.push(diagrams::plugin(id));
         plugins.push(quiet_edit::plugin(id));
         plugins.push(quiet_clipboard::plugin(id));
         plugins.extend(m.plugins_for_external_history());
@@ -281,6 +286,7 @@ impl RichOwner {
             tab_width: Cell::new(2),
             live: live::Live::default(),
             row_offer: signal(None),
+            diagrams: Cell::new(false),
             slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),
@@ -618,6 +624,7 @@ impl RichOwner {
         let pointer = tr
             .get_meta("pointer")
             .is_some_and(|value| value.as_bool() == Some(true));
+        let tr = self.select_diagram_first(tr, pointer);
         if pointer {
             if session.composing() {
                 // The composed text belongs to the place where it was begun.
@@ -808,7 +815,8 @@ impl RichOwner {
                 applied.push(conversion);
             }
             projected.carry_generated_spaces(&p, &edits);
-            projected.keep_opened(&p);
+            p.note_selected(&current.selections);
+            projected.keep_places(&p);
             let input_caret = edited_caret(&projected, &next, &edits, self.engaged());
             let mut after = source_selection(&projected, next.selection(), |pos| {
                 input_caret.or_else(|| projected.source_position(pos))
@@ -1599,6 +1607,7 @@ pub struct ModeGate {
     auto_cjk_spacing: Cell<bool>,
     tab_width: Cell<usize>,
     live_source: Cell<bool>,
+    diagrams: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
     pdf_document_path: Cell<Option<Signal<Option<std::path::PathBuf>>>>,
     source: Rc<NativeView>,
@@ -1686,6 +1695,7 @@ impl ModeGate {
             auto_cjk_spacing: Cell::new(false),
             tab_width: Cell::new(2),
             live_source: Cell::new(false),
+            diagrams: Cell::new(false),
             slash_trigger: Cell::new(SlashTrigger::default()),
             source,
             rich,
@@ -2049,67 +2059,50 @@ impl ModeGate {
         }
     }
     pub fn edit_raw_block(&self, action: &RawBlockAction) -> Result<(), String> {
-        self.edit_source_range(action.revision, action.source.clone(), false, |b| {
-            b.has_source_action()
-        })
+        self.view_of_block(action.revision, &action.source, |b| b.has_source_action())?;
+        self.edit_block_in_source(action.revision, action.source.clone())
     }
-    /// The source of a diagram opens in its place, above the preview.
-    pub(crate) fn edit_mermaid_block(
+    /// The view that shows this very block, and where the block begins in it.
+    /// Refused for a control that is older than the text or for another block.
+    fn view_of_block(
         &self,
         revision: u64,
-        range: std::ops::Range<usize>,
-    ) -> Result<(), String> {
-        self.edit_source_range(revision, range, self.live_source.get(), |b| {
-            !b.opaque
-                && b.node.ty().name() == "codeBlock"
-                && b.node
-                    .attrs()
-                    .get("language")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| s.split_ascii_whitespace().next())
-                    .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
-        })
-    }
-    fn edit_source_range(
-        &self,
-        revision: u64,
-        range: std::ops::Range<usize>,
-        in_place: bool,
+        range: &std::ops::Range<usize>,
         permitted: impl Fn(&crate::rich_projection::Block) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(Rc<RichOwner>, usize), String> {
         if self.busy() {
             return Err("请先完成或取消中文组合，再编辑此块源码".into());
         }
         if !self.rich_mode.get() {
             return Err("该原样块入口已过期，请重新打开富文本".into());
         }
-        let active = self.active.borrow();
-        let owner = active.as_ref().ok_or("正文视图尚未准备完成")?;
+        let owner = self.active.borrow().as_ref().cloned();
+        let owner = owner.ok_or("正文视图尚未准备完成")?;
         let rich = self.rich.snapshot()?;
         let source = self.source.snapshot()?;
-        if revision != owner.revision.get_untracked()
-            || revision != rich.revision
-            || revision != source.revision
-            || !owner
-                .projection
-                .borrow()
-                .blocks
-                .iter()
-                .any(|block| block.source == range && permitted(block))
-        {
-            return Err("该原样块入口已过期，请使用更新后的“编辑源码”".into());
+        let mut at = 0;
+        let found = owner.projection.borrow().blocks.iter().find_map(|block| {
+            let start = at;
+            at += block.node.node_size();
+            (block.source == *range && permitted(block)).then_some(start)
+        });
+        let current = revision == owner.revision.get_untracked()
+            && revision == rich.revision
+            && revision == source.revision;
+        match found.filter(|_| current) {
+            Some(at) => Ok((owner, at)),
+            None => Err("该原样块入口已过期，请使用更新后的“编辑源码”".into()),
         }
-        drop(active);
-        if in_place {
-            // The first line of the content, below the opening fence.
-            let line = source.rope.byte_to_line(range.start) + 1;
-            let first = match source.rope.try_line_to_byte(line) {
-                Ok(at) if at <= range.end => at,
-                _ => range.end,
-            };
-            self.command(|| self.go_to_source(revision, first, true))?;
-            self.status.set(String::new());
-            return Ok(());
+    }
+    /// The whole view changes to the source, with this block selected.
+    fn edit_block_in_source(
+        &self,
+        revision: u64,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        let source = self.source.snapshot()?;
+        if source.revision != revision {
+            return Err("该原样块入口已过期，请使用更新后的“编辑源码”".into());
         }
         self.source.select(
             source.revision,
@@ -2142,6 +2135,7 @@ impl ModeGate {
         next.auto_cjk_spacing.set(self.auto_cjk_spacing.get());
         next.tab_width.set(self.tab_width.get());
         next.set_live_source(self.live_source.get());
+        next.diagrams.set(self.diagrams.get());
         next.slash_trigger.set(self.slash_trigger.get());
         let origin = self.source.snapshot()?;
         let state = next.session.state();

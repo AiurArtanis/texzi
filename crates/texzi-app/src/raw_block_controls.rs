@@ -58,6 +58,9 @@ impl NodeView for CodeCard {
             gate.as_ref()
                 .is_some_and(|gate| node.with(|node| gate.reserves_fences(node)))
         });
+        // Selected as an object, a diagram has a ring around all of it.
+        let selected = cx.selected();
+        let chosen = computed(move || selected.get() && node.with(crate::rich_owner::is_diagram));
         let title = language.clone().unwrap_or_else(|| " ".into());
         let row = move |label: String| {
             dynamic(move || {
@@ -155,6 +158,21 @@ impl NodeView for CodeCard {
             return body.into_element();
         }
         view()
+            .test_id("texzi.code.card")
+            .accessibility_state(move || nsh_core::AccessibilityState {
+                selected: chosen.get(),
+                ..Default::default()
+            })
+            .rounded(px(8.0))
+            .style_when(
+                move || chosen.get(),
+                |style| {
+                    style
+                        .outline(px(2.0))
+                        .outline_offset(px(2.0))
+                        .outline_color(|| color("ring"))
+                },
+            )
             .child(row(title))
             .child(body)
             .child(row(" ".into()))

@@ -200,7 +200,7 @@ impl ModeGate {
 }
 
 impl RichOwner {
-    fn select_rich_range(
+    pub(super) fn select_rich_range(
         &self,
         revision: u64,
         range: Range<usize>,

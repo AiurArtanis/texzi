@@ -38,6 +38,7 @@ mod frontmatter;
 mod heading_gaps;
 mod heading_import;
 mod heading_spaces;
+mod identity;
 mod input_markers;
 mod quote_edges;
 pub(crate) use heading_spaces::GeneratedSpaces;
@@ -189,6 +190,7 @@ pub struct Projection {
     // The one place whose display is its own source, with what it replaced.
     focus: Option<Box<focus::Focus>>,
     pub(crate) opened: focus::Opened,
+    identities: identity::Identities,
 }
 pub(crate) use resources::new_image_source;
 
@@ -1399,6 +1401,7 @@ impl Projection {
             pending_break,
             focus: None,
             opened: Default::default(),
+            identities: Default::default(),
             generated_spaces: Default::default(),
         })
     }

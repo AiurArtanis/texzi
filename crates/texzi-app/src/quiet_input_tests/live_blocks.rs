@@ -646,6 +646,64 @@ fn enter_on_a_selected_object_never_removes_it() {
 
 /// A rule has no text of its own in the ordinary display. Keys and commands
 /// that would work there must not reach the paragraph beside it.
+/// C06. The arrow keys come to a diagram as to an image: first the object, then
+/// what is behind it. Its source opens on demand.
+#[test]
+fn a_key_that_comes_to_a_diagram_selects_it_first() {
+    let fence = "~~~mermaid\npie\n \"A\" : 1\n~~~";
+    let body = "pie\n \"A\" : 1";
+    let at = |place: &str| match place {
+        "above" => format!("P¦\n\n{fence}\n\nQ"),
+        "below" => format!("P\n\n{fence}\n\n¦Q"),
+        "object" => format!("P\n\n‹{fence}›\n\nQ"),
+        _ => format!("P\n\n{}\n\nQ", fence.replacen("pie", "¦pie", 1)),
+    };
+    let run = |id: &str, before: &str, steps: Value| {
+        let (raw, (start, end)) = marked(before);
+        let case = json!({
+            "id": id, "source": raw, "caretByte": start, "endByte": end, "live": true,
+            "diagrams": true, "switchFromSource": true, "steps": steps,
+        });
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
+    };
+    run(
+        "C06-keys",
+        &at("above"),
+        json!([
+            {"key":"right","source":at("object"),"unpublished":true},
+            {"key":"right","source":at("below"),"unpublished":true},
+            {"key":"left","source":at("object"),"unpublished":true},
+            {"key":"left","source":at("above"),"unpublished":true},
+            {"key":"right","source":at("object"),"unpublished":true},
+            {"text":"x","source":at("object"),"unpublished":true,"statusContains":"已选中整个图表"},
+            {"key":"enter","source":at("inside"),"textContent":fence,"unpublished":true},
+            {"key":"escape","source":at("inside"),"textContent":body,"unpublished":true},
+            {"key":"right","textContent":fence,"unpublished":true},
+            {"key":"left","source":at("inside"),"unpublished":true},
+            {"text":"x","source":at("inside").replace("¦pie","x¦pie"),"ownUndo":true},
+        ]),
+    );
+    // As one object it can also go in one step.
+    for key in ["backspace", "delete"] {
+        run(
+            "C06-delete",
+            &at("above"),
+            json!([
+                {"key":"right","source":at("object"),"unpublished":true},
+                {"key":key,"raw":"P\n\nQ","undos":1},
+            ]),
+        );
+    }
+    // Where no picture is drawn the fence is code like any other.
+    live(
+        "C06-code",
+        &at("above"),
+        json!([{"key":"right","source":at("inside"),"textContent":fence,"unpublished":true}]),
+    );
+}
+
 #[test]
 fn a_key_beside_a_rule_never_changes_the_paragraph_next_to_it() {
     for (before, key) in [

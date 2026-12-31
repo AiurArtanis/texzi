@@ -285,6 +285,7 @@ impl RichOwner {
         };
         let (projected, update) = {
             let p = self.projection.borrow();
+            p.note_selected(&current.selections);
             let source = plan.apply(&p.source);
             let notes = moved_notes(&p.literal_footnotes, &plan.edits);
             let mut projected = p.follow(source, notes, None)?;

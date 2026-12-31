@@ -35,6 +35,7 @@ static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static INITIAL_RANGE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     static LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIAGRAMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FILE: RefCell<PathBuf> = RefCell::default();
     static ACTION: RefCell<Option<Box<dyn FnOnce(&NativeView, &ModeGate)>>> = RefCell::default();
 }
@@ -52,6 +53,7 @@ fn QuietWorkbench() -> impl IntoElement {
     let source = FILE.with(|p| NativeView::open_file(&p.borrow()).unwrap());
     let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
     gate.set_live_source(LIVE.get());
+    gate.set_diagrams(DIAGRAMS.get());
     if let Some(range) = INITIAL_RANGE.take() {
         let snap = source.snapshot().unwrap();
         source
@@ -205,6 +207,7 @@ pub(crate) fn run_observed_case(
     let _runtime = rt.enter();
     let switch = case["switchFromSource"] == true;
     LIVE.set(case["live"] == true);
+    DIAGRAMS.set(case["diagrams"] == true);
     let reverse_selection = case["reverseSelection"] == true;
     INITIAL_RANGE.set(switch.then_some(if reverse_selection {
         (end, byte)

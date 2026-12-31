@@ -4891,6 +4891,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             trigger.as_str().unwrap_or_default(),
         ));
         spacing_gate.set_live_source(true);
+        let (preview, _) = spacing.effective(settings::MERMAID_PREVIEW, None);
+        spacing_gate.set_diagrams(preview != false);
     });
     let widths = s.clone();
     let tab_gate = doc.gate.clone();

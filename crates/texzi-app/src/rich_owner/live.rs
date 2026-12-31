@@ -65,6 +65,8 @@ pub(super) struct Live {
     /// A line without text that still belongs to a paragraph, by the state and
     /// the caret: Shift+Enter began it, or its last character went.
     open_line: Cell<Option<(StateToken, usize)>>,
+    /// A key is being handled.
+    pub(super) keyed: Cell<bool>,
     /// The key that is being handled deletes backwards or forwards from a
     /// caret. At the edge of a text it joins two of them.
     pub(super) joins: Cell<Option<bool>>,
@@ -91,6 +93,7 @@ impl RichOwner {
                 false
             }
             InputEvent::Done => {
+                live.keyed.set(false);
                 live.joins.set(None);
                 live.busy.set(false);
                 self.offer_row_of_paste();
@@ -106,6 +109,7 @@ impl RichOwner {
                     self.engage();
                 }
                 live.busy.set(true);
+                live.keyed.set(true);
                 self.key(event)
             }
             InputEvent::Text { text, composed } => {
@@ -622,7 +626,7 @@ impl RichOwner {
         if event.key == "Enter"
             && !modified
             && !event.shift
-            && (self.open_image() || self.open_formula())
+            && (self.open_image() || self.open_formula() || self.open_diagram())
         {
             return true;
         }
@@ -914,6 +918,12 @@ impl RichOwner {
     /// Text that belongs to a place only this display has, or that replaces a
     /// list selected as one object. Other text takes the ordinary way.
     fn typed(&self, text: &str, composed: bool) -> bool {
+        if self.selected_diagram().is_some() {
+            // A letter in place of the whole diagram is a mistake.
+            let reason = crate::i18n::text("viewer.diagramSelected");
+            self.status.set(reason.into());
+            return true;
+        }
         let Some(current) = self.current() else {
             return false;
         };

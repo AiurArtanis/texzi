@@ -226,6 +226,7 @@ fn rebuilt(
         pending_break: None,
         focus: None,
         opened: Default::default(),
+        identities: Default::default(),
         generated_spaces: Default::default(),
     }
 }

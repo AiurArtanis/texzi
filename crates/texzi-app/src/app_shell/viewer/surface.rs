@@ -25,8 +25,16 @@ pub(super) fn button(label: &'static str, action: impl Fn() + 'static) -> impl I
 
 pub(super) enum Canvas {
     Preview,
-    Embedded,
+    /// In the text, where the picture stands for its source.
+    Embedded(Object),
     Fullscreen,
+}
+
+/// What a press on a picture in the text does, and what a second one does. Its
+/// size has the wheel and controls of its own.
+pub(super) struct Object {
+    pub(super) select: Box<dyn Fn()>,
+    pub(super) open: Box<dyn Fn()>,
 }
 
 pub(super) fn source_button(action: impl Fn() + 'static) -> impl IntoElement {
@@ -69,7 +77,11 @@ fn control(
 
 pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, mode: Canvas) -> View {
     let full = matches!(mode, Canvas::Fullscreen);
-    let inline = matches!(mode, Canvas::Embedded);
+    let object = match mode {
+        Canvas::Embedded(object) => Some(object),
+        _ => None,
+    };
+    let inline = object.is_some();
     let embedded = inline && nsh_core::element::is_desktop();
     let failed = signal(false);
     let camera = signal(if inline {
@@ -102,7 +114,13 @@ pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, mode: Ca
         .overflow_hidden()
         .relative()
         .accessible(true)
-        .label(|| tr("viewer.hint"))
+        .label(move || {
+            tr(if inline {
+                "viewer.diagramHint"
+            } else {
+                "viewer.hint"
+            })
+        })
         .bg(|| color("paper-subtle"))
         .on_layout(move |b: &Bounds<Points>| {
             camera.update(|c| c.resize(b.size.width.0, b.size.height.0))
@@ -135,10 +153,11 @@ pub(super) fn canvas(picture: Picture, fullscreen: impl Fn() + 'static, mode: Ca
                 popup_menu_at(entries, at).await;
             });
         })
-        .on_press(move |e: &nsh_core::PressEvent| {
-            if e.clicks == 2 {
-                camera.update(Camera::fit)
-            }
+        .on_press(move |e: &nsh_core::PressEvent| match (&object, e.clicks) {
+            (Some(object), 0 | 1) => (object.select)(),
+            (Some(object), 2) => (object.open)(),
+            (None, 2) => camera.update(Camera::fit),
+            _ => {}
         })
         // The enclosing desktop editor keeps a drag it claims at Start.
         // Only presses on the embedded stage must win before it does.
@@ -259,7 +278,10 @@ mod tests {
         view().size_full().child(canvas(
             picture,
             || EXPANSIONS.set(EXPANSIONS.get() + 1),
-            Canvas::Embedded,
+            Canvas::Embedded(Object {
+                select: Box::new(|| {}),
+                open: Box::new(|| {}),
+            }),
         ))
     }
 
