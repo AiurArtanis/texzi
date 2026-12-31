@@ -3,7 +3,6 @@ use super::{Projection, SourceEdit, local_patch, references};
 use markdown::mdast;
 use nsh_base::rich_editor::{
     extensions::Extension,
-    formats::DocFormat,
     model::{
         AttrParse, AttrSpec, Attrs, DomOutputSpec, Fragment, Node, NodeSpec, ParseRule, Schema,
         TextRender,
@@ -173,7 +172,14 @@ pub(super) fn import(
         })
         .collect::<Option<_>>()?;
     let input = references::import_with_source_edits(ast, source, definitions, edits)?;
-    let imported = super::import_format().parse(schema, &input).ok()?;
+    // Alone on its line a token would begin a block of HTML, which takes the
+    // rest of the paragraph as it is written. There is none in this block, or it
+    // would not be read here.
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.html_flow = false;
+    let format = super::import_format();
+    let tree = format.parse_mdast(&input, &options).ok()?;
+    let imported = format.import_mdast(schema, tree.children()?).ok()?;
     let mut seen = vec![false; spans.len()];
     let root = restore(schema, &imported, source, spans, &mut seen)?;
     if !seen.into_iter().all(|found| found) || root.len() != 1 {

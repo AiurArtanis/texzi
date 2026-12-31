@@ -1137,8 +1137,8 @@ impl Projection {
         let taken: usize = gone.clone().map(|i| container.child(i).node_size()).sum();
         if list && path.is_empty() {
             // The display divides the list; the source is one list or two.
-            let head = divided(block, start, index, true)?;
-            let tail = divided(block, start, index, false)?;
+            let head = divided(&self.source, block, start, index, true)?;
+            let tail = divided(&self.source, block, start, index, false)?;
             let before = head.node.node_size()
                 + paragraphs[..current]
                     .iter()
@@ -1336,8 +1336,9 @@ fn part(list: &Node, index: usize, head: bool) -> Option<Node> {
         .ok()
 }
 
-/// The items before or behind a position of a list, as a block of their own.
-fn divided(block: &Block, at: usize, index: usize, head: bool) -> Option<Block> {
+/// The items before or behind a position of a list, as a block of their own. It
+/// has their complete lines, also where they begin or end with markup.
+fn divided(raw: &str, block: &Block, at: usize, index: usize, head: bool) -> Option<Block> {
     let node = part(&block.node, index, head)?;
     let shift = if head { 0 } else { at - 1 };
     let mine = |unit: &&Unit| (unit.rich.start < at) == head;
@@ -1350,26 +1351,24 @@ fn divided(block: &Block, at: usize, index: usize, head: bool) -> Option<Block> 
     let mut text: Vec<_> = units[..split].iter().filter(mine).map(moved).collect();
     let inline_start = text.len();
     text.extend(units[split..].iter().filter(mine).map(moved));
-    let edge = if head {
-        text.iter().map(|unit| unit.source.end).max()
+    let empties = block.list_empty_offsets.as_deref().unwrap_or_default();
+    let empties = empties.iter().filter(|(pos, _)| (*pos < at) == head);
+    let empties: Vec<_> = empties
+        .map(|&(pos, byte)| (pos - shift, block.source.start + byte))
+        .collect();
+    let places = text.iter().map(|unit| unit.source.clone());
+    let places = places.chain(empties.iter().map(|&(_, byte)| byte..byte));
+    let source = if head {
+        let end = line_end(raw, places.map(|place| place.end).max()?);
+        block.source.start..end.min(block.source.end)
     } else {
-        text.iter().map(|unit| unit.source.start).min()
+        let start = line_start(raw, places.map(|place| place.start).min()?);
+        start.max(block.source.start)..block.source.end
     };
-    let source = match (head, edge) {
-        (true, Some(edge)) => block.source.start..edge.max(block.source.start),
-        (false, Some(edge)) => edge.min(block.source.end)..block.source.end,
-        _ => return None,
-    };
-    let empties = block.list_empty_offsets.as_deref().map(|offsets| {
-        offsets
-            .iter()
-            .filter(|(pos, _)| (*pos < at) == head)
-            .filter_map(|&(pos, byte)| {
-                let byte = block.source.start + byte;
-                Some((pos - shift, byte.checked_sub(source.start)?))
-            })
-            .collect()
-    });
+    let empties = empties
+        .into_iter()
+        .map(|(pos, byte)| (pos, byte - source.start));
+    let empties = empties.collect::<Vec<_>>();
     Some(Block {
         node,
         source,
@@ -1378,7 +1377,7 @@ fn divided(block: &Block, at: usize, index: usize, head: bool) -> Option<Block> 
             inline_start,
             wiki: Vec::new(),
         },
-        list_empty_offsets: empties,
+        list_empty_offsets: (!empties.is_empty()).then(|| empties.into()),
         ..blank(block)
     })
 }

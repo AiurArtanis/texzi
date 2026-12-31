@@ -114,7 +114,10 @@ fn decoded_atom(
                 {
                     break;
                 }
-                if skip > 0 && expected[b..].starts_with(tail[skip..].chars().next()?) {
+                let first = tail[skip..].chars().next()?;
+                // An escape and an entity begin with a character of their own.
+                let spelled = !code && matches!(first, '\\' | '&');
+                if skip > 0 && (spelled || expected[b..].starts_with(first)) {
                     if let Some(rest) = decoded_atom(
                         &tail[skip..],
                         &expected[b..],
@@ -141,7 +144,11 @@ fn decoded_atom(
         }
         return None;
     }
-    (a == raw.len() && b == expected.len()).then(|| DecodedLeaf {
+    // Behind the last line break there can be the prefix alone, if the next leaf
+    // begins the line. A backtick that closes code is such a place as well.
+    let prefix =
+        raw[..a].ends_with('\n') && raw[a..].bytes().all(|b| matches!(b, b' ' | b'\t' | b'>'));
+    (b == expected.len() && (a == raw.len() || prefix)).then(|| DecodedLeaf {
         text: expected.into(),
         units,
     })
@@ -230,20 +237,16 @@ impl DecodedLeaf {
         let trim = normalized.starts_with(' ')
             && normalized.ends_with(' ')
             && normalized.trim_matches(' ').len() > 0;
-        let (body, at) = if trim {
-            (
-                body.get(1..body.len().checked_sub(1)?)?,
-                source_start + run + 1,
-            )
-        } else {
-            (body, source_start + run)
+        let decode = |body: &str, at: usize| {
+            decoded_atom(body, rendered, at, true, table_cell).or_else(|| {
+                let flattened = (!body.contains('\r')).then(|| body.replace('\n', " "))?;
+                decoded_atom(&flattened, rendered, at, true, table_cell)
+            })
         };
-        let mut atom = decoded_atom(body, rendered, at, true, table_cell);
-        if atom.is_none() && !body.contains('\r') {
-            let flattened = body.replace('\n', " ");
-            atom = decoded_atom(&flattened, rendered, at, true, table_cell);
-        }
-        atom
+        // The parser keeps both ends if one of them is a line ending.
+        trim.then(|| decode(body.get(1..body.len() - 1)?, source_start + run + 1))
+            .flatten()
+            .or_else(|| decode(body, source_start + run))
     }
 
     pub fn block_code(
@@ -579,6 +582,36 @@ mod tests {
             let units = bind_verbatim_prose(&source, span, text, (7, text)).unwrap();
             assert_eq!(units, reference);
         }
+    }
+
+    #[test]
+    fn a_wrapped_line_can_begin_with_an_escape_or_an_entity() {
+        for (raw, rendered, second) in [
+            ("A\n> \\-B", "A\n-B", 4..6),
+            ("甲\n  \\#乙", "甲\n#乙", 6..8),
+            ("A\n> > &lt;B", "A\n<B", 6..10),
+            ("A\n \t\\\\B", "A\n\\B", 4..6),
+        ] {
+            let leaf = DecodedLeaf::prose(raw, rendered, 0);
+            let units = leaf.unwrap_or_else(|| panic!("{raw:?}")).into_byte_units();
+            assert_eq!(units.len(), rendered.chars().count(), "{raw:?}");
+            // What is in front of the line belongs to no character.
+            assert!(units[1].1.end < units[2].1.start, "{raw:?}");
+            assert_eq!(units[2].1, second, "{raw:?}");
+        }
+        // The line belongs to the next leaf, or to the end of the code.
+        for leaf in [
+            DecodedLeaf::prose("A\n> ", "A\n", 0),
+            DecodedLeaf::inline_code("`A\n  `", "A\n", 0, false),
+            DecodedLeaf::inline_code("` \n`", " \n", 0, false),
+        ] {
+            assert_eq!(leaf.unwrap().into_byte_units().len(), 2);
+        }
+        assert!(DecodedLeaf::prose("A\nB", "A\n", 0).is_none());
+        assert!(DecodedLeaf::prose("A  ", "A", 0).is_none());
+        // Code has neither, and a character that is not there has no place.
+        assert!(DecodedLeaf::prose("A\n> \\-B", "A\n+B", 0).is_none());
+        assert!(decoded_atom("A\n> \\-B", "A\n-B", 0, true, false).is_none());
     }
 
     #[test]

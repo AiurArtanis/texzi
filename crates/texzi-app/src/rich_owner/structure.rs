@@ -5,15 +5,17 @@ use super::{
     mode_selection,
     prepared::{self, Unfinished},
 };
+use crate::rich_projection::Block;
 use nsh_base::rich_editor::{
     extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
     model::{Fragment, Mark, Node, Slice, marks_kept_on_split},
-    state::{KeyEvent, Transaction},
+    state::{KeyEvent, Selection, Transaction},
     transform::{ReplaceStep, Transform},
 };
 use std::ops::Range;
 use texzi_markdown::edit::{
-    self, Caret, Command, Decline, Outcome, Plan, Settings, tree::line_end,
+    self, Caret, Command, Decline, Outcome, Plan, Settings,
+    tree::{Document, line_end, line_start},
 };
 
 impl RichOwner {
@@ -298,9 +300,9 @@ impl RichOwner {
                 .collect();
             self.place(&mut projected, plan.caret.anchor, plan.caret.head, &rows);
             let mut tr = shown(&old, &mut projected)?;
-            tr.set_selection(
-                mode_selection(&projected, &after).ok_or("更新后的正文位置不能映射，原文未变")?,
-            );
+            let caret = mode_selection(&projected, &after)
+                .filter(|caret| shows_its_text(&projected, caret, plan.caret.head));
+            tr.set_selection(caret.ok_or("更新后的正文位置不能映射，原文未变")?);
             if let Some(marks) = marks
                 && plan.caret.anchor == plan.caret.head
             {
@@ -366,6 +368,30 @@ impl RichOwner {
         self.status.set(String::new());
         Ok(())
     }
+}
+
+/// Whether a caret is shown in the text that it is in. Beside another one it
+/// would take the next letter along. A line without text can have no row, and
+/// its caret is lent to a neighbour.
+fn shows_its_text(p: &Projection, caret: &Selection, head: usize) -> bool {
+    let line = line_start(&p.source, head)..line_end(&p.source, head);
+    let Some(at) = p.source_position(caret.head()) else {
+        return true;
+    };
+    if p.focused().is_some()
+        || is_blank(&p.source[line.clone()])
+        || line.start <= at && at <= line.end
+    {
+        return true;
+    }
+    // The line below a heading and the last fence of code belong to theirs.
+    let (low, high) = (at.min(head), at.max(head));
+    let holds = |block: &&Block| block.source.start <= low && high <= block.source.end;
+    p.blocks.iter().find(holds).is_some_and(|block| {
+        let start = line_start(&p.source, block.source.start);
+        let doc = Document::fragment(&p.source[start..block.source.end]);
+        doc.is_ok_and(|doc| doc.spot(low - start) == doc.spot(high - start))
+    })
 }
 
 fn is_blank(text: &str) -> bool {
@@ -538,4 +564,36 @@ fn difference_end(
 pub(super) fn whole_blocks(p: &Projection, source: &ExternalSelections) -> bool {
     matches!(source.ranges.as_slice(), &[(a, h)]
         if a != h && edit::covers_blocks(&p.source, a.min(h)..a.max(h)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_projection::manager;
+    use nsh_base::rich_editor::state::TextSelection;
+
+    /// A caret without a place shows at the closest one. Beside another text it
+    /// would take the next letter along, so an edit that ends like that is not
+    /// written.
+    #[test]
+    fn a_caret_is_shown_in_its_own_text_or_not_at_all() {
+        let manager = manager();
+        let text = "- 甲\n- 乙 \n\n丙\n\n丁\n===\n\n~~~\n戊\n~~~";
+        let p = Projection::parse(manager.schema(), text.into()).unwrap();
+        let at = |text: &str| p.source.find(text).unwrap();
+        let shown = |text| TextSelection::create(&p.doc, p.rich_position(at(text)).unwrap(), None);
+        for (visible, head) in [
+            ("乙", at("乙")),
+            ("乙", at("乙 ") + "乙 ".len()),
+            ("丁", at("===") + 3),
+            ("戊", p.source.len()),
+            // The blank line may have no row.
+            ("乙", at("丙") - 1),
+        ] {
+            assert!(shows_its_text(&p, &shown(visible), head), "{visible}");
+        }
+        for (visible, head) in [("甲", at("乙")), ("丙", at("乙")), ("丙", at("===") + 3)] {
+            assert!(!shows_its_text(&p, &shown(visible), head), "{visible}");
+        }
+    }
 }

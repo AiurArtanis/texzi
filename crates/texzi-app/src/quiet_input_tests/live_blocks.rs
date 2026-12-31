@@ -70,6 +70,81 @@ fn an_accepted_edit_with_a_lost_receipt_is_never_written_again() {
     }
 }
 
+/// One leaf that could not be read back took the places of all text in its
+/// block, down to the last item of a list. No caret could be there, the view of
+/// the source did not change to this one, and where a key made such a leaf, the
+/// caret went to another item.
+#[test]
+fn every_spelling_of_a_text_has_its_places() {
+    for (id, before, keys, after) in [
+        (
+            "quote",
+            "> 甲\n> \\-乙¦\n\n丙",
+            "x⌫⌫丁",
+            "> 甲\n> \\-丁¦\n\n丙",
+        ),
+        ("quote-above", "> 甲¦\n> \\- 乙", "丁", "> 甲丁¦\n> \\- 乙"),
+        ("item", "- 甲\n  \\#乙¦\n- 丙", "x", "- 甲\n  \\#乙x¦\n- 丙"),
+        ("item-front", "- 甲\n  ¦\\*乙", "x", "- 甲\n  x¦\\*乙"),
+        ("both", "> - A\n>   &lt;B¦", "x", "> - A\n>   &lt;Bx¦"),
+        (
+            "table",
+            "> |ab|\n> |-|-|\n> \\|c|¦",
+            "x",
+            "> |ab|\n> |-|-|\n> \\|c|x¦",
+        ),
+        (
+            "code",
+            "- \n- `甲\n  ¦乙\n- 丙",
+            "`x",
+            "- \n- `甲\n  `x¦乙\n- 丙",
+        ),
+        ("note", "> 甲\n> [^1¦\n\n丙", "]x", "> 甲\n> [^1]x¦\n\n丙"),
+        (
+            "formula",
+            "$a$\n乙¦\n\n丙",
+            " **x**",
+            "$a$\n乙 **x**¦\n\n丙",
+        ),
+        (
+            "formula-item",
+            "- \n- $a$\n  乙¦",
+            " x",
+            "- \n- $a$\n  乙 x¦",
+        ),
+        ("late-code", "甲` 乙\n¦丙", "`x", "甲` 乙\n`x¦丙"),
+        ("escape-first", "¦\\*甲", "x", "x¦\\*甲"),
+        (
+            "address",
+            "- 甲¦\n- https://a.b/?x=1&amp;y=2",
+            "x",
+            "- 甲x¦\n- https://a.b/?x=1&amp;y=2",
+        ),
+        (
+            "address-end",
+            "https://a.b/c\\_d¦",
+            "x⌫⌫e",
+            "https://a.b/c\\_e¦",
+        ),
+        (
+            "address-link",
+            "> <https://a.b/?x=1&amp;y=2> 甲¦",
+            "x",
+            "> <https://a.b/?x=1&amp;y=2> 甲x¦",
+        ),
+    ] {
+        let mut steps: Vec<Value> = keys
+            .chars()
+            .map(|ch| match ch {
+                '⌫' => json!({"key": "backspace"}),
+                ch => json!({"text": ch.to_string()}),
+            })
+            .collect();
+        steps.last_mut().unwrap()["source"] = json!(after);
+        live(&format!("spelling-{id}"), before, steps.into());
+    }
+}
+
 /// C08. `goto_line::tests::source_edits` has the same for the source view.
 #[test]
 fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {

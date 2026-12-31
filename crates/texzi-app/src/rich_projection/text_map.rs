@@ -35,7 +35,13 @@ fn prose(text: &mdast::Text, source: &str) -> Option<DecodedLeaf> {
     {
         start -= 1;
     }
-    DecodedLeaf::prose(source.get(start..at.end.offset)?, &text.value, start)
+    let raw = source.get(start..at.end.offset)?;
+    // An address keeps its escapes and entities as they are written. Where the
+    // text is the source itself, nothing was decoded.
+    if raw == text.value {
+        return DecodedLeaf::literal(raw, start);
+    }
+    DecodedLeaf::prose(raw, &text.value, start)
 }
 
 /// Source and rendered byte boundaries for unescaped syntax within one text leaf.
