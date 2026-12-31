@@ -71,6 +71,8 @@ A change touching container structure, syntax, global references or uncertain bo
 
 A local edit still checks the other blocks, builds a new edited block and can assemble the whole logical source. A document containing one very large paragraph incurs a full paragraph import. See the [replayable work probe](../../experiments/markdown-core/README.md) for the measured boundaries.
 
+A table is one block. A change in it reads the whole table again, while the place at the caret only reads its own row and the two lines at the top. Empty cells are looked up only if the table has one.
+
 [markdown_editing_work.py](../../scripts/markdown_editing_work.py) measures what one key costs in the whole workbench: time, bytes read again, texts shaped again and changes sent to a window. It keeps every round with the hashes of the samples and compares two builds. See [Windows performance](../../scripts/windows-performance.md).
 
 After parsing, a paragraph with one unmarked text run can [bind directly](../../crates/texzi-markdown/src/mapping.rs) when the parser span, decoded text and rendered run agree byte for byte. The mapper builds the final UTF-8 to UTF-16 ranges without a second range buffer. Possible escapes, entities, line breaks and split runs still use the general decoder. This does not change the import scope. The opt-in `single_paragraph_preserves_the_full_map_on_insert_and_erase` test compares every unit with the general decoder and checks Store history at three edit sites.

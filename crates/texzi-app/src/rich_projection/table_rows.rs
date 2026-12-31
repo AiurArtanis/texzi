@@ -252,6 +252,15 @@ pub(super) fn moved_cells(
 }
 
 fn collect_empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {
+    // Without an empty paragraph there is no such cell, and nothing to read.
+    let mut empty = false;
+    block.node.descendants(&mut |node, _, _, _| {
+        empty |= node.ty().name() == "paragraph" && node.content().size() == 0;
+        !empty
+    });
+    if !empty {
+        return Vec::new();
+    }
     if block.node.ty().name() == "table" {
         return table_source(block, source)
             .map_or_else(Vec::new, |table| table_cells(&block.node, table, source, 0));

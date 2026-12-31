@@ -45,6 +45,18 @@ pub(crate) struct Focus {
     shown: usize,
     blocks: Vec<Block>,
     doc: Node,
+    /// What the ordinary display answered from memory.
+    known: Known,
+}
+
+/// Indexes over all blocks of a display, made on demand. Both displays keep
+/// theirs while a place is shown.
+#[derive(Default)]
+struct Known {
+    opaque_free: std::cell::OnceCell<()>,
+    paragraph_lines: std::cell::OnceCell<std::sync::Arc<[u32]>>,
+    handle_siblings: super::block_handles::HandleSiblings,
+    resources: std::cell::OnceCell<Result<Vec<super::ResourceTarget>, String>>,
 }
 
 /// Which positions the ordinary display has as well. The shown text itself
@@ -283,15 +295,16 @@ impl Projection {
             .splice(focus.at..focus.at + focus.shown, ordinary)
             .collect::<Vec<_>>();
         std::mem::swap(&mut self.doc, &mut focus.doc);
-        self.forget_positions();
+        let known = std::mem::take(&mut focus.known);
+        let known = self.recall(known);
         let result = read(self);
         focus.blocks = self
             .blocks
             .splice(focus.at..focus.at + count, shown)
             .collect();
         std::mem::swap(&mut self.doc, &mut focus.doc);
+        focus.known = self.recall(known);
         self.focus = Some(focus);
-        self.forget_positions();
         result
     }
 
@@ -380,7 +393,7 @@ impl Projection {
         self.blocks
             .splice(focus.at..focus.at + focus.shown, focus.blocks);
         self.doc = focus.doc;
-        self.forget_positions();
+        self.recall(focus.known);
         true
     }
 
@@ -491,6 +504,7 @@ impl Projection {
         let shown_doc = self.doc.copy(content);
         let doc = std::mem::replace(&mut self.doc, shown_doc);
         let moved = |range: Range<usize>| base + range.start..base + range.end;
+        let known = self.recall(Known::default());
         self.focus = Some(Box::new(Focus {
             place: display.place,
             prefix: display.prefix,
@@ -506,17 +520,20 @@ impl Projection {
             shown,
             blocks,
             doc,
+            known,
         }));
-        self.forget_positions();
         true
     }
 
-    /// Drops what was derived from positions in the earlier display.
-    fn forget_positions(&mut self) {
-        self.opaque_free = Default::default();
-        self.paragraph_lines = Default::default();
-        self.handle_siblings = Default::default();
-        self.resources = Default::default();
+    /// Exchanges what is known of the current display for that of another.
+    fn recall(&mut self, known: Known) -> Known {
+        use std::mem::replace;
+        Known {
+            opaque_free: replace(&mut self.opaque_free, known.opaque_free),
+            paragraph_lines: replace(&mut self.paragraph_lines, known.paragraph_lines),
+            handle_siblings: replace(&mut self.handle_siblings, known.handle_siblings),
+            resources: replace(&mut self.resources, known.resources),
+        }
     }
 
     fn leaf_display(&self, low: usize, high: usize, open: Option<usize>) -> Option<Display> {
@@ -539,6 +556,9 @@ impl Projection {
             return self.raw_display(at);
         }
         let start = line_start(source, block.source.start);
+        if block.node.ty().name() == "table" {
+            return self.cell_display(at, start, line.max(start)..end, low, high);
+        }
         let doc =
             Document::fragment(source.get(start..line_end(source, block.source.end))?).ok()?;
         let spot = doc.spot(low - start)?;
@@ -582,6 +602,40 @@ impl Projection {
             }
             _ => None,
         }
+    }
+
+    /// One cell of a table that is a block of its own. Its row is read with the
+    /// two lines at the top alone, because no other row has a say in it.
+    fn cell_display(
+        &self,
+        at: usize,
+        start: usize,
+        row: Range<usize>,
+        low: usize,
+        high: usize,
+    ) -> Option<Display> {
+        let source = self.source.as_str();
+        let top = start..line_end(source, (line_end(source, start) + 1).min(source.len()));
+        let mut text = source.get(top.clone())?.to_owned();
+        let mut own = row.start - start;
+        if row.start > top.end {
+            text.push('\n');
+            own = text.len();
+            text.push_str(source.get(row.clone())?);
+        }
+        let doc = Document::fragment(&text).ok()?;
+        let place = own + low - row.start;
+        let Spot::Leaf(leaf) = doc.spot(place)? else {
+            return None;
+        };
+        if !matches!(doc.blocks[leaf].kind, Kind::Table) {
+            return None;
+        }
+        let lines = doc.region(leaf);
+        let line = lines.iter().find(|line| line.end >= place)?;
+        let line = row.start + line.start.checked_sub(own)?..row.start + line.end - own;
+        let cell = cell_at(source, line, low, high)?;
+        self.spelled_display(at, Kind::Table, vec![cell], None, None)
     }
 
     /// A block that is displayed as source anyway becomes editable.
