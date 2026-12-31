@@ -26,6 +26,7 @@
   "viewer.retry": "Retry",
   "viewer.unsupportedType": "Diagram type “{kind}” is not supported yet. The source is unchanged.",
   "viewer.diagramLimit": "This diagram exceeds preview limits. Split it into smaller diagrams in the source.",
+  "viewer.keptPicture": "The last good preview is kept below.",
   "viewer.source": "Edit source",
   "templates.title": "Writing templates",
   "templates.library": "Workspace",

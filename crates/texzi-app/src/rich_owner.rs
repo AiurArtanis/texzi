@@ -2008,16 +2008,17 @@ impl ModeGate {
         }
     }
     pub fn edit_raw_block(&self, action: &RawBlockAction) -> Result<(), String> {
-        self.edit_source_range(action.revision, action.source.clone(), |b| {
+        self.edit_source_range(action.revision, action.source.clone(), false, |b| {
             b.has_source_action()
         })
     }
+    /// The source of a diagram opens in its place, above the preview.
     pub(crate) fn edit_mermaid_block(
         &self,
         revision: u64,
         range: std::ops::Range<usize>,
     ) -> Result<(), String> {
-        self.edit_source_range(revision, range, |b| {
+        self.edit_source_range(revision, range, self.live_source.get(), |b| {
             !b.opaque
                 && b.node.ty().name() == "codeBlock"
                 && b.node
@@ -2032,6 +2033,7 @@ impl ModeGate {
         &self,
         revision: u64,
         range: std::ops::Range<usize>,
+        in_place: bool,
         permitted: impl Fn(&crate::rich_projection::Block) -> bool,
     ) -> Result<(), String> {
         if self.busy() {
@@ -2057,6 +2059,17 @@ impl ModeGate {
             return Err("该原样块入口已过期，请使用更新后的“编辑源码”".into());
         }
         drop(active);
+        if in_place {
+            // The first line of the content, below the opening fence.
+            let line = source.rope.byte_to_line(range.start) + 1;
+            let first = match source.rope.try_line_to_byte(line) {
+                Ok(at) if at <= range.end => at,
+                _ => range.end,
+            };
+            self.command(|| self.go_to_source(revision, first, true))?;
+            self.status.set(String::new());
+            return Ok(());
+        }
         self.source.select(
             source.revision,
             source.view_epoch,

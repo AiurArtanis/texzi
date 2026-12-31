@@ -26,6 +26,7 @@
   "viewer.retry": "重试",
   "viewer.unsupportedType": "当前版本暂不支持 {kind} 图表预览，源码已保留。",
   "viewer.diagramLimit": "图表超出预览限制。请编辑源码，拆分成较小的图表。",
+  "viewer.keptPicture": "下面仍是上次成功的预览。",
   "viewer.source": "编辑源码",
   "templates.title": "写作模板",
   "templates.library": "资料库",

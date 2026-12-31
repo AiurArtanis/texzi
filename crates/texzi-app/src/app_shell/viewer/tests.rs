@@ -408,6 +408,7 @@ fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
             let (stage, pic) = until_picture(core);
             zoom_and_restore(core, stage, pic);
             let expected = source.clone();
+            let fence = fence.replace("\r\n", "\n");
             let start = prefix.replace("\r\n", "\n").len();
             let range = start..start + fence.replace("\r\n", "\n").len();
             inspect(core, move || {
@@ -419,6 +420,19 @@ fn inline_chinese_diagrams_keep_the_exact_fence_and_return_to_source() {
                         .is_err()
                 );
                 assert!(d.gate.edit_mermaid_block(before, 0..6).is_err());
+                // The source opens in its place, and only that block's.
+                d.gate.edit_mermaid_block(before, range.clone()).unwrap();
+                assert!(d.gate.rich_mode.get_untracked());
+                let shown = d.gate.session().state();
+                let block = shown.doc().child(1);
+                assert_eq!(block.ty().name(), "codeBlock");
+                assert_eq!(block.text_content(), fence);
+                let snap = d.gate.selection_view().snapshot().unwrap();
+                assert_eq!(snap.revision, before);
+                let caret = range.start + "~~~mermaid\n".len();
+                assert_eq!(snap.selections.ranges, vec![(caret, caret)]);
+                // Without the display at the caret, the whole view changes.
+                d.gate.set_live_source(false);
                 d.gate.edit_mermaid_block(before, range.clone()).unwrap();
                 assert!(!d.gate.rich_mode.get_untracked());
                 let snap = d.source.snapshot().unwrap();
@@ -718,4 +732,87 @@ fn system_highlight_uses_its_paired_text_for_image_tabs_and_retry() {
     for (label, ink) in found.values() {
         assert_eq!(*ink, nsh_core::Color(0x000000ff), "{label}");
     }
+}
+
+/// While the author writes, the last picture stays: alone during the drawing,
+/// and with the reason as long as the text cannot be drawn.
+#[test]
+fn a_diagram_with_a_mistake_keeps_its_last_picture_and_says_why() {
+    let root = sample_dir();
+    let path = root.join("mistake.md");
+    let good = "~~~mermaid\nflowchart LR\n A[开始] --> B[完成]\n~~~\n\n后文";
+    fs::write(&path, good).unwrap();
+    mounted(path.clone(), true, false, |core, s, initial| {
+        until_picture(core);
+        let input = initial
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Input,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let doc = inspect(core, move || s.current().unwrap());
+        let place = |core: &mut TestCore, at: usize| {
+            let doc = doc.clone();
+            inspect(core, move || {
+                let revision = doc.source.snapshot().unwrap().revision;
+                doc.gate
+                    .command(|| doc.gate.go_to_source(revision, at, true))
+                    .unwrap();
+            });
+        };
+        let type_text = |core: &mut TestCore, text: &str| {
+            let text = EventPayload::Text {
+                text: text.to_owned(),
+                count: 1,
+            };
+            assert!(core.component_event(input, EventKind::ChangeText, &text));
+        };
+        // What the card shows after a change of its text.
+        let watch = |core: &mut TestCore, wanted: &str| {
+            let (mut kept, mut texts, mut images) = (false, Vec::new(), 0);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                settle_layout(core, |item| match item {
+                    MountItem::ViewProps { props, .. }
+                        if props.test_id.as_deref() == Some("texzi.mermaid.kept") =>
+                    {
+                        kept = true;
+                    }
+                    MountItem::Text { text, .. } => texts.push(text.text.to_string()),
+                    MountItem::Image {
+                        source: Some(src), ..
+                    } if src.data.as_ref().is_some_and(|d| d.rgba().is_some()) => images += 1,
+                    _ => {}
+                });
+                if texts.iter().any(|text| text.contains(wanted)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(texts.iter().any(|text| text.contains(wanted)), "{texts:?}");
+            (kept, images, texts)
+        };
+        let (invalid, note, loading) = inspect(core, || {
+            (
+                tr("viewer.invalid"),
+                tr("viewer.keptPicture"),
+                tr("viewer.loading"),
+            )
+        });
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        place(core, good.find("\n~~~\n").unwrap());
+        type_text(core, "[");
+        let (kept, images, texts) = watch(core, invalid);
+        assert!(kept && images > 0, "{texts:?}");
+        assert!(texts.iter().any(|text| text.contains(note)), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == loading), "{texts:?}");
+        let d = doc.clone();
+        let bad = good.replace("完成]", "完成][");
+        inspect(core, move || assert_eq!(d.source.text().unwrap(), bad));
+    });
+    fs::remove_dir_all(root).unwrap();
 }

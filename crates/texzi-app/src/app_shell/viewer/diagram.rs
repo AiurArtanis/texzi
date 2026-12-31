@@ -10,8 +10,42 @@ use texzi_markdown::mermaid::{Diagnostic, DiagramTheme, Request};
 #[derive(Default)]
 struct Completed {
     entries: std::collections::VecDeque<(DiagramTheme, Rc<str>, Picture)>,
+    seen: std::collections::VecDeque<Seen>,
+}
+
+/// A diagram as its card showed it last: the bytes in front of it and behind
+/// it, its text, and the last picture that could be drawn.
+struct Seen {
+    before: usize,
+    behind: usize,
+    fence: Rc<str>,
+    picture: Option<Picture>,
 }
 impl Completed {
+    /// The last picture of the diagram that is here now. An edit changes its
+    /// text, or what is on one side of it, so that one of the three stays.
+    fn recall(&self, key: &Key, fence: &str) -> Option<Picture> {
+        let text = |seen: &&Seen| seen.fence.as_ref() == fence;
+        let place = |seen: &&Seen| seen.before == key.range.start || seen.behind == key.behind;
+        let seen = self.seen.iter();
+        seen.clone()
+            .find(text)
+            .or_else(|| seen.clone().find(place))?
+            .picture
+            .clone()
+    }
+    fn remember(&mut self, key: &Key, fence: Rc<str>, picture: Option<Picture>) {
+        let (before, behind) = (key.range.start, key.behind);
+        self.seen
+            .retain(|seen| seen.before != before && seen.behind != behind);
+        self.seen.push_front(Seen {
+            before,
+            behind,
+            fence,
+            picture,
+        });
+        self.seen.truncate(24);
+    }
     fn find(&self, theme: DiagramTheme, fence: &str) -> Option<Picture> {
         self.entries
             .iter()
@@ -52,6 +86,8 @@ pub(in crate::app_shell) fn provide(shell: &Rc<Shell>, doc: &Rc<Document>, secon
 struct Key {
     revision: u64,
     range: Range<usize>,
+    /// How much of the document follows.
+    behind: usize,
     theme: DiagramTheme,
 }
 impl Context {
@@ -85,6 +121,7 @@ impl Context {
                 Some(Key {
                     revision,
                     range: b.source.clone(),
+                    behind: p.source.len() - b.source.end,
                     theme,
                 })
             })?
@@ -174,13 +211,45 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
             })
         }
     });
+    // The picture of the last text that could be drawn. It stays while the
+    // author is still writing, and next to the reason when the text is wrong.
+    // The next card for the same diagram finds it as well.
+    let kept = Rc::new(RefCell::new(None::<Picture>));
+    let remember = {
+        let (context, kept) = (context.clone(), kept.clone());
+        move |key: &Key, fence: Rc<str>| {
+            let mut completed = context.completed.borrow_mut();
+            let mut kept = kept.borrow_mut();
+            if kept.is_none() {
+                *kept = completed.recall(key, &fence);
+            }
+            completed.remember(key, fence, kept.clone());
+        }
+    };
+    {
+        let remember = remember.clone();
+        effect(move || {
+            let Some(key) = key.get() else { return };
+            if let Some((_, Some(fence))) = appearance.get_untracked() {
+                remember(&key, fence);
+            }
+        });
+    }
     Some(
         dynamic(move || {
             let (theme, bytes) = appearance.get()?;
             let existing = bytes
                 .as_deref()
                 .and_then(|fence| context.completed.borrow().find(theme, fence));
+            if let Some(picture) = &existing {
+                kept.replace(Some(picture.clone()));
+            }
+            if let (Some(key), Some(fence)) = (key.get_untracked(), &bytes) {
+                remember(&key, fence.clone());
+            }
             let data = signal_with(existing.map(Ok), SignalEquals::Never);
+            let drawn = kept.clone();
+            let remember = remember.clone();
             let name = signal(None::<&'static str>);
             let task = context.clone();
             let pos = get.clone();
@@ -190,6 +259,8 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                 }
                 let Some(current) = key.get() else { return };
                 let task = task.clone();
+                let drawn = drawn.clone();
+                let remember = remember.clone();
                 let bytes = bytes.clone();
                 let pos = pos.clone();
                 spawn(async move {
@@ -238,7 +309,11 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                         if matches!(result, Err("viewer.unsupported")) {
                             name.set(req.diagram_name());
                         }
+                        if let Ok(picture) = &result {
+                            drawn.replace(Some(picture.clone()));
+                        }
                         if let (Some(fence), Ok(pic)) = (bytes, &result) {
+                            remember(&current, fence.clone());
                             task.completed
                                 .borrow_mut()
                                 .keep(current.theme, fence, pic.clone());
@@ -252,6 +327,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
             let fullscreen = Rc::new(Cell::new(None));
             let opened = fullscreen.clone();
             let closing = shell.clone();
+            let kept = kept.clone();
             cleanup(move || {
                 if let Some(s) = closing.upgrade()
                     && let Some(id) = opened.get()
@@ -295,6 +371,21 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                         }
                         state => {
                             let code = state.and_then(Result::err).unwrap_or("viewer.loading");
+                            // A diagram of another kind has nothing in common
+                            // with the picture.
+                            let last = kept.borrow().clone();
+                            let last = last.filter(|_| code != "viewer.unsupported").map(|pic| {
+                                view()
+                                    .test_id("texzi.mermaid.kept")
+                                    .pointer_events(PointerEvents::None)
+                                    .opacity(if code == "viewer.loading" { 1.0 } else { 0.55 })
+                                    .child(canvas(pic, || {}, super::surface::Canvas::Embedded))
+                            });
+                            if code == "viewer.loading"
+                                && let Some(last) = last
+                            {
+                                return last;
+                            }
                             let (icon, tone) = match code {
                                 "viewer.loading" => ("info-help", "muted-readable"),
                                 "viewer.unsupported" => ("info-help", "iris"),
@@ -312,28 +403,32 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                                 ("viewer.limit", _) => tr("viewer.diagramLimit").to_owned(),
                                 _ => tr(code).to_owned(),
                             };
-                            view()
-                                .test_id("texzi.mermaid.status")
-                                .p(px(10.))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    view()
-                                        .text_color(move || color(tone))
-                                        .child(crate::origami_icons::glyph(icon, 15.)),
-                                )
-                                .child(
-                                    text(message)
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_color(|| color("ink-1")),
-                                )
-                                .child(
-                                    (code == "viewer.busy").then(|| {
+                            let message = match &last {
+                                Some(_) => format!("{message} {}", tr("viewer.keptPicture")),
+                                None => message,
+                            };
+                            let status =
+                                view()
+                                    .test_id("texzi.mermaid.status")
+                                    .p(px(10.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        view()
+                                            .text_color(move || color(tone))
+                                            .child(crate::origami_icons::glyph(icon, 15.)),
+                                    )
+                                    .child(
+                                        text(message)
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_color(|| color("ink-1")),
+                                    )
+                                    .child((code == "viewer.busy").then(|| {
                                         button(tr("viewer.retry"), move || data.set(None))
-                                    }),
-                                )
+                                    }));
+                            view().w_full().child(status).child(last)
                         }
                     })),
             )
@@ -372,4 +467,36 @@ fn completed_pictures_are_scoped_to_the_full_theme_and_exact_fence() {
             .is_none()
     );
     assert!(cache.find(normal, fence).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn the_last_picture_follows_its_diagram_through_edits_on_any_side() {
+    let theme = DiagramTheme::palette("soft-ribbon", false);
+    let fence = "~~~mermaid\npie\n \"A\" : 2\n~~~";
+    let diagram = Request::new(fence, 0, 1, theme).unwrap().render().unwrap();
+    let picture = decode::svg(&diagram.svg, 128).unwrap();
+    let key = |before: usize, text: &str, behind: usize| Key {
+        revision: 1,
+        range: before..before + text.len(),
+        behind,
+        theme,
+    };
+    let mut cache = Completed::default();
+    let other = "~~~mermaid\nother";
+    cache.remember(&key(10, fence, 50), fence.into(), Some(picture));
+    cache.remember(&key(40, other, 20), other.into(), None);
+    // Its own text, text above it and text below it.
+    let wrong = "~~~mermaid\npie\n \"A\" :\n~~~";
+    assert!(cache.recall(&key(10, wrong, 50), wrong).is_some());
+    cache.remember(
+        &key(10, wrong, 50),
+        wrong.into(),
+        cache.recall(&key(10, wrong, 50), wrong),
+    );
+    assert!(cache.recall(&key(15, wrong, 50), wrong).is_some());
+    assert!(cache.recall(&key(10, wrong, 53), wrong).is_some());
+    // The next diagram moves up when the first one goes, without its picture.
+    assert!(cache.recall(&key(10, other, 20), other).is_none());
+    assert!(cache.recall(&key(90, "new", 7), "new").is_none());
 }
