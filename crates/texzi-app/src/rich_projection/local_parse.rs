@@ -2,8 +2,11 @@
 //! gets the changed blocks with an unchanged neighbour on each side. If both
 //! neighbours come out as they were, nothing beyond them can differ: the other
 //! blocks keep their nodes and only move in the source.
-use super::{Block, PendingBreak, Projection, frontmatter, line_end, line_start};
-use nsh_base::rich_editor::model::Fragment;
+use super::{
+    Block, PendingBreak, Projection, frontmatter, line_end, line_start, table_rows,
+    text_map::{TextMap, Unit},
+};
+use nsh_base::rich_editor::model::{Fragment, Node, Schema};
 use std::ops::Range;
 use texzi_markdown::mapping::shifted_range;
 
@@ -160,6 +163,9 @@ impl Projection {
         let Names::Blocks(definitions) = names(&blocks, old, source) else {
             return None;
         };
+        if let Some(blocks) = self.table_row_after_change(&blocks, change, source) {
+            return Some(blocks);
+        }
         let real_before = |at: usize| (0..at).rev().find(|&i| blocks[i].is_real());
         let real_from = |at: usize| (at..blocks.len()).find(|&i| blocks[i].is_real());
         let joins = |i: usize| blocks[i].can_join(old);
@@ -240,6 +246,201 @@ impl Projection {
     }
 }
 
+/// Whether the texts of a table have their places. One that is not found in the
+/// source leaves the table without any. The heading has to have a text, or this
+/// would not be known.
+fn is_mapped(table: &Block) -> bool {
+    let texts = table.text_map.parts().0;
+    let first = texts.first().map(|unit| unit.rich.start);
+    first.is_some_and(|at| at <= table.node.child(0).node_size())
+}
+
+/// The two lines at the top of a table and one other, read as a table.
+struct Row {
+    text: String,
+    block: Block,
+    /// Where the row begins: its place in the text and in the display.
+    line: usize,
+    rich: usize,
+}
+
+impl Row {
+    fn read(schema: &Schema, heading: &str, line: &str) -> Option<Self> {
+        let text = [heading, line].concat();
+        #[cfg(test)]
+        FOLLOWED.set({
+            let (count, bytes) = FOLLOWED.get();
+            (count, bytes + text.len())
+        });
+        let read = Projection::parse_notes(schema, text, Vec::new(), false, None, false).ok()?;
+        let [block] = read.blocks.as_slice() else {
+            return None;
+        };
+        if block.opaque || block.node.child_count() != 2 || !is_mapped(block) {
+            return None;
+        }
+        Some(Self {
+            block: block.clone(),
+            line: heading.len(),
+            rich: 1 + block.node.child(0).node_size(),
+            text: read.source,
+        })
+    }
+
+    fn node(&self) -> &Node {
+        self.block.node.child(1)
+    }
+
+    /// The units of the row for its place in the table, texts and objects.
+    fn units(&self, line: usize, rich: usize) -> Option<[Vec<Unit>; 2]> {
+        let (texts, objects) = self.block.text_map.parts();
+        let placed = |units: &[Unit]| -> Option<Vec<Unit>> {
+            units
+                .iter()
+                .filter(|unit| unit.rich.start >= self.rich)
+                .map(|unit| {
+                    Some(Unit {
+                        rich: shifted_range(&unit.rich, self.rich, rich)?,
+                        source: shifted_range(&unit.source, self.line, line)?,
+                    })
+                })
+                .collect()
+        };
+        Some([placed(texts)?, placed(objects)?])
+    }
+}
+
+impl Projection {
+    /// The blocks after a change inside one row of a table. The rows below the
+    /// two lines at the top do not depend on each other, so only this one is
+    /// read again. It has to come out as it was before the change.
+    fn table_row_after_change(
+        &self,
+        blocks: &[&Block],
+        change: Change,
+        source: &str,
+    ) -> Option<Vec<Block>> {
+        let old = self.source.as_str();
+        let at = blocks.partition_point(|block| block.source.end < change.start);
+        let block = *blocks.get(at)?;
+        let top = line_start(old, block.source.start);
+        // A change can begin inside a character, between equal bytes.
+        let (above, below) = old.as_bytes().split_at(change.start);
+        let line = above.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+            ..change.start
+                + below
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .unwrap_or(below.len());
+        if block.opaque
+            || block.node.ty().name() != "table"
+            || !block.text_map.wiki.is_empty()
+            || !is_mapped(block)
+            || line.start <= top
+            || line.start >= block.source.end
+            || change.old_end > line.end
+        {
+            return None;
+        }
+        let delimiter = line_end(old, top) + 1;
+        let heading = top..line_end(old, delimiter.min(old.len())) + 1;
+        let end = (line.end + change.new_end).checked_sub(change.old_end)?;
+        let (was, is) = (old.get(line.clone())?, source.get(line.start..end)?);
+        // Such a line is a row whatever its text is, and needs no definition.
+        let plain = |row: &str| {
+            let row = row.trim_end_matches([' ', '\t']);
+            row.len() > 1
+                && row.starts_with('|')
+                && row.ends_with('|')
+                && !row.contains(['[', '\n'])
+        };
+        if line.start < heading.end || !plain(was) || !plain(is) {
+            return None;
+        }
+        let (schema, heading_text) = (self.doc.ty().schema(), &old[heading.clone()]);
+        let before = Row::read(schema, heading_text, was)?;
+        let after = Row::read(schema, heading_text, is)?;
+        let (node, map) = (&block.node, &block.text_map);
+        let index = 1 + old[heading.end..line.start].matches('\n').count();
+        if !before.block.node.same_markup(node)
+            || !after.block.node.same_markup(node)
+            || before.block.node.child(0) != node.child(0)
+            || after.block.node.child(0) != node.child(0)
+            || node.maybe_child(index) != Some(before.node())
+        {
+            return None;
+        }
+        // All objects of a table have their places, or none has.
+        let objects = |row: &Row| !row.block.text_map.parts().1.is_empty();
+        if !before.block.text_map.has_objects_of(&before.block.node)
+            || !after.block.text_map.has_objects_of(&after.block.node)
+            || objects(&after) && !objects(&before) && !map.has_objects_of(node)
+        {
+            return None;
+        }
+        let rich = 1 + (0..index).map(|i| node.child(i).node_size()).sum::<usize>();
+        let (gone, new) = (before.node().node_size(), after.node().node_size());
+        let known = before.units(line.start, rich)?;
+        let read = after.units(line.start, rich)?;
+        let mut units = Vec::with_capacity(map.units.len() + read[0].len() + read[1].len());
+        let (texts, objects) = map.parts();
+        let mut ends = Vec::with_capacity(2);
+        for ((all, known), read) in [texts, objects].into_iter().zip(&known).zip(read) {
+            let first = all.partition_point(|unit| unit.rich.start < rich);
+            let last = all.partition_point(|unit| unit.rich.start < rich + gone);
+            if all[first..last] != known[..] {
+                return None;
+            }
+            units.extend_from_slice(&all[..first]);
+            units.extend(read);
+            for unit in &all[last..] {
+                units.push(Unit {
+                    rich: shifted_range(&unit.rich, gone, new)?,
+                    source: change.moved(&unit.source)?,
+                });
+            }
+            ends.push(units.len());
+        }
+        // The last row can have blanks behind it, which are not the table's.
+        let place = |row: &Row| line.start + row.block.source.end - row.line;
+        let bottom = if block.source.end > line.end {
+            block.source.end + change.new_end - change.old_end
+        } else if place(&before) == block.source.end {
+            place(&after)
+        } else {
+            return None;
+        };
+        let start = block.source.start;
+        let changed = Block {
+            source: start..bottom,
+            node: node.copy(node.content().replace_child(index, after.node().clone())),
+            table_cells: table_rows::with_row(
+                block,
+                (rich..rich + gone, new),
+                (line.start - start..line.end - start, is.len()),
+                (&after.block, &after.text, after.rich, after.line),
+            ),
+            text_map: TextMap {
+                units: units.into(),
+                inline_start: ends[0],
+                wiki: Vec::new(),
+            },
+            ..block.clone()
+        };
+        #[cfg(test)]
+        FOLLOWED.set({
+            let (count, bytes) = FOLLOWED.get();
+            (count + 1, bytes)
+        });
+        let mut next: Vec<_> = blocks[..at].iter().map(|&block| block.clone()).collect();
+        next.push(changed);
+        for block in &blocks[at + 1..] {
+            next.push(block.moved(change.old_end, change.new_end)?);
+        }
+        Some(next)
+    }
+}
+
 fn names(blocks: &[&Block], old: &str, source: &str) -> Names {
     let mut found = Vec::new();
     if !old.contains("]:") && !source.contains("]:") {
@@ -282,10 +483,7 @@ struct Window<'a> {
 
 impl Window<'_> {
     /// All blocks of the new source, or the side that has to be read as well.
-    fn read(
-        &self,
-        schema: &nsh_base::rich_editor::model::Schema,
-    ) -> Option<Result<Vec<Block>, Side>> {
+    fn read(&self, schema: &Schema) -> Option<Result<Vec<Block>, Side>> {
         let Self {
             blocks,
             change,

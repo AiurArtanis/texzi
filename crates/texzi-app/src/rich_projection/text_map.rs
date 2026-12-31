@@ -101,6 +101,18 @@ fn atoms(
     Some(())
 }
 
+/// Whether a node has a place of its own, but no text.
+fn is_object(node: &Node) -> bool {
+    matches!(
+        node.ty().name(),
+        "image"
+            | "hardBreak"
+            | super::table_inline::NODE
+            | super::equations::NODE
+            | super::footnotes::NODE
+    )
+}
+
 fn verbatim_paragraph(
     node: &Node,
     ast: &mdast::Node,
@@ -134,6 +146,22 @@ fn verbatim_paragraph(
 }
 
 impl TextMap {
+    /// The units of the texts, and those of the objects.
+    pub(super) fn parts(&self) -> (&[Unit], &[Unit]) {
+        self.units.split_at(self.inline_start)
+    }
+
+    /// Whether all objects of a block have their place. One that has none in
+    /// the source leaves all of them without.
+    pub(super) fn has_objects_of(&self, node: &Node) -> bool {
+        let mut count = usize::from(is_object(node));
+        node.descendants(&mut |node, _, _, _| {
+            count += usize::from(is_object(node));
+            true
+        });
+        count == self.parts().1.len()
+    }
+
     pub(super) fn shift_source(&mut self, bytes: usize) {
         self.shift_source_between(0, bytes)
             .expect("source spans fit in the containing document");
@@ -271,14 +299,7 @@ impl TextMap {
             inline_atoms(ast, source, false, has_underline, &mut ast_atoms);
             let mut rich_atoms = Vec::new();
             node.descendants(&mut |n, at, _, _| {
-                if matches!(
-                    n.ty().name(),
-                    "image"
-                        | "hardBreak"
-                        | super::table_inline::NODE
-                        | super::equations::NODE
-                        | super::footnotes::NODE
-                ) {
+                if is_object(n) {
                     rich_atoms.push((n.ty().name().to_owned(), at + 1..at + 1 + n.node_size()));
                 }
                 true

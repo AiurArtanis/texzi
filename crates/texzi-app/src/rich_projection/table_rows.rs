@@ -10,7 +10,7 @@ use std::{
 
 #[cfg(test)]
 thread_local! {
-    static TABLE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TABLE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static APPEND_DIFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -171,6 +171,7 @@ fn bind_rows(
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct EmptyCell {
     rich: usize,
     source: usize,
@@ -178,6 +179,7 @@ pub(super) struct EmptyCell {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct OmittedCell {
     skip: usize,
     trailing_pipe: bool,
@@ -249,6 +251,36 @@ pub(super) fn moved_cells(
         })
         .collect::<Vec<_>>();
     OnceLock::from(Arc::from(cells))
+}
+
+/// The empty cells of a table after one of its rows was read again, if those
+/// of the others are known. All places count from the start of the table.
+/// `read` is a table of the new row alone, with where that begins in it.
+pub(super) fn with_row(
+    block: &Block,
+    (old, new): (Range<usize>, usize),
+    (line, bytes): (Range<usize>, usize),
+    read: (&Block, &str, usize, usize),
+) -> OnceLock<Arc<[EmptyCell]>> {
+    let Some(known) = block.table_cells.get() else {
+        return OnceLock::new();
+    };
+    let (row, text, rich, start) = read;
+    let above = known.iter().filter(|cell| cell.rich < old.start).copied();
+    let own = empty_cells(row, text)
+        .filter(|cell| cell.rich >= rich)
+        .map(|cell| EmptyCell {
+            rich: cell.rich - rich + old.start,
+            source: cell.source - start + line.start,
+            ..cell
+        });
+    let below = known.iter().filter(|cell| cell.rich >= old.end);
+    let below = below.map(|cell| EmptyCell {
+        rich: cell.rich - old.len() + new,
+        source: cell.source - line.len() + bytes,
+        ..*cell
+    });
+    OnceLock::from(above.chain(own).chain(below).collect::<Arc<[_]>>())
 }
 
 fn collect_empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {

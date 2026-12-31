@@ -465,14 +465,16 @@ impl RichOwner {
         outside: Option<&Outside>,
     ) {
         let mut projection = self.projection.borrow_mut();
-        let selection = kept(&projection, old.selection(), outside)
-            .or_else(|| parallel::restore(&projection, source))
-            .or_else(|| mode_selection(&projection, source));
-        let changed = shown(old, &mut projection).and_then(|mut tr| {
+        let changed = shown(old, &mut projection).map(|mut tr| {
+            // The projection has the tree of the transaction now. A selection
+            // in an equal one would make each look at it compare both.
+            let selection = kept(&projection, old.selection(), outside)
+                .or_else(|| parallel::restore(&projection, source))
+                .or_else(|| mode_selection(&projection, source));
             if let Some(selection) = selection {
                 tr.set_selection(selection);
             }
-            Ok(tr)
+            tr
         });
         let doc = projection.doc.clone();
         drop(projection);
@@ -1048,6 +1050,14 @@ impl ModeGate {
             &projection.doc,
             state.doc(),
             "the view shows its projection"
+        );
+        // An equal copy would be compared node by node, for each row of a table
+        // that moves.
+        let head = state.selection().resolved_head().node(0).clone();
+        assert!(
+            head.ptr_eq(state.doc())
+                && (projection.focused().is_none() || projection.doc.ptr_eq(state.doc())),
+            "the place at the caret and the selection are in the tree of the view"
         );
         projection.plain_doc().clone()
     }

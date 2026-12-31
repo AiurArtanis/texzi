@@ -1,4 +1,4 @@
-use super::{FOLLOWED, Projection};
+use super::{FOLLOWED, Projection, table_rows};
 use crate::rich_projection::{list_items, manager};
 use nsh_base::rich_editor::model::Schema;
 
@@ -33,6 +33,16 @@ impl Projection {
             assert!(a.node == b.node, "{}", context());
             assert_eq!(a.list_empty_offsets, b.list_empty_offsets, "{}", context());
             assert_eq!(a.frontmatter.is_some(), b.frontmatter.is_some());
+            // What is already known about the empty cells is what a look at the
+            // new text finds.
+            if let Some(known) = a.table_cells.get() {
+                let parses = table_rows::TABLE_PARSES.get();
+                let _ = table_rows::empty_positions(b, &full.source).count();
+                table_rows::TABLE_PARSES.set(parses);
+                if let Some(cells) = b.table_cells.get() {
+                    assert_eq!(known, cells, "{}", context());
+                }
+            }
             let (a, b) = (&a.text_map, &b.text_map);
             assert_eq!(a.inline_start, b.inline_start, "{}", context());
             assert_eq!(a.units.len(), b.units.len(), "{}", context());
@@ -87,6 +97,44 @@ fn an_edit_in_a_long_text_reads_only_its_neighbours() {
             let (count, bytes) = follow(schema, &long, &changed);
             assert_eq!(count, 1, "{at} {new:?}");
             assert!(bytes < 200, "{at} {new:?}: {bytes}");
+        }
+    }
+}
+
+#[test]
+fn a_change_in_a_table_row_reads_only_that_row() {
+    let manager = manager();
+    let schema = manager.schema();
+    let row = |i: usize| format!("| 第 {i} 行 | **b** `x` |  |\n");
+    let rows: String = (0..100).map(row).collect();
+    let table = format!("above\n\n| A | B | C |\n| :- | - | -: |\n{rows}");
+    for text in [
+        table.clone(),
+        format!("{table}\nbelow\n"),
+        format!("{}  \n\n| D |\n| - |\n", table.trim_end()),
+    ] {
+        for at in [0, 50, 99] {
+            let old = row(at);
+            for new in [
+                old.replace("行", "行行"),
+                old.replace("行", ""),
+                old.replace("**b**", "b"),
+                old.replace("`x`", "`x\\|y`"),
+                old.replace(" `x` |  |", " `x` |"),
+                old.replace("|  |", "| 汉 |"),
+                old.replace("|  |", "| <br> | more |"),
+            ] {
+                let changed = text.replacen(&old, &new, 1);
+                let (count, bytes) = follow(schema, &text, &changed);
+                assert_eq!(count, 1, "{at} {new:?}");
+                assert!(bytes < 200, "{at} {new:?}: {bytes}");
+            }
+        }
+        // The two lines at the top say how all the others are read, and a line
+        // that is no longer a row can end the table.
+        for (old, new) in [("| A |", "| AB |"), ("| :- |", "| - |"), (&row(50), "x\n")] {
+            let (_, bytes) = follow(schema, &text, &text.replacen(old, new, 1));
+            assert!(bytes == 0 || bytes > rows.len(), "{old:?}: {bytes}");
         }
     }
 }
@@ -286,6 +334,137 @@ fn edited(dice: &mut Dice, text: &str) -> String {
     format!("{}{new}{}", &text[..at], &text[end..])
 }
 
+/// Rows with the ones behind [`PLAIN_CELLS`] are not read on their own.
+const CELLS: &[&str] = &[
+    "",
+    "",
+    " ",
+    "a",
+    "a  b",
+    "**b** c",
+    "*i*",
+    "~~s~~",
+    "`x\\|y`",
+    "`` ` ``",
+    "汉字",
+    "甲\\|乙",
+    "\\\\",
+    "$x$ y",
+    "<br>",
+    "<b>i</b>",
+    "&amp; x",
+    "\\# h",
+    "- a",
+    "<https://a.b>",
+    "https://a.b/c",
+    "![i](p.png)",
+    "[l](/u)",
+    "[a]",
+    "[[W|v]]",
+    "*",
+    "`",
+    "\\",
+    "\t",
+];
+
+const PLAIN_CELLS: usize = 21;
+
+/// A table with every way to write a row, between other blocks.
+fn table(dice: &mut Dice) -> String {
+    let columns = 1 + dice.roll(4);
+    let plain = dice.roll(3) > 0;
+    let choice = &CELLS[..if plain { PLAIN_CELLS } else { CELLS.len() }];
+    let mut text = dice
+        .pick(&["", "", "text\n\n", "text\n", "- a\n\n"])
+        .to_owned();
+    for line in 0..8 + dice.roll(16) {
+        let cells = match dice.roll(6) {
+            0 if line > 1 => 1 + dice.roll(5),
+            _ => columns,
+        };
+        let cells: Vec<_> = (0..cells)
+            .map(|_| match line {
+                1 => dice.pick(&["-", ":-", "-:", ":-:"]),
+                _ => dice.pick(choice),
+            })
+            .collect();
+        let cells = cells.join(dice.pick(&[" | ", " | ", "|"]));
+        text.push_str(&match dice.roll(if plain { 60 } else { 12 }) {
+            0 => cells,
+            1 => format!("| {cells}"),
+            2 => format!("  | {cells} |"),
+            3 => format!("|{cells}|"),
+            4 => format!("| {cells} |  "),
+            _ => format!("| {cells} |"),
+        });
+        text.push('\n');
+    }
+    text.truncate(text.len() - dice.roll(2));
+    text.push_str(dice.pick(&[
+        "",
+        "",
+        "\n\nbelow",
+        "\n\n\n",
+        "\nbelow",
+        "\n\n> q\n",
+        "\n\n[a]: /u\n",
+    ]));
+    text
+}
+
+/// Follows chains of edits inside of tables, with the empty cells known. Tells
+/// how many of the steps read less than half of the text, and how many there
+/// were.
+fn table_chains(seeds: std::ops::Range<u64>) -> (usize, usize) {
+    let manager = manager();
+    let (mut short, mut total) = (0, 0);
+    for seed in seeds {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1290_2260);
+        let text = table(&mut dice);
+        let mut current = Projection::parse(manager.schema(), text).unwrap();
+        for _ in 0..8 {
+            for block in &current.blocks {
+                let _ = table_rows::empty_positions(block, &current.source).count();
+            }
+            let boundary = |mut at: usize| {
+                while !current.source.is_char_boundary(at) {
+                    at -= 1;
+                }
+                at
+            };
+            let length = current.source.len();
+            let at = boundary(dice.roll(length + 1));
+            let end = match dice.roll(3) {
+                0 => boundary((at + 1 + dice.roll(4)).min(length)).max(at),
+                _ => at,
+            };
+            let new = match dice.roll(8) {
+                0 => "",
+                1 | 2 => dice.pick(CELLS),
+                _ => dice.pick(&[
+                    "x", "x", " ", "汉", "|", " | ", "\\", "\\|", "`", "*", "**", "$", "<", "&",
+                    "[", "]", "-", "\t", "\n",
+                ]),
+            };
+            let text = format!("{}{new}{}", &current.source[..at], &current.source[end..]);
+            let (count, bytes) = followed(|| {
+                current = current.follow(text, Vec::new(), None).unwrap();
+            });
+            short += usize::from(count == 1 && bytes * 2 < current.source.len());
+            total += 1;
+        }
+    }
+    (short, total)
+}
+
+#[test]
+fn generated_edits_in_tables_agree_with_a_complete_import() {
+    let (short, total) = table_chains(0..160);
+    // A step often breaks the table, or changes a line that needs more to be
+    // read than itself.
+    assert!(short * 6 > total, "{short} of {total}");
+}
+
 /// Follows a chain of edits in many generated documents. Each step compares
 /// itself with a complete import.
 fn chains(seeds: std::ops::Range<u64>) -> (usize, usize) {
@@ -317,12 +496,14 @@ fn generated_edits_agree_with_a_complete_import() {
 #[test]
 #[ignore = "a longer run of the same comparison"]
 fn many_generated_edits_agree_with_a_complete_import() {
-    let workers: Vec<_> = (0..12u64)
-        .map(|i| std::thread::spawn(move || chains(1_000 + i * 4_000..1_000 + (i + 1) * 4_000)))
-        .collect();
-    let (count, total) = workers
-        .into_iter()
-        .map(|worker| worker.join().unwrap())
-        .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
-    eprintln!("followed {count} of {total}");
+    for (name, chains) in [("text", chains as fn(_) -> _), ("tables", table_chains)] {
+        let workers: Vec<_> = (0..12u64)
+            .map(|i| std::thread::spawn(move || chains(1_000 + i * 4_000..1_000 + (i + 1) * 4_000)))
+            .collect();
+        let (count, total) = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+        eprintln!("{name}: followed {count} of {total}");
+    }
 }
