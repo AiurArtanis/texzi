@@ -442,6 +442,8 @@ pub fn head_delimiter_start(tokenizer: &mut Tokenizer) -> State {
     tokenizer.interrupt = false;
 
     if tokenizer.lazy || tokenizer.pierce {
+        // A next table counts its own cells.
+        tokenizer.tokenize_state.seen = false;
         tokenizer.tokenize_state.size = 0;
         State::Nok
     } else {

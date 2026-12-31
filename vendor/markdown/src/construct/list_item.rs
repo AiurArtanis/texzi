@@ -59,7 +59,7 @@
 //! [commonmark_block]: https://spec.commonmark.org/0.31/#phase-1-block-structure
 
 use crate::construct::partial_space_or_tab::space_or_tab_min_max;
-use crate::event::{Kind, Name};
+use crate::event::{Event, Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -423,7 +423,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
         if event.name == Name::ListItem {
             if event.kind == Kind::Enter {
-                let end = skip::opt(&tokenizer.events, index, &[Name::ListItem]) - 1;
+                let end = item_exit(&tokenizer.events, index);
                 let marker = skip::to(&tokenizer.events, index, &[Name::ListItemMarker]);
                 // Guaranteed to be a valid ASCII byte.
                 let marker = tokenizer.parse_state.bytes[tokenizer.events[marker].point.index];
@@ -511,4 +511,28 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
     tokenizer.map.consume(&mut tokenizer.events);
     None
+}
+
+/// Find the exit of the list item that is entered at `index`.
+///
+/// Another item can be entered right behind it: an unclosed fence takes the
+/// line ending between the two along.
+fn item_exit(events: &[Event], mut index: usize) -> usize {
+    let mut balance = 0;
+
+    loop {
+        if events[index].name == Name::ListItem {
+            if events[index].kind == Kind::Enter {
+                balance += 1;
+            } else {
+                balance -= 1;
+            }
+
+            if balance == 0 {
+                return index;
+            }
+        }
+
+        index += 1;
+    }
 }

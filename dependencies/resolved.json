@@ -31,7 +31,7 @@
     "rust-toolchain.toml": "a2dfea7019015032a1079c645110c9af3cd9d74083d15643e2f969cb5ebfdc4a",
     "scripts/package-licenses.ps1": "ff984ceec8fd937f5dfb4a7c56f050a1f19abd379fe36bcedb20f3e3fd50d91d",
     "vendor/markdown/Cargo.toml": "60b2e9da53b9d5ce9d249cf1909c1d662b3b06f964ac44ff63712a040f892d4a",
-    "vendor/markdown/TEXZI-PATCH.md": "e315bb187f313b3f4f506f7c1d47b8d065c8ab4181e5c60e721b92926f83752f",
+    "vendor/markdown/TEXZI-PATCH.md": "6e38a0b0bf6712acac5d6feb9e6230048760a0b51bf18f0c30e012c558513d37",
     "vendor/markdown/license": "e620971c29d750df627f71f4e629618ef8fcbbea134ab95b344fc0c1a757cad1",
     "vendor/nsh-base/Cargo.toml": "c55f2e86308eae31ec3146e5a7497ade2ebcbe872272c14abf95aa7dae90b4bf",
     "vendor/nsh-base/LICENSE-APACHE": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
