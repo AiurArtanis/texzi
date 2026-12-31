@@ -406,6 +406,12 @@ decorations are handed out when the view is made, after each change and when a
 fold opens, because folded text has no place until then. Check
 `reading_column_tests::mark_reach`.
 
+`EditorSession::folded` tells the application what the view has folded, as
+positions of the current document. The view keeps folded text out of the edits
+that it makes, or unfolds first. An application that writes an edit itself has
+to look here before. Check
+`outline_fold_tests::an_edit_of_the_source_never_takes_folded_text_along`.
+
 `EditorSession::set_block_footer` gives the application the value of a node
 decoration's `data-footer` and draws what it returns below the block's text.
 It takes room in the block and passes pointers through. The view stays while

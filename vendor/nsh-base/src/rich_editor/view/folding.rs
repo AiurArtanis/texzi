@@ -43,6 +43,10 @@ impl Folds {
         self.closed.is_empty()
     }
 
+    pub(super) fn hidden(&self) -> Vec<Range<usize>> {
+        self.outer.iter().map(|span| span.range.clone()).collect()
+    }
+
     pub(super) fn covering(&self, pos: usize) -> Option<&Span> {
         let i = self
             .outer

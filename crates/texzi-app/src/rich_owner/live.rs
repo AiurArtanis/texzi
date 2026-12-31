@@ -458,7 +458,12 @@ impl RichOwner {
     }
 
     /// Publishes the projection's display. No source is written.
-    fn redraw(&self, old: &EditorState, source: &ExternalSelections, outside: Option<&Outside>) {
+    pub(super) fn redraw(
+        &self,
+        old: &EditorState,
+        source: &ExternalSelections,
+        outside: Option<&Outside>,
+    ) {
         let mut projection = self.projection.borrow_mut();
         let selection = kept(&projection, old.selection(), outside)
             .or_else(|| parallel::restore(&projection, source))
@@ -550,7 +555,13 @@ impl RichOwner {
             return true;
         }
         if self.projection.borrow().focused().is_none() {
-            return false;
+            let hidden = matches!(event.key.as_str(), "Backspace" | "Delete" | "Enter")
+                && self.hides_selection();
+            if hidden {
+                let reason = "选区的一端在此处没有位置，请重新选择；原文未变";
+                self.status.set(reason.into());
+            }
+            return hidden;
         }
         if !modified && self.leave(event) {
             return true;
@@ -599,6 +610,17 @@ impl RichOwner {
         }
         self.plain();
         false
+    }
+
+    /// Whether the Store has a selection that this view shows as less. Its
+    /// caret would then stand beside text that nobody selected.
+    fn hides_selection(&self) -> bool {
+        let state = self.session.state();
+        self.live.source.get()
+            && state.selection().empty()
+            && self.current().is_some_and(
+                |current| matches!(current.selections.ranges.as_slice(), &[(a, h)] if a != h),
+            )
     }
 
     /// Escape shows the caret's block as the others are shown, until the next
@@ -726,11 +748,11 @@ impl RichOwner {
                 }
             };
             match outcome {
+                Ok(Outcome::Edit(plan)) if self.takes_protected(&plan) => return Ok(false),
                 Ok(Outcome::Edit(plan)) => {
-                    let head = plan.caret.head;
                     self.commit_plan(&current, plan, InputKind::Structural)?;
                     if command == Command::SoftBreak && text {
-                        self.keep_line_open(head);
+                        self.keep_line_open();
                     }
                     return Ok(true);
                 }
@@ -761,14 +783,13 @@ impl RichOwner {
             self.projection.borrow().focused().map(|focus| &focus.place),
             Some(Place::Leaf { kind: Kind::Paragraph, lines }) if lines.len() > 1
         );
-        let head = range.start;
         let plan = Plan {
-            caret: Caret::at(head),
+            caret: Caret::at(range.start),
             edits: vec![(range, String::new())],
         };
         self.commit_plan(&current, plan, InputKind::Typing)?;
         if wrapped {
-            self.keep_line_open(head);
+            self.keep_line_open();
         }
         Ok(true)
     }
@@ -781,12 +802,15 @@ impl RichOwner {
 
     /// Notes that the caret's line belongs to a paragraph although it has no
     /// text. An older note stays for an undo that returns to its state.
-    fn keep_line_open(&self, head: usize) {
+    pub(super) fn keep_line_open(&self) {
         let blank = matches!(
             self.projection.borrow().focused().map(|focus| &focus.place),
             Some(Place::Blank { .. })
         );
-        if let Some(token) = self.state_token().filter(|_| blank) {
+        if let Some(current) = self.current().filter(|_| blank)
+            && let &[(_, head)] = current.selections.ranges.as_slice()
+            && let Some(token) = self.state_token()
+        {
             self.live.open_line.set(Some((token, head)));
         }
     }
@@ -838,6 +862,7 @@ impl RichOwner {
                         type_behind(&p.source, head, &written, behind)
                     }
                 }
+                Some(Place::Blank { .. }) => edit::type_over(&p.source, caret, text),
                 // The bars are in view here, and mean what they are.
                 Some(Place::Row { .. }) => {
                     if p.source[caret.range()].contains('\n') {
@@ -901,8 +926,8 @@ impl RichOwner {
             }
         };
         let plan = match reply {
-            Ok(Outcome::Edit(plan)) => plan,
-            Ok(Outcome::Select(_)) | Err(Decline::NotMine) => {
+            Ok(Outcome::Edit(plan)) if !self.takes_protected(&plan) => plan,
+            Ok(_) | Err(Decline::NotMine) => {
                 self.plain();
                 return false;
             }
@@ -923,7 +948,7 @@ impl RichOwner {
             return true;
         }
         if open {
-            self.keep_line_open(head);
+            self.keep_line_open();
         }
         let marker = {
             let p = self.projection.borrow();

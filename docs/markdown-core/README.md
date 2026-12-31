@@ -50,9 +50,11 @@ An empty quote, a lone `#` or a rule has no text to find it by. `displayed` in t
 
 ## Selections over several blocks
 
-Delete, typing, Enter, cutting and pasting over a selection from one text into another join both ends in one plan ([span](../../crates/texzi-markdown/src/edit/span.rs)). Between one-line blocks in the same kinds of containers the rendered text does this itself. What was left of the last block's containers moves to where the joined text is.
+Delete, typing, Enter, cutting and pasting over a selection from one text into another join both ends in one plan ([span](../../crates/texzi-markdown/src/edit/span.rs)). A line or an item without text can be an end as well. What was left of the last block's containers moves to where the joined text is. Between one-line blocks in the same kinds of containers the rendered text deletes first, because it knows whole items and keeps folded sections. Where it finds no way, the same rule follows.
 
-The plan is used only if a new parse has the expected blocks, and every mark, link and code span on both sides is still there. An end inside a table, code, a diagram or a raw block refuses the command with a reason. Such a block that is selected completely goes as a whole.
+The plan is used only if a new parse has the expected blocks, and every mark, link and code span on both sides is still there. An end inside a table, code, a diagram or a raw block refuses the command with a reason. Two things are never taken along: what the view has folded ([`EditorSession::folded`](../../vendor/nsh-base/TEXZI-PATCH.md)), and a raw block such as a link definition between the ends. The rendered text decides about those and says why.
+
+A selection with an end on a row that only the live display has keeps that row in view. If the view cannot show a selection of the Store at all, Backspace, Delete and Enter are refused instead of working at the visible caret.
 
 ## Copy and paste
 

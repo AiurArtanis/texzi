@@ -1,7 +1,7 @@
 //! A selection from the text of one block into that of another. What is
 //! between goes, and the rest of the last block goes on in the first.
 use super::{
-    Decline, Draft, Outcome, Place, Reply, item, rows,
+    Caret, Decline, Draft, Outcome, Place, Plan, Reply, gap, item, rows,
     rows::{Row, StepKind},
     settle,
     tree::{Dialect, Document, Kind, Spot, column, is_blank, line_end, line_start},
@@ -66,12 +66,12 @@ pub(super) fn alike(doc: &Document, range: &Range<usize>) -> Result<bool, Declin
     Ok(kinds(first).map(plain).eq(kinds(last).map(plain)))
 }
 
-/// Whether one of the ends is in a list or a quote.
-pub(super) fn contained(doc: &Document, range: &Range<usize>) -> Result<bool, Decline> {
-    let (first, last) = ends(doc, range)?;
-    Ok([first, last]
-        .into_iter()
-        .any(|leaf| doc.blocks[leaf].parent != Some(0)))
+/// The reason against a selection with an end inside an object, or `other`.
+pub(super) fn object_or(doc: &Document, range: &Range<usize>, other: Decline) -> Decline {
+    match ends(doc, range) {
+        Err(reason @ Decline::Refused(_)) if other == Decline::NotMine => reason,
+        _ => other,
+    }
 }
 
 /// A place in text, moved out of marks that begin or end there, and the
@@ -290,6 +290,211 @@ pub(super) fn replace(doc: &Document, range: Range<usize>, text: &str) -> Reply 
     Err(Decline::NotMine)
 }
 
+/// Several items whose complete text is selected go with their markers, if
+/// their list keeps another one.
+pub(super) fn whole_items(doc: &Document, range: &Range<usize>) -> Reply {
+    let source = doc.source;
+    let own = |at: usize| match doc.spot(at) {
+        Some(Spot::EmptyItem(item)) => Some((item, None)),
+        Some(Spot::Leaf(leaf)) => {
+            let item = doc.blocks[leaf].parent?;
+            (doc.first_paragraph(item) == Some(leaf)).then_some((item, Some(leaf)))
+        }
+        _ => None,
+    };
+    let ((first, text), (last, end)) = own(range.start)
+        .zip(own(range.end))
+        .ok_or(Decline::NotMine)?;
+    let list = doc.blocks[first].parent.ok_or(Decline::NotMine)?;
+    let items: Vec<_> = doc.children(list).collect();
+    let place = |item: usize| items.iter().position(|&i| i == item);
+    let (a, b) = place(first).zip(place(last)).ok_or(Decline::NotMine)?;
+    let begins = text.is_none_or(|leaf| range.start <= doc.region(leaf)[0].start);
+    let ends = end.is_none_or(|leaf| {
+        let region = doc.region(leaf);
+        region.last().is_some_and(|line| line.end <= range.end)
+    });
+    let children = doc.children(last).count();
+    let line = doc.head(first).ok_or(Decline::NotMine)?.line;
+    if a >= b
+        || !begins
+        || !ends
+        || children > usize::from(end.is_some())
+        || (a, b + 1) == (0, items.len())
+        || !gap::markers_only(&source[line..doc.head(first).ok_or(Decline::NotMine)?.marker.start])
+    {
+        return Err(Decline::NotMine);
+    }
+    let mut expected = rows::of(doc);
+    let bottom = doc.last_line_end(last);
+    expected.retain(|row| !(line..=bottom).contains(&doc.blocks[row.block].span.start));
+    let mut draft;
+    if let Some(next) = items.get(b + 1) {
+        let next = doc.head(*next).ok_or(Decline::NotMine)?;
+        draft = Draft::new(Place::Kept {
+            at: next.body,
+            after: true,
+        });
+        draft.replace(line..next.line, "");
+    } else {
+        let above = doc.last_line_end(items[a - 1]);
+        draft = Draft::new(Place::Kept {
+            at: above,
+            after: false,
+        });
+        draft.replace(above..bottom, "");
+    }
+    settle(doc, &expected, [draft], None)
+}
+
+/// Deletes a selection with an end on a line or in an item without text, which
+/// the rendered text only does beside plain paragraphs.
+pub(super) fn beside_blank(doc: &Document, range: Range<usize>) -> Reply {
+    if matches!(doc.spot(range.end), Some(Spot::Blank(_))) {
+        return below(doc, range);
+    }
+    let edited = |reply: Reply| match reply? {
+        Outcome::Edit(plan) => Ok(plan),
+        Outcome::Select(_) => Err(Decline::NotMine),
+    };
+    // A letter holds each place without text until both ends are joined.
+    let (mut before, mut behind) = (0, 0);
+    let mut whole = Plan {
+        edits: Vec::new(),
+        caret: Caret::at(range.start),
+    };
+    let (mut from, mut to) = (range.start, range.end);
+    let mut text = doc.source.to_owned();
+    if let Some(held) = held(doc, to)? {
+        text = held.apply(&text);
+        (to, behind) = (held.caret.head - 1, 1);
+        whole = held;
+    }
+    if let Some(held) = held(&read(&text)?, from)? {
+        let next = held.apply(&text);
+        (from, before) = (held.caret.head, 1);
+        // Blanks on the line can go for it.
+        to = to + next.len() - text.len();
+        text = next;
+        whole = whole.then(doc.source, held);
+    }
+    if before + behind == 0 {
+        return Err(Decline::NotMine);
+    }
+    let joined = edited(replace(&read(&text)?, from..to, ""))?;
+    text = joined.apply(&text);
+    let at = joined.caret.head;
+    whole = whole.then(doc.source, joined);
+    // The letters go again, and maybe the text with them.
+    let free = at - before..at + behind;
+    let last = read(&text)?;
+    let Some(Spot::Leaf(leaf)) = last.spot(at) else {
+        return Err(Decline::NotMine);
+    };
+    let mut expected = rows::of(&last);
+    let row = expected.iter().position(|row| row.block == leaf);
+    let row = row.ok_or(Decline::NotMine)?;
+    let region = last.region(leaf);
+    let line = region.iter().position(|line| free.end <= line.end);
+    let line = line.ok_or(Decline::NotMine)?;
+    let rest = [
+        &text[region[line].start..free.start],
+        &text[free.end..region[line].end],
+    ]
+    .concat();
+    if !is_blank(&rest) {
+        expected[row].lines[line] = rest;
+    } else if region.len() > 1 {
+        return Err(Decline::NotMine);
+    } else if !emptied_item(&last, leaf, &mut expected[row]) {
+        expected.remove(row);
+    }
+    let mut draft = Draft::new(Place::Written { edit: 0, offset: 0 });
+    draft.replace(free, "");
+    let freed = edited(settle(&last, &expected, [draft], None))?;
+    Ok(Outcome::Edit(whole.then(doc.source, freed)))
+}
+
+fn read(text: &str) -> Result<Document<'_>, Decline> {
+    Document::parse(text, Dialect::Editor).map_err(|_| Decline::NotMine)
+}
+
+/// Writes a letter where there is no text, with the caret behind it.
+fn held(doc: &Document, at: usize) -> Result<Option<Plan>, Decline> {
+    match doc.spot(at) {
+        Some(Spot::Leaf(_)) => Ok(None),
+        Some(Spot::Blank(_)) => match gap::type_text(doc, at, "x")? {
+            Outcome::Edit(plan) => Ok(Some(plan)),
+            Outcome::Select(_) => Err(Decline::NotMine),
+        },
+        Some(Spot::EmptyItem(item)) => {
+            let body = doc.head(item).ok_or(Decline::NotMine)?.body;
+            let blank = doc.source[..body].ends_with([' ', '\t']);
+            let text = if blank { "x" } else { " x" };
+            Ok(Some(Plan {
+                edits: vec![(body..body, text.into())],
+                caret: Caret::at(body + text.len()),
+            }))
+        }
+        None => Err(Decline::NotMine),
+    }
+}
+
+/// The same with the last end on such a line: all lines down to it go.
+fn below(doc: &Document, range: Range<usize>) -> Reply {
+    let source = doc.source;
+    let bottom = line_end(source, range.end);
+    let mut expected = rows::of(doc);
+    let mut left;
+    let mut close = String::new();
+    if let Some(Spot::Leaf(first)) = doc.spot(range.start) {
+        if !matches!(doc.blocks[first].kind, Kind::Paragraph) {
+            return Err(Decline::NotMine);
+        }
+        let region = doc.region(first);
+        let line = region
+            .iter()
+            .position(|line| range.start <= line_end(source, line.start))
+            .ok_or(Decline::NotMine)?;
+        let at = range.start.clamp(region[line].start, region[line].end);
+        let (at, mut marks) = cut(doc, first, at, true).ok_or(Decline::NotMine)?;
+        marks.reverse();
+        (left, close) = (at, marks.concat());
+        if !close.is_empty() && source[..left].ends_with([' ', '\t']) {
+            // Delimiters cannot close behind a blank.
+            return Err(Decline::NotMine);
+        }
+        let row = expected.iter().position(|row| row.block == first);
+        let row = row.ok_or(Decline::NotMine)?;
+        expected[row].lines.truncate(line);
+        let text = format!("{}{close}", &source[region[line].start..left]);
+        if !is_blank(&text) {
+            expected[row].lines.push(text);
+        } else if line > 0 {
+            left = region[line - 1].end;
+        }
+        let gone =
+            |block: usize| block != first && (left..bottom).contains(&doc.blocks[block].span.start);
+        let bare = expected[row].lines.is_empty() && !emptied_item(doc, first, &mut expected[row]);
+        expected.retain(|row| !(gone(row.block) || bare && row.block == first));
+    } else {
+        left = match doc.spot(range.start) {
+            Some(Spot::EmptyItem(item)) => doc.head(item).ok_or(Decline::NotMine)?.body,
+            _ => gap::content(source, line_start(source, range.start)).start,
+        };
+        expected.retain(|row| !(left..bottom).contains(&doc.blocks[row.block].span.start));
+    }
+    let drafts = ["", "\n"].map(|separator| {
+        let mut draft = Draft::new(Place::Written {
+            edit: 0,
+            offset: close.len(),
+        });
+        draft.replace(left..bottom, format!("{close}{separator}"));
+        draft
+    });
+    settle(doc, &expected, drafts, None)
+}
+
 /// The containers of the last block that do not hold the first one, from the
 /// innermost.
 fn opened(doc: &Document, first: usize, last: usize) -> Vec<usize> {
@@ -323,6 +528,18 @@ fn homes(doc: &Document, first: usize, last: usize, gone: &[usize]) -> Option<Ve
         _ => item,
     };
     Some((0..gone.len()).map(home).collect())
+}
+
+/// Makes the row of an item's first paragraph that of the empty item.
+fn emptied_item(doc: &Document, first: usize, row: &mut Row) -> bool {
+    let parent = doc.blocks[first].parent;
+    let Some(item) = parent.filter(|&item| doc.first_paragraph(item) == Some(first)) else {
+        return false;
+    };
+    row.kind = Kind::Item;
+    row.lines = Vec::new();
+    row.block = item;
+    true
 }
 
 /// The structure afterwards. Quotes on both sides can become one.
@@ -365,18 +582,8 @@ fn joined_rows(
     let row = &mut rows[from];
     let bare = row.kind == Kind::Paragraph && gone;
     row.lines = lines;
-    if bare {
-        let item = doc.blocks[first]
-            .parent
-            .filter(|&item| doc.first_paragraph(item) == Some(first));
-        match item {
-            Some(item) => {
-                row.kind = Kind::Item;
-                row.lines = Vec::new();
-                row.block = item;
-            }
-            None => row.block = usize::MAX,
-        }
+    if bare && !emptied_item(doc, first, row) {
+        row.block = usize::MAX;
     }
     let path = rows[from].path.clone();
     rows.drain(from + 1..=to);

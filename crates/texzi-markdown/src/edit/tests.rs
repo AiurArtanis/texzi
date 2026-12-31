@@ -1052,6 +1052,8 @@ fn a_soft_break_is_one_line_break_everywhere_in_a_text() {
             ("## |A", "\n## |A"),
             ("---|\n\nB", "---\n|\n\nB"),
             ("A‹B›C", "A\n|C"),
+            ("A **‹B›** C", "not mine"),
+            ("A ‹**B**› C", "A \n| C"),
             ("- A‹b\n\nc›D", "- A\n  |D"),
             // A marker cannot stay behind alone, and a heading is one line.
             ("- |A\n- B", "not mine"),
@@ -1276,6 +1278,69 @@ fn a_selection_into_another_container_goes_and_joins_the_text_at_its_ends() {
 }
 
 #[test]
+fn a_selection_can_end_on_a_line_without_text() {
+    check(
+        Command::Delete,
+        &[
+            ("- al‹pha\n- beta\n\n›\n\nEnd", "- al|\n\nEnd"),
+            ("- a **al‹pha**\n- beta\n\n›\n\nEnd", "- a **al**|\n\nEnd"),
+            ("- al‹pha\n- beta\n›\n- delta", "- al|\n- delta"),
+            ("- al‹pha\n  soft\n\n›\nEnd", "- al|\n\nEnd"),
+            ("- ‹alpha\n- beta\n\n›\n\nEnd", "- |\n\nEnd"),
+            ("- alpha\n  ‹soft\n- beta\n\n›\n\nEnd", "- alpha|\n\nEnd"),
+            ("Top\n\n‹alpha\n\nbeta\n\n›\n\nEnd", "Top\n\n|\n\nEnd"),
+            ("> al‹pha\n>\n> beta\n>\n> ›\n>\n> End", "> al|\n>\n> End"),
+            ("Top\n\n‹\n\n- al›pha\n- beta", "Top\n\n|pha\n- beta"),
+            ("Top\n\n‹\n\n- al›pha\n  - beta", "Top\n\n|pha\n- beta"),
+            ("Top\n\n‹\n\n> al›pha\n>\n> beta", "Top\n\n|pha\n\n> beta"),
+            ("Top\n\n‹\n\n- **al›pha** b", "Top\n\n|**pha** b"),
+            ("Top\n\n‹\n\n- alpha›\n- beta", "Top\n\n|\n- beta"),
+            ("Top\n\n‹\n\n- a\n- b\n\n›\n\nEnd", "Top\n\n|\n\nEnd"),
+            ("- a\n\n        ‹\n\n- al›pha", "- a\n\n   |pha"),
+            // An empty item is a place as well.
+            ("- ‹\n- al›pha\n- beta", "- |pha\n- beta"),
+            ("- al‹pha\n- beta\n- ›\n- delta", "- al|\n- delta"),
+            ("- ‹\n- alpha\n- ›\n- delta", "- |\n- delta"),
+            ("- ‹\n- alpha\n\n›\n\nEnd", "- |\n\nEnd"),
+            ("- ‹\n\nal›pha", "- |pha"),
+            ("Top\n\n‹\n\n- alpha\n- ›\n- delta", "Top\n\n|\n- delta"),
+            ("> - ‹alpha\n> - beta\n> - ›", "> - |"),
+            // The rest would be an item of its own.
+            ("Top\n\n‹\n\n- al› - b", "not mine"),
+        ],
+    );
+    check(
+        Command::Enter,
+        &[
+            ("- al‹pha\n- beta\n\n›\n\nEnd", "- al\n- |\n\nEnd"),
+            ("Top\n\n‹\n\none\n\n›\n\nEnd", "Top\n\n\n|\n\nEnd"),
+        ],
+    );
+}
+
+#[test]
+fn completely_selected_items_go_with_their_markers() {
+    for (before, after) in [
+        ("- A\n- ‹B\n- C\n  lazy›\n\nEnd", "- A|\n\nEnd"),
+        ("1. ‹A\n2. B›\n3. C", "3. |C"),
+        ("- A\n\n- ‹B\n\n- C›\n\n- D", "- A\n\n- |D"),
+        ("- A\n  - ‹B\n  - C›\n  - D\n- E", "- A\n  - |D\n- E"),
+        ("> - A\n> - ‹B\n> - ›", "> - A|"),
+        // An item stays if the list would go, and so does the rest of a text.
+        ("- ‹A\n- B›", "- |"),
+        ("- A\n- ‹B\n- C›D", "- A\n- |D"),
+        ("- A\n- ‹B\n- C›\n  - D", "- A\n- |\n  - D"),
+    ] {
+        let (source, caret) = marked(before);
+        let actual = match erase_across(&source, caret.range()) {
+            Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(actual, after, "{before:?}");
+    }
+}
+
+#[test]
 fn typing_enter_and_paste_over_such_a_selection_are_one_plan() {
     let result = |before: &str, reply: Reply| match reply {
         Ok(Outcome::Edit(plan)) => {
@@ -1289,6 +1354,8 @@ fn typing_enter_and_paste_over_such_a_selection_are_one_plan() {
         ("al‹pha\n\n- ga›mma\n- delta", "alx|mma\n- delta"),
         ("**al‹pha**\n\n- ga›mma", "**alx|**mma"),
         ("- ‹alpha\n\ngamma›", "- x|"),
+        ("Top\n\n‹\n\n- al›pha\n- beta", "Top\n\nx|pha\n- beta"),
+        ("- al‹pha\n- beta\n\n›\n\nEnd", "- alx|\n\nEnd"),
     ] {
         let (source, caret) = marked(before);
         assert_eq!(result(before, type_over(&source, caret, "x")), typed);
@@ -1316,9 +1383,21 @@ fn typing_enter_and_paste_over_such_a_selection_are_one_plan() {
                 "al‹pha\n===\n\n- ga›mma\n- delta",
                 "al\n===\n\n|mma\n===\n- delta",
             ),
-            ("al‹pha\n\nga›mma", "not mine"),
+            ("al‹pha\n\nga›mma", "al\n\n|mma"),
+            ("## al‹pha\n\nga›mma", "## al\n\n## |mma"),
+            (
+                "A\n\n\n‹alpha\n\n\n\ngamma›\n\n\n\nB",
+                "A\n\n\n\n|\n\n\n\nB",
+            ),
         ],
     );
+    // Tab would take the lines between the ends for code.
+    for command in [Command::Indent, Command::Outdent] {
+        let actual = run_marked("```\nal‹pha\n```\n\nga›mma", command, Settings::default());
+        assert!(actual.starts_with("refused 选区有一端在表格"), "{actual}");
+        let actual = run_marked("al‹pha\n\nga›mma", command, Settings::default());
+        assert_eq!(actual, "not mine");
+    }
     for (before, text, after) in [
         ("al‹pha\n\n- ga›mma\n- delta", "x y", "alx y|mma\n- delta"),
         (
@@ -1437,7 +1516,12 @@ impl Generator {
             if loose && i > 0 {
                 lines.push(String::new());
             }
-            let mut own = vec![self.line()];
+            let text = if self.below(8) == 0 {
+                String::new()
+            } else {
+                self.line()
+            };
+            let mut own = vec![text];
             if depth > 0 && self.below(3) == 0 {
                 if self.below(2) == 0 {
                     own.push(String::new());
@@ -1484,11 +1568,21 @@ fn an_edit_across_blocks_loses_nothing_but_the_selection() {
         source.push_str("\n\n");
         source.push_str(&generator.blocks(3).join("\n"));
         source.push('\n');
-        let places: Vec<_> = source
+        let mut places: Vec<_> = source
             .char_indices()
             .filter(|(_, ch)| ch.is_ascii_lowercase())
             .map(|(at, _)| at + generator.below(2) as usize)
             .collect();
+        // Lines and items without text are places as well.
+        let mut end = 0;
+        for line in source.split_inclusive('\n') {
+            end += line.len();
+            let bare = line.trim_matches(['>', ' ', '\n']);
+            let number = bare.trim_end_matches('.').parse::<u32>();
+            if (matches!(bare, "" | "-" | "- [ ]") || number.is_ok()) && generator.below(3) == 0 {
+                places.push(end - 1);
+            }
+        }
         let pick = |n: u64| places[n as usize % places.len()];
         let (a, b) = (
             pick(generator.below(1 << 20)),

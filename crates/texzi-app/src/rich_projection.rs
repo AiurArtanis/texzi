@@ -447,6 +447,50 @@ impl Projection {
         }
         None
     }
+    /// Whether a range has a complete raw block, and more than that.
+    pub(crate) fn takes_raw_block(&self, range: &Range<usize>) -> bool {
+        // Typed text takes nothing.
+        !range.is_empty()
+            && self.blocks.iter().any(|block| {
+                block.opaque
+                    && range.start <= block.source.start
+                    && block.source.end <= range.end
+                    && block.source != *range
+            })
+    }
+
+    /// Whether a source range touches a block or text at these positions.
+    pub(crate) fn reaches(&self, range: &Range<usize>, positions: &[Range<usize>]) -> bool {
+        if positions.is_empty() {
+            return false;
+        }
+        let touches =
+            |source: &Range<usize>| source.start <= range.end && range.start <= source.end;
+        let mut base = 0;
+        self.blocks.iter().any(|block| {
+            let start = base;
+            base += block.node.node_size();
+            if block.source.is_empty() || !touches(&block.source) {
+                return false;
+            }
+            let inside = |rich: &Range<usize>| {
+                positions
+                    .iter()
+                    .any(|r| r.start <= rich.start && rich.end <= r.end)
+            };
+            let empties = block.list_empty_offsets.as_deref().unwrap_or_default();
+            inside(&(start..base))
+                || block.text_map.units.iter().any(|unit| {
+                    touches(&unit.source)
+                        && inside(&(start + unit.rich.start..start + unit.rich.end))
+                })
+                || empties.iter().any(|&(rich, byte)| {
+                    let at = block.source.start + byte;
+                    touches(&(at..at)) && inside(&(start + rich..start + rich))
+                })
+        })
+    }
+
     /// Syntax delimiters and expanded entities may have no exact visible
     /// boundary. A mode switch stays in the same source block, choosing its
     /// closest editable text boundary without changing any document bytes.

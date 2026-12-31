@@ -965,3 +965,52 @@ fn wrapped_paragraph_has_one_physical_marker_in_both_panes() {
         assert_eq!(w.save(), raw.as_bytes());
     });
 }
+
+/// Edits of the source go past the view that has the folds. What is folded must
+/// neither vanish with them nor change unseen.
+#[test]
+fn an_edit_of_the_source_never_takes_folded_text_along() {
+    let section = "# One\n\nprivate words\n\n# Two\n\n- item text\n- more\n\nend\n";
+    let branch = "- parent\n  - private words\n- sibling\n\nend\n";
+    for (raw, fold, from, to) in [
+        // From the heading over its folded text into a list below.
+        (section, "One", ("One", 2), ("item", 2)),
+        (branch, "parent", ("parent", 2), ("end", 1)),
+        // One key beside the folded text.
+        (section, "One", ("One", 3), ("One", 3)),
+        (section, "One", ("Two", 0), ("Two", 0)),
+        (branch, "parent", ("parent", 6), ("parent", 6)),
+        (branch, "parent", ("sibling", 0), ("sibling", 0)),
+    ] {
+        for live in [false, true] {
+            for act in ["type", "delete", "backspace", "enter", "ctrl+x"] {
+                with_doc(raw, |w| {
+                    w.action(move |(_, gates)| {
+                        for gate in gates {
+                            gate.set_live_source(live);
+                        }
+                    });
+                    let (a, b) = (w.position(from.0) + from.1, w.position(to.0) + to.1);
+                    let hidden = w.position("private") + 1;
+                    w.click(&format!("折叠正文 · {fold}"));
+                    assert_eq!(w.geometry(hidden), [false, true]);
+                    w.place(a, b);
+                    match act {
+                        "type" => w.type_q(),
+                        key => w.key(key),
+                    }
+                    let place = w.position("private") + 1;
+                    let shown = w.geometry(place)[0];
+                    let disk = String::from_utf8(w.save()).unwrap();
+                    let what = format!("{act} live={live} at {from:?} {to:?}: {disk:?}");
+                    assert!(disk.contains("private words"), "{what}");
+                    let line = disk.lines().find(|line| line.contains("private")).unwrap();
+                    assert!(
+                        shown || matches!(line, "private words" | "  - private words"),
+                        "{what}"
+                    );
+                });
+            }
+        }
+    }
+}

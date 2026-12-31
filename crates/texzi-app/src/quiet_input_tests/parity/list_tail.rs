@@ -84,21 +84,20 @@ fn tail_deletion_keeps_empty_neighbors_and_partial_bodies() {
             );
         }
     }
-    // The old multi-item partial replacement cannot be treated as a
-    // whole-item deletion. It must keep the unselected F and the selection.
+    // The rendered list has no way for these, the source does. A partial
+    // selection is no whole-item deletion: it must keep the unselected F.
     run_case(
         &json!({
-            "id":"288-partial","source":"- C\n- ‹D\n- E›F","bom":true,
-            "steps":[{"key":"delete","preserveEditorState":true,"statusContains":"暂不能保真映射"}],
-            "final":"- C\n- D\n- EF"
+            "id":"288-partial","source":"- C\n- ‹D\n- E›F","bom":true,"requiresEdit":true,
+            "steps":[{"key":"delete","ownUndo":true}],"final":"- C\n- F"
         }),
         "\r\n",
     );
     run_case(
         &json!({
             "id":"288-multiline","source":"- C\n- ‹D\n- E\n  lazy›\n\nTail\n","bom":true,
-            "steps":[{"key":"backspace","preserveEditorState":true,"statusContains":"无法完整映射"}],
-            "final":"- C\n- D\n- E\n  lazy\n\nTail\n"
+            "steps":[{"key":"backspace","ownUndo":true}],"requiresEdit":true,
+            "final":"- C\n\nTail\n"
         }),
         "\n",
     );

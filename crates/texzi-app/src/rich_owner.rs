@@ -577,10 +577,11 @@ impl RichOwner {
 
     fn dispatch(&self, session: &EditorSession, tr: Transaction) -> Result<(), String> {
         let erased = self.erased_text(&tr);
+        let across = structure::across_blocks(&session.state()).then(|| tr.clone());
         let mut result = self.dispatch_unsettled(session, tr);
         if result.is_err()
-            && let Some(range) = erased
-            && self.erase_source(range)
+            && (erased.is_some_and(|range| self.erase_source(range))
+                || across.is_some_and(|tr| self.erase_across(&session.state(), &tr)))
         {
             result = Ok(());
         }

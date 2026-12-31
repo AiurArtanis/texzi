@@ -81,6 +81,26 @@ fn place(doc: &Document, caret: Caret, payload: &Payload) -> Reply {
     }
 }
 
+/// Whether the whole content of a mark goes, but not its delimiters.
+pub(super) fn empties_mark(doc: &Document, range: &Range<usize>) -> bool {
+    let middle = doc.source[range.clone()]
+        .char_indices()
+        .nth(1)
+        .map_or(range.end, |(at, _)| range.start + at);
+    let Some(Spot::Leaf(leaf)) = doc.spot(range.start) else {
+        return false;
+    };
+    let marks = doc
+        .inline_wrappers(leaf, range.start)
+        .into_iter()
+        .chain(doc.inline_wrappers(leaf, middle));
+    marks.flatten().any(|(outer, inner)| {
+        range.start <= inner.start
+            && inner.end <= range.end
+            && !(range.start <= outer.start && outer.end <= range.end)
+    })
+}
+
 pub(super) fn erase(doc: &Document, range: Range<usize>) -> Reply {
     let Some(Spot::Leaf(leaf)) = doc.spot(range.start) else {
         return Err(Decline::NotMine);

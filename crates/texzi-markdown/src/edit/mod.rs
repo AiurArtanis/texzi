@@ -202,18 +202,20 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
     }
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
     match command {
-        Command::Indent => return item::indent(&doc, caret, settings),
-        Command::Outdent => return item::outdent(&doc, caret),
+        Command::Indent => {
+            return item::indent(&doc, caret, settings)
+                .map_err(|reason| span::object_or(&doc, &range, reason));
+        }
+        Command::Outdent => {
+            return item::outdent(&doc, caret)
+                .map_err(|reason| span::object_or(&doc, &range, reason));
+        }
         Command::Backspace | Command::Delete if !caret.empty() => {
             return boundary::replace_blocks(&doc, range.clone(), None)
                 .or_else(|reason| across(&doc, range, "", reason));
         }
         Command::Enter if !caret.empty() => {
-            // The rendered text divides plain paragraphs itself.
-            if span::alike(&doc, &range)? && !span::contained(&doc, &range)? {
-                return Err(Decline::NotMine);
-            }
-            let gone = span::replace(&doc, range, "")?;
+            let gone = cleared(&doc, range)?;
             return followed(source, gone, |text, caret| {
                 let settings = Settings {
                     rows: &[],
@@ -226,8 +228,10 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
             });
         }
         Command::SoftBreak if !caret.empty() => {
-            let gone =
-                paste::erase(&doc, range.clone()).or_else(|_| span::replace(&doc, range, ""))?;
+            if paste::empties_mark(&doc, &range) {
+                return Err(Decline::NotMine);
+            }
+            let gone = paste::erase(&doc, range.clone()).or_else(|_| cleared(&doc, range))?;
             return followed(source, gone, |text, caret| {
                 run(text, caret, command, Settings::default())
             });
@@ -372,10 +376,31 @@ fn insert(source: &str, caret: Caret, text: &str, blocks: bool) -> Reply {
 /// A selection from one kind of container into another. The rendered text
 /// joins what is in the same ones, so `otherwise` stands for that.
 fn across(doc: &Document, range: Range<usize>, text: &str, otherwise: Decline) -> Reply {
-    if otherwise != Decline::NotMine || text.contains('\n') || span::alike(doc, &range)? {
+    if otherwise != Decline::NotMine || text.contains('\n') {
         return Err(otherwise);
     }
-    span::replace(doc, range, text)
+    match span::alike(doc, &range) {
+        Ok(true) => Err(otherwise),
+        Ok(false) => span::replace(doc, range, text),
+        Err(Decline::NotMine) => {
+            let gone = span::beside_blank(doc, range)?;
+            if text.is_empty() {
+                return Ok(gone);
+            }
+            followed(doc.source, gone, |source, caret| {
+                type_over(source, caret, text)
+            })
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
+/// Deletes a selection over several blocks, whatever its ends are.
+fn cleared(doc: &Document, range: Range<usize>) -> Reply {
+    match span::replace(doc, range.clone(), "") {
+        Err(Decline::NotMine) => span::beside_blank(doc, range),
+        reply => reply,
+    }
 }
 
 /// One plan for an edit and what the next command makes of its result.
@@ -399,10 +424,28 @@ pub fn erase(source: &str, range: Range<usize>) -> Reply {
     paste::erase(&doc, range)
 }
 
+/// Removes a selection over several blocks and joins the text at its ends.
+pub fn erase_across(source: &str, range: Range<usize>) -> Reply {
+    if source.get(range.clone()).is_none() {
+        return Err(Decline::NotMine);
+    }
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    span::whole_items(&doc, &range).or_else(|_| cleared(&doc, range))
+}
+
 /// Text typed over a list that is selected as an object, markers included, or
 /// over a selection from one kind of container into another.
 pub fn type_over(source: &str, caret: Caret, text: &str) -> Reply {
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    if caret.empty() {
+        // What was selected left a line without text, or text around.
+        return gap::type_text(&doc, caret.head, text).or_else(|_| {
+            Ok(Outcome::Edit(Plan {
+                edits: vec![(caret.range(), text.to_owned())],
+                caret: Caret::at(caret.head + text.len()),
+            }))
+        });
+    }
     boundary::replace_blocks(&doc, caret.range(), Some(text))
         .or_else(|reason| across(&doc, caret.range(), text, reason))
 }

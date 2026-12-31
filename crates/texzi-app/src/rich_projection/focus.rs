@@ -416,9 +416,11 @@ impl Projection {
         self.unfocus();
         let (low, high) = (anchor.min(head), anchor.max(head));
         let display = self.leaf_display(low, high, open).or_else(|| {
-            (low == high)
-                .then(|| self.blank_display(low, rows))
-                .flatten()
+            // A selection keeps the row at its end that only this display has.
+            let at = [head, anchor]
+                .into_iter()
+                .find(|&at| low == high || self.rich_position(at).is_none())?;
+            self.blank_display(at, rows)
         });
         self.show(display)
     }

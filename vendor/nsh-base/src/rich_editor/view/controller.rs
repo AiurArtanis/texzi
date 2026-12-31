@@ -972,6 +972,7 @@ impl Rv {
             .retain(|id, _| *id == DOC || alive.contains(id));
         if self.props.outline_folding.get_untracked() {
             super::folding::filter_tree(&mut tree, state);
+            self.session.set_folded(tree.folds.hidden());
         }
         if !tree.folds.is_open() {
             let visible = |pos| tree.folds.covering(pos).is_none();

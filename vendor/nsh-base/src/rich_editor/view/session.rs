@@ -286,6 +286,7 @@ struct Inner {
     composition_listener: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     input_guard: Option<InputGuard>,
     block_footer: Option<BlockFooter>,
+    folded: Arc<[std::ops::Range<usize>]>,
     subscribers: Vec<(SubscriptionId, Subscriber)>,
     views: Vec<(SubscriptionId, ViewHook)>,
     listeners: Vec<(SubscriptionId, SessionEventKind, EventListener)>,
@@ -363,6 +364,7 @@ impl EditorSession {
                 composition_listener: None,
                 input_guard: None,
                 block_footer: None,
+                folded: Arc::default(),
                 subscribers: Vec::new(),
                 views: Vec::new(),
                 listeners: Vec::new(),
@@ -788,6 +790,16 @@ impl EditorSession {
 
     pub(crate) fn block_footer(&self) -> Option<BlockFooter> {
         self.lock().block_footer.clone()
+    }
+
+    /// What the view has folded, as positions of the current document. An app
+    /// that writes an edit itself has to leave these to the view.
+    pub fn folded(&self) -> Arc<[std::ops::Range<usize>]> {
+        self.lock().folded.clone()
+    }
+
+    pub(crate) fn set_folded(&self, folded: Vec<std::ops::Range<usize>>) {
+        self.lock().folded = folded.into();
     }
 
     pub(crate) fn guard(&self, event: InputEvent<'_>) -> bool {

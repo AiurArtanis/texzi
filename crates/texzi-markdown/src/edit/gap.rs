@@ -145,7 +145,7 @@ fn quotes(source: &str, line: usize) -> usize {
 }
 
 /// Behind the last quote marker and the one space that belongs to it.
-fn content(source: &str, line: usize) -> Range<usize> {
+pub(super) fn content(source: &str, line: usize) -> Range<usize> {
     let end = line_end(source, line);
     let start = source[line..end].rfind('>').map_or(line, |at| {
         let at = line + at + 1;

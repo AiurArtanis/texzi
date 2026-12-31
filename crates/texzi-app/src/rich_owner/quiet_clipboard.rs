@@ -82,14 +82,13 @@ impl PluginSpec for QuietClipboard {
         state: &EditorState,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
-        let selection = state.selection();
-        if selection
+        if state
+            .selection()
             .as_custom::<nsh_base::rich_editor::tables::CellSelection>()
             .is_none()
         {
             // Text of several blocks goes the way that the Delete key takes.
-            let (from, to) = (selection.resolved_from(), selection.resolved_to());
-            return !from.same_parent(to)
+            return super::structure::across_blocks(state)
                 && super::owner(self.owner)
                     .is_some_and(|owner| owner.run_structural(state, Command::Delete));
         }

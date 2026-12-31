@@ -129,7 +129,7 @@ impl RichOwner {
             }
         };
         let plan = match outcome {
-            Ok(Outcome::Edit(plan)) => plan,
+            Ok(Outcome::Edit(plan)) if !self.takes_protected(&plan) => plan,
             Err(Decline::Refused(reason)) => {
                 self.status.set(reason.into());
                 return true;

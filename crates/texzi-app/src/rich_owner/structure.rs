@@ -5,9 +5,10 @@ use super::{
     mode_selection, prepared,
 };
 use nsh_base::rich_editor::{
+    extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
     model::{Fragment, Mark, Node, Slice, marks_kept_on_split},
     state::{KeyEvent, Transaction},
-    transform::ReplaceStep,
+    transform::{ReplaceStep, Transform},
 };
 use std::ops::Range;
 use texzi_markdown::edit::{
@@ -30,13 +31,20 @@ impl RichOwner {
         }
         let command = match (event.key.as_str(), event.shift) {
             ("Enter", false) => Command::Enter,
+            ("Enter", true) if self.live_source() && !state.selection().empty() => {
+                Command::SoftBreak
+            }
             ("Backspace", false) => Command::Backspace,
             ("Delete", false) => Command::Delete,
             ("Tab", false) => Command::Indent,
             ("Tab", true) => Command::Outdent,
             _ => return false,
         };
-        self.run_structural(state, command)
+        let done = self.run_structural(state, command);
+        if done && command == Command::SoftBreak {
+            self.keep_line_open();
+        }
+        done
     }
 
     pub(super) fn run_structural(&self, state: &EditorState, command: Command) -> bool {
@@ -83,6 +91,7 @@ impl RichOwner {
             }
         };
         match outcome {
+            Ok(Outcome::Edit(plan)) if self.takes_protected(&plan) => Ok(false),
             Ok(Outcome::Edit(plan)) => {
                 self.commit_plan(&current, plan, texzi_document::InputKind::Structural)?;
                 Ok(true)
@@ -94,6 +103,17 @@ impl RichOwner {
             Err(Decline::NotMine) => Ok(false),
             Err(Decline::Refused(reason)) => Err(reason.into()),
         }
+    }
+
+    /// Whether an edit would take along what its user may not see or know as
+    /// text: something folded, or a whole block that is only shown as source.
+    /// The rendered text protects both, and says so.
+    pub(super) fn takes_protected(&self, plan: &Plan) -> bool {
+        let folded = self.session.folded();
+        let p = self.projection.borrow();
+        plan.edits
+            .iter()
+            .any(|(range, _)| p.reaches(range, &folded) || p.takes_raw_block(range))
     }
 
     /// The source of literal text that a transaction only deletes.
@@ -131,6 +151,36 @@ impl RichOwner {
         };
         self.commit_plan(&current, plan, texzi_document::InputKind::Typing)
             .is_ok()
+    }
+
+    /// Deletes the selected text of several blocks after the rendered text had
+    /// no way to do it. `tr` is what it tried.
+    pub(super) fn erase_across(&self, state: &EditorState, tr: &Transform) -> bool {
+        let (from, to) = (state.selection().from(), state.selection().to());
+        let text = |node: &Node, from, to| node.text_between(from, to, None, Some("\u{fffc}"));
+        let (old, end) = (state.doc(), state.doc().content().size());
+        let rest = text(old, 0, from) + &text(old, to, end);
+        if rest != text(tr.doc(), 0, tr.doc().content().size()) {
+            return false;
+        }
+        let Some(current) = self.current().filter(|_| tr.doc_changed()) else {
+            return false;
+        };
+        let &[(anchor, head)] = current.selections.ranges.as_slice() else {
+            return false;
+        };
+        if !self.shows(state, &current.selections) {
+            return false;
+        }
+        let range = Caret { anchor, head }.range();
+        let outcome = edit::erase_across(&self.projection.borrow().source, range);
+        let Ok(Outcome::Edit(plan)) = outcome else {
+            return false;
+        };
+        !self.takes_protected(&plan)
+            && self
+                .commit_plan(&current, plan, texzi_document::InputKind::Structural)
+                .is_ok()
     }
 
     /// In the ordinary display a new line goes on in the style of the text
@@ -268,7 +318,12 @@ impl RichOwner {
             self.reset_slash();
         }
         let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
+        let shown = *next.doc() == projected.doc;
         self.publish_edit(&session, &update.snapshot, projected, next, &applied, None);
+        if !shown {
+            // A plugin of the editor added a change of its own.
+            self.redraw(&session.state(), &update.snapshot.selections, None);
+        }
         let state = session.state();
         if self.shows(&state, &update.snapshot.selections) {
             self.lend_caret(&state, &update.snapshot.selections);
@@ -372,6 +427,13 @@ fn moved_notes(notes: &[usize], edits: &[(std::ops::Range<usize>, String)]) -> V
         .collect()
 }
 
+/// Whether text of more than one block is selected.
+pub(super) fn across_blocks(state: &EditorState) -> bool {
+    let selection = state.selection();
+    let (from, to) = (selection.resolved_from(), selection.resolved_to());
+    selection.as_text().is_some() && !from.same_parent(to)
+}
+
 /// The transaction from one display to another. It names only the stretch
 /// that differs, so folds, decorations and views of the rest stay in place.
 /// The projection adopts the resulting tree, which positions of the next
@@ -393,6 +455,8 @@ pub(super) fn shown(old: &EditorState, next: &mut Projection) -> Result<Transact
     if *tr.doc() != next.doc {
         return Err("显示内容与原文不一致，原文未变".into());
     }
+    // The source says what an emptied document still is.
+    tr.set_meta(PREVENT_CLEAR_DOCUMENT, true.into());
     next.doc = tr.doc().clone();
     Ok(tr)
 }

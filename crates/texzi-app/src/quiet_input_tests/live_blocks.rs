@@ -561,6 +561,28 @@ fn markdown_typed_on_an_empty_line_stays_there() {
     typed("330-typed-authored", "- A\n-¦\n- B", "x", "- A\n- x¦\n- B");
 }
 
+/// A definition or HTML between the ends is no text that the user reads there,
+/// and other places can depend on it.
+#[test]
+fn a_selection_never_takes_a_raw_block_along() {
+    for before in [
+        "Al‹pha [a][k]\n\n[k]: ./b.md\n\n- ga›mma\n",
+        "- al‹pha\n\n<div>raw</div>\n\nga›mma\n",
+        "> al‹pha\n\n[k]: ./b.md\n\n- one\n\n›\n\nEnd\n",
+    ] {
+        for step in [
+            json!({"key":"delete"}),
+            json!({"text":"x"}),
+            json!({"key":"enter"}),
+        ] {
+            let mut step = step;
+            step["statusContains"] = "原文未变".into();
+            step["unpublished"] = true.into();
+            live("330-across-raw", before, json!([step]));
+        }
+    }
+}
+
 /// #330: a selection across blocks is only refused with an end in a table,
 /// code, a diagram or a raw block.
 #[test]
@@ -573,6 +595,12 @@ fn text_from_one_container_into_another_goes_in_one_step() {
         ("1. al‹pha\n\n## ga›mma\n\nEnd", "1. al¦mma\n\nEnd"),
         ("**al‹pha**\n\n- [ ] **ga›mma**", "**al¦mma**"),
         ("- ‹alpha\n\ngamma›\n\nEnd", "- ¦\n\nEnd"),
+        // From and to a line or an item without text.
+        ("- al‹pha\n- omega\n\n›\n\nEnd", "- al¦\n\nEnd"),
+        ("Top\n\n‹\n\n- al›pha\n- omega", "Top\n\n¦pha\n- omega"),
+        ("- ‹\n- al›pha\n- omega", "- ¦pha\n- omega"),
+        // Items of one list, which the rendered text could only replace.
+        ("- ‹alpha\n- omega›\n", "- ¦\n"),
     ] {
         for step in [
             json!({"key":"delete","source":after,"ownUndo":true,"save":true}),
@@ -596,6 +624,8 @@ fn text_from_one_container_into_another_goes_in_one_step() {
         ("Al‹pha\n\n- ga›mma\n- delta", "Al\n\n¦mma\n- delta"),
         ("- al‹pha\n\nga›mma", "- al\n- ¦mma"),
         ("## al‹pha\n\n- ga›mma", "## al\n\n## ¦mma"),
+        ("al‹pha\n\nga›mma", "al\n\n¦mma"),
+        ("- al‹pha\n- omega\n\n›\n\nEnd", "- al\n- ¦\n\nEnd"),
     ] {
         live(
             "330-across-enter",
@@ -603,6 +633,25 @@ fn text_from_one_container_into_another_goes_in_one_step() {
             json!([{"key":"enter","source":after,"ownUndo":true}]),
         );
     }
+    live(
+        "330-across-break",
+        "- al‹pha\n\ngamma›\n\nEnd",
+        json!([
+            {"key":"shift+enter","source":"- al\n  ¦\n\nEnd","ownUndo":true},
+            {"text":"x","source":"- al\n  x¦\n\nEnd"},
+        ]),
+    );
+    // Only this display has the row that Enter wrote. It stays in view while
+    // the selection ends there, and nothing beside the selection goes.
+    live(
+        "330-across-row",
+        "- one\n\n  > A¦\n",
+        json!([
+            {"key":"enter","source":"- one\n\n  > A\n  >\n  > ¦\n"},
+            {"key":"shift+left","source":"- one\n\n  > A‹\n  >\n  > ›\n","unpublished":true},
+            {"key":"backspace","source":"- one\n\n  > A¦\n"},
+        ]),
+    );
     for before in [
         "Al‹pha\n\n| ga›mma | b |\n|---|---|\n| c | d |",
         "```\nal‹pha\n```\n\nga›mma",
@@ -612,9 +661,14 @@ fn text_from_one_container_into_another_goes_in_one_step() {
             json!({"key":"delete"}),
             json!({"text":"x"}),
             json!({"key":"enter"}),
+            json!({"key":"tab"}),
         ] {
             let mut step = step;
-            step["statusContains"] = "选区有一端在表格、代码、图表或原样块里".into();
+            let reason = match step["key"].as_str() {
+                Some("tab") => "选区",
+                _ => "选区有一端在表格、代码、图表或原样块里",
+            };
+            step["statusContains"] = reason.into();
             step["unpublished"] = true.into();
             live("330-across-object", before, json!([step]));
         }
