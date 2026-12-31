@@ -131,8 +131,43 @@ fn WorkFixture() -> impl IntoElement {
     if case.typewriter {
         shell.run("texzi.view.toggleTypewriter");
     }
+    if case.outline {
+        use crate::settings::{MINIMAP, OUTLINE_RANGE};
+        let set = |id, value| assert!(shell.settings.apply(id, None, Some(value)));
+        set(OUTLINE_RANGE, serde_json::json!([1, 6]));
+        set(MINIMAP, "right".into());
+    }
     MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
     render_shell(shell)
+}
+
+/// Waits until the outline has an entry. Its list scrolls where it asks to, as
+/// a window would do it, and only has the entries near what it shows.
+fn wait_for_entry(
+    core: &mut Core<WorkEngine>,
+    document: Option<nsh_core::NodeId>,
+    label: &str,
+    since: Instant,
+) {
+    let mut found = false;
+    while !found {
+        assert!(since.elapsed() < Duration::from_secs(20), "no {label:?}");
+        std::thread::sleep(Duration::from_millis(1));
+        let mut asked = Vec::new();
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { props, .. } => {
+                found |= props.accessibility.label.as_deref() == Some(label);
+            }
+            MountItem::Command {
+                id,
+                command: nsh_core::Command::ScrollTo { y, .. },
+            } if Some(id) != document => asked.push((id, y)),
+            _ => {}
+        });
+        for (id, y) in asked {
+            core.set_scroll_offset(id, Point::new(px(0.), y), u32::MAX);
+        }
+    }
 }
 
 fn measure(case: Case) -> Work {
@@ -188,14 +223,17 @@ fn measure(case: Case) -> Work {
             let api = file.rich_reference.api::<RichEditorApi>().unwrap();
             api.set_selection(pos, pos);
         } else {
-            let ranges = nsh_base::editor::ExternalSelections {
-                primary: 0,
-                ranges: vec![(at, at)],
-            };
-            let source = &file.source;
-            source
-                .select(snapshot.revision, snapshot.view_epoch, ranges)
-                .unwrap();
+            // Through the editor, which would not know of a caret set in the
+            // Store and refuse the first character.
+            use nsh_base::editor::{EditorApi, EditorPosition, EditorSelection};
+            let line = snapshot.rope.byte_to_line(at);
+            let before = snapshot
+                .rope
+                .byte_slice(snapshot.rope.line_to_byte(line)..at);
+            let column = before.to_string().encode_utf16().count();
+            let caret = EditorPosition::new(line as u32, column as u32);
+            let api = file.reference.api::<EditorApi>().unwrap();
+            api.set_selections(vec![EditorSelection::caret(caret)]);
         }
     });
     settle_layout(&mut core, &mut watch);
@@ -256,6 +294,7 @@ fn measure(case: Case) -> Work {
     let mut expected = case.text.clone();
     let mut end = case.at;
     let input = inputs.iter().copied().find(|&input| {
+        core.set_states(input, nsh_core::tailwind::state::FOCUSED);
         core.component_event(input, EventKind::Focus, &EventPayload::None);
         held.take();
         send(&mut core, input, 'a');
@@ -330,16 +369,7 @@ fn measure(case: Case) -> Work {
             let line = expected[line..].lines().next().unwrap();
             let (marker, title) = line.split_once(' ').unwrap();
             let label = format!("H{} {}", marker.len(), title.trim_end());
-            let mut found = false;
-            while !found {
-                assert!(start.elapsed() < Duration::from_secs(20), "no {label:?}");
-                std::thread::sleep(Duration::from_millis(1));
-                settle_layout(&mut core, |item| {
-                    if let MountItem::ViewProps { props, .. } = item {
-                        found |= props.accessibility.label.as_deref() == Some(&label);
-                    }
-                });
-            }
+            wait_for_entry(&mut core, scroll, &label, start);
             start.elapsed().as_micros()
         });
         rounds.push(Round {
@@ -448,6 +478,32 @@ fn a_key_in_a_long_text_reads_and_shapes_only_its_neighbourhood() {
             assert_eq!(complete, 0, "{context}");
             assert!(partial <= 1 && bytes < 1_000, "{context}");
             assert!(prepared < 40 && laid_out_bytes < 4_000, "{context}");
+        }
+    }
+}
+
+/// The long run also types into the source view and waits for the outline.
+#[test]
+fn each_view_of_the_measurement_takes_its_characters() {
+    let text = "above\n\n# Heading 汉字 one\n\ntext\n\n## Heading two\n\nmore\n";
+    for (rich, typewriter, outline) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, true),
+    ] {
+        let work = measure(Case {
+            at: text.find("字").unwrap(),
+            text: text.to_owned(),
+            rich,
+            typewriter,
+            outline,
+            keys: 2,
+            budget: Duration::MAX,
+        });
+        assert_eq!(work.rounds.len(), 2);
+        for round in &work.rounds {
+            assert_eq!(round.outlined.is_some(), outline);
         }
     }
 }
