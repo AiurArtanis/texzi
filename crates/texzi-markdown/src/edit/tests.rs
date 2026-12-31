@@ -116,6 +116,11 @@ fn enter_splits_paragraphs_without_touching_other_bytes() {
             ("https://a.b/c|d", "https://a.b/c\n\n|d"),
             ("A|- B", "not mine"),
             ("# T|x", "not mine"),
+            // A rule stays whole, with the new line on the caret's side.
+            ("A\n\n|---\n\nB", "A\n\n\n\n|---\n\nB"),
+            ("A\n\n---|\n\nB", "A\n\n---\n\n|\n\nB"),
+            ("A\n* *| *\nB", "A\n* * *\n\n|\nB"),
+            ("> |***\n> B", "> \n>\n> |***\n> B"),
         ],
     );
 }
@@ -430,6 +435,7 @@ fn blank_lines_grow_and_shrink_one_shown_line_at_a_time() {
     for (before, command, after) in [
         // #256: exactly one more line.
         ("A\n|\nB", Command::Enter, "A\n\n|\nB"),
+        ("A\n\n|\n\nB", Command::SoftBreak, "A\n\n\n|\n\nB"),
         ("A\n\n|\n\nB", Command::Enter, "A\n\n\n|\n\nB"),
         ("|\nA", Command::Enter, "\n|\nA"),
         ("A\n\n|", Command::Enter, "A\n\n\n|"),

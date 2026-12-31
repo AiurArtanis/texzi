@@ -29,6 +29,23 @@ pub(super) fn run(doc: &Document, leaf: usize, at: usize, command: Command) -> R
     }
 }
 
+/// Enter on a rule, which has no text to divide: a blank line above it, or
+/// one below for the caret.
+pub(super) fn beside_rule(doc: &Document, leaf: usize, at: usize) -> Reply {
+    let region = doc.region(leaf);
+    let line = region.first().ok_or(Decline::NotMine)?;
+    let at = if at <= line.start {
+        line.start
+    } else {
+        line.end
+    };
+    let prefix = doc.continuation(leaf, line_start(doc.source, line.start));
+    let empty = prefix.trim_end_matches([' ', '\t']);
+    let mut draft = Draft::new(Place::Kept { at, after: true });
+    draft.replace(at..at, format!("\n{empty}\n{prefix}"));
+    settle(doc, &rows::of(doc), [draft], None)
+}
+
 fn cut(doc: &Document, leaf: usize, at: usize) -> Result<Cut, Decline> {
     let region = doc.region(leaf);
     let line = region

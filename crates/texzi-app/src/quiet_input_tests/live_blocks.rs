@@ -348,3 +348,80 @@ fn enter_on_a_selected_object_never_removes_it() {
         );
     }
 }
+
+/// A rule has no text of its own in the ordinary display. Keys and commands
+/// that would work there must not reach the paragraph beside it.
+#[test]
+fn a_key_beside_a_rule_never_changes_the_paragraph_next_to_it() {
+    for (before, key) in [
+        ("Above\n\n¦---\n\nBelow", "backspace"),
+        ("Above\n\n---¦\n\nBelow", "delete"),
+        ("Above\n¦* * *\n\nBelow", "backspace"),
+        ("Above\n\n¦* * *\n\nBelow", "shift+enter"),
+        ("Above\n\n* * *¦\n\nBelow", "ctrl+delete"),
+        ("- Above\n- item\n\n¦***\n\nBelow", "tab"),
+    ] {
+        live(
+            &format!("330-rule-{key}"),
+            before,
+            json!([{"key":key,"source":before,"statusContains":"原文未变","unpublished":true}]),
+        );
+    }
+    let before = "Above\n\n¦---\n\nBelow";
+    for command in ["texzi.markdown.bold", "texzi.markdown.moveBlockDown"] {
+        live(
+            "330-rule-command",
+            before,
+            json!([{"command":command,"source":before,"statusContains":"原文未变","unpublished":true}]),
+        );
+    }
+    // Its own source can still be edited, and Enter makes room beside it.
+    live(
+        "330-rule-source",
+        "Above\n\n---¦\n\nBelow",
+        json!([{"key":"backspace","source":"Above\n\n--¦\n\nBelow"}]),
+    );
+    for (before, after) in [
+        ("Above\n\n¦---\n\nBelow", "Above\n\n\n\n¦---\n\nBelow"),
+        ("Above\n\n---¦\n\nBelow", "Above\n\n---\n\n¦\n\nBelow"),
+    ] {
+        live(
+            "330-rule-enter",
+            before,
+            json!([{"key":"enter","source":after,"ownUndo":true,"save":true}]),
+        );
+    }
+}
+
+#[test]
+fn at_an_edge_a_word_key_follows_the_rules_of_the_plain_key() {
+    for (before, key, after) in [
+        // #318, #312, #324
+        ("1. A\n2. ¦B\n3. C", "ctrl+backspace", "1. A\n\n¦B\n\n3. C"),
+        ("1. A\n2. ¦\n3. C", "ctrl+backspace", "1. A\n¦\n3. C"),
+        ("- A\n  - ¦B\n  - C", "ctrl+backspace", "- A\n- ¦B\n  - C"),
+        // #320, #321, #318
+        ("P¦\n> A", "ctrl+delete", "P¦\n\nA"),
+        (
+            "P¦\n\n> - A\n> - B\n\nQ",
+            "ctrl+delete",
+            "P¦\n\n> A\n> - B\n\nQ",
+        ),
+        ("P¦\n1. A\n2. B\n\nQ", "ctrl+delete", "P¦\n\nA\n\n2. B\n\nQ"),
+        // #256
+        ("A\n\n\n¦\n\nB", "ctrl+backspace", "A\n\n¦\n\nB"),
+        ("A\n\n¦\n\nB", "shift+enter", "A\n\n\n¦\n\nB"),
+        // Beside a word it takes the word.
+        (
+            "1. A\n2. one two¦\n3. C",
+            "ctrl+backspace",
+            "1. A\n2. one ¦\n3. C",
+        ),
+    ] {
+        live(
+            &format!("330-word-{key}"),
+            before,
+            json!([{"key":key,"source":after,"ownUndo":true}]),
+        );
+    }
+}

@@ -355,6 +355,38 @@ impl RichOwner {
         })
     }
 
+    /// Returns to the ordinary display for a key or a command that works there.
+    /// Refused if the caret's place exists in this view only: the caret would
+    /// be lent to a neighbour, and the edit would change that one.
+    fn plain_in_place(&self) -> Result<(), String> {
+        let place = {
+            let p = self.projection.borrow();
+            p.focused().map(|focus| {
+                (
+                    focus.place.extent(),
+                    matches!(focus.place, Place::Blank { .. }),
+                )
+            })
+        };
+        self.plain();
+        let Some((extent, blank)) = place else {
+            return Ok(());
+        };
+        let head = self.session.state().selection().head();
+        let p = self.projection.borrow();
+        let lines = line_start(&p.source, extent.start)..=line_end(&p.source, extent.end);
+        // A cell without text has no byte to go by.
+        if p.source_position(head).is_none_or(|at| lines.contains(&at)) {
+            return Ok(());
+        }
+        Err(if blank {
+            "光标在两段之间的空行上，请先输入文字再使用此命令；原文未变"
+        } else {
+            "此处没有可以这样修改的文字；原文未变"
+        }
+        .into())
+    }
+
     /// The caret's blank line, if only this view gives it a row.
     pub(super) fn blank_without_row(&self) -> Option<usize> {
         let mut p = self.projection.try_borrow_mut().ok()?;
@@ -368,12 +400,13 @@ impl RichOwner {
     /// Before a command: the ordinary display, which has every place that a
     /// command can change. `finish_command` shows the caret's place again.
     pub(super) fn begin_command(&self) -> Result<(), String> {
-        if self.blank_without_row().is_some() {
-            return Err("光标在两段之间的空行上，请先输入文字再使用此命令；原文未变".into());
+        let busy = self.live.busy.replace(true);
+        let ready = self.plain_in_place();
+        if ready.is_err() {
+            self.live.busy.set(busy);
+            self.settle();
         }
-        self.live.busy.set(true);
-        self.plain();
-        Ok(())
+        ready
     }
 
     /// Runs an insertion that puts the ordinary display back by itself.
@@ -539,6 +572,24 @@ impl RichOwner {
                     return true;
                 }
             }
+            // At either end of the document there is nothing to delete.
+            let edge = {
+                let p = self.projection.borrow();
+                let extent = p.focused().map(|focus| focus.place.extent());
+                extent.is_some_and(|extent| match command {
+                    Command::Backspace => extent.start == 0,
+                    Command::Delete => extent.end == p.source.len(),
+                    _ => false,
+                })
+            };
+            let ready = self.plain_in_place();
+            if let Err(reason) = ready {
+                if !edge {
+                    self.status.set(reason);
+                }
+                return true;
+            }
+            return false;
         }
         self.plain();
         false
@@ -640,6 +691,11 @@ impl RichOwner {
         };
         let caret = Caret { anchor, head };
         let row = self.in_row();
+        // With no text on that side of the caret, a word key is the plain one.
+        let word = word && {
+            let backward = matches!(command, Command::Backspace);
+            erased(&self.projection.borrow(), caret, backward, true).is_some()
+        };
         if !word && !row {
             let outcome = {
                 let p = self.projection.borrow();

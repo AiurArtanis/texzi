@@ -34,7 +34,7 @@ The core uses a read-only Rope snapshot and borrowed text. Windows, NSH, resourc
 
 1. An input guard sees each key, text, paste and pointer event before the rich editor does. It turns the event into a source edit through the rules in `edit`, or lets the editor handle it in the rendered state. After the event it chooses the leaf again.
 2. Typed text in the leaf goes into the source as it is. In a table cell a typed or pasted `|` becomes `\|`. A line leader, a closing pair or an added space is its own history entry, so one Undo takes back only the change that was not typed.
-3. Commands that work on rendered text first put the leaf back, run, and then choose the leaf again. A selection over several blocks has no active leaf.
+3. Commands that work on rendered text first put the leaf back, run, and then choose the leaf again. A selection over several blocks has no active leaf. A place that only this display has, such as inside a rule or on a spare blank line, lends its caret to a neighbour there. Keys and commands that would then change the neighbour are refused.
 4. During composition the leaf stays fixed. The composition is committed once.
 5. A position belongs either to the shown document or to the rendered one. Code that works on rendered positions, such as a list or table command, runs in `ModeGate::plain_context` or reads `Projection::plain_doc`. Do not mix the two.
 6. A position that outlives a caret move counts in the rendered document. Find results, saved reading places, bookmarks and folds are stored that way. `Projection::shown_ranges` and `plain_ranges` convert them by their bytes when they are drawn, `shown_block` and `plain_block` do so for the start of a block.

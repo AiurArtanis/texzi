@@ -148,6 +148,9 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
         {
             split::run(&doc, leaf, range.start, command)
         }
+        (Spot::Leaf(leaf), Command::Enter) if doc.blocks[leaf].kind == Kind::Rule => {
+            split::beside_rule(&doc, leaf, range.start)
+        }
         (Spot::Leaf(leaf), Command::Backspace) if doc.blocks[leaf].kind == Kind::Paragraph => {
             boundary::backspace(&doc, leaf, range.start)
                 .or_else(|_| gap::before(&doc, leaf, range.start))
@@ -165,7 +168,7 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
         (Spot::Leaf(leaf), Command::Delete) => boundary::delete(&doc, leaf, range.start),
         (Spot::EmptyItem(item), Command::Enter) => item::leave_empty(&doc, item, true),
         (Spot::EmptyItem(item), Command::Backspace) => item::leave_empty(&doc, item, false),
-        (Spot::Blank(_), Command::Enter) => gap::enter(&doc, range.start),
+        (Spot::Blank(_), Command::Enter | Command::SoftBreak) => gap::enter(&doc, range.start),
         (Spot::Blank(_), Command::Backspace) => gap::backspace(&doc, range.start, settings.rows),
         (Spot::Blank(_), Command::Delete) => gap::delete(&doc, range.start, settings.rows),
         _ => Err(Decline::NotMine),
