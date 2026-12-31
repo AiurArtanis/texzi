@@ -1328,6 +1328,12 @@ mod syntect_lines {
             return;
         }
         if let Some(heading) = heading.filter(|heading| range.end > heading.marker.start) {
+            if let Some(guessed) = heading.guessed(scopes, &line[range.clone()]) {
+                if let Some(token) = guessed {
+                    append(tokens, range, token);
+                }
+                return;
+            }
             if range.start < heading.marker.start {
                 let prefix = range.start..heading.marker.start;
                 if let Some(token) = scope_token(scopes, &line[prefix.clone()]) {
@@ -1338,7 +1344,7 @@ mod syntect_lines {
             let atx = heading.is_heading(scopes);
             if atx && range.start < heading.marker.end {
                 let end = range.end.min(heading.marker.end);
-                append(tokens, range.start..end, Token::Keyword);
+                append(tokens, range.start..end, heading.token());
                 range.start = end;
             }
             if range.start < range.end {

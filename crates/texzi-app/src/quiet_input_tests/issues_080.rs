@@ -604,3 +604,110 @@ fn issue_60_typed_spaces_are_spaces_and_authored_entities_stay() {
         }
     }
 }
+
+/// Six levels, a heading that closes with hashes, and four lines that only
+/// look like headings.
+const HEADINGS: &str = "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n##### 五级\n\n\
+    ###### 六级标题\n\n###### 六级标题 ######\n\n####### 七个井号\n\n######无空格\n\n\
+    \\# 转义井号\n\n```text\n###### 文本\n```";
+
+#[test]
+fn issue_338_headings_end_at_six_for_every_reader() {
+    let levels = [
+        (1, "一级"),
+        (2, "二级"),
+        (3, "三级"),
+        (4, "四级"),
+        (5, "五级"),
+        (6, "六级标题"),
+        (6, "六级标题"),
+    ];
+    let texts = ["####### 七个井号", "######无空格", "# 转义井号"];
+
+    let (outline, cut) = texzi_markdown::outline::extract(HEADINGS).unwrap();
+    assert!(!cut);
+    let outline: Vec<_> = outline
+        .iter()
+        .map(|entry| (entry.level, entry.title.as_str()))
+        .collect();
+    assert_eq!(outline, levels);
+
+    runtime(|| {
+        for live in [false, true] {
+            let (source, gate) = views(HEADINGS);
+            gate.set_live_source(live);
+            gate.to_rich();
+            let doc = gate.plain_model();
+            let mut blocks = (0..doc.child_count()).map(|at| doc.child(at));
+            for (level, title) in levels {
+                let block = blocks.next().unwrap();
+                assert_eq!(block.ty().name(), "heading");
+                assert_eq!(
+                    block.attrs().get("level").unwrap().as_u64(),
+                    Some(level.into())
+                );
+                assert_eq!(block.text_content(), title);
+            }
+            for title in texts {
+                let block = blocks.next().unwrap();
+                assert_eq!(block.ty().name(), "paragraph");
+                assert_eq!(block.text_content(), title);
+            }
+            let code = blocks.next().unwrap();
+            assert_eq!(code.ty().name(), "codeBlock");
+            assert_eq!(code.text_content(), "###### 文本");
+            gate.to_source();
+            gate.source_mounted();
+            let shown = source.snapshot().unwrap();
+            assert_eq!(
+                (shown.revision, shown.rope.to_string()),
+                (0, HEADINGS.into())
+            );
+        }
+    });
+
+    for eol in ["\n", "\r\n"] {
+        let (markdown, _) = super::copied_as_markdown(HEADINGS, eol);
+        assert_eq!(markdown.replace("\r\n", "\n"), HEADINGS);
+        // From the text of the first heading to the text of the code.
+        let inside = &HEADINGS[2..HEADINGS.len() - 4];
+        let (_, html) = super::copied(&format!("# ‹{inside}›\n```"), eol);
+        for (level, count) in [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 2), (7, 0)] {
+            assert_eq!(html.matches(&format!("<h{level}")).count(), count, "{html}");
+        }
+        for title in texts {
+            assert!(html.contains(title), "{html}");
+        }
+    }
+}
+
+#[test]
+fn issue_338_text_with_seven_hashes_is_never_rewritten() {
+    for (before, after) in [
+        ("###### 六级|\n\n尾", "###### 六级字|\n\n尾"),
+        ("###### 六级| ######\n\n尾", "###### 六级字| ######\n\n尾"),
+        ("####### 七个|\n\n尾", "####### 七个字|\n\n尾"),
+        ("######无空格|\n\n尾", "######无空格字|\n\n尾"),
+        ("\\# 转义|\n\n尾", "\\# 转义字|\n\n尾"),
+        ("```text\n###### 文本|\n```", "```text\n###### 文本字|\n```"),
+    ] {
+        keys("338", before, &[("type 字", after)]);
+    }
+    // Typed one by one, seven hashes and a blank make a paragraph.
+    let mut line = String::new();
+    let steps: Vec<_> = "####### 七"
+        .chars()
+        .map(|ch| {
+            line.push(ch);
+            json!({"text": ch.to_string(), "source": format!("{line}|\n\n尾")})
+        })
+        .collect();
+    Case {
+        id: "338-typed",
+        before: "|\n\n尾",
+        steps,
+        tab_width: 2,
+        live_only: true,
+    }
+    .run();
+}

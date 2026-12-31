@@ -25,13 +25,18 @@ fn token_at(highlighter: &Highlighter, row: usize, byte: usize) -> Option<Token>
         .map(|(_, token)| *token)
 }
 
+fn is_heading(token: Option<Token>) -> bool {
+    matches!(token, Some(Token::Heading(_)))
+}
+
 fn expect_atx(highlighter: &Highlighter, row: usize, line: &str) {
     let start = line.find('#').unwrap();
     let content = start + line[start..].find([' ', '\t']).unwrap() + 1;
+    let level = (content - 1 - start) as u8;
     for byte in (start..content - 1).chain(content..line.len()) {
         assert_eq!(
             token_at(highlighter, row, byte),
-            Some(Token::Keyword),
+            Some(Token::Heading(level)),
             "row {}, byte {byte}, {line:?}",
             row + 1,
         );
@@ -66,10 +71,7 @@ fn markdown_source_atx_highlights_h1_through_h6_in_their_block_context() {
     }
     for (row, line) in lines.iter().enumerate() {
         if line.starts_with("一段") || line.starts_with("- 标题后的列表") {
-            assert!(
-                (0..line.len())
-                    .all(|byte| token_at(&highlighter, row, byte) != Some(Token::Keyword))
-            );
+            assert!((0..line.len()).all(|byte| !is_heading(token_at(&highlighter, row, byte))));
         }
     }
 }
@@ -89,20 +91,30 @@ fn markdown_source_headers_comments_and_fences_keep_ownership() {
     let (_, current) = bundled.highlight(&Rope::from_str(source), usize::MAX, Duration::MAX);
     assert!(current);
     for row in 0..5 {
-        // This grammar represents file-start YAML as Markdown. Preserve how
-        // it already colors these lines rather than parsing YAML separately.
+        // This grammar represents file-start YAML as Markdown. Preserve what
+        // it already colors rather than parsing YAML separately.
+        let spans = |tokens: Option<&[(std::ops::Range<usize>, Token)]>| {
+            let mut spans: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+            for (at, token) in tokens.unwrap() {
+                let heading = matches!(token, Token::Keyword | Token::Heading(_));
+                match spans.last_mut() {
+                    Some((last, same)) if last.end == at.start && *same == heading => {
+                        last.end = at.end;
+                    }
+                    _ => spans.push((at.clone(), heading)),
+                }
+            }
+            spans
+        };
         assert_eq!(
-            highlighter.tokens(row),
-            bundled.tokens(row),
+            spans(highlighter.tokens(row)),
+            spans(bundled.tokens(row)),
             "YAML row {row}"
         );
     }
     for (row, line) in source.split('\n').enumerate() {
         if matches!(row, 8 | 12) {
-            assert!(
-                (0..line.len())
-                    .all(|byte| token_at(&highlighter, row, byte) != Some(Token::Keyword))
-            );
+            assert!((0..line.len()).all(|byte| !is_heading(token_at(&highlighter, row, byte))));
         }
     }
     expect_atx(&highlighter, 5, "#### 可见标题");
@@ -128,7 +140,10 @@ fn markdown_source_bom_crlf_and_empty_atx_keep_byte_boundaries() {
     highlight(&mut highlighter, &buffer.text());
     assert_eq!(token_at(&highlighter, 0, 0), None);
     expect_atx(&highlighter, 0, "\u{feff}# 第一行");
-    assert_eq!(highlighter.tokens(1), Some(&[(0..2, Token::Keyword)][..]));
+    assert_eq!(
+        highlighter.tokens(1),
+        Some(&[(0..2, Token::Heading(2))][..])
+    );
     expect_atx(&highlighter, 2, "###\t有制表符");
     assert_eq!(buffer.text(), source);
     assert_eq!(authored.as_bytes(), b"\xef\xbb\xbf# \xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\r\n##\r\n###\t\xe6\x9c\x89\xe5\x88\xb6\xe8\xa1\xa8\xe7\xac\xa6\r\n");
@@ -149,12 +164,11 @@ fn markdown_source_non_headings_keep_plain_text_and_setext_underline_keeps_its_t
     );
     let mut highlighter = source_highlighter();
     highlight(&mut highlighter, source);
-    assert_eq!(token_at(&highlighter, 1, 0), Some(Token::Keyword));
+    assert_eq!(token_at(&highlighter, 1, 0), Some(Token::Heading(1)));
     for (row, line) in source.split('\n').enumerate() {
         if (3..7).contains(&row) || matches!(row, 9 | 13 | 16) {
             assert!(
-                (0..line.len())
-                    .all(|byte| token_at(&highlighter, row, byte) != Some(Token::Keyword)),
+                (0..line.len()).all(|byte| !is_heading(token_at(&highlighter, row, byte))),
                 "row {} must not carry the Markdown heading color: {line}",
                 row + 1
             );
@@ -187,13 +201,20 @@ fn markdown_source_incremental_markers_and_theme_use_existing_semantic_color() {
     highlighter.edited_lines(1, 1, 1);
     highlight(&mut highlighter, contiguous);
     let token = token_at(&highlighter, 1, 5).unwrap();
-    assert_eq!(token, Token::Keyword);
+    assert_eq!(token, Token::Heading(4));
     let mut theme = Tokens::default();
-    for color in [
-        AdaptiveColor::rgb(0x4b397c, 0xc4a7ff),
-        AdaptiveColor::rgb(0x26534c, 0x83d6c2),
+    // A theme without heading colors keeps the one of keywords.
+    for (name, color) in [
+        (
+            "editor-syntax-keyword",
+            AdaptiveColor::rgb(0x4b397c, 0xc4a7ff),
+        ),
+        (
+            "editor-syntax-heading-4",
+            AdaptiveColor::rgb(0x26534c, 0x83d6c2),
+        ),
     ] {
-        theme.set_color("editor-syntax-keyword", color);
+        theme.set_color(name, color);
         assert_eq!(token.editor_color(&theme), Some(color));
     }
     assert_eq!(token_at(&highlighter, 1, 5), Some(token));
@@ -242,7 +263,7 @@ fn markdown_source_context_probe_atx_interrupts_a_gfm_table() {
     );
     let highlighted = context_probe(source, 3);
     expect_atx(&highlighted, 3, "   #### Valid");
-    assert_ne!(token_at(&highlighted, 2, 2), Some(Token::Keyword));
+    assert!(!is_heading(token_at(&highlighted, 2, 2)));
     expect_atx(&highlighted, 5, "#### After blank");
 }
 
@@ -258,7 +279,7 @@ fn markdown_source_context_probe_preserves_only_current_heading_emphasis() {
     let line = "#### Plain **bold** *italic*";
     assert_eq!(
         token_at(&highlighted, 4, line.find("Plain").unwrap()),
-        Some(Token::Keyword)
+        Some(Token::Heading(4))
     );
     assert_eq!(
         token_at(&highlighted, 4, line.find("bold").unwrap()),
@@ -284,9 +305,8 @@ fn markdown_source_context_probe_respects_html_and_fenced_regions() {
     for row in [1, 7] {
         let line = source.split('\n').nth(row).unwrap();
         for offset in 0..line.len() {
-            assert_ne!(
-                token_at(&highlighted, row, offset),
-                Some(Token::Keyword),
+            assert!(
+                !is_heading(token_at(&highlighted, row, offset)),
                 "literal row {}, offset {offset}, {line}",
                 row + 1,
             );
@@ -322,9 +342,18 @@ fn markdown_source_context_probe_keeps_existing_guesses_until_exact_fence_contex
                     .highlight(&Rope::from_str(baseline_text), usize::MAX, Duration::MAX)
                     .1
             );
-            assert_eq!(&tokens[..], bundled.tokens(0).unwrap(), "row {row}");
+            let bundled: Vec<_> = bundled
+                .tokens(0)
+                .unwrap()
+                .iter()
+                .map(|(at, kind)| match kind {
+                    Token::Keyword | Token::Heading(_) => (at.clone(), Token::Heading(4)),
+                    kind => (at.clone(), *kind),
+                })
+                .collect();
+            assert_eq!(tokens[..], bundled, "row {row}");
         } else {
-            assert!(tokens.iter().all(|(_, kind)| *kind != Token::Keyword));
+            assert!(tokens.iter().all(|(_, kind)| !is_heading(Some(*kind))));
         }
     }
 
@@ -333,7 +362,7 @@ fn markdown_source_context_probe_keeps_existing_guesses_until_exact_fence_contex
     while !parser.highlight(&text, 6, Duration::MAX, &mut exact) {}
     assert_eq!(exact.lines.len(), 7);
     for (row, tokens) in &exact.lines {
-        let has_heading = tokens.iter().any(|(_, kind)| *kind == Token::Keyword);
+        let has_heading = tokens.iter().any(|(_, kind)| is_heading(Some(*kind)));
         assert_eq!(has_heading, *row == 6, "exact row {row}");
     }
 }

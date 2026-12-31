@@ -159,6 +159,15 @@ pub(super) fn heading_tokens(level: u8) -> (&'static str, &'static str) {
     }
 }
 
+/// Headings in the plain text view have the size of the text around them, so
+/// they take the inks of the outline.
+fn color_source_headings(palette: &mut Tokens) {
+    for level in 1..=6 {
+        let ink = required(palette, heading_tokens(level).1);
+        palette.set_color(&format!("editor-syntax-heading-{level}"), ink);
+    }
+}
+
 static PALETTES: [OnceLock<Tokens>; PaletteId::ALL.len()] =
     [const { OnceLock::new() }; PaletteId::ALL.len()];
 
@@ -328,6 +337,7 @@ fn build_palette(id: PaletteId) -> Tokens {
     for (name, light, dark) in SOURCE_INKS {
         palette.set_color(name, AdaptiveColor::rgb(light, dark));
     }
+    color_source_headings(&mut palette);
     palette.set_color(
         "editor-syntax-macro",
         required(&palette, "editor-syntax-attribute"),
@@ -938,6 +948,7 @@ impl SystemVisuals {
             for (alias, name) in ALIASES {
                 palette.set_color(alias, required(&palette, name));
             }
+            color_source_headings(&mut palette);
             palette.set_color("editor-syntax-operator", rgb(system.text).into());
             palette.set_color("editor-syntax-attribute", rgb(system.text).into());
             palette.set_color("editor-syntax-built-in", rgb(system.text).into());
@@ -1321,6 +1332,18 @@ mod tests {
     }
 
     #[test]
+    fn source_headings_have_the_six_inks_of_the_outline() {
+        for id in PaletteId::ALL {
+            let palette = palette_tokens(id);
+            for level in 1..=6 {
+                let ink = palette.color(&format!("editor-syntax-heading-{level}"));
+                assert_eq!(ink, Some(required(palette, heading_tokens(level).1)));
+            }
+            assert_eq!(palette.color("editor-syntax-heading-7"), None);
+        }
+    }
+
+    #[test]
     fn local_glass_tint_keeps_backdrop_transfer_and_description_contrast() {
         let themes = [
             (GLASS_DESCRIPTION.light, 0.0),
@@ -1529,6 +1552,8 @@ mod tests {
                 "rich-selected-h7",
                 "outline-h1",
                 "outline-h2",
+                "editor-syntax-heading-1",
+                "editor-syntax-heading-6",
                 "syn-type",
                 "syn-del",
                 "stroke-control",

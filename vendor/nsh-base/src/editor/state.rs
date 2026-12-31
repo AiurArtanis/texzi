@@ -906,7 +906,7 @@ impl State {
             cuts.push(r.end);
         }
         let selections = if selected_keyword_ink
-            && (tokens.iter().any(|(_, token)| *token == Token::Keyword)
+            && (tokens.iter().any(|(_, token)| token.has_selected_ink())
                 || decorations.iter().any(|(index, _)| {
                     self.decoration_items[self.decorations[*index].item].token
                         == Some(super::EditorToken::Keyword)
@@ -966,7 +966,7 @@ impl State {
                 .filter(|(_, r)| r.start <= start && r.end >= end)
                 .map(|(i, _)| self.decorations[*i].item)
                 .collect();
-            let selected_keyword = token == Some(Token::Keyword)
+            let selected_keyword = token.is_some_and(Token::has_selected_ink)
                 && selections
                     .get(selections.partition_point(|selection| selection.range().end <= start))
                     .is_some_and(|selection| {

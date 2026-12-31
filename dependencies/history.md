@@ -5,6 +5,7 @@
 ## 0.8.0 开发 · 2026-12-30
 
 - [#149](https://github.com/AiurArtanis/texzi/issues/149)、[#330](https://github.com/AiurArtanis/texzi/issues/330) 仍用 NSH 0.7.1 的同一修订，锁文件和包版本不变。本地补丁新增输入守卫、复制 HTML 钩子、直接导入已解析的 Markdown，以及光标处原文标记的绘制，登记在 [NSH 补丁说明](../vendor/nsh-base/TEXZI-PATCH.md)。守卫未注册时，富文本视图的行为与此前相同。升级 NSH 时按补丁说明逐项核对。回退时一并撤回 `rich_owner/live.rs`、`structure.rs`、`paste.rs` 的接线。
+- [#338](https://github.com/AiurArtanis/texzi/issues/338) 同一 NSH 补丁让 Markdown 源码标题带上 1–6 级，颜色取 `editor-syntax-heading-{级}`，主题未给时沿用关键字色。七个井号、缺空格、转义井号和代码不算标题。锁文件不变。回退时撤回 `syntax.rs`、`markdown_headings.rs` 与 `origami.rs` 的对应改动。
 - [#250](https://github.com/AiurArtanis/texzi/issues/250) 移除 `vendor/quiet-core`（fdl_core 0.2.1）及 `quiet_core` 别名。随之离开锁文件的有 anyhow 1.0.104、quick-xml 0.37.5 和 web-time 1.1.0。html5ever 0.27.0 与 markup5ever_rcdom 0.3.0 版本不变，改由 `texzi-markdown` 直接使用。
   - 键入、标记、列表、块移动、Wiki 目标、中西文间距、脚注名与公式边界的规则在 [`texzi-markdown`](../crates/texzi-markdown/src/lib.rs) 重写，剪贴板 HTML 由 [`html.rs`](../crates/texzi-markdown/src/html.rs) 读取并写成 Markdown。应用层只保留剪贴板、输入法、焦点和视图事件。
   - 斜杠菜单的检索词仍取自 Quiet.md 0.2.1，MIT 文本移到[补充许可](../docs/tx00/licenses/SOURCES.md)并随包分发。表情表与 Emoji Mart 许可不再需要，提示块的表情改按 Unicode 属性判断。

@@ -6,11 +6,16 @@ use std::{ops::Range, sync::OnceLock};
 
 use syntect::parsing::{Scope, ScopeStack};
 
-use super::{Token, syntect_syntaxes::scope_token_where};
+use super::{
+    Token,
+    syntect_syntaxes::{scope_token, scope_token_where},
+};
 
 pub(crate) struct HeadingLine {
     pub(crate) marker: Range<usize>,
     can_be_heading: bool,
+    /// The block context is not known yet, so the bundled scopes decide.
+    guess: bool,
     heading: Option<bool>,
     inherited: Vec<Scope>,
 }
@@ -42,17 +47,38 @@ impl HeadingLine {
             .get(end)
             .is_none_or(|b| matches!(b, b' ' | b'\t'));
         let valid = hashes <= 6 && separated;
-        // Keep the bundled colors until a parse with block context can tell
-        // whether this line interrupts a block or is literal Markdown.
-        if valid && !exact_context {
-            return None;
-        }
         Some(Self {
             marker: start..end,
             can_be_heading: valid,
+            // Keep the bundled scopes until a parse with block context can
+            // tell whether this line interrupts a block or is literal Markdown.
+            guess: valid && !exact_context,
             heading: None,
             inherited: Vec::new(),
         })
+    }
+
+    pub(crate) fn token(&self) -> Token {
+        Token::Heading(self.marker.len() as u8)
+    }
+
+    /// The grammar calls the text of a heading a keyword or has only the
+    /// first two levels.
+    fn level(&self, token: Token) -> Token {
+        match token {
+            Token::Keyword | Token::Heading(_) => self.token(),
+            token => token,
+        }
+    }
+
+    /// The token by the bundled scopes, if only they can tell so far.
+    pub(crate) fn guessed(&mut self, scopes: &ScopeStack, text: &str) -> Option<Option<Token>> {
+        if !self.guess {
+            return None;
+        }
+        let heading = self.is_heading(scopes);
+        let token = scope_token(scopes, text);
+        Some(token.map(|token| if heading { self.level(token) } else { token }))
     }
 
     pub(crate) fn start_line(&mut self, scopes: &ScopeStack) {
@@ -78,7 +104,8 @@ impl HeadingLine {
             .zip(scopes.as_slice())
             .take_while(|(before, now)| before == now)
             .count();
-        scope_token_where(scopes, text, |index, _| index >= inherited).unwrap_or(Token::Keyword)
+        scope_token_where(scopes, text, |index, _| index >= inherited)
+            .map_or_else(|| self.token(), |token| self.level(token))
     }
 }
 

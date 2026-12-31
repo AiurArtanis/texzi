@@ -248,6 +248,17 @@ On Windows the synthetic wheel sink can arm one bound scroll node. The source pa
 
 The source editor extends an adjacent backtick run without auto-inserting another closer. The mounted markdown_source_double_ticks tests cover typing, caret positions, history and persisted bytes. Selection wrapping and stepping over an existing closer retain precedence.
 
+### Heading levels (#338)
+
+`Token::Heading(level)` marks the text of a Markdown heading with its level,
+1 to 6. Its color is `editor-syntax-heading-{level}`; a theme without it keeps
+the keyword color, as before. Seven hashes, hashes without a blank behind
+them, escaped hashes and code never get this token. The bundled grammar calls
+heading text a keyword or knows the first two levels only, so the level comes
+from the marker, also while the block context is not known yet. Selected
+headings still use `editor-syntax-selected-keyword`. Check
+`editor::highlight::markdown_source_tests`.
+
 ## Flat paragraph position updates (#129)
 
 After the existing single-paragraph identity and shape checks, shift the
