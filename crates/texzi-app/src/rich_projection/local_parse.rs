@@ -107,6 +107,17 @@ impl Projection {
         notes: Vec<usize>,
         pending: Option<PendingBreak>,
     ) -> Result<Self, String> {
+        let mut next = self.follow_text(source, notes, pending)?;
+        next.keep_opened(self);
+        Ok(next)
+    }
+
+    fn follow_text(
+        &self,
+        source: String,
+        notes: Vec<usize>,
+        pending: Option<PendingBreak>,
+    ) -> Result<Self, String> {
         let schema = self.doc.ty().schema();
         if !notes.is_empty() || pending.is_some() {
             return Self::parse_session(schema, source, notes, pending);
@@ -130,6 +141,7 @@ impl Projection {
             unbound_atoms: Vec::new(),
             pending_break: None,
             focus: None,
+            opened: Default::default(),
             generated_spaces: Default::default(),
         };
         #[cfg(test)]

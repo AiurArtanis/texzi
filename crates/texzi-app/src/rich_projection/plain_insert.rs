@@ -225,6 +225,7 @@ fn rebuilt(
         unbound_atoms: Vec::new(),
         pending_break: None,
         focus: None,
+        opened: Default::default(),
         generated_spaces: Default::default(),
     }
 }

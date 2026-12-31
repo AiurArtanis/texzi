@@ -96,13 +96,16 @@ pub fn options(dialect: Dialect, frontmatter: bool) -> ParseOptions {
     options
 }
 
-/// Where the line of a position starts.
+/// Where the line of a position starts. A byte inside of a character is on the
+/// line of that character, and one behind the text on the last line.
 pub fn line_start(source: &str, at: usize) -> usize {
+    let at = source.floor_char_boundary(at);
     source[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
 /// Where the line of a position ends, before its line feed.
 pub fn line_end(source: &str, at: usize) -> usize {
+    let at = source.floor_char_boundary(at);
     source[at..].find('\n').map_or(source.len(), |i| at + i)
 }
 

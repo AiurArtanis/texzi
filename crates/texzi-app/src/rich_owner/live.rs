@@ -9,7 +9,7 @@ use super::{
 };
 use crate::rich_projection::{
     equations,
-    focus::{Outside, Place},
+    focus::{Opened, Outside, Place},
 };
 use nsh_base::rich_editor::{
     model::{Mark, Schema},
@@ -30,6 +30,9 @@ use texzi_markdown::edit::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+mod tests;
+
 /// The display state of one view. Nothing here is saved or undone.
 #[derive(Default)]
 pub(super) struct Live {
@@ -46,11 +49,6 @@ pub(super) struct Live {
     busy: Cell<bool>,
     /// The visible caret is only the closest place to the Store's own.
     lent: Cell<bool>,
-    /// The table row that is open as source, by where it starts.
-    row: Cell<Option<usize>>,
-    /// The image that is open as source although its paragraph has nothing
-    /// else, by where it starts.
-    image: Cell<Option<usize>>,
     /// The marker of an item that was typed just now, by the state of the text
     /// and its end. Until a space follows it can still become other text.
     marker: Cell<Option<(StateToken, usize)>>,
@@ -210,20 +208,14 @@ impl RichOwner {
             .map_or(Vec::new(), |focus| focus.rows.clone());
         let shown =
             place.is_some_and(|(anchor, head)| self.place(&mut projection, anchor, head, &rows));
-        if !shown && outside.is_none() {
-            return false;
-        }
         if !shown {
-            self.live.row.set(None);
+            if place.is_none() || outside.is_some() {
+                projection.opened = Opened::Nothing;
+            }
+            if outside.is_none() {
+                return false;
+            }
             projection.unfocus();
-        }
-        let holds = |at: usize| {
-            let place = projection.focused().map(|focus| &focus.place);
-            matches!(place, Some(Place::Leaf { lines, .. })
-                if lines.iter().any(|line| (line.start..=line.end).contains(&at)))
-        };
-        if !self.live.image.get().is_some_and(holds) {
-            self.live.image.set(None);
         }
         let mut selections = current.selections;
         // At either end of a leaf the caret comes in outside its markup.
@@ -255,7 +247,7 @@ impl RichOwner {
     }
 
     /// Focuses the projection where this view shows more than the ordinary
-    /// display does.
+    /// display does. What was opened closes once the caret is elsewhere.
     pub(super) fn place(
         &self,
         p: &mut Projection,
@@ -266,23 +258,32 @@ impl RichOwner {
         if !self.live.engaged.get() {
             return false;
         }
-        if let Some(start) = self.live.row.get() {
+        if let Opened::Row(start) = p.opened {
             if p.show_row_at(anchor, head, start) {
                 return true;
             }
             // With another number of bars than the line below it, a header row
             // is a paragraph for a while. It opens again with its last bar.
-            let after = line_end(&p.source, start.min(p.source.len())) + 1;
             let line = line_start(&p.source, head);
-            if line != start && line != after {
-                self.live.row.set(None);
+            if line != line_start(&p.source, start) && line != line_end(&p.source, start) + 1 {
+                p.opened = Opened::Nothing;
             }
         }
-        if self.live.source.get() {
-            p.show_open_source_at(anchor, head, rows, self.live.image.get())
+        let shown = if self.live.source.get() {
+            p.show_source_at(anchor, head, rows)
         } else {
             anchor == head && p.show_blank_line_at(head, rows)
+        };
+        if let Opened::Image(at) = p.opened {
+            let place = p.focused().map(|focus| &focus.place);
+            let there = place.is_some_and(|place| {
+                matches!(place, Place::Leaf { .. }) && place.extent().contains(&at)
+            });
+            if !there {
+                p.opened = Opened::Nothing;
+            }
         }
+        shown
     }
 
     /// The current Store state keeps these rows for undo and redo.
@@ -333,9 +334,12 @@ impl RichOwner {
     /// The ordinary display, until the next input to the view.
     pub(super) fn show_plainly(&self) {
         self.live.engaged.set(false);
-        self.live.row.set(None);
-        self.live.image.set(None);
+        self.close_opened();
         self.plain();
+    }
+
+    fn close_opened(&self) {
+        self.projection.borrow_mut().opened = Opened::Nothing;
     }
 
     /// The state that commands work on: the ordinary display with the same
@@ -651,8 +655,7 @@ impl RichOwner {
             }
             _ => return false,
         }
-        self.live.row.set(None);
-        self.live.image.set(None);
+        self.close_opened();
         self.plain();
         true
     }
@@ -683,11 +686,11 @@ impl RichOwner {
             ranges: vec![(end, end)],
         };
         self.live.engaged.set(true);
-        self.live.image.set(Some(start));
+        self.projection.borrow_mut().opened = Opened::Image(start);
         let rows = self.recorded_rows();
         let shown = self.place(&mut self.projection.borrow_mut(), end, end, &rows);
         if !shown {
-            self.live.image.set(None);
+            self.close_opened();
             return false;
         }
         if let Err(reason) = self.select_exactly(&caret) {
@@ -1127,12 +1130,12 @@ impl ModeGate {
         owner.live.busy.set(false);
         owner.live.pressed.set(false);
         owner.live.engaged.set(true);
-        owner.live.row.set(None);
+        owner.close_opened();
         owner.plain();
         if current.selections.ranges.len() > 1 || !inside.contains(&anchor) {
             owner.select_source(&current, Caret::at(head))?;
         }
-        owner.live.row.set(Some(start));
+        owner.projection.borrow_mut().opened = Opened::Row(start);
         owner.settle();
         if !owner.in_row() {
             return Err(crate::i18n::text(STALE).into());

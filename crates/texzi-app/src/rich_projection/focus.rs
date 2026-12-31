@@ -41,6 +41,40 @@ pub(crate) enum Place {
     Blank { line: Range<usize> },
 }
 
+/// What the user opened as source beyond the text at the caret, by where it
+/// starts. A byte means nothing without the text that it counts, so this is a
+/// part of the projection, and the next one finds the thing in its own source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Opened {
+    #[default]
+    Nothing,
+    /// A table row, with its bars.
+    Row(usize),
+    /// An image that has its paragraph for itself.
+    Image(usize),
+}
+
+impl Opened {
+    /// The same thing after a change of the text: its line and all below stayed
+    /// as they were, or all in front of it did. Otherwise it is closed.
+    fn followed(self, old: &str, new: &str) -> Self {
+        let (Self::Row(start) | Self::Image(start)) = self else {
+            return self;
+        };
+        let line = line_start(old, start);
+        let (Some(front), Some(below)) = (old.get(..start), old.get(line..)) else {
+            return Self::Nothing;
+        };
+        let moved = new.strip_suffix(below).map(str::len);
+        match moved.filter(|&at| line_start(new, at) == at) {
+            Some(at) if matches!(self, Self::Row(_)) => Self::Row(at + start - line),
+            Some(at) => Self::Image(at + start - line),
+            None if new.starts_with(front) => self,
+            None => Self::Nothing,
+        }
+    }
+}
+
 pub(crate) struct Focus {
     pub(crate) place: Place,
     /// The container and block markers in front of the first line. They are
@@ -409,25 +443,20 @@ impl Projection {
         true
     }
 
+    /// What was opened in the text that this one came from.
+    pub(crate) fn keep_opened(&mut self, before: &Self) {
+        self.opened = before.opened.followed(&before.source, &self.source);
+    }
+
     /// Shows the leaf or blank line that holds this selection as source.
     /// False if this place has no such display; nothing changes then.
     /// `rows` names the blank lines that a view shows around the caret.
+    /// An image that has its paragraph for itself is an object, and shows its
+    /// source only when it was opened.
     pub(crate) fn show_source_at(&mut self, anchor: usize, head: usize, rows: &[usize]) -> bool {
-        self.show_open_source_at(anchor, head, rows, None)
-    }
-
-    /// The same, with the image at `open` that has its paragraph for itself.
-    /// Such an image is an object and shows its source only on demand.
-    pub(crate) fn show_open_source_at(
-        &mut self,
-        anchor: usize,
-        head: usize,
-        rows: &[usize],
-        open: Option<usize>,
-    ) -> bool {
         self.unfocus();
         let (low, high) = (anchor.min(head), anchor.max(head));
-        let display = self.leaf_display(low, high, open).or_else(|| {
+        let display = self.leaf_display(low, high).or_else(|| {
             // A selection keeps the row at its end that only this display has.
             let at = [head, anchor]
                 .into_iter()
@@ -550,7 +579,7 @@ impl Projection {
         }
     }
 
-    fn leaf_display(&self, low: usize, high: usize, open: Option<usize>) -> Option<Display> {
+    fn leaf_display(&self, low: usize, high: usize) -> Option<Display> {
         let source = self.source.as_str();
         let line = line_start(source, low);
         let end = line_end(source, low);
@@ -616,9 +645,9 @@ impl Projection {
             Kind::Heading { .. } => {
                 let Spot::Leaf(leaf) = spot else { return None };
                 let shown = displayed(&doc, leaf, &block.node);
-                self.spelled_display(at, kind, lines, shown.map(|shown| shown.0 + 1), open)
+                self.spelled_display(at, kind, lines, shown.map(|shown| shown.0 + 1))
             }
-            Kind::Paragraph | Kind::Item => self.spelled_display(at, kind, lines, None, open),
+            Kind::Paragraph | Kind::Item => self.spelled_display(at, kind, lines, None),
             Kind::Rule if low == high => {
                 let Spot::Leaf(leaf) = spot else { return None };
                 let shown = displayed(&doc, leaf, &block.node)?;
@@ -627,12 +656,12 @@ impl Projection {
             Kind::Table => {
                 let line = lines.iter().find(|line| line.end >= low)?;
                 let cell = cell_at(source, line.clone(), low, high)?;
-                self.spelled_display(at, kind, vec![cell], None, None)
+                self.spelled_display(at, kind, vec![cell], None)
             }
             Kind::Code { .. } => {
                 let Spot::Leaf(leaf) = spot else { return None };
                 let (front, _) = displayed(&doc, leaf, &block.node)?;
-                self.spelled_display(at, kind, lines, Some(front + 1), None)
+                self.spelled_display(at, kind, lines, Some(front + 1))
             }
             _ => None,
         }
@@ -669,7 +698,7 @@ impl Projection {
         let line = lines.iter().find(|line| line.end >= place)?;
         let line = row.start + line.start.checked_sub(own)?..row.start + line.end - own;
         let cell = cell_at(source, line, low, high)?;
-        self.spelled_display(at, Kind::Table, vec![cell], None, None)
+        self.spelled_display(at, Kind::Table, vec![cell], None)
     }
 
     /// A block that is displayed as source anyway becomes editable.
@@ -761,7 +790,6 @@ impl Projection {
         kind: Kind,
         lines: Vec<Range<usize>>,
         position: Option<usize>,
-        open: Option<usize>,
     ) -> Option<Display> {
         let source = self.source.as_str();
         let block = &self.blocks[at];
@@ -787,7 +815,8 @@ impl Projection {
         let old = path.iter().fold(&block.node, |node, &i| node.child(i));
         let size = old.content().size();
         // An image or equation alone is an object with its own controls.
-        let opened = open.is_some_and(|at| (first.start..=last.end).contains(&at));
+        let opened =
+            matches!(self.opened, Opened::Image(at) if (first.start..=last.end).contains(&at));
         if old.child_count() == 1
             && matches!(old.child(0).ty().name(), "image" | equations::NODE)
             && !(opened && old.child(0).ty().name() == "image")

@@ -188,6 +188,7 @@ pub struct Projection {
     pub(crate) pending_break: Option<PendingBreak>,
     // The one place whose display is its own source, with what it replaced.
     focus: Option<Box<focus::Focus>>,
+    pub(crate) opened: focus::Opened,
 }
 pub(crate) use resources::new_image_source;
 
@@ -1397,6 +1398,7 @@ impl Projection {
             unbound_atoms,
             pending_break,
             focus: None,
+            opened: Default::default(),
             generated_spaces: Default::default(),
         })
     }

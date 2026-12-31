@@ -253,6 +253,25 @@ fn the_line_of_alignments_stays_a_line() {
     );
 }
 
+/// C01. The row was opened where the text above it was shorter by one Chinese
+/// character. After undo the same byte is in the middle of that character.
+#[test]
+fn undo_above_a_row_that_is_open_as_source_only_closes_it() {
+    let table = "|a|b|\n|-|-|\n|c|d|";
+    live(
+        "330-row-undo",
+        &format!("甲乙¦\n\n{table}"),
+        json!([
+            {"key":"backspace","source":format!("甲¦\n\n{table}"),"ownUndo":true},
+            {"key":"right","source":"甲\n\n|¦a|b|\n|-|-|\n|c|d|","unpublished":true},
+            {"command":ROW,"textContent":"|a|b|\n|-|-|","unpublished":true},
+            {"undo":true,"source":format!("甲乙¦\n\n{table}"),"textContent":"甲乙"},
+            {"undo":false,"source":format!("甲¦\n\n{table}"),"textContent":"甲"},
+            {"text":"丙","source":format!("甲丙¦\n\n{table}")},
+        ]),
+    );
+}
+
 #[test]
 fn escape_shows_the_block_like_the_others_until_the_next_input() {
     live(

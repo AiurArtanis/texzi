@@ -803,6 +803,7 @@ impl RichOwner {
                 applied.push(conversion);
             }
             projected.carry_generated_spaces(&p, &edits);
+            projected.keep_opened(&p);
             let input_caret = edited_caret(&projected, &next, &edits, self.engaged());
             let mut after = source_selection(&projected, next.selection(), |pos| {
                 input_caret.or_else(|| projected.source_position(pos))
