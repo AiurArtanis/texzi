@@ -711,7 +711,10 @@ impl RichOwner {
                     Some(Place::Leaf {
                         kind: Kind::Code { .. } | Kind::Html,
                         lines,
-                    }) => edit::run_verbatim(&p.source, lines, caret, command),
+                    }) => {
+                        let settings = self.settings(&[]);
+                        edit::run_verbatim(&p.source, lines, caret, command, settings)
+                    }
                     place => {
                         let settings = edit::Settings {
                             open_line: self.in_open_line(caret),

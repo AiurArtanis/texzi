@@ -695,3 +695,49 @@ fn shift_enter_is_one_line_break_and_the_text_goes_on_in_the_new_line() {
         ]),
     );
 }
+
+/// Whole documents, key by key, as someone writes them. `⏎` is Enter, `⇧` with
+/// Shift, `⇥` and `⇤` are Tab, `⌫` is Backspace.
+#[test]
+fn documents_typed_key_by_key_read_as_they_were_meant() {
+    for (id, keys, after) in [
+        (
+            "text",
+            "# 标题⏎**粗** _it_ `c` ~~x~~ [a](b.md)⏎*it* first⏎One⇧two⏎---⏎#tag 2.5⏎## End⏎Text",
+            "# 标题\n\n**粗** _it_ `c` ~~x~~ [a](b.md)\n\n*it* first\n\nOne\ntwo\n\n---\n\n\
+             #tag 2.5\n\n## End\n\nText\n",
+        ),
+        (
+            "lists",
+            "- one⏎⇥child⏎child two⏎⏎two⇧more⏎⇥sub⏎⇤three⏎⏎---⏎1. a⏎b⏎⏎2.5 kg⏎- [ ] t⏎u⏎⏎* s⏎⏎**B** x",
+            "- one\n  - child\n  - child two\n- two\n  more\n  - sub\n- three\n\n---\n\n1. a\n2. b\n\n\
+             2.5 kg\n\n- [ ] t\n- [ ] u\n\n* s\n\n**B** x\n",
+        ),
+        (
+            "quotes",
+            "> **a**⏎b⇧c⏎⏎P⏎> > n⏎⏎m⏎⏎Q⏎> - i⏎j⏎⏎k⏎⏎R⏎> # H⏎t⏎⏎S",
+            "> **a**\n>\n> b\n> c\n\nP\n\n> > n\n>\n> m\n\nQ\n\n> - i\n> - j\n>\n> k\n\nR\n\n\
+             > # H\n>\n> t\n\nS\n",
+        ),
+        (
+            "mistakes",
+            "Helo⌫⌫llo⏎⌫!⏎- a⏎⌫b⏎- - c⏎d⏎⏎e⏎⏎> x⏎⏎⌫y",
+            "Hello!\n\n- a\n\nb\n\n- - c\n  - d\n- e\n\n> xy\n",
+        ),
+    ] {
+        let mut steps: Vec<_> = keys
+            .chars()
+            .map(|ch| match ch {
+                '⏎' => json!({"key": "enter"}),
+                '⇧' => json!({"key": "shift+enter"}),
+                '⇥' => json!({"key": "tab"}),
+                '⇤' => json!({"key": "shift+tab"}),
+                '⌫' => json!({"key": "backspace"}),
+                ch => json!({"text": ch}),
+            })
+            .collect();
+        let text = after.strip_suffix('\n').unwrap();
+        steps.last_mut().unwrap()["source"] = format!("{text}¦\n").into();
+        live(&format!("330-written-{id}"), "¦\n", steps.into());
+    }
+}

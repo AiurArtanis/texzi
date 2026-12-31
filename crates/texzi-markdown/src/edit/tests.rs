@@ -864,7 +864,13 @@ fn verbatim_marked(before: &str, command: Command) -> String {
     let Some(tree::Spot::Leaf(leaf)) = doc.spot(caret.range().start) else {
         panic!("no leaf in {before:?}");
     };
-    match run_verbatim(&source, &doc.region(leaf), caret, command) {
+    match run_verbatim(
+        &source,
+        &doc.region(leaf),
+        caret,
+        command,
+        Settings::default(),
+    ) {
         Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
         Ok(Outcome::Select(caret)) => format!("select {}", show(&source, caret)),
         Err(_) => "not mine".into(),
@@ -1068,6 +1074,48 @@ fn a_soft_break_is_one_line_break_everywhere_in_a_text() {
     ] {
         assert_eq!(open(before, Command::Backspace), undone, "{before:?}");
         assert_eq!(open(before, Command::Enter), enter, "{before:?}");
+    }
+}
+
+#[test]
+fn enter_in_a_heading_of_a_container_divides_it_there() {
+    check(
+        Command::Enter,
+        &[
+            ("> # A|\n\nB", "> # A\n>\n> |\n\nB"),
+            ("> # A|\n>\n> B", "> # A\n>\n> |\n>\n> B"),
+            ("> # A| #", "> # A #\n>\n> |"),
+            ("> # A|B", "> # A\n>\n> # |B"),
+            ("> # |A", "> \n>\n> # |A"),
+            ("> A|\n> ===\n> B", "> A\n> ===\n>\n> |\n> B"),
+            ("> # |", "> # \n>\n> |"),
+            ("- A\n\n  # B|\n- C", "- A\n\n  # B\n\n  |\n- C"),
+            // At the top level the rendered text does this.
+            ("# A|", "not mine"),
+            ("- # A|", "not mine"),
+        ],
+    );
+}
+
+#[test]
+fn a_list_that_is_shown_as_it_is_written_is_still_a_list() {
+    let plain = |before: &str, command| {
+        let (source, caret) = marked(before);
+        let lines = [0..source.len()];
+        match run_verbatim(&source, &lines, caret, command, Settings::default()) {
+            Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+            other => format!("{other:?}"),
+        }
+    };
+    for (before, command, after) in [
+        ("- - A|", Command::Enter, "- - A\n  - |"),
+        ("- - A\n  - |", Command::Enter, "- - A\n- |"),
+        ("1. - A|B", Command::Enter, "1. - A\n   - |B"),
+        ("- - A\n  - B|", Command::Indent, "- - A\n    - B|"),
+        // Not in the text of an item.
+        ("- # A|", Command::Enter, "- # A\n|"),
+    ] {
+        assert_eq!(plain(before, command), after, "{before:?}");
     }
 }
 

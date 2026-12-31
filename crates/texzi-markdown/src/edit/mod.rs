@@ -255,6 +255,13 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
         (Spot::Leaf(leaf), Command::Enter) if doc.blocks[leaf].kind == Kind::Paragraph => {
             split::run(&doc, leaf, range.start)
         }
+        // The rendered text divides the headings of the document itself.
+        (Spot::Leaf(leaf), Command::Enter)
+            if matches!(doc.blocks[leaf].kind, Kind::Heading { .. })
+                && doc.blocks[leaf].parent != Some(0) =>
+        {
+            split::heading(&doc, range.start)
+        }
         (Spot::Leaf(leaf), Command::SoftBreak)
             if matches!(
                 doc.blocks[leaf].kind,
@@ -293,11 +300,24 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
 
 /// Keys inside a block that is shown as it is written: code, HTML, a formula
 /// or unknown syntax. `lines` are its lines without the markers around them.
-pub fn run_verbatim(source: &str, lines: &[Range<usize>], caret: Caret, command: Command) -> Reply {
+pub fn run_verbatim(
+    source: &str,
+    lines: &[Range<usize>],
+    caret: Caret,
+    command: Command,
+    settings: Settings,
+) -> Reply {
     if source.get(caret.range()).is_none() {
         return Err(Decline::NotMine);
     }
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    if matches!(command, Command::Enter | Command::Indent | Command::Outdent)
+        && doc.in_list_text(caret.head)
+        && let Ok(reply) = run(source, caret, command, settings)
+    {
+        // A list that is only shown as it is written is still a list.
+        return Ok(reply);
+    }
     verbatim::run(&doc, lines, caret, command)
 }
 

@@ -26,8 +26,8 @@ pub(super) fn run(doc: &Document, leaf: usize, at: usize) -> Reply {
     }
 }
 
-/// Enter in a heading, as the rendered text has it: both halves are headings
-/// of its level, and behind the text a paragraph begins.
+/// Enter in a heading, as the rendered text has it at the top level: both
+/// halves are headings of its level, and behind the text a paragraph begins.
 pub(super) fn heading(doc: &Document, at: usize) -> Reply {
     let Some(Spot::Leaf(leaf)) = doc.spot(at) else {
         return Err(Decline::NotMine);
@@ -35,12 +35,14 @@ pub(super) fn heading(doc: &Document, at: usize) -> Reply {
     let Kind::Heading { setext, .. } = doc.blocks[leaf].kind else {
         return Err(Decline::NotMine);
     };
-    let cut = cut(doc, leaf, at)?;
-    let (left, right) = halves(doc, leaf, &cut);
-    let blank = |lines: &[String]| lines.iter().all(|line| is_blank(line));
     let source = doc.source;
     let region = doc.region(leaf);
-    let line = line_start(source, region[0].start);
+    let line = line_start(source, region.first().ok_or(Decline::NotMine)?.start);
+    let parent = doc.blocks[leaf].parent.and_then(|item| doc.head(item));
+    if parent.is_some_and(|head| head.line == line) {
+        // The next line of the item would need a marker instead.
+        return Err(Decline::NotMine);
+    }
     let prefix = doc.continuation(leaf, line);
     let empty = prefix.trim_end_matches([' ', '\t']);
     let mut expected = rows::of(doc);
@@ -49,12 +51,25 @@ pub(super) fn heading(doc: &Document, at: usize) -> Reply {
         .position(|row| row.block == leaf)
         .ok_or(Decline::NotMine)?;
     let mut draft = Draft::new(Place::Kept { at, after: true });
-    if blank(&left) {
+    if at >= doc.text_end(leaf).unwrap_or(region[0].start) {
+        // Closing hashes and an underline stay with the text.
+        let end = doc.last_line_end(leaf);
+        draft.replace(end..end, format!("\n{empty}\n{prefix}"));
+        let caret = Place::Kept {
+            at: end,
+            after: true,
+        };
+        (draft.anchor, draft.head) = (caret, caret);
+        return settle(doc, &expected, [draft], None);
+    }
+    let cut = cut(doc, leaf, at)?;
+    let (left, right) = halves(doc, leaf, &cut);
+    if left.iter().all(|line| is_blank(line)) {
         let start = doc.prefix_end(leaf, line);
         draft.replace(start..start, format!("\n{empty}\n{prefix}"));
         return settle(doc, &expected, [draft], None);
     }
-    let mut marker = &source[doc.prefix_end(leaf, line)..region[0].start];
+    let marker = &source[doc.prefix_end(leaf, line)..region[0].start];
     let mut separator = String::new();
     if setext {
         let below = line_start(source, doc.last_line_end(leaf));
@@ -63,15 +78,8 @@ pub(super) fn heading(doc: &Document, at: usize) -> Reply {
     }
     let mut second = expected[i].clone();
     expected[i].lines = left;
-    if blank(&right) {
-        if setext {
-            return Err(Decline::NotMine);
-        }
-        marker = "";
-    } else {
-        second.lines = right;
-        expected.insert(i + 1, second);
-    }
+    second.lines = right;
+    expected.insert(i + 1, second);
     write(
         &mut draft,
         doc,

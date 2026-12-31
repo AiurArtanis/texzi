@@ -135,12 +135,6 @@ fn lazy(doc: &Document, leaf: usize, line: usize) -> bool {
     doc.source[line..doc.prefix_end(leaf, line)] != doc.continuation(leaf, line)
 }
 
-/// Where the text of a heading ends, before any closing hashes.
-fn text_end(doc: &Document, leaf: usize) -> Option<usize> {
-    let children = doc.node(leaf)?.children()?;
-    Some(children.last()?.position()?.end.offset)
-}
-
 /// Replaces the selection by `text`, which has no line breaks.
 pub(super) fn replace(doc: &Document, range: Range<usize>, text: &str) -> Reply {
     let source = doc.source;
@@ -170,7 +164,7 @@ pub(super) fn replace(doc: &Document, range: Range<usize>, text: &str) -> Reply 
     let mut end = match doc.blocks[last].kind {
         // Closing hashes would be text behind this one.
         Kind::Heading { setext: false, .. } => {
-            text_end(doc, last).ok_or(Decline::NotMine)?.max(right)
+            doc.text_end(last).ok_or(Decline::NotMine)?.max(right)
         }
         _ => b[lb].end,
     };

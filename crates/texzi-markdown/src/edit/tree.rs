@@ -529,6 +529,12 @@ impl<'a> Document<'a> {
         lines
     }
 
+    /// Where the text of a leaf ends, before the closing hashes of a heading.
+    pub(crate) fn text_end(&self, leaf: usize) -> Option<usize> {
+        let children = self.node(leaf)?.children()?;
+        Some(children.last()?.position()?.end.offset)
+    }
+
     /// Whether the physical line at `line` has no content besides quote markers.
     pub fn blank_line(&self, line: usize) -> bool {
         let text = &self.source[line..line_end(self.source, line)];
@@ -572,6 +578,17 @@ impl<'a> Document<'a> {
             container = next;
         }
         Some(Spot::Blank(container))
+    }
+
+    /// Whether the position is in the text of an item, or in an empty one.
+    pub(crate) fn in_list_text(&self, at: usize) -> bool {
+        match self.spot(at) {
+            Some(Spot::EmptyItem(_)) => true,
+            Some(Spot::Leaf(leaf)) => {
+                self.blocks[leaf].kind == Kind::Paragraph && self.item_of(leaf).is_some()
+            }
+            _ => false,
+        }
     }
 
     /// Marks around `at`, outermost first, as the byte ranges of the whole
