@@ -5,7 +5,7 @@ use super::{Block, Projection, equations, table_rows, text_map::TextMap, text_ma
 use nsh_base::rich_editor::model::{Fragment, Mark, Node};
 use std::ops::{Range, RangeInclusive};
 use texzi_markdown::edit::{
-    Gap,
+    Gap, cell,
     tree::{Document, Kind, Spot, line_end, line_start},
 };
 
@@ -510,6 +510,38 @@ impl Projection {
         let line = lines.iter().position(|line| at <= line.end)?;
         let row = if line < 2 { 0..2 } else { line..line + 1 };
         Some((index, lines.get(row)?.to_vec()))
+    }
+
+    /// What decides how the row of a table at a position is read.
+    pub(crate) fn row_lines(&self, at: usize) -> Option<cell::Lines> {
+        let source = self.source.as_str();
+        let end = line_end(source, source.get(..at)?.len());
+        let index = self
+            .blocks
+            .partition_point(|block| block.source.start <= end)
+            .checked_sub(1)?;
+        let block = &self.blocks[index];
+        let start = line_start(source, block.source.start);
+        if !block.opaque && block.node.ty().name() == "table" {
+            let head = start..line_end(source, start);
+            let marks = source.get(head.end + 1..)?;
+            let marks = head.end + 1..head.end + 1 + line_end(marks, 0);
+            let row = line_start(source, at)..end;
+            return Some(cell::Lines { head, marks, row });
+        }
+        let doc = fragment(source.get(start..line_end(source, block.source.end))?)?;
+        let Spot::Leaf(leaf) = doc.spot(at.checked_sub(start)?)? else {
+            return None;
+        };
+        if doc.blocks[leaf].kind != Kind::Table {
+            return None;
+        }
+        let lines = doc.region(leaf).into_iter();
+        let mut lines = lines.map(|line| start + line.start..start + line.end);
+        let (head, marks) = (lines.next()?, lines.next()?);
+        let row = [head.clone(), marks.clone()].into_iter().chain(lines);
+        let row = row.into_iter().find(|line| at <= line.end)?;
+        Some(cell::Lines { head, marks, row })
     }
 
     /// A caret on a blank line that the ordinary display has no place for, or
@@ -1687,16 +1719,8 @@ fn lone_marker(
 /// except where the caret already stands behind typed spaces.
 fn cell_at(source: &str, line: Range<usize>, low: usize, high: usize) -> Option<Range<usize>> {
     let text = source.get(line.clone())?;
-    let mut pipes = Vec::new();
-    let mut escaped = false;
-    for (i, byte) in text.bytes().enumerate() {
-        match byte {
-            _ if escaped => escaped = false,
-            b'\\' => escaped = true,
-            b'|' => pipes.push(line.start + i),
-            _ => {}
-        }
-    }
+    let pipes = cell::bars(text).into_iter().map(|bar| line.start + bar);
+    let pipes: Vec<_> = pipes.collect();
     let space = [' ', '\t'];
     let before = pipes.iter().rev().find(|&&pipe| pipe < low);
     let after = pipes.iter().find(|&&pipe| pipe >= low);

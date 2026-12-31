@@ -69,6 +69,11 @@ impl Clip {
         self.blocks.is_empty()
     }
 
+    /// Text that is no block of its own, such as a heading or a list.
+    pub fn is_line(&self) -> bool {
+        matches!(self.blocks.as_slice(), [Block::Paragraph(_)])
+    }
+
     pub fn is_pictures(&self) -> bool {
         self.blocks.iter().all(|block| *block == Block::Picture)
     }

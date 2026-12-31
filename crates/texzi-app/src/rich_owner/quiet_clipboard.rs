@@ -328,7 +328,10 @@ fn lines(text: &str) -> String {
 pub(super) enum External {
     /// It only repeats the text.
     Restated,
-    Markdown(String),
+    /// One line of text with styles, as Markdown.
+    Line(String),
+    /// Whole blocks, as Markdown.
+    Blocks(String),
 }
 
 /// `None` leaves the paste to the native parser and its own refusals. Nested
@@ -341,7 +344,12 @@ pub(super) fn external(text: &str, html: &str, indent: usize) -> Option<External
     if clip.is_empty() || clip.restates(text) {
         return (!text.is_empty()).then_some(External::Restated);
     }
-    clip.markdown(indent).map(External::Markdown)
+    let markdown = clip.markdown(indent)?;
+    Some(if clip.is_line() && !markdown.contains('\n') {
+        External::Line(markdown)
+    } else {
+        External::Blocks(markdown)
+    })
 }
 
 /// A clipboard read is asynchronous. Bind it to the source view and actual

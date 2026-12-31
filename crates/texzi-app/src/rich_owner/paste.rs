@@ -136,15 +136,12 @@ impl RichOwner {
             }
             _ => return false,
         };
-        let bars = in_cell(state.selection().resolved_from())
-            && edit::escape_bars("", markdown) != *markdown;
+        if edit::cell::escape_bars("", markdown) == *markdown {
+            // Its bars were text already where it comes from.
+            self.live.pasted.set(None);
+        }
         match self.commit_plan(&current, plan, InputKind::Paste) {
-            Ok(()) => {
-                if bars {
-                    self.escaped_paste.set(Some(self.revision.get_untracked()));
-                }
-                true
-            }
+            Ok(()) => true,
             Err(Unfinished::NotTaken(error)) => {
                 // The Store was not asked; the fitted paste may still work.
                 log::info!("source paste passed on: {error}");
@@ -211,7 +208,8 @@ fn incoming(
         };
         return (!own.is_empty() && !(cell && own.contains('\n'))).then(|| Incoming::Blocks(own));
     }
-    if cell && (!html.is_empty() || text.contains(['\t', '\r', '\n'])) {
+    // Rows and lines have no place in one cell.
+    if cell && text.contains(['\t', '\r', '\n']) {
         return None;
     }
     if html.is_empty() {
@@ -219,7 +217,9 @@ fn incoming(
     }
     match quiet_clipboard::external(text, html, indent)? {
         quiet_clipboard::External::Restated => plain(),
-        quiet_clipboard::External::Markdown(markdown) => Some(Incoming::Blocks(markdown)),
+        quiet_clipboard::External::Line(markdown) => Some(Incoming::Blocks(markdown)),
+        quiet_clipboard::External::Blocks(markdown) if !cell => Some(Incoming::Blocks(markdown)),
+        quiet_clipboard::External::Blocks(_) => None,
     }
 }
 

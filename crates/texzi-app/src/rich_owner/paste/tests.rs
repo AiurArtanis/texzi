@@ -5,7 +5,7 @@ use crate::{
     quiet_input_tests::{copied, run_case},
     rich_owner::ModeGate,
 };
-use nsh_base::editor::ExternalDocument;
+use nsh_base::{editor::ExternalDocument, rich_editor::view::InputEvent};
 use serde_json::{Value, json};
 
 const URL: &str = "https://a.test/file";
@@ -112,16 +112,17 @@ fn a_bar_pasted_into_a_cell_is_text_and_the_row_is_offered_as_source() {
     gate.to_rich();
     let paste = |text: &str| {
         let owner = gate.active.borrow().as_ref().unwrap().clone();
-        assert!(owner.paste(text, ""));
+        assert!(owner.input(InputEvent::Paste { text, html: "" }));
+        owner.input(InputEvent::Done);
     };
     let body = || source.snapshot().unwrap().rope.to_string();
     paste("x");
-    assert_eq!(gate.take_escaped_paste(), None);
+    assert_eq!(gate.take_row_offer(), None);
     paste("1|2");
     assert_eq!(body(), raw.replacen("c ", "cx1\\|2 ", 1));
-    let revision = gate.take_escaped_paste().expect("one offer");
-    assert_eq!(gate.take_escaped_paste(), None);
-    gate.undo_into_row_source(revision).unwrap();
+    let offer = gate.take_row_offer().expect("one offer");
+    assert_eq!(gate.take_row_offer(), None);
+    gate.accept_row_offer(offer).unwrap();
     assert_eq!(body(), raw.replacen("c ", "cx ", 1));
     let shown = gate
         .session()
@@ -146,9 +147,9 @@ fn a_bar_pasted_into_a_cell_is_text_and_the_row_is_offered_as_source() {
         gate.status.get()
     );
     assert_eq!(body(), raw.replacen("c ", "cx|y ", 1));
-    assert_eq!(gate.take_escaped_paste(), None);
+    assert_eq!(gate.take_row_offer(), None);
     // After another change undo would take back the wrong one.
-    assert!(gate.undo_into_row_source(revision).is_err());
+    assert!(gate.accept_row_offer(offer).is_err());
     assert_eq!(body(), raw.replacen("c ", "cx|y ", 1));
 }
 

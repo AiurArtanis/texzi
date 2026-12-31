@@ -5,10 +5,11 @@
 //! around the caret on every later line, and a blank line where a list, table
 //! or other block would otherwise run into the text beside it.
 use super::{
-    Caret, Decline, Draft, Outcome, Place, Plan, Reply, item, rows,
+    Caret, Decline, Draft, Outcome, Place, Plan, Reply, cell, item, rows,
     rows::{Row, Step, StepKind},
     split,
     tree::{Document, Kind, Spot, advance, is_blank, line_end, line_start},
+    trimmed,
 };
 use std::ops::Range;
 
@@ -465,53 +466,31 @@ fn in_cell(doc: &Document, leaf: usize, range: Range<usize>, text: &str) -> Repl
         .iter()
         .position(|line| line.start <= range.start && range.end <= line.end)
         .ok_or(Decline::NotMine)?;
-    if line == 1
-        || crossed_bar(
-            &doc.source[region[line].clone()],
-            region[line].start,
-            &range,
-        )
-    {
+    let [head, marks] = region.get(..2).ok_or(Decline::NotMine)? else {
         return Err(Decline::NotMine);
-    }
-    let body = escape_bars(&doc.source[region[line].start..range.start], text);
+    };
+    let lines = cell::Lines {
+        head: head.clone(),
+        marks: marks.clone(),
+        row: region[line].clone(),
+    };
+    let plan = cell::write(doc.source, &lines, range, text).ok_or(Decline::NotMine)?;
     let mut expected = rows::of(doc);
     let row = expected
         .iter_mut()
         .find(|row| row.block == leaf)
         .ok_or(Decline::NotMine)?;
-    let at = region[line].start;
-    row.lines[line].replace_range(range.start - at..range.end - at, &body);
-    let mut draft = Draft::new(Place::Written {
-        edit: 0,
-        offset: body.len(),
-    });
-    draft.replace(range, body);
-    first_accepted(doc, &expected, [draft])
-}
-
-/// Text as it is written into a cell behind `before`.
-pub fn escape_bars(before: &str, text: &str) -> String {
-    let mut slashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
-    let mut written = String::with_capacity(text.len() + 2);
-    for ch in text.chars() {
-        if ch == '|' && slashes.is_multiple_of(2) {
-            written.push('\\');
-        }
-        slashes = if ch == '\\' { slashes + 1 } else { 0 };
-        written.push(ch);
+    let at = lines.row.start;
+    for (range, text) in plan.edits.iter().rev() {
+        row.lines[line].replace_range(range.start - at..range.end - at, text);
     }
-    written
-}
-
-/// Whether a range reaches over the border of a cell.
-fn crossed_bar(line: &str, start: usize, range: &Range<usize>) -> bool {
-    let mut slashes = 0;
-    line.bytes().enumerate().any(|(i, byte)| {
-        let bar = byte == b'|' && slashes % 2 == 0;
-        slashes = if byte == b'\\' { slashes + 1 } else { 0 };
-        bar && range.contains(&(start + i))
-    })
+    if !rows::holds(&plan.apply(doc.source), &expected, rows::readers_agree(doc)) {
+        return Err(Decline::NotMine);
+    }
+    Ok(Outcome::Edit(Plan {
+        edits: trimmed(doc.source, plan.edits),
+        ..plan
+    }))
 }
 
 /// A payload that consists of list items only.

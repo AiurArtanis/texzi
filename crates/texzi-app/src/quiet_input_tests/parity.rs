@@ -65,7 +65,8 @@ pub(super) fn observe(source: &NativeView, gate: &ModeGate) -> Value {
         "raw": snap.rope.to_string(), "model":gate.plain_model().to_json(), "path":path.join("/"),
         "textContent":at.parent().text_content(), "offset":at.parent_offset,
         "selection":[state.selection().anchor(),state.selection().head()], "revision":snap.revision,
-        "status":gate.status.get(),"dirty":dirty,"undos":history.0,"redos":history.1
+        "status":gate.status.get(),"dirty":dirty,"undos":history.0,"redos":history.1,
+        "offersRow":gate.take_row_offer().is_some()
     })
 }
 
@@ -239,6 +240,7 @@ pub(super) fn replay(
             "raw",
             "cellRectangle",
             "undos",
+            "offersRow",
         ] {
             if let Some(expected) = step.get(field)
                 && &now[field] != expected

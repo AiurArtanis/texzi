@@ -282,3 +282,29 @@ fn what_is_open_as_source_is_itself_after_any_change_or_closed() {
     println!("{kept} kept, {closed} closed");
     assert!(kept > SEEDS as usize && closed > 0);
 }
+
+/// C02. What a cell cannot take leaves the text alone, and the reader can go on
+/// in the source of the row, where a bar is what it is.
+#[test]
+fn an_edit_that_would_move_a_cell_offers_the_source_of_its_row() {
+    let raw = "|H|K|\n|-|-|\n|a\\|b|C|";
+    let at = raw.find('\\').unwrap() + 1;
+    beside(raw, at, |source, gate, owner| {
+        let text = || source.snapshot().unwrap().rope.to_string();
+        press(owner, "Backspace");
+        assert_eq!(text(), raw);
+        assert!(
+            gate.status.get().contains("单元格"),
+            "{}",
+            gate.status.get()
+        );
+        let offer = gate.take_row_offer().expect("an offer");
+        assert!(matches!(offer, RowOffer::Refused(_)));
+        assert_eq!(gate.take_row_offer(), None);
+        gate.accept_row_offer(offer).unwrap();
+        assert_eq!(shown(gate), "|a\\|b|C|");
+        press(owner, "Backspace");
+        assert_eq!(text(), "|H|K|\n|-|-|\n|a|b|C|");
+        assert_eq!(gate.take_row_offer(), None);
+    });
+}

@@ -8,6 +8,7 @@
 use std::ops::Range;
 
 mod boundary;
+pub mod cell;
 mod clip;
 mod gap;
 mod item;
@@ -22,7 +23,6 @@ mod verbatim;
 
 pub use clip::{Clip, clip, has_line_alone, heading_at, heading_text};
 pub use gap::{Gap, rows as blank_rows};
-pub use paste::escape_bars;
 use tree::{Dialect, Document, Kind, Spot};
 
 /// A directed selection in UTF-8 byte offsets of the logical source.
@@ -573,24 +573,26 @@ impl Draft {
             anchor: self.resolve(self.anchor),
             head: self.resolve(self.head),
         };
-        // Name only the bytes that change. The Store keeps the authored line
-        // ending and history origin of everything else.
-        let edits = joined(self.edits)
-            .into_iter()
-            .filter_map(|(range, text)| {
-                let old = &source[range.clone()];
-                let head = common(old.chars(), text.chars());
-                let tail = common(old[head..].chars().rev(), text[head..].chars().rev());
-                (head + tail < old.len().max(text.len())).then(|| {
-                    (
-                        range.start + head..range.end - tail,
-                        text[head..text.len() - tail].to_owned(),
-                    )
-                })
-            })
-            .collect();
+        let edits = trimmed(source, joined(self.edits));
         Plan { edits, caret }
     }
+}
+
+/// Names only the bytes that change. The Store keeps the authored line ending
+/// and history origin of everything else.
+fn trimmed(source: &str, edits: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
+    let edits = edits.into_iter().filter_map(|(range, text)| {
+        let old = &source[range.clone()];
+        let head = common(old.chars(), text.chars());
+        let tail = common(old[head..].chars().rev(), text[head..].chars().rev());
+        (head + tail < old.len().max(text.len())).then(|| {
+            (
+                range.start + head..range.end - tail,
+                text[head..text.len() - tail].to_owned(),
+            )
+        })
+    });
+    edits.collect()
 }
 
 /// Edits that touch are one edit, so no byte position is named twice.

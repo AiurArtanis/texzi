@@ -37,6 +37,87 @@ fn a_cell_shows_its_own_source_and_a_typed_bar_is_text() {
     );
 }
 
+/// C02. A backslash in front of a bar decides whether the cell ends there. No
+/// key and no paste in one cell may hand text over to the next one.
+#[test]
+fn a_backslash_in_a_cell_never_moves_the_border_to_the_next_one() {
+    let head = "|H|K|\n|---|---|\n";
+    let refused = |step: Value| {
+        let mut step = step;
+        step["unpublished"] = json!(true);
+        step["statusContains"] = json!("单元格");
+        step
+    };
+    for (before, step, after) in [
+        // Typed in front of the bar that ends the cell.
+        ("|a¦|B|", json!({"text":"\\"}), "|a\\¦ |B|"),
+        ("|a|B¦|", json!({"text":"\\"}), "|a|B\\¦ |"),
+        ("|a|B¦", json!({"text":"\\"}), "|a|B\\¦"),
+        ("|a ¦ |B|", json!({"text":"\\"}), "|a \\¦ |B|"),
+        // Taken away behind it.
+        ("|a\\b¦|B|", json!({"key":"backspace"}), "|a\\¦ |B|"),
+        ("|a\\\\¦|B|", json!({"key":"backspace"}), "|a\\¦ |B|"),
+        ("|‹a\\\\›\\\\|B|", json!({"text":"x"}), "|x¦\\\\|B|"),
+        // A bar and what makes it text go together.
+        ("|a\\|¦|B|", json!({"key":"backspace"}), "|a¦|B|"),
+        ("|a¦\\|b|C|", json!({"key":"delete"}), "|a¦b|C|"),
+        ("|a\\|¦b|C|", json!({"key":"ctrl+backspace"}), "|a¦b|C|"),
+        // Nothing keeps the cells here.
+        (
+            "|a\\¦|b|C|",
+            refused(json!({"key":"backspace"})),
+            "|a\\¦|b|C|",
+        ),
+        (
+            "|a‹\\›|b|C|",
+            refused(json!({"key":"delete"})),
+            "|a‹\\›|b|C|",
+        ),
+        ("|a¦\\|b|C|", refused(json!({"text":"\\"})), "|a¦\\|b|C|"),
+        ("|a‹\\›|b|C|", refused(json!({"text":"x"})), "|a‹\\›|b|C|"),
+        // Pasted.
+        (
+            "|a¦|B|",
+            json!({"matrixPaste":{"text":"C:\\"}}),
+            "|aC:\\¦ |B|",
+        ),
+        // Without a bar at its start a row begins with its first text.
+        ("a¦|B", json!({"key":"backspace"}), "|¦|B"),
+        ("-¦a|B", json!({"text":" "}), "|- ¦a|B"),
+        ("‹a›|B", json!({"text":"#"}), "|#¦|B"),
+        ("‹a›|B", json!({"text":"x"}), "x¦|B"),
+    ] {
+        for (above, below) in [(head, ""), (head, "\n|c|d|\n\nEnd")] {
+            let place = |row: &str| format!("{above}{row}{below}");
+            let mut step = step.clone();
+            step["source"] = json!(place(after));
+            live("C02", &place(before), json!([step]));
+        }
+    }
+    // The heading and its line of alignments stay a table.
+    live(
+        "C02-head",
+        "|H¦|K|\n|:-:|---|\n|a|B|",
+        json!([
+            {"text":"\\","source":"|H\\¦ |K|\n|:-:|---|\n|a|B|"},
+            {"text":"*","source":"|H\\*¦ |K|\n|:-:|---|\n|a|B|","textContent":"H\\*"},
+            {"key":"backspace","source":"|H\\¦ |K|\n|:-:|---|\n|a|B|"},
+            {"key":"backspace","source":"|H¦ |K|\n|:-:|---|\n|a|B|"},
+        ]),
+    );
+    // What an input method commits is text like any other.
+    live(
+        "C02-ime",
+        &format!("{head}|a¦|B|"),
+        json!([
+            {"composing":true,"value":"lujing","unpublished":true},
+            {"sink":"lujing","unpublished":true},
+            {"sink":"路径\\"},
+            {"composing":false,"value":"","source":format!("{head}|a路径\\¦ |B|"),"ownUndo":false},
+        ]),
+    );
+}
+
 /// C04. The Store has the text already when its receipt does not fit. Another
 /// way to paste or to delete would do it a second time.
 #[test]
@@ -170,6 +251,45 @@ fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {
         });
         run_case(&case, "\n");
     }
+}
+
+/// C10. Browsers copy one line of text together with HTML that says the same.
+/// Its bars are written as text like those of the plain text, with the offer.
+#[test]
+fn html_with_a_bar_pasted_into_a_cell_is_offered_as_row_source_as_well() {
+    let table = "| a | b¦ |\n|---|---|\n| c | d |\n";
+    for (html, written) in [
+        ("", "b1\\|2"),
+        (
+            "<meta charset='utf-8'><span style=\"color: red\">1|2</span>",
+            "b1\\|2",
+        ),
+        (
+            "<html><body><!--StartFragment--><p>1|2</p><!--EndFragment--></body></html>",
+            "b1\\|2",
+        ),
+        ("<b>1|2</b>", "b**1\\|2**"),
+    ] {
+        for live in [true, false] {
+            let raw = table.replace('¦', "");
+            let after = raw.replacen("b |", &format!("{written} |"), 1);
+            let case = json!({
+                "id": "C10", "source": raw, "caretByte": table.find('¦').unwrap(), "live": live,
+                "switchFromSource": true,
+                "steps": [{"matrixPaste": {"text": "1|2", "html": html}, "raw": after, "offersRow": true, "ownUndo": true},
+                          {"text": "x", "offersRow": false}],
+            });
+            run_case(&case, "\n");
+        }
+    }
+    // Cells go into cells, and nothing is offered.
+    let cells = "<table><tr><td>1|2</td><td>3</td></tr></table>";
+    let case = json!({
+        "id": "C10-cells", "source": table.replace("| b¦ |", "| b |").replacen("| c", "| ¦c", 1).replace('¦', ""),
+        "caretByte": table.replace('¦', "").find("| c").unwrap() + 2, "live": true, "switchFromSource": true,
+        "steps": [{"matrixPaste": {"text": "1|2\t3", "html": cells}, "offersRow": false}],
+    });
+    run_case(&case, "\n");
 }
 
 /// #234. The new row takes the alignment of its columns, or the view would not

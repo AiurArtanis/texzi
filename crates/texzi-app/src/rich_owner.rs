@@ -12,6 +12,7 @@ mod footnotes;
 #[cfg(all(test, windows))]
 pub(crate) use footnotes::activate_test_reference;
 mod live;
+pub(crate) use live::RowOffer;
 mod live_marks;
 mod paragraph_drop;
 mod parallel;
@@ -92,8 +93,8 @@ pub struct RichOwner {
     auto_cjk_spacing: Cell<bool>,
     tab_width: Cell<usize>,
     live: live::Live,
-    /// The revision after a paste that wrote bars as text into a cell.
-    escaped_paste: Signal<Option<u64>>,
+    /// What the shell has to offer for the table row at the caret, once.
+    row_offer: Signal<Option<RowOffer>>,
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
@@ -279,7 +280,7 @@ impl RichOwner {
             auto_cjk_spacing: Cell::new(false),
             tab_width: Cell::new(2),
             live: live::Live::default(),
-            escaped_paste: signal(None),
+            row_offer: signal(None),
             slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),

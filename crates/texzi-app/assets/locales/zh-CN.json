@@ -1550,6 +1550,8 @@
   "table.barsStayInTheCell": "内容留在这一格，每个 | 都写成了 \\|，不会分出新的一格。",
   "table.barsWrittenAsText": "竖线已按文字写入",
   "table.cannotLocateTheCurrentCell": "无法定位当前表格单元格",
+  "table.cellBordersWouldMove": "这样会移动单元格的边界，原文未变；可以改用“编辑整行源码”",
+  "table.cellKeptAsItWas": "这一格没有改动",
   "table.changedSinceThePaste": "粘贴之后正文又有改动，没有自动撤销；请先自行撤销，再编辑整行源码",
   "table.columnAfter": "后插一列",
   "table.columnBefore": "前插一列",

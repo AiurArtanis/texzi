@@ -25,13 +25,23 @@ use std::{
 };
 use texzi_document::{InputKind, StateToken};
 use texzi_markdown::edit::{
-    self, Caret, Command, Decline, Outcome, Plan,
+    self, Caret, Command, Decline, Outcome, Plan, cell,
     tree::{Kind, line_end, line_start},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
 mod tests;
+
+/// Why the shell offers the source of the row at the caret, and the revision
+/// that this is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowOffer {
+    /// A paste wrote its bars as text. The other reading takes it back first.
+    Escaped(u64),
+    /// A cell could not take an edit without moving its border.
+    Refused(u64),
+}
 
 /// The display state of one view. Nothing here is saved or undone.
 #[derive(Default)]
@@ -58,6 +68,9 @@ pub(super) struct Live {
     /// The key that is being handled deletes backwards or forwards from a
     /// caret. At the edge of a text it joins two of them.
     pub(super) joins: Cell<Option<bool>>,
+    /// Text with bars is being pasted into a cell: the revision before it, and
+    /// how many bars were text in this row.
+    pub(super) pasted: Cell<Option<(u64, usize)>>,
     /// Which blank lines had a row, for undo and redo to the same state.
     rows: RefCell<HashMap<StateToken, Vec<usize>>>,
 }
@@ -80,6 +93,7 @@ impl RichOwner {
             InputEvent::Done => {
                 live.joins.set(None);
                 live.busy.set(false);
+                self.offer_row_of_paste();
                 self.settle();
                 false
             }
@@ -100,6 +114,10 @@ impl RichOwner {
             InputEvent::Paste { text, html } => {
                 self.engage();
                 live.busy.set(true);
+                let bars = self.bars_as_text();
+                let bars = bars.filter(|_| cell::escape_bars("", text) != text);
+                let revision = self.revision.get_untracked();
+                live.pasted.set(bars.map(|bars| (revision, bars)));
                 if self.paste(text, html) {
                     return true;
                 }
@@ -112,6 +130,42 @@ impl RichOwner {
 
     pub(super) fn engaged(&self) -> bool {
         self.live.engaged.get()
+    }
+
+    /// How many bars are text in the row of the cell that holds the caret.
+    fn bars_as_text(&self) -> Option<usize> {
+        let current = self.current()?;
+        let &[(_, head)] = current.selections.ranges.as_slice() else {
+            return None;
+        };
+        let p = self.projection.borrow();
+        let row = p.source.get(p.row_lines(head)?.row)?;
+        Some(row.matches('|').count() - cell::bars(row).len())
+    }
+
+    /// Whichever way a paste took, the reader hears of bars that it wrote as
+    /// text, and can have them as bars instead.
+    fn offer_row_of_paste(&self) {
+        let revision = self.revision.get_untracked();
+        if let Some((before, bars)) = self.live.pasted.take()
+            && before.checked_add(1) == Some(revision)
+            && self.bars_as_text().is_some_and(|now| now > bars)
+        {
+            self.row_offer.set(Some(RowOffer::Escaped(revision)));
+        }
+    }
+
+    /// An edit of the text in one cell. The other cells of the row stay as they
+    /// are, or nothing is written and the reader can edit the row instead.
+    fn in_cell(&self, range: Range<usize>, text: &str) -> Result<Plan, &'static str> {
+        let p = self.projection.borrow();
+        let lines = p.row_lines(range.start);
+        let plan = lines.and_then(|lines| cell::write(&p.source, &lines, range, text));
+        plan.ok_or_else(|| {
+            let refused = RowOffer::Refused(self.revision.get_untracked());
+            self.row_offer.set(Some(refused));
+            crate::i18n::text("table.cellBordersWouldMove")
+        })
     }
 
     /// From now on the caret's place shows. The input that starts it finds the
@@ -797,9 +851,25 @@ impl RichOwner {
             self.projection.borrow().focused().map(|focus| &focus.place),
             Some(Place::Leaf { kind: Kind::Paragraph, lines }) if lines.len() > 1
         );
-        let plan = Plan {
-            caret: Caret::at(range.start),
-            edits: vec![(range, String::new())],
+        let in_cell = matches!(
+            self.projection.borrow().focused().map(|focus| &focus.place),
+            Some(Place::Leaf {
+                kind: Kind::Table,
+                ..
+            })
+        );
+        let plan = if in_cell {
+            let range = if caret.empty() {
+                cell::erased(&self.projection.borrow().source, range, head)
+            } else {
+                range
+            };
+            self.in_cell(range, "")?
+        } else {
+            Plan {
+                caret: Caret::at(range.start),
+                edits: vec![(range, String::new())],
+            }
         };
         self.commit_plan(&current, plan, InputKind::Typing)?;
         if wrapped {
@@ -886,6 +956,12 @@ impl RichOwner {
                         Ok(typed_in_leaf(&p.source, &Kind::Html, caret, text))
                     }
                 }
+                Some(Place::Leaf {
+                    kind: Kind::Table, ..
+                }) => {
+                    let plan = self.in_cell(caret.range(), text);
+                    plan.map(Outcome::Edit).map_err(Decline::Refused)
+                }
                 Some(Place::Leaf { kind, .. }) => {
                     let opened = if caret.empty() && matches!(kind, Kind::Paragraph) {
                         edit::open_block(&p.source, head, text)
@@ -920,7 +996,10 @@ impl RichOwner {
                 None if caret.empty() => {
                     let state = self.session.state();
                     let beside = beside_object(&state).filter(|_| self.live.source.get());
-                    if let Some(kind) = beside {
+                    if beside == Some(Kind::Table) {
+                        let plan = self.in_cell(caret.range(), text);
+                        plan.map(Outcome::Edit).map_err(Decline::Refused)
+                    } else if let Some(kind) = beside {
                         Ok(typed_in_leaf(&p.source, &kind, caret, text))
                     } else {
                         let at = if behind_blanks(&p, &state, head) {
@@ -1149,30 +1228,36 @@ impl ModeGate {
         p.table_row_at(head).is_some()
     }
 
-    /// The revision that a paste into a cell left behind, if it wrote bars as
-    /// text. Read once by the shell, which then offers the row's source.
-    pub(crate) fn take_escaped_paste(&self) -> Option<u64> {
+    /// Read once by the shell, which then offers the source of the row.
+    pub(crate) fn take_row_offer(&self) -> Option<RowOffer> {
         if !self.rich_mode.get() {
             return None;
         }
         let owner = self.active.borrow().as_ref()?.clone();
-        let revision = owner.escaped_paste.get()?;
-        owner.escaped_paste.set(None);
-        (owner.revision.get_untracked() == revision).then_some(revision)
+        let offer = owner.row_offer.get()?;
+        owner.row_offer.set(None);
+        let (RowOffer::Escaped(revision) | RowOffer::Refused(revision)) = offer;
+        (owner.revision.get_untracked() == revision).then_some(offer)
     }
 
-    /// Takes that paste back and opens its row as source. Refused after any
-    /// other change, since undo would take back the wrong one.
-    pub(crate) fn undo_into_row_source(&self, revision: u64) -> Result<(), String> {
+    /// Opens the row that `offer` is about as source, for a paste after taking
+    /// it back. Refused after any other change, since undo would take back the
+    /// wrong one.
+    pub(crate) fn accept_row_offer(&self, offer: RowOffer) -> Result<(), String> {
+        let (RowOffer::Escaped(revision) | RowOffer::Refused(revision)) = offer;
         let current = self
             .active
             .borrow()
             .as_ref()
             .and_then(|owner| owner.current());
-        if current.is_none_or(|current| current.revision != revision) {
-            return Err(crate::i18n::text("table.changedSinceThePaste").into());
+        let changed = current.is_none_or(|current| current.revision != revision);
+        match offer {
+            RowOffer::Escaped(_) if changed => {
+                return Err(crate::i18n::text("table.changedSinceThePaste").into());
+            }
+            RowOffer::Escaped(_) => self.shell_history(true)?,
+            RowOffer::Refused(_) => {}
         }
-        self.shell_history(true)?;
         self.edit_row_source()
     }
 
@@ -1417,21 +1502,6 @@ fn typed_in_leaf(source: &str, kind: &Kind, caret: Caret, text: &str) -> Outcome
     let range = caret.range();
     let mut written = String::with_capacity(text.len() + 1);
     match kind {
-        // A bar would end the cell; the user typed a character of its text.
-        Kind::Table => {
-            for ch in text.chars() {
-                let slashes = source[..range.start]
-                    .bytes()
-                    .chain(written.bytes())
-                    .rev()
-                    .take_while(|&byte| byte == b'\\')
-                    .count();
-                if ch == '|' && slashes % 2 == 0 {
-                    written.push('\\');
-                }
-                written.push(ch);
-            }
-        }
         // Text right behind a marker needs the blank that ends the marker.
         Kind::Item
             if !source[..range.start].ends_with([' ', '\t']) && !text.starts_with([' ', '\t']) =>
