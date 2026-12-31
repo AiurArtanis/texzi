@@ -76,7 +76,7 @@ pub(super) fn scan_ranges(
         .as_ref()
         .map(|ranges| {
             doc.gate
-                .with_visible_projection(revision.0, |p| {
+                .with_plain_projection(revision.0, |p| {
                     let mut body = Vec::new();
                     for r in ranges {
                         if r.end <= header.end {
@@ -514,7 +514,7 @@ fn mapped_rows(index: &Index, doc: &Document, path: &Path, export: bool) -> Vec<
         // One ordered pass over the projection, including both hit edges.
         resolve.sort_unstable();
         resolve.dedup();
-        let _ = doc.gate.with_visible_projection(snapshot.revision.0, |p| {
+        let _ = doc.gate.with_plain_projection(snapshot.revision.0, |p| {
             let bytes = p.sidebar_source_positions(&resolve);
             let at = |pos: usize| bytes[resolve.binary_search(&pos).ok()?];
             for (i, range) in indices {

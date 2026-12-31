@@ -1720,7 +1720,7 @@ impl ModeGate {
         &self,
         revision: u64,
     ) -> Option<nsh_base::rich_editor::model::Node> {
-        self.with_visible_projection(revision, |projection| projection.doc.clone())
+        self.with_visible_projection(revision, |projection| projection.plain_doc().clone())
     }
     pub(crate) fn with_visible_projection<T>(
         &self,

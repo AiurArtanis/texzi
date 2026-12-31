@@ -104,3 +104,47 @@ fn a_row_with_more_cells_than_the_header_keeps_the_table_editable() {
     // The row below starts where it did in the source.
     assert!(p.rich_position(at("f")).is_some());
 }
+
+#[test]
+fn a_position_of_the_ordinary_display_finds_its_place_on_screen_and_back() {
+    let source = "前 **粗** [链](a.md) 后\n\n- 甲\n  - **乙** 丙\n\n| a | **b** |\n|---|---|\n| `c` | d |\n\n尾 **末**";
+    let ordinary = projection(source);
+    let places: Vec<_> = (0..=ordinary.doc.content().size())
+        .filter(|&pos| ordinary.doc.resolve(pos).unwrap().parent().is_textblock())
+        .filter_map(|pos| Some((pos, ordinary.source_position(pos)?)))
+        .collect();
+    assert!(places.len() > 20);
+    let plain: Vec<_> = places.iter().map(|place| place.0..place.0).collect();
+    for caret in ["粗", "甲", "乙", "**b", "`c", "末"] {
+        let mut p = projection(source);
+        let at = source.find(caret).unwrap();
+        assert!(p.show_source_at(at, at, &[]), "{caret}");
+        let shown: Vec<_> = p
+            .shown_ranges(&plain)
+            .into_iter()
+            .map(Option::unwrap)
+            .collect();
+        for (&(pos, byte), on_screen) in places.iter().zip(&shown) {
+            assert_eq!(
+                p.source_position(on_screen.start),
+                Some(byte),
+                "{caret}: {pos} on screen at {on_screen:?}"
+            );
+        }
+        let back = p.plain_ranges(&shown);
+        assert_eq!(
+            back,
+            plain.iter().cloned().map(Some).collect::<Vec<_>>(),
+            "{caret}"
+        );
+        // A word is the word itself, without the markup around it.
+        for word in ["粗", "链", "乙", "丙", "b", "c", "末"] {
+            let byte = source.find(word).unwrap();
+            let start = ordinary.nearest_rich_position(byte).unwrap();
+            let range = p.shown_ranges(&[start..start + 1])[0].clone().unwrap();
+            let text = p.doc.text_between(range.start, range.end, None, None);
+            assert_eq!(text, word, "caret at {caret}");
+            assert_eq!(p.plain_ranges(&[range]), [Some(start..start + 1)]);
+        }
+    }
+}

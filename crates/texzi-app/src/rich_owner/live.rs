@@ -309,6 +309,13 @@ impl RichOwner {
         self.redraw(&self.session.state(), &current.selections, Some(&outside));
     }
 
+    /// The ordinary display, until the next input to the view.
+    pub(super) fn show_plainly(&self) {
+        self.live.engaged.set(false);
+        self.live.row.set(None);
+        self.plain();
+    }
+
     /// The state that commands work on: the ordinary display with the same
     /// selection. The view itself does not change.
     pub(super) fn plain_context<T>(
@@ -840,8 +847,7 @@ impl ModeGate {
         };
         owner.begin_command()?;
         owner.live.busy.set(false);
-        owner.live.engaged.set(false);
-        owner.live.row.set(None);
+        owner.show_plainly();
         Ok(())
     }
 

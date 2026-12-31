@@ -206,3 +206,67 @@ fn a_full_width_sign_starts_a_block_like_the_plain_one() {
         );
     }
 }
+
+/// A search counts in the rendered text. The place at the caret shows its
+/// source, and nothing that a panel remembers may depend on that.
+#[test]
+fn a_search_finds_the_rendered_text_wherever_the_caret_is() {
+    use crate::{app_shell::find_panel::fixtures::find_rich, editor_owner::NativeView};
+    use nsh_base::editor::ExternalDocument;
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let raw = "前 **苹果** [x](苹果.md) 苹\n\n# **苹**果\n\n- *苹果*\n  - ~~苹果~~ 末";
+    let source = NativeView::fixture(raw);
+    let gate = crate::rich_owner::ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.set_live_source(true);
+    gate.to_rich();
+    let rendered = gate.plain_model();
+    let shown = || gate.session().state().doc().text_content();
+    let revision = source.snapshot().unwrap().revision;
+    let starts: Vec<_> = raw.match_indices("苹").map(|(at, _)| at).collect();
+    let matches = [starts[0], starts[3], starts[4], starts[5]];
+    for (i, start) in matches.into_iter().enumerate() {
+        // An input to the editor shows the source at the caret again.
+        gate.command(|| Ok(())).unwrap();
+        assert_ne!(shown(), rendered.text_content(), "match {i}");
+        assert_eq!(gate.find_rich_root().unwrap().0, rendered);
+        assert_eq!(gate.visible_text_root(revision).unwrap(), rendered);
+        assert_eq!(
+            find_rich(&gate, &source, "苹果").unwrap(),
+            (i as u64 + 1, 4)
+        );
+        assert_eq!(shown(), rendered.text_content(), "the text does not move");
+        let ranges = gate.selection_view().snapshot().unwrap().selections.ranges;
+        let end = start + raw[start..].find('果').unwrap() + '果'.len_utf8();
+        assert_eq!(ranges, [(start, end)], "match {i}");
+
+        // What the panel remembers is marked at the same text on screen.
+        let plain = gate.find_rich_root().unwrap().1;
+        gate.command(|| Ok(())).unwrap();
+        let on_screen = gate.shown_ranges(&[plain.clone()]).unwrap()[0]
+            .clone()
+            .unwrap();
+        let state = gate.session().state();
+        let text = state
+            .doc()
+            .text_between(on_screen.start, on_screen.end, None, None);
+        assert_eq!(text, raw[start..end], "match {i}");
+        assert_eq!(gate.plain_range(on_screen), Some(plain));
+    }
+    // The search goes on at the top.
+    assert_eq!(find_rich(&gate, &source, "苹果").unwrap(), (1, 4));
+    assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
+    assert_eq!(source.snapshot().unwrap().revision, revision);
+
+    let blocks: Vec<u32> = (0..rendered.child_count())
+        .scan(0, |at, i| {
+            let start = *at;
+            *at += rendered.child(i).node_size() as u32;
+            Some(start)
+        })
+        .collect();
+    gate.command(|| Ok(())).unwrap();
+    let on_screen = gate.shown_blocks(&blocks);
+    assert_ne!(on_screen, blocks);
+    assert_eq!(gate.plain_blocks(&on_screen), blocks);
+}

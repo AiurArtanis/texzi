@@ -847,7 +847,6 @@
   "outline.documentOutline": "文档大纲",
   "outline.documentTooLargeForAnAnOutline": "此文档超出大纲分析范围。",
   "outline.headingChangedOrUnavailable": "大纲条目已变化或当前无法定位。",
-  "outline.noEditableTargetForThisHeading": "大纲条目当前没有可编辑位置。",
   "outline.noHeadingsToDisplay": "没有可显示的大纲条目。",
   "outline.outline": "大纲",
   "outline.outlineUnavailable": "暂时无法生成大纲。",

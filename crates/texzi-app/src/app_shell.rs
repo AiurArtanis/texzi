@@ -3448,7 +3448,7 @@ impl Shell {
             None
         };
         let source = doc.source.snapshot()?;
-        let folded = view.collapsed_block_positions();
+        let folded = doc.gate.plain_blocks(&view.collapsed_block_positions());
         doc.gate.to_source();
         if doc.displayed_rich() {
             return Err(doc.gate.status.get());
@@ -4439,7 +4439,10 @@ impl Shell {
                             .ok()
                             .zip(doc.rich_reference.api::<RichEditorApi>())
                             .map(|(source, view)| {
-                                (source.revision, view.collapsed_block_positions())
+                                (
+                                    source.revision,
+                                    doc.gate.plain_blocks(&view.collapsed_block_positions()),
+                                )
                             });
                         doc.gate.to_source();
                     }
@@ -5327,7 +5330,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         fold_doc.folded_blocks.borrow()
                                             .as_ref()
                                             .filter(|(revision, _)| *revision == source.revision)
-                                            .map(|(_, positions)| positions.clone())
+                                            .map(|(_, positions)| fold_doc.gate.shown_blocks(positions))
                                             .unwrap_or_default()
                                     })
                                     .on_block_menu_request(block_menu)

@@ -3,7 +3,7 @@
 //! puts back the exact earlier nodes. Text in focus maps one to one to bytes.
 use super::{Block, Projection, equations, table_rows, text_map::TextMap, text_map::Unit};
 use nsh_base::rich_editor::model::{Fragment, Mark, Node};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use texzi_markdown::edit::{
     Gap,
     tree::{Document, Kind, Spot, line_end, line_start},
@@ -59,6 +59,13 @@ impl Outside {
         shown: usize::MAX,
         plain: usize::MAX,
     };
+
+    fn shown(&self, pos: usize) -> Option<usize> {
+        match pos.checked_sub(self.plain) {
+            Some(after) => Some(self.shown + after),
+            None => (pos <= self.before).then_some(pos),
+        }
+    }
 
     pub(crate) fn plain(&self, pos: usize) -> Option<usize> {
         if pos <= self.before {
@@ -271,6 +278,83 @@ impl Projection {
         self.focus = Some(focus);
         self.forget_positions();
         result
+    }
+
+    /// Where text of the ordinary display is in the shown document. In the
+    /// shown place itself the two meet by their bytes, without the markup
+    /// around the text.
+    pub(crate) fn shown_ranges(&mut self, plain: &[Range<usize>]) -> Vec<Option<Range<usize>>> {
+        let Some(outside) = self.focused().map(|focus| focus.outside) else {
+            return plain.iter().cloned().map(Some).collect();
+        };
+        let place = outside.before..=outside.plain;
+        let bytes = self.plainly(|p| p.text_bytes(plain, &place));
+        let shown = |pos, byte: Option<usize>| {
+            byte.and_then(|byte| self.nearest_rich_position(byte))
+                .or_else(|| outside.shown(pos))
+        };
+        let ranges = plain.iter().zip(bytes);
+        ranges
+            .map(|(range, (start, end))| Some(shown(range.start, start)?..shown(range.end, end)?))
+            .collect()
+    }
+
+    /// Where text of the shown document is in the ordinary display.
+    pub(crate) fn plain_ranges(&mut self, shown: &[Range<usize>]) -> Vec<Option<Range<usize>>> {
+        let Some(outside) = self.focused().map(|focus| focus.outside) else {
+            return shown.iter().cloned().map(Some).collect();
+        };
+        let bytes = self.text_bytes(shown, &(outside.before..=outside.shown));
+        self.plainly(|p| {
+            let plain = |pos, byte: Option<usize>| {
+                byte.and_then(|byte| p.nearest_rich_position(byte))
+                    .or_else(|| outside.plain(pos))
+            };
+            let ranges = shown.iter().zip(bytes);
+            ranges
+                .map(|(range, (start, end))| {
+                    Some(plain(range.start, start)?..plain(range.end, end)?)
+                })
+                .collect()
+        })
+    }
+
+    /// The bytes of the ends that are in a place.
+    fn text_bytes(
+        &self,
+        ranges: &[Range<usize>],
+        place: &RangeInclusive<usize>,
+    ) -> Vec<(Option<usize>, Option<usize>)> {
+        let start = |pos| self.source_position(pos);
+        let end = |range: &Range<usize>| {
+            let text = (!range.is_empty()).then(|| self.source_end(range.end));
+            text.flatten().or_else(|| start(range.end))
+        };
+        let ranges = ranges.iter().map(|range| {
+            (
+                place
+                    .contains(&range.start)
+                    .then(|| start(range.start))
+                    .flatten(),
+                place.contains(&range.end).then(|| end(range)).flatten(),
+            )
+        });
+        ranges.collect()
+    }
+
+    /// The same for the starts of blocks. No block starts in the shown text.
+    pub(crate) fn shown_block(&self, plain: usize) -> Option<usize> {
+        match self.focused() {
+            Some(focus) => focus.outside.shown(plain),
+            None => Some(plain),
+        }
+    }
+
+    pub(crate) fn plain_block(&self, shown: usize) -> Option<usize> {
+        match self.focused() {
+            Some(focus) => focus.outside.plain(shown),
+            None => Some(shown),
+        }
     }
 
     /// Restores the ordinary display.

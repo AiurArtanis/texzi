@@ -85,6 +85,8 @@ pub(super) enum PortableReadingAnchor {
         column: u32,
         offset: f32,
     },
+    /// A position in the ordinary display. It means the same after the caret
+    /// has moved, and in another view.
     Rich {
         position: usize,
         downstream: Option<bool>,
@@ -100,7 +102,7 @@ impl PortableReadingAnchor {
                 .api::<RichEditorApi>()?
                 .reading_anchor_without_tail()?;
             return Some(Self::Rich {
-                position: anchor.position(),
+                position: doc.gate.plain_position(anchor.position())?,
                 downstream: anchor
                     .text_affinity()
                     .map(|affinity| affinity == Affinity::Downstream),
@@ -146,6 +148,9 @@ impl PortableReadingAnchor {
                         Affinity::Upstream
                     }
                 });
+                let Some(position) = doc.gate.shown_position(position) else {
+                    return false;
+                };
                 doc.rich_reference
                     .api::<RichEditorApi>()
                     .is_some_and(|api| {
