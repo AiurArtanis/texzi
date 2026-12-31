@@ -195,6 +195,7 @@ pub(super) fn project(
         log::info!("RICH_PROJECTION action=local_insert bytes={}", text.len());
     }
     let mut updated = rebuilt(next, source, blocks, literal_footnotes);
+    updated.link_names = current.link_names.next();
     if kind == BlockKind::Paragraph {
         // The target was non-opaque, reimported as a paragraph, and all
         // other blocks were checked and cloned without changing their kind.

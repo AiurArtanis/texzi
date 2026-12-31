@@ -125,7 +125,7 @@ impl Projection {
             footnote_index: Default::default(),
             resources: Default::default(),
             authored_resources: Default::default(),
-            link_names: Default::default(),
+            link_names: self.link_names.next(),
             literal_footnotes: Vec::new(),
             unbound_atoms: Vec::new(),
             pending_break: None,

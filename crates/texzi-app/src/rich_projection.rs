@@ -179,7 +179,7 @@ pub struct Projection {
     footnote_index: OnceCell<texzi_markdown::references::FootnoteIndex>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
     authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
-    link_names: OnceCell<block_links::Names>,
+    link_names: block_links::LinkNames,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
     // Only while verifying a transaction which still contains note atoms

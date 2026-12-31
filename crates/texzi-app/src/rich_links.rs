@@ -476,6 +476,7 @@ where
         let mut cache = self.cache.lock().ok()?;
         if let Some(previous) = &*cache
             && previous.doc.ptr_eq(state.doc())
+            && previous.language == crate::i18n::current()
         {
             return Some(previous.decorations.clone());
         }
