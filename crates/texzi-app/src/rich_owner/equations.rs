@@ -95,7 +95,7 @@ impl RichOwner {
             .ok()
             .map(|_| f.field.token.serial)
     }
-    fn open_equation(&self, pos: usize) -> Result<(), String> {
+    pub(super) fn open_equation(&self, pos: usize) -> Result<(), String> {
         if !self.session.is_editable() {
             return Err("此公式只读".into());
         }

@@ -270,3 +270,81 @@ fn a_search_finds_the_rendered_text_wherever_the_caret_is() {
     assert_ne!(on_screen, blocks);
     assert_eq!(gate.plain_blocks(&on_screen), blocks);
 }
+
+/// The same with one node of this kind selected, as a press on it does.
+fn live_on(id: &str, raw: &str, kind: &str, steps: Value) {
+    let last = steps.as_array().unwrap().iter().rev();
+    let last = last
+        .filter_map(|step| step["source"].as_str())
+        .next()
+        .map_or_else(|| raw.to_owned(), |after| marked(after).0);
+    let text = raw.find(char::is_alphabetic);
+    let case = json!({
+        "id": id, "source": raw, "caretByte": text, "copyNode": [kind, 0], "live": true,
+        "steps": steps, "final": last,
+    });
+    for eol in ["\n", "\r\n"] {
+        run_case(&case, eol);
+    }
+}
+
+#[test]
+fn enter_opens_the_source_of_a_selected_image() {
+    // Alone in its paragraph, in a list item, and between words.
+    for (id, opened, spelled) in [
+        ("alone", "Above\n\n![pic](a.png)¦\n\nBelow", "![pic](a.png)"),
+        ("item", "- one\n- ![pic](a.png)¦\n- two", "![pic](a.png)"),
+        ("words", "An ![pic](a.png)¦ here", "An ![pic](a.png) here"),
+    ] {
+        live_on(
+            &format!("330-image-{id}"),
+            &opened.replace('¦', ""),
+            "image",
+            json!([
+                {"key":"enter","source":opened,"textContent":spelled,"unpublished":true},
+                {"key":"backspace","source":opened.replace(")¦", "¦"),"textContent":spelled.replacen(')', "", 1)},
+                {"text":")","source":opened,"textContent":spelled},
+            ]),
+        );
+    }
+}
+
+#[test]
+fn an_opened_image_stays_open_until_the_caret_leaves_it() {
+    let opened = "Above\n\n![pic](a.png)¦\n\nBelow";
+    live_on(
+        "330-image-open",
+        &opened.replace('¦', ""),
+        "image",
+        json!([
+            {"key":"enter","source":opened,"textContent":"![pic](a.png)","unpublished":true},
+            {"text":"x","source":opened.replace('¦', "x¦"),"textContent":"![pic](a.png)x"},
+            {"key":"backspace","source":opened,"textContent":"![pic](a.png)"},
+            {"key":"escape","unpublished":true,"textContent":""},
+        ]),
+    );
+}
+
+#[test]
+fn enter_on_a_selected_object_never_removes_it() {
+    let below = "Above\n\n---\n\n¦\n\nBelow";
+    let rule = below.replace("\n\n¦", "");
+    live_on(
+        "330-object-rule",
+        &rule,
+        "horizontalRule",
+        json!([{"key":"enter","source":below}]),
+    );
+    // A formula has an editor of its own, which opens.
+    for (id, raw) in [
+        ("formula", "Above\n\n$$\nx\n$$\n\nBelow"),
+        ("inline", "An $x$ here"),
+    ] {
+        live_on(
+            &format!("330-object-{id}"),
+            raw,
+            "quietEquation",
+            json!([{"key":"enter","unpublished":true}]),
+        );
+    }
+}

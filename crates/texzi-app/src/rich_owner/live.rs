@@ -48,6 +48,9 @@ pub(super) struct Live {
     lent: Cell<bool>,
     /// The table row that is open as source, by where it starts.
     row: Cell<Option<usize>>,
+    /// The image that is open as source although its paragraph has nothing
+    /// else, by where it starts.
+    image: Cell<Option<usize>>,
     /// Which blank lines had a row, for undo and redo to the same state.
     rows: RefCell<HashMap<StateToken, Vec<usize>>>,
 }
@@ -204,6 +207,14 @@ impl RichOwner {
             self.live.row.set(None);
             projection.unfocus();
         }
+        let holds = |at: usize| {
+            let place = projection.focused().map(|focus| &focus.place);
+            matches!(place, Some(Place::Leaf { lines, .. })
+                if lines.iter().any(|line| (line.start..=line.end).contains(&at)))
+        };
+        if !self.live.image.get().is_some_and(holds) {
+            self.live.image.set(None);
+        }
         let mut selections = current.selections;
         // At either end of a leaf the caret comes in outside its markup.
         let end = place.and_then(|_| end_of_text(&state));
@@ -258,7 +269,7 @@ impl RichOwner {
             }
         }
         if self.live.source.get() {
-            p.show_source_at(anchor, head, rows)
+            p.show_open_source_at(anchor, head, rows, self.live.image.get())
         } else {
             anchor == head && p.show_blank_line_at(head, rows)
         }
@@ -313,6 +324,7 @@ impl RichOwner {
     pub(super) fn show_plainly(&self) {
         self.live.engaged.set(false);
         self.live.row.set(None);
+        self.live.image.set(None);
         self.plain();
     }
 
@@ -491,6 +503,13 @@ impl RichOwner {
             _ => {}
         }
         self.live.pressed.set(false);
+        if event.key == "Enter"
+            && !modified
+            && !event.shift
+            && (self.open_image() || self.open_formula())
+        {
+            return true;
+        }
         if self.projection.borrow().focused().is_none() {
             return false;
         }
@@ -543,7 +562,63 @@ impl RichOwner {
             _ => return false,
         }
         self.live.row.set(None);
+        self.live.image.set(None);
         self.plain();
+        true
+    }
+
+    /// Shows the source of the selected image in its place, with the caret
+    /// behind it. The picture stays in view below.
+    pub(super) fn open_image(&self) -> bool {
+        let state = self.session.state();
+        let selection = state.selection();
+        let image = selection.as_node().map(|node| node.node());
+        if !self.live.source.get()
+            || !self.session.is_editable()
+            || self.composing()
+            || image.is_none_or(|node| node.ty().name() != "image")
+        {
+            return false;
+        }
+        let range = {
+            let p = self.projection.borrow();
+            p.source_position(selection.from())
+                .zip(p.source_end(selection.to()))
+        };
+        let Some((start, end)) = range.filter(|(start, end)| start < end) else {
+            return false;
+        };
+        let caret = ExternalSelections {
+            primary: 0,
+            ranges: vec![(end, end)],
+        };
+        self.live.engaged.set(true);
+        self.live.image.set(Some(start));
+        let rows = self.recorded_rows();
+        let shown = self.place(&mut self.projection.borrow_mut(), end, end, &rows);
+        if !shown {
+            self.live.image.set(None);
+            return false;
+        }
+        if let Err(reason) = self.select_exactly(&caret) {
+            self.status.set(reason);
+        }
+        self.redraw(&state, &caret, None);
+        self.status.set(String::new());
+        true
+    }
+
+    /// A selected formula opens the editor that a press on it opens.
+    fn open_formula(&self) -> bool {
+        let state = self.session.state();
+        let selection = state.selection();
+        let node = selection.as_node().map(|node| node.node());
+        if !self.live.source.get() || node.is_none_or(|node| node.ty().name() != equations::NODE) {
+            return false;
+        }
+        if let Err(reason) = self.open_equation(selection.from()) {
+            self.status.set(reason);
+        }
         true
     }
 
@@ -1003,6 +1078,11 @@ fn end_of_text(state: &EditorState) -> Option<bool> {
         offset if edge && offset == size => Some(true),
         _ => None,
     }
+}
+
+/// A second press on an image opens its source like Enter does.
+pub(crate) fn open_selected_image(owner: u64) -> bool {
+    super::owner(owner).is_some_and(|owner| owner.open_image())
 }
 
 /// The kind of leaf around a caret beside an image or a formula that has the

@@ -4,6 +4,7 @@ use super::RichOwner;
 use crate::rich_projection::{
     Projection,
     focus::{Focus, Place},
+    wiki_images,
 };
 use nsh_base::rich_editor::{
     model::Node,
@@ -125,8 +126,33 @@ fn marks(p: &Projection, focus: &Focus) -> Vec<Decoration> {
     if let Some(label) = label {
         bar.extend(attrs(&[("data-label", label), ("data-label-class", INK)]));
     }
+    if let Some(pictures) = pictures(p, focus) {
+        bar.extend(attrs(&[("data-footer", &pictures)]));
+    }
     marks.push(Decoration::node(start, end, bar));
     marks
+}
+
+/// The images that the ordinary display has in this place. Only what decides
+/// the picture is in there, so that it stays while other text is typed.
+fn pictures(p: &Projection, focus: &Focus) -> Option<String> {
+    let mut found = Vec::new();
+    let (place, doc) = (&focus.outside, p.plain_doc());
+    if place.before < place.plain && place.plain <= doc.content().size() {
+        let (start, end) = (place.before, place.plain);
+        doc.nodes_between(start, end, &mut |node, _, _, _| {
+            if node.ty().name() == "image" {
+                let kept = |key: &&str| {
+                    let value = node.attrs().get(*key).filter(|value| !value.is_null())?;
+                    Some((key.to_string(), value.clone()))
+                };
+                let kept = ["src", wiki_images::SPELLING].iter().filter_map(kept);
+                found.push(Value::Object(kept.collect()));
+            }
+            true
+        });
+    }
+    (!found.is_empty()).then(|| Value::Array(found).to_string())
 }
 
 /// The marker of the item whose first line is in focus, as it is spelled.

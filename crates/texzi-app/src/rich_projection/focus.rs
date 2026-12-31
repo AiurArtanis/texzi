@@ -383,9 +383,21 @@ impl Projection {
     /// False if this place has no such display; nothing changes then.
     /// `rows` names the blank lines that a view shows around the caret.
     pub(crate) fn show_source_at(&mut self, anchor: usize, head: usize, rows: &[usize]) -> bool {
+        self.show_open_source_at(anchor, head, rows, None)
+    }
+
+    /// The same, with the image at `open` that has its paragraph for itself.
+    /// Such an image is an object and shows its source only on demand.
+    pub(crate) fn show_open_source_at(
+        &mut self,
+        anchor: usize,
+        head: usize,
+        rows: &[usize],
+        open: Option<usize>,
+    ) -> bool {
         self.unfocus();
         let (low, high) = (anchor.min(head), anchor.max(head));
-        let display = self.leaf_display(low, high).or_else(|| {
+        let display = self.leaf_display(low, high, open).or_else(|| {
             (low == high)
                 .then(|| self.blank_display(low, rows))
                 .flatten()
@@ -502,7 +514,7 @@ impl Projection {
         self.resources = Default::default();
     }
 
-    fn leaf_display(&self, low: usize, high: usize) -> Option<Display> {
+    fn leaf_display(&self, low: usize, high: usize, open: Option<usize>) -> Option<Display> {
         let source = self.source.as_str();
         let line = line_start(source, low);
         let end = line_end(source, low);
@@ -548,7 +560,7 @@ impl Projection {
                 if let Some(line) = lone_marker(source, block, low, high) {
                     return self.whole_display(at, Kind::Paragraph, vec![line]);
                 }
-                self.spelled_display(at, kind, lines, None)
+                self.spelled_display(at, kind, lines, None, open)
             }
             Kind::Rule if low == high && block.node.is_leaf() => {
                 self.whole_display(at, kind, lines)
@@ -556,12 +568,12 @@ impl Projection {
             Kind::Table => {
                 let line = lines.iter().find(|line| line.end >= low)?;
                 let cell = cell_at(source, line.clone(), low, high)?;
-                self.spelled_display(at, kind, vec![cell], None)
+                self.spelled_display(at, kind, vec![cell], None, None)
             }
             Kind::Code { .. } => {
                 let Spot::Leaf(leaf) = spot else { return None };
                 let position = code_position(&doc, leaf, &block.node)?;
-                self.spelled_display(at, kind, lines, Some(position))
+                self.spelled_display(at, kind, lines, Some(position), None)
             }
             _ => None,
         }
@@ -636,6 +648,7 @@ impl Projection {
         kind: Kind,
         lines: Vec<Range<usize>>,
         position: Option<usize>,
+        open: Option<usize>,
     ) -> Option<Display> {
         let source = self.source.as_str();
         let block = &self.blocks[at];
@@ -661,7 +674,11 @@ impl Projection {
         let old = path.iter().fold(&block.node, |node, &i| node.child(i));
         let size = old.content().size();
         // An image or equation alone is an object with its own controls.
-        if old.child_count() == 1 && matches!(old.child(0).ty().name(), "image" | equations::NODE) {
+        let opened = open.is_some_and(|at| (first.start..=last.end).contains(&at));
+        if old.child_count() == 1
+            && matches!(old.child(0).ty().name(), "image" | equations::NODE)
+            && !(opened && old.child(0).ty().name() == "image")
+        {
             return None;
         }
         let owned = |unit: &Unit| unit.rich.start >= start && unit.rich.end <= start + size;

@@ -48,9 +48,9 @@ pub use self::{
     node_view::{MarkView, NodeView, NodeViewCx, NodeViewEvent},
     parts::{PartStyles, RichEditorClasses, RichEditorStyles},
     session::{
-        DispatchTransaction, EditorSession, EventListener, InputEvent, InputGuard, NodeViews,
-        SESSION_TS_TYPE, SessionEvent, SessionEventKind, SessionJs, Subscriber, SubscriptionId,
-        ViewGeometry, ViewRequest, set_session_js,
+        BlockFooter, DispatchTransaction, EditorSession, EventListener, InputEvent, InputGuard,
+        NodeViews, SESSION_TS_TYPE, SessionEvent, SessionEventKind, SessionJs, Subscriber,
+        SubscriptionId, ViewGeometry, ViewRequest, set_session_js,
     },
 };
 use crate::rich_editor::state::EditorState;

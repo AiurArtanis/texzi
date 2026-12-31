@@ -14,7 +14,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes},
+    element::{AnyElement, JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes},
     prelude::*,
 };
 use serde_json::{Value, json};
@@ -285,6 +285,7 @@ struct Inner {
     dispatch: Option<DispatchTransaction>,
     composition_listener: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     input_guard: Option<InputGuard>,
+    block_footer: Option<BlockFooter>,
     subscribers: Vec<(SubscriptionId, Subscriber)>,
     views: Vec<(SubscriptionId, ViewHook)>,
     listeners: Vec<(SubscriptionId, SessionEventKind, EventListener)>,
@@ -327,6 +328,9 @@ pub enum InputEvent<'a> {
 /// that state or take the input (`true`).
 pub type InputGuard = Arc<dyn Fn(&EditorSession, InputEvent<'_>) -> bool + Send + Sync>;
 
+/// Draws what a node decoration's `data-footer` stands for.
+pub type BlockFooter = Arc<dyn Fn(&str) -> AnyElement + Send + Sync>;
+
 /// The one live editor a `RichEditor` view and the app's code share:
 /// cheap to clone (a handle), `Send` and `Sync`. Every change goes through
 /// [`EditorSession::dispatch`]; subscribers hear every new state after it.
@@ -358,6 +362,7 @@ impl EditorSession {
                 dispatch: None,
                 composition_listener: None,
                 input_guard: None,
+                block_footer: None,
                 subscribers: Vec::new(),
                 views: Vec::new(),
                 listeners: Vec::new(),
@@ -773,6 +778,16 @@ impl EditorSession {
     /// Lets the app prepare or take each input of the view.
     pub fn set_input_guard(&self, guard: Option<InputGuard>) {
         self.lock().input_guard = guard;
+    }
+
+    /// Lets the app draw below the text of a block that has a node decoration
+    /// with `data-footer`. It gets the attribute's value.
+    pub fn set_block_footer(&self, footer: Option<BlockFooter>) {
+        self.lock().block_footer = footer;
+    }
+
+    pub(crate) fn block_footer(&self) -> Option<BlockFooter> {
+        self.lock().block_footer.clone()
     }
 
     pub(crate) fn guard(&self, event: InputEvent<'_>) -> bool {

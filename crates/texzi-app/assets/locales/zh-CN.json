@@ -684,6 +684,7 @@
   "image.saveTheDocumentOrChangeImagePaths": "未保存文档无法定位相对图片，请先保存文档或修改图片地址。",
   "image.missingEmbed": "找不到嵌入图片 · {name}（文件缺失、已移动或不可读，源码未改写）",
   "image.linkEmbed": "暂不支持此内链嵌入 · {name}（以链接打开）",
+  "image.previewMissing": "找不到图片",
   "image.select": "选择嵌入图片 · {name}",
   "image.unsupportedAddressSelectTheImageItsProperties": "暂不支持此图片地址，可选择图片后编辑属性。",
   "insert.altText": "替代文本",

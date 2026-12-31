@@ -27,6 +27,7 @@ pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_qu
 mod quiet_move;
 pub(crate) use quiet_move::blocks_can_move;
 mod wiki;
+pub(crate) use live::open_selected_image;
 pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiLink, open_embed_link};
 pub(crate) mod mark_preview;
 mod reading_marks;

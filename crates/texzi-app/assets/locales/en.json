@@ -684,6 +684,7 @@
   "image.saveTheDocumentOrChangeImagePaths": "Save the document or change the address to resolve relative image paths.",
   "image.missingEmbed": "Image missing, moved or unreadable · {name} (source unchanged)",
   "image.linkEmbed": "Unsupported embed · {name} (open as link)",
+  "image.previewMissing": "The image was not found",
   "image.select": "Select embedded image · {name}",
   "image.unsupportedAddressSelectTheImageItsProperties": "Unsupported address. Select the image to edit its properties.",
   "insert.altText": "Alt Text",

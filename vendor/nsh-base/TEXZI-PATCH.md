@@ -397,3 +397,10 @@ node decoration may carry `data-marker` for a list item and `data-bar`,
 `data-bar-gap` and `data-label` for a textblock. Bar and label are absolute
 and take no pointer events, so the text keeps its place. Offsets in the
 shaped text are mapped by the existing runs. Check `rich_owner::live_marks`.
+
+`EditorSession::set_block_footer` gives the application the value of a node
+decoration's `data-footer` and draws what it returns below the block's text.
+It takes room in the block and passes pointers through. The view stays while
+the value does, so typing beside it does not load a picture again. Without the
+attribute nothing changes. Check
+`a_picture_stays_in_view_below_its_open_source`.

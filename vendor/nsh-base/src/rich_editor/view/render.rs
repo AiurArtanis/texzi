@@ -1729,6 +1729,27 @@ fn hanging(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
     })
 }
 
+/// What the app draws below a textblock's text (`data-footer`). It takes room
+/// in the block. Pointers pass through to the text.
+fn footer(rv: Rv, item: ReadSignal<BlockItem>) -> impl IntoElement {
+    let session = rv.session.clone();
+    // Views stay as long as the value does, whatever is typed.
+    let value = computed(move || {
+        rv.deco_rev.get();
+        rv.doc_rev.get();
+        node_decoration(&rv, &item.get(), "data-footer")
+    });
+    dynamic(move || {
+        let value = value.get()?;
+        let draw = session.block_footer()?;
+        Some(
+            view()
+                .pointer_events(PointerEvents::None)
+                .child(draw(&value)),
+        )
+    })
+}
+
 fn class_of(attrs: &std::collections::BTreeMap<String, Value>) -> Option<String> {
     attrs
         .get("class")
@@ -2159,6 +2180,7 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
         .child(selection_rects(sel_rv.clone(), rects))
         .child((!terminal).then(|| hanging(sel_rv.clone(), item)))
         .child(text)
+        .child((!terminal).then(|| footer(sel_rv.clone(), item)))
         .child(dynamic(move || {
             let current = sel_rv.external_outline.get();
             let points = sel_rv.external_points.get();
