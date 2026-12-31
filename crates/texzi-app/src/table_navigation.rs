@@ -1,7 +1,7 @@
 //! Table navigation and source-backed append at the last nested cell.
 //! The caller checks live IME composition before invoking this command.
 use crate::table_controls::{
-    TableAction, action_at_table, cell_in_table, cell_position, table_container_supported,
+    TableAction, action_at_table, cell_in_table, table_container_supported,
 };
 use nsh_base::rich_editor::{
     commands::{BoxCommand, command},
@@ -21,26 +21,21 @@ pub(crate) enum EnterTarget {
 }
 
 /// Only ordinary text selections wholly within one cell participate. Other
-/// selections return control to the editor's existing key bindings.
+/// selections return control to the editor's existing key bindings. A table in
+/// a quote or an item is like any other: its map counts from its own start.
 pub(crate) fn target(state: &EditorState) -> EnterTarget {
     let Some(rect) = single_text_cell(state) else {
-        return EnterTarget::OutsideTable;
-    };
-    let mut base = 0;
-    let block = (0..state.doc().child_count()).find(|index| {
-        let start = base;
-        base += state.doc().child(*index).node_size();
-        start + 1 == rect.table_start
-    });
-    let Some(block) = block else {
         return EnterTarget::OutsideTable;
     };
     let row = rect.rect.top + 1;
     if row >= rect.map.height {
         return EnterTarget::LastRow;
     }
-    match cell_position(state.doc(), block, row, rect.rect.left) {
-        Some(position) => EnterTarget::NextRow { position },
+    match rect.map.map.get(row * rect.map.width + rect.rect.left) {
+        // Into the cell and its paragraph.
+        Some(cell) => EnterTarget::NextRow {
+            position: rect.table_start + cell + 2,
+        },
         None => EnterTarget::OutsideTable,
     }
 }

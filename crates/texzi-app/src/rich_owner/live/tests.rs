@@ -55,6 +55,38 @@ fn press(owner: &RichOwner, key: &str) -> bool {
     taken
 }
 
+/// C09. A paragraph without any markup shows a bar and its line ends all the
+/// same, so Escape leaves it like every other block.
+#[test]
+fn escape_leaves_a_block_without_markup_as_well() {
+    for (raw, at) in [
+        ("A\nB", 1),
+        ("甲乙", 3),
+        ("- a\n\n  b\n  c", 7),
+        ("```\ncode\n```", 6),
+        ("|a|b|\n|-|-|\n|c|d|", 2),
+        ("# T", 3),
+    ] {
+        beside(raw, at, |_, gate, owner| {
+            let open = || owner.projection.borrow().focused().is_some();
+            owner.engage();
+            assert!(open(), "{raw:?}");
+            let before = owner.current().unwrap();
+            assert!(press(owner, "Escape"), "{raw:?}");
+            assert!(!open(), "{raw:?}");
+            // Nothing is left to do here: the next one is for somebody else.
+            assert!(!press(owner, "Escape"), "{raw:?}");
+            let after = owner.current().unwrap();
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.selections, before.selections);
+            assert!(gate.status.get().is_empty());
+            // The next input shows it again.
+            press(owner, "ArrowLeft");
+            assert!(open(), "{raw:?}");
+        });
+    }
+}
+
 /// C01. The row was opened at byte 5. With 乙 above it, that byte is inside of
 /// a character, and the row begins at byte 8.
 #[test]

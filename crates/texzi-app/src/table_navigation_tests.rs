@@ -213,6 +213,50 @@ fn installed_table_enter_at_last_row_reports_boundary_without_splitting_or_histo
     });
 }
 
+/// C07. Enter goes down the column wherever the table is.
+#[test]
+fn enter_goes_down_the_column_of_a_table_in_a_quote_or_a_list() {
+    use serde_json::json;
+
+    for (container, intro, prefix) in [
+        ("blockquote", "> Item.\n>\n", "> "),
+        ("bulletList/listItem", "- Item.\n\n", "  "),
+        (
+            "blockquote/orderedList/listItem",
+            "> 1. Item.\n>\n",
+            ">    ",
+        ),
+        (
+            "bulletList/listItem/blockquote",
+            "- Item.\n\n  > Q\n  >\n",
+            "  > ",
+        ),
+    ] {
+        let source = format!(
+            "First.\n\n{intro}{prefix}| H | Vv |\n{prefix}| --- | --- |\n{prefix}| a | *b* |\n{prefix}| c | dd |\n\nTail\n"
+        );
+        let path = format!("doc/{container}/table/tableRow/tableCell/paragraph");
+        for (live, below) in [(false, "b"), (true, "*b*")] {
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(
+                    &json!({
+                        "id": "C07", "source": source, "live": live, "switchFromSource": true,
+                        "caretByte": source.find("Vv").unwrap() + 1,
+                        "steps": [
+                            {"key": "enter", "path": path, "textContent": below, "offset": 0, "unpublished": true},
+                            {"key": "enter", "path": path, "textContent": "dd", "offset": 0, "unpublished": true},
+                            {"key": "enter", "path": path, "textContent": "dd", "offset": 0, "unpublished": true,
+                             "statusContains": "表格已到最后一行"},
+                        ],
+                        "final": source,
+                    }),
+                    eol,
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn installed_nested_table_tab_appends_a_source_row_in_one_undo() {
     use serde_json::json;

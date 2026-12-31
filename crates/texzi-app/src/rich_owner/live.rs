@@ -99,7 +99,10 @@ impl RichOwner {
             }
             _ if self.composing() => false,
             InputEvent::Key(event) => {
-                if !(event.ctrl || event.mod_key || event.alt || event.meta) {
+                // Escape only leaves. Once nothing is open here, it is for the
+                // selection and for the window around the view.
+                let shows = event.key != "Escape";
+                if shows && !(event.ctrl || event.mod_key || event.alt || event.meta) {
                     self.engage();
                 }
                 live.busy.set(true);
@@ -699,10 +702,15 @@ impl RichOwner {
         match event.key.as_str() {
             "Enter" if row && !event.shift => {}
             "Escape" if self.slash.get_untracked().is_none() => {
-                let marked = self.projection.borrow().focused().is_some_and(|focus| {
-                    row || !focus.syntax.is_empty() || !focus.prefix.is_empty()
-                });
-                if !marked {
+                // Every block at the caret has its bar, with markup or without.
+                // The row of a blank line is only a place for the caret.
+                let open = self.live.source.get()
+                    && self
+                        .projection
+                        .borrow()
+                        .focused()
+                        .is_some_and(|focus| matches!(focus.place, Place::Leaf { .. }));
+                if !open && !row {
                     return false;
                 }
                 self.live.engaged.set(row);
