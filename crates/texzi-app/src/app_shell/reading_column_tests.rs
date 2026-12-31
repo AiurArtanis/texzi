@@ -74,20 +74,33 @@ fn sql_italic_rows_keep_both_han_clusters_and_the_adjacent_code_line() {
                 assert!(prefs.apply(settings::FONT_SIZE, None, Some(size.into())))
             });
         }
-        settle_layout(&mut core, |item| match item {
-            MountItem::Text {
-                id,
-                text,
-                layout,
-                content,
-            } if text.text.contains("历史") || text.text.contains("SELECT 1;") => {
-                rows.insert(id, (text, layout, content));
+        // Another thread finds the comments.
+        let started = Instant::now();
+        loop {
+            settle_layout(&mut core, |item| match item {
+                MountItem::Text {
+                    id,
+                    text,
+                    layout,
+                    content,
+                } if text.text.contains("历史") || text.text.contains("SELECT 1;") => {
+                    rows.insert(id, (text, layout, content));
+                }
+                MountItem::Delete { id } => {
+                    rows.remove(&id);
+                }
+                _ => {}
+            });
+            let comments = rows
+                .values()
+                .filter(|(text, _, _)| text.text.starts_with("--"))
+                .map(|(text, _, _)| text.span_at(0).unwrap().style.italic);
+            let found = comments.clone().count() == 2 && comments.clone().all(|italic| italic);
+            if found || started.elapsed() > std::time::Duration::from_secs(5) {
+                break;
             }
-            MountItem::Delete { id } => {
-                rows.remove(&id);
-            }
-            _ => {}
-        });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         if state.is_none() {
             state = MOUNTED.with(|m| m.take());
         }
