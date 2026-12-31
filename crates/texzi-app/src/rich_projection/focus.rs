@@ -908,9 +908,17 @@ impl Projection {
         let source = self.source.as_str();
         let line = line_start(source, at)..line_end(source, at);
         // Only the blocks around the line decide; parse no more than those.
-        let after = self
+        // The ordinary rows of blank lines are among them, without a source.
+        let mut after = self
             .blocks
-            .partition_point(|block| block.source.is_empty() || block.source.end < line.start);
+            .partition_point(|block| block.source.end < line.start);
+        while self
+            .blocks
+            .get(after)
+            .is_some_and(|block| block.source.is_empty())
+        {
+            after += 1;
+        }
         let owner = self
             .blocks
             .get(after)

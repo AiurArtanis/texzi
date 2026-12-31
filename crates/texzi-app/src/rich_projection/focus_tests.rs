@@ -72,6 +72,32 @@ fn a_blank_line_gets_one_place_and_the_ordinary_display_returns() {
 }
 
 #[test]
+fn every_blank_line_has_its_own_place_however_many_gaps_there_are() {
+    for gap in 2..7 {
+        for blocks in 1..9 {
+            let source = vec!["ab"; blocks].join(&"\n".repeat(gap)) + "\n\n\n";
+            let ordinary = projection(&source);
+            let mut line = 0;
+            for text in source.split('\n') {
+                let at = line;
+                line += text.len() + 1;
+                if !text.is_empty() {
+                    continue;
+                }
+                let mut p = ordinary.follow(source.clone(), Vec::new(), None).unwrap();
+                p.show_blank_line_at(at, &[]);
+                let rich = p.rich_position(at).expect("a place");
+                assert_eq!(p.doc.resolve(rich).unwrap().parent().content().size(), 0);
+                assert_eq!(p.source_position(rich), Some(at), "{source:?}");
+                let before = p.doc.text_between(0, rich, Some("\n"), None);
+                let above = source[..at].matches('a').count();
+                assert_eq!(before.matches('a').count(), above, "{source:?} {at}");
+            }
+        }
+    }
+}
+
+#[test]
 fn rows_of_a_gap_stay_while_the_caret_moves_among_them() {
     // Three Enters wrote these lines; without a caret there are two rows.
     let mut p = projection("A\n\n\n\n\n\nB");
