@@ -451,3 +451,40 @@ fn one_block_of_another_program_gets_a_line_of_its_own() {
         paste("html-beside", "L|R\n\nK", &clip, &beside, BOTH);
     }
 }
+
+#[test]
+fn a_paste_over_text_of_two_containers_lands_in_the_first_one() {
+    let blocks = both((
+        "P\n\n- L\n\nQ".into(),
+        "<p>P</p><ul><li>L</li></ul><p>Q</p>".into(),
+    ));
+    for (source, payload, expected) in [
+        (
+            "- Outer\n  - ch‹ild\n\nY› Z",
+            &blocks,
+            "- Outer\n  - chP\n\n    - L\n\n    Q Z",
+        ),
+        (
+            "- [ ] Ta‹sk\n- [x] Done\n\nY› Z",
+            &blocks,
+            "- [ ] TaP\n\n  - L\n\n  Q Z",
+        ),
+        (
+            "A ‹X\n\n- one\n- tw›o\n- three",
+            &blocks,
+            "A P\n\n- L\n\nQo\n- three",
+        ),
+        (
+            "- a‹b\n- cd\n\n> e›f\n> gh",
+            &plain("one two"),
+            "- aone twof\n  gh",
+        ),
+        (
+            "- a‹b\n- cd\n\nY› Z",
+            &plain("- m\n- n"),
+            "- a\n- m\n- n\n-  Z",
+        ),
+    ] {
+        paste("330-across-paste", source, payload, expected, BOTH);
+    }
+}

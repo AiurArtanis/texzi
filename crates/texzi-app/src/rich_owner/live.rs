@@ -51,6 +51,12 @@ pub(super) struct Live {
     /// The image that is open as source although its paragraph has nothing
     /// else, by where it starts.
     image: Cell<Option<usize>>,
+    /// The marker of an item that was typed just now, by the state of the text
+    /// and its end. Until a space follows it can still become other text.
+    marker: Cell<Option<(StateToken, usize)>>,
+    /// A line without text that still belongs to a paragraph, by the state and
+    /// the caret: Shift+Enter began it, or its last character went.
+    open_line: Cell<Option<(StateToken, usize)>>,
     /// Which blank lines had a row, for undo and redo to the same state.
     rows: RefCell<HashMap<StateToken, Vec<usize>>>,
 }
@@ -697,6 +703,7 @@ impl RichOwner {
             erased(&self.projection.borrow(), caret, backward, true).is_some()
         };
         if !word && !row {
+            let mut text = false;
             let outcome = {
                 let p = self.projection.borrow();
                 let rows = p.rows_around(head);
@@ -705,12 +712,23 @@ impl RichOwner {
                         kind: Kind::Code { .. } | Kind::Html,
                         lines,
                     }) => edit::run_verbatim(&p.source, lines, caret, command),
-                    _ => edit::run(&p.source, caret, command, self.settings(&rows)),
+                    place => {
+                        let settings = edit::Settings {
+                            open_line: self.in_open_line(caret),
+                            ..self.settings(&rows)
+                        };
+                        text = !matches!(place, Some(Place::Blank { .. }));
+                        edit::run(&p.source, caret, command, settings)
+                    }
                 }
             };
             match outcome {
                 Ok(Outcome::Edit(plan)) => {
+                    let head = plan.caret.head;
                     self.commit_plan(&current, plan, InputKind::Structural)?;
+                    if command == Command::SoftBreak && text {
+                        self.keep_line_open(head);
+                    }
                     return Ok(true);
                 }
                 Ok(Outcome::Select(caret)) => {
@@ -736,12 +754,42 @@ impl RichOwner {
         if row && self.projection.borrow().source[range.clone()].contains('\n') {
             return Err(crate::i18n::text("table.headerKeepsItsAlignmentLine").into());
         }
+        let wrapped = matches!(
+            self.projection.borrow().focused().map(|focus| &focus.place),
+            Some(Place::Leaf { kind: Kind::Paragraph, lines }) if lines.len() > 1
+        );
+        let head = range.start;
         let plan = Plan {
-            caret: Caret::at(range.start),
+            caret: Caret::at(head),
             edits: vec![(range, String::new())],
         };
         self.commit_plan(&current, plan, InputKind::Typing)?;
+        if wrapped {
+            self.keep_line_open(head);
+        }
         Ok(true)
+    }
+
+    /// Whether something was noted for exactly this state and caret.
+    fn is_now(&self, noted: &Cell<Option<(StateToken, usize)>>, head: usize) -> bool {
+        let noted = noted.get();
+        noted.is_some() && noted == self.state_token().map(|token| (token, head))
+    }
+
+    /// Notes that the caret's line belongs to a paragraph although it has no
+    /// text. An older note stays for an undo that returns to its state.
+    fn keep_line_open(&self, head: usize) {
+        let blank = matches!(
+            self.projection.borrow().focused().map(|focus| &focus.place),
+            Some(Place::Blank { .. })
+        );
+        if let Some(token) = self.state_token().filter(|_| blank) {
+            self.live.open_line.set(Some((token, head)));
+        }
+    }
+
+    pub(super) fn in_open_line(&self, caret: Caret) -> bool {
+        caret.empty() && self.is_now(&self.live.open_line, caret.head)
     }
 
     /// Text that belongs to a place only this display has, or that replaces a
@@ -770,9 +818,13 @@ impl RichOwner {
         let shown = text;
         let spaced = self.spaced(&place, caret, text);
         let text = spaced.as_deref().unwrap_or(text);
+        let open = self.in_open_line(caret);
         let reply = {
             let p = self.projection.borrow();
             match &place {
+                Some(Place::Blank { .. }) if open => {
+                    Ok(typed_in_leaf(&p.source, &Kind::Paragraph, caret, text))
+                }
                 Some(Place::Blank { .. }) if caret.empty() => {
                     if self.live.source.get() {
                         edit::type_on_blank(&p.source, head, text)
@@ -802,10 +854,18 @@ impl RichOwner {
                         // A formula has an editor of its own.
                         Ok(_) if text == "$" => Err(Decline::NotMine),
                         Ok(opened) => Ok(opened),
+                        // The start of `---` or `**bold**` below a list.
+                        Err(_) if self.is_now(&self.live.marker, head) => {
+                            Ok(typed_in_leaf(&p.source, &Kind::Paragraph, caret, text))
+                        }
                         Err(_) => Ok(typed_in_leaf(&p.source, kind, caret, text)),
                     }
                 }
-                None if whole_blocks(&p, &current.selections) => {
+                // A list as one object, or text of several blocks.
+                None if whole_blocks(&p, &current.selections)
+                    || !caret.empty()
+                        && self.shows_exactly(&self.session.state(), &current.selections) =>
+                {
                     edit::type_over(&p.source, caret, text)
                 }
                 // A row that touches other text needs a separator first.
@@ -854,10 +914,27 @@ impl RichOwner {
         } else {
             InputKind::Typing
         };
+        let head = plan.caret.head;
         if let Err(error) = self.commit_plan(&current, plan, kind) {
             self.status.set(error);
             return true;
         }
+        if open {
+            self.keep_line_open(head);
+        }
+        let marker = {
+            let p = self.projection.borrow();
+            let place = p.focused().map(|focus| &focus.place);
+            matches!(
+                place,
+                Some(Place::Leaf {
+                    kind: Kind::Item,
+                    ..
+                })
+            ) && !p.source[..head].ends_with([' ', '\t'])
+        };
+        let token = marker.then(|| self.state_token()).flatten();
+        self.live.marker.set(token.map(|token| (token, head)));
         if literal_tag && text == "#" && !self.live.source.get() {
             let head = self.session.state().selection().head();
             self.pending_tag

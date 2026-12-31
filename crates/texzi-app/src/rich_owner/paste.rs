@@ -9,7 +9,7 @@ use nsh_base::rich_editor::{
     tables::CellSelection,
 };
 use texzi_document::InputKind;
-use texzi_markdown::edit::{self, Caret, Outcome, Plan};
+use texzi_markdown::edit::{self, Caret, Decline, Outcome, Plan};
 
 #[cfg(all(test, windows))]
 mod tests;
@@ -116,13 +116,25 @@ impl RichOwner {
             }
             return true;
         }
-        let paste = match incoming {
-            Incoming::Text(_) => edit::paste,
-            Incoming::Blocks(_) => edit::paste_blocks,
+        let outcome = match &incoming {
+            Incoming::Text(text) if !text.contains('\n') && self.in_open_line(caret) => {
+                Ok(Outcome::Edit(Plan {
+                    caret: Caret::at(head + text.len()),
+                    edits: vec![(head..head, text.clone())],
+                }))
+            }
+            Incoming::Text(text) => edit::paste(&self.projection.borrow().source, caret, text),
+            Incoming::Blocks(text) => {
+                edit::paste_blocks(&self.projection.borrow().source, caret, text)
+            }
         };
-        let outcome = paste(&self.projection.borrow().source, caret, markdown);
-        let Ok(Outcome::Edit(plan)) = outcome else {
-            return false;
+        let plan = match outcome {
+            Ok(Outcome::Edit(plan)) => plan,
+            Err(Decline::Refused(reason)) => {
+                self.status.set(reason.into());
+                return true;
+            }
+            _ => return false,
         };
         let bars = in_cell(state.selection().resolved_from())
             && edit::escape_bars("", markdown) != *markdown;

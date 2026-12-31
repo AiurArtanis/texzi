@@ -40,6 +40,20 @@ The core uses a read-only Rope snapshot and borrowed text. Windows, NSH, resourc
 6. A position that outlives a caret move counts in the rendered document. Find results, saved reading places, bookmarks and folds are stored that way. `Projection::shown_ranges` and `plain_ranges` convert them by their bytes when they are drawn, `shown_block` and `plain_block` do so for the start of a block.
 7. An image or a formula alone in its paragraph is an object. Enter or a second press on a selected image opens its source in place. Pictures of an open leaf stay in view below it ([previews](../../crates/texzi-app/src/rich_images.rs)), and a diagram with a mistake keeps its last good picture. Nothing is fetched from a remote address for them.
 
+## Lines without text
+
+[Blank lines](../../crates/texzi-markdown/src/edit/gap.rs) are places of their own. Each Enter there adds one and each Backspace takes one. On the last empty line of a quote, Enter leaves the innermost quote instead.
+
+Shift+Enter writes one line break ([split](../../crates/texzi-markdown/src/edit/split.rs)). Behind a text the new line has none yet, so the view notes it as open, by the Store's state token and the caret. What is typed or pasted there goes on with that text. Backspace takes the break back, and Enter acts as it does behind the text. A line of a paragraph whose last character went is open as well. The note is only a reading of the same bytes: another view or a reopened file sees a blank line.
+
+An empty quote, a lone `#` or a rule has no text to find it by. `displayed` in the focus module takes the one with the same number among the blocks of its kind, and gives up if the numbers of both trees differ. A marker alone is shown as text until a space follows. This also holds below a list that it would continue, so that `---` and `**bold**` can be typed there.
+
+## Selections over several blocks
+
+Delete, typing, Enter, cutting and pasting over a selection from one text into another join both ends in one plan ([span](../../crates/texzi-markdown/src/edit/span.rs)). Between one-line blocks in the same kinds of containers the rendered text does this itself. What was left of the last block's containers moves to where the joined text is.
+
+The plan is used only if a new parse has the expected blocks, and every mark, link and code span on both sides is still there. An end inside a table, code, a diagram or a raw block refuses the command with a reason. Such a block that is selected completely goes as a whole.
+
 ## Copy and paste
 
 An ordinary copy carries the exact Markdown of the selection in an attribute of its HTML. A paste in Texzi uses that, other programs ignore it. [clip](../../crates/texzi-markdown/src/edit/clip.rs) decides what the selection is worth on its own.

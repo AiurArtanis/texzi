@@ -357,7 +357,6 @@ fn a_key_beside_a_rule_never_changes_the_paragraph_next_to_it() {
         ("Above\n\n¦---\n\nBelow", "backspace"),
         ("Above\n\n---¦\n\nBelow", "delete"),
         ("Above\n¦* * *\n\nBelow", "backspace"),
-        ("Above\n\n¦* * *\n\nBelow", "shift+enter"),
         ("Above\n\n* * *¦\n\nBelow", "ctrl+delete"),
         ("- Above\n- item\n\n¦***\n\nBelow", "tab"),
     ] {
@@ -391,6 +390,11 @@ fn a_key_beside_a_rule_never_changes_the_paragraph_next_to_it() {
             json!([{"key":"enter","source":after,"ownUndo":true,"save":true}]),
         );
     }
+    live(
+        "330-rule-break",
+        "Above\n\n* * *¦\n\nBelow",
+        json!([{"key":"shift+enter","source":"Above\n\n* * *\n¦\n\nBelow","ownUndo":true}]),
+    );
 }
 
 #[test]
@@ -424,4 +428,270 @@ fn at_an_edge_a_word_key_follows_the_rules_of_the_plain_key() {
             json!([{"key":key,"source":after,"ownUndo":true}]),
         );
     }
+}
+
+/// Enter where nothing follows in a quote leaves one level of it, and what is
+/// typed then stands where the caret is.
+#[test]
+fn enter_on_the_empty_last_line_leaves_the_quote_and_typing_goes_on_there() {
+    for (before, first, left, more) in [
+        (
+            "Top\n\n> A¦\n\nEnd",
+            "Top\n\n> A\n>\n> ¦\n\nEnd",
+            "Top\n\n> A\n\n¦\n\nEnd",
+            "Top\n\n> A\n\nx¦\n\nEnd",
+        ),
+        ("> A¦\n", "> A\n>\n> ¦\n", "> A\n\n¦\n", "> A\n\nx¦\n"),
+        (
+            "> > A¦\n\nEnd",
+            "> > A\n> >\n> > ¦\n\nEnd",
+            "> > A\n>\n> ¦\n\nEnd",
+            "> > A\n>\n> x¦\n\nEnd",
+        ),
+        (
+            "- One\n\n  > A¦\n- Two",
+            "- One\n\n  > A\n  >\n  > ¦\n- Two",
+            "- One\n\n  > A\n\n  ¦\n- Two",
+            "- One\n\n  > A\n\n  x¦\n\n- Two",
+        ),
+        (
+            "> - A¦\n\nEnd",
+            "> - A\n> - ¦\n\nEnd",
+            "> - A\n> ¦\n\nEnd",
+            "> - A\n>\n> x¦\n\nEnd",
+        ),
+    ] {
+        live(
+            "330-quote-end",
+            before,
+            json!([
+                {"key":"enter","source":first,"ownUndo":true},
+                {"key":"enter","source":left,"ownUndo":true},
+                {"text":"x","source":more,"save":true},
+            ]),
+        );
+        // Each Backspace takes one Enter back.
+        if !before.contains("- A") {
+            live(
+                "330-quote-end-back",
+                before,
+                json!([
+                    {"key":"enter","source":first},
+                    {"key":"backspace","source":before,"ownUndo":true},
+                ]),
+            );
+        }
+    }
+    // Between two texts of a quote there is one more line instead.
+    live(
+        "330-quote-middle",
+        "> A¦\n>\n> B",
+        json!([
+            {"key":"enter","source":"> A\n>\n> ¦\n>\n> B"},
+            {"key":"enter","source":"> A\n>\n> \n> ¦\n>\n> B"},
+            {"text":"x","source":"> A\n>\n> \n> x¦\n>\n> B"},
+        ]),
+    );
+    live(
+        "330-quote-shift",
+        "> ¦\n",
+        json!([
+            {"key":"shift+enter","source":"> \n> ¦\n"},
+            {"text":"x","source":"> \n> x¦\n"},
+        ]),
+    );
+}
+
+/// The caret keeps its place while a marker is typed, character by character,
+/// in every kind of empty line.
+#[test]
+fn markdown_typed_on_an_empty_line_stays_there() {
+    let typed = |id: &str, before: &str, text: &str, after: &str| {
+        let mut steps: Vec<_> = text.chars().map(|ch| json!({"text": ch})).collect();
+        steps.last_mut().unwrap()["source"] = after.into();
+        live(id, before, steps.into());
+    };
+    let texts = ["> x", "- x", "**x", "---", "# x", "1. x", "> - x"];
+    for (i, place) in [
+        "Top\n\n§\n\nEnd",
+        "> §",
+        "> A\n>\n> §\n\nEnd",
+        "> A\n>\n> §\n>\n> B",
+        "> > A\n> >\n> > §",
+        "> A\n>\n> > §",
+        "- A\n\n  §\n\n- B",
+        "- A\n\n  > §\n- B",
+        "> - §",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for text in texts {
+            let after = place.replace('§', &format!("{text}¦"));
+            typed(
+                &format!("330-typed-{i}-{text}"),
+                &place.replace('§', "¦"),
+                text,
+                &after,
+            );
+        }
+    }
+    // Below a list its marker can still become a divider, a mark or a number.
+    for (list, text) in [
+        ("- A", "---"),
+        ("- A", "-x"),
+        ("* A", "**x**"),
+        ("* A", "***"),
+        ("1. A", "2.5 x"),
+        ("> * A\n>\n> ", "*x*"),
+    ] {
+        let place = match list.strip_prefix('>') {
+            Some(_) => list.to_owned(),
+            None => format!("{list}\n\n"),
+        };
+        typed(
+            "330-typed-list",
+            &format!("{place}¦"),
+            text,
+            &format!("{place}{text}¦"),
+        );
+    }
+    typed("330-typed-item", "- A\n\n¦", "- x", "- A\n\n- x¦");
+    // A marker that was there before is an item, and takes text.
+    typed("330-typed-authored", "- A\n-¦\n- B", "x", "- A\n- x¦\n- B");
+}
+
+/// #330: a selection across blocks is only refused with an end in a table,
+/// code, a diagram or a raw block.
+#[test]
+fn text_from_one_container_into_another_goes_in_one_step() {
+    for (before, after) in [
+        ("Al‹pha\n\n- ga›mma\n- delta", "Al¦mma\n- delta"),
+        ("- al‹pha\n- omega\n\nga›mma\ndelta", "- al¦mma\n  delta"),
+        ("> al‹pha\n>\n> omega\n\n- ga›mma", "> al¦mma"),
+        ("Al‹pha\n\n> ga›mma\n>\n> delta", "Al¦mma\n\n> delta"),
+        ("1. al‹pha\n\n## ga›mma\n\nEnd", "1. al¦mma\n\nEnd"),
+        ("**al‹pha**\n\n- [ ] **ga›mma**", "**al¦mma**"),
+        ("- ‹alpha\n\ngamma›\n\nEnd", "- ¦\n\nEnd"),
+    ] {
+        for step in [
+            json!({"key":"delete","source":after,"ownUndo":true,"save":true}),
+            json!({"key":"ctrl+x","source":after,"ownUndo":true}),
+            json!({"text":"x","source":after.replace('¦', "x¦"),"ownUndo":true}),
+        ] {
+            let (raw, (start, end)) = marked(before);
+            for (reverse, eol) in [(false, "\n"), (true, "\r\n")] {
+                let step = step.clone();
+                let last = marked(step["source"].as_str().unwrap()).0;
+                let case = json!({
+                    "id": "330-across", "source": raw, "caretByte": start, "endByte": end,
+                    "live": true, "reverseSelection": reverse, "requiresEdit": true,
+                    "steps": [step], "final": last,
+                });
+                run_case(&case, eol);
+            }
+        }
+    }
+    for (before, after) in [
+        ("Al‹pha\n\n- ga›mma\n- delta", "Al\n\n¦mma\n- delta"),
+        ("- al‹pha\n\nga›mma", "- al\n- ¦mma"),
+        ("## al‹pha\n\n- ga›mma", "## al\n\n## ¦mma"),
+    ] {
+        live(
+            "330-across-enter",
+            before,
+            json!([{"key":"enter","source":after,"ownUndo":true}]),
+        );
+    }
+    for before in [
+        "Al‹pha\n\n| ga›mma | b |\n|---|---|\n| c | d |",
+        "```\nal‹pha\n```\n\nga›mma",
+        "- al‹pha\n\n```\nga›mma\n```",
+    ] {
+        for step in [
+            json!({"key":"delete"}),
+            json!({"text":"x"}),
+            json!({"key":"enter"}),
+        ] {
+            let mut step = step;
+            step["statusContains"] = "选区有一端在表格、代码、图表或原样块里".into();
+            step["unpublished"] = true.into();
+            live("330-across-object", before, json!([step]));
+        }
+    }
+}
+
+/// The locked rule of #340: Shift+Enter writes one line break. Behind a text
+/// the new line goes on with it, and Backspace takes the break back.
+#[test]
+fn shift_enter_is_one_line_break_and_the_text_goes_on_in_the_new_line() {
+    for (before, broken) in [
+        ("A¦B\n\nEnd", "A\n¦B\n\nEnd"),
+        ("A¦\n\nEnd", "A\n¦\n\nEnd"),
+        ("Top\n\nA¦\n", "Top\n\nA\n¦\n"),
+        ("A¦\nB", "A\n¦\nB"),
+        ("- A¦\n- B", "- A\n  ¦\n- B"),
+        ("1. A¦\n   - B", "1. A\n   ¦\n   - B"),
+        ("- [ ] A¦\n", "- [ ] A\n  ¦\n"),
+        ("> A¦\n\nEnd", "> A\n> ¦\n\nEnd"),
+        ("- A\n\n  > B¦\n", "- A\n\n  > B\n  > ¦\n"),
+        ("## A¦\n\nEnd", "## A\n¦\n\nEnd"),
+        ("**A**¦\n\nEnd", "**A**\n¦\n\nEnd"),
+    ] {
+        let typed = |text: &str| broken.replace('¦', &format!("{text}¦"));
+        live(
+            "340-soft",
+            before,
+            json!([
+                {"key":"shift+enter","source":broken,"ownUndo":true},
+                {"text":"x","source":typed("x"),"save":true},
+                {"key":"backspace","source":broken},
+                {"text":"y","source":typed("y")},
+            ]),
+        );
+        live(
+            "340-soft-back",
+            before,
+            json!([
+                {"key":"shift+enter","source":broken},
+                {"key":"backspace","source":before,"ownUndo":true},
+            ]),
+        );
+        live(
+            "340-soft-ime",
+            before,
+            json!([
+                {"key":"shift+enter","source":broken},
+                {"composing":true,"value":"zi"},
+                {"sink":"字"},
+                {"composing":false,"value":"","source":typed("字")},
+            ]),
+        );
+    }
+    // Enter there is Enter behind the text.
+    for (before, broken, after) in [
+        ("A¦\n\nEnd", "A\n¦\n\nEnd", "A\n\n¦\n\nEnd"),
+        ("- A¦\n- B", "- A\n  ¦\n- B", "- A\n- ¦\n- B"),
+        ("> A¦\n", "> A\n> ¦\n", "> A\n>\n> ¦\n"),
+    ] {
+        live(
+            "340-soft-enter",
+            before,
+            json!([
+                {"key":"shift+enter","source":broken},
+                {"key":"enter","source":after},
+            ]),
+        );
+    }
+    // Dashes below a text underline it until more follows. The caret stays.
+    live(
+        "340-soft-list",
+        "A¦\n\nEnd",
+        json!([
+            {"key":"shift+enter"},
+            {"text":"-","source":"A\n-¦\n\nEnd","textContent":"A\n-"},
+            {"text":" ","source":"A\n- ¦\n\nEnd"},
+            {"text":"x","source":"A\n- x¦\n\nEnd"},
+        ]),
+    );
 }

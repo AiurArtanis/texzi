@@ -8,7 +8,7 @@ use nsh_base::rich_editor::{
 };
 use nsh_core::prelude::{clipboard_string, spawn};
 use std::{path::Path, sync::Arc};
-use texzi_markdown::{formula, html::Clip};
+use texzi_markdown::{edit::Command, formula, html::Clip};
 
 #[cfg(test)]
 #[path = "quiet_clipboard/tests.rs"]
@@ -82,12 +82,16 @@ impl PluginSpec for QuietClipboard {
         state: &EditorState,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
-        if state
-            .selection()
+        let selection = state.selection();
+        if selection
             .as_custom::<nsh_base::rich_editor::tables::CellSelection>()
             .is_none()
         {
-            return false;
+            // Text of several blocks goes the way that the Delete key takes.
+            let (from, to) = (selection.resolved_from(), selection.resolved_to());
+            return !from.same_parent(to)
+                && super::owner(self.owner)
+                    .is_some_and(|owner| owner.run_structural(state, Command::Delete));
         }
         if let Some(owner) = super::owner(self.owner)
             && !owner.session.composing()

@@ -15,14 +15,15 @@ mod node_tests;
 
 impl Projection {
     /// Whether text can take the place of a range without leaving a mark, link
-    /// or code span of the same block half open.
+    /// or code span of the same block half open. Several blocks are joined with
+    /// their marks closed.
     pub(crate) fn whole_marks(&self, range: &Range<usize>) -> bool {
         let Some(block) = self
             .blocks
             .iter()
             .find(|block| block.source.start <= range.start && range.end <= block.source.end)
         else {
-            return false;
+            return true;
         };
         let raw = &self.source[block.source.clone()];
         let mut edges = Edges::default();

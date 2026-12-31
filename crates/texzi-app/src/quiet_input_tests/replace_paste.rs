@@ -519,12 +519,6 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
     });
     for (label, through, start, status) in [
         (
-            "nested-endpoint",
-            "- Outer\n  - child\n\nY",
-            "- Outer\n  - ch",
-            "原文未变",
-        ),
-        (
             "raw-html",
             "A X\n\n- <span>KEEP</span>\n\nY",
             "A ",
@@ -535,12 +529,6 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
             "A X\n\n- Outer\n  - <span>KEEP</span>\n\nY",
             "A ",
             "原样块",
-        ),
-        (
-            "task-endpoint",
-            "- [ ] Task\n- [x] Done\n\nY",
-            "- [ ] Ta",
-            "原文未变",
         ),
         (
             "task-raw-html",

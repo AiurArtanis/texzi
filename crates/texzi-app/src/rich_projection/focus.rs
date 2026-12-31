@@ -569,7 +569,17 @@ impl Projection {
         let (kind, lines): (_, Vec<_>) = match spot {
             Spot::Leaf(leaf) => {
                 let kind = doc.blocks[leaf].kind;
-                let lines = doc.region(leaf).into_iter().map(absolute).collect();
+                let mut lines: Vec<_> = doc.region(leaf).into_iter().map(absolute).collect();
+                if matches!(kind, Kind::Heading { setext: true, .. })
+                    && lines.last().is_none_or(|line| high > line.end)
+                {
+                    // Dashes below a text underline it, until more follows.
+                    let end = doc.last_line_end(leaf);
+                    let line = doc.prefix_end(leaf, line_start(doc.source, end))..end;
+                    lines.push(absolute(line));
+                    let shown = displayed(&doc, leaf, &block.node)?;
+                    return self.whole_display(at, Kind::Paragraph, lines, shown);
+                }
                 (kind, lines)
             }
             Spot::EmptyItem(item) => {
@@ -579,16 +589,22 @@ impl Projection {
             }
             Spot::Blank(_) => return None,
         };
+        // `#` or `-` alone is text until a space or a letter follows.
+        if let Some((marked, line)) = lone_marker(&doc, spot, low - start, high - start) {
+            let shown = displayed(&doc, marked, &block.node)?;
+            return self.whole_display(at, Kind::Paragraph, vec![absolute(line)], shown);
+        }
         match kind {
-            Kind::Paragraph | Kind::Heading { .. } | Kind::Item => {
-                // `#` or `-` alone is text until a space or a letter follows.
-                if let Some(line) = lone_marker(source, block, low, high) {
-                    return self.whole_display(at, Kind::Paragraph, vec![line]);
-                }
-                self.spelled_display(at, kind, lines, None, open)
+            Kind::Heading { .. } => {
+                let Spot::Leaf(leaf) = spot else { return None };
+                let shown = displayed(&doc, leaf, &block.node);
+                self.spelled_display(at, kind, lines, shown.map(|shown| shown.0 + 1), open)
             }
-            Kind::Rule if low == high && block.node.is_leaf() => {
-                self.whole_display(at, kind, lines)
+            Kind::Paragraph | Kind::Item => self.spelled_display(at, kind, lines, None, open),
+            Kind::Rule if low == high => {
+                let Spot::Leaf(leaf) = spot else { return None };
+                let shown = displayed(&doc, leaf, &block.node)?;
+                self.whole_display(at, kind, lines, shown)
             }
             Kind::Table => {
                 let line = lines.iter().find(|line| line.end >= low)?;
@@ -597,8 +613,8 @@ impl Projection {
             }
             Kind::Code { .. } => {
                 let Spot::Leaf(leaf) = spot else { return None };
-                let position = code_position(&doc, leaf, &block.node)?;
-                self.spelled_display(at, kind, lines, Some(position), None)
+                let (front, _) = displayed(&doc, leaf, &block.node)?;
+                self.spelled_display(at, kind, lines, Some(front + 1), None)
             }
             _ => None,
         }
@@ -667,10 +683,20 @@ impl Projection {
         })
     }
 
-    /// A complete block as one paragraph with its source.
-    fn whole_display(&self, at: usize, kind: Kind, lines: Vec<Range<usize>>) -> Option<Display> {
+    /// A complete block, `front` positions into the one at `at`, as one
+    /// paragraph with its source.
+    fn whole_display(
+        &self,
+        at: usize,
+        kind: Kind,
+        lines: Vec<Range<usize>>,
+        (front, path): (usize, Vec<usize>),
+    ) -> Option<Display> {
+        let source = self.source.as_str();
         let block = &self.blocks[at];
         let start = lines.first()?.start;
+        let old = path.iter().fold(&block.node, |node, &i| node.child(i));
+        let size = old.node_size();
         let paragraph = self
             .doc
             .ty()
@@ -678,25 +704,35 @@ impl Projection {
             .node("paragraph", None, Fragment::empty(), vec![])
             .ok()?;
         let (leaf, text_map, syntax) =
-            spelled(&self.source, &lines, &paragraph, 1, &TextMap::default())?;
+            spelled(source, &lines, &paragraph, front + 1, &TextMap::default())?;
+        let (text, added) = (leaf.content().size(), leaf.node_size());
+        let (prefix, block) = if path.is_empty() {
+            let whole = Block {
+                node: leaf,
+                text_map,
+                ..blank(block)
+            };
+            (start..start, whole)
+        } else {
+            let node = with_leaf(&block.node, &path, leaf);
+            let old = front..front + size;
+            let inner = respelled(source, block, node, old, added, &text_map, false);
+            (line_start(source, start)..start, inner)
+        };
         Some(Display {
             place: Place::Leaf { kind, lines },
-            prefix: start..start,
-            text: 1..1 + leaf.content().size(),
+            prefix,
+            text: front + 1..front + 1 + text,
             syntax,
             outside: Some(Outside {
-                before: 0,
-                shown: leaf.node_size(),
-                plain: block.node.node_size(),
+                before: front,
+                shown: front + added,
+                plain: front + size,
             }),
             rows: Vec::new(),
             at,
             replaced: 1,
-            blocks: vec![Block {
-                node: leaf,
-                text_map,
-                ..blank(block)
-            }],
+            blocks: vec![block],
         })
     }
 
@@ -933,7 +969,15 @@ impl Projection {
         };
         let prefix = line.start..lines[current].start;
         if let Some(owner) = owner {
-            return self.inner_blank(after, owner, place, prefix, &lines, current, &gap, from);
+            // A quote without text has one row, which no source stands for.
+            let bare = match doc.spot(at - from) {
+                Some(Spot::Blank(quote)) if doc.children(quote).next().is_none() => {
+                    displayed(&doc, quote, &owner.node).map(|(front, _)| front + 2)
+                }
+                _ => None,
+            };
+            let lines = (&lines[..], current);
+            return self.inner_blank(after, owner, place, prefix, lines, &gap, from, bare);
         }
         let blocks: Vec<_> = lines
             .iter()
@@ -971,10 +1015,10 @@ impl Projection {
         block: &Block,
         place: Place,
         prefix: Range<usize>,
-        lines: &[Range<usize>],
-        current: usize,
+        (lines, current): (&[Range<usize>], usize),
         gap: &Gap,
         from: usize,
+        bare: Option<usize>,
     ) -> Option<Display> {
         let top = |range: Range<usize>, blocks, replaced, outside| Display {
             place: place.clone(),
@@ -1032,17 +1076,39 @@ impl Projection {
         {
             return Some(top(start..start, Vec::new(), 0, None));
         }
-        let next = next?;
-        let Parting { path, index, start } = last
-            .and_then(|last| parting(&block.node, last, next))
-            .or_else(|| {
-                let depth = quote_depth(&self.source, line_start(&self.source, line.start));
-                let (start, mut path) = child_at(&block.node, next, depth)?;
-                let index = path.pop()?;
-                Some(Parting { path, index, start })
-            })?;
+        let depth = quote_depth(&self.source, line_start(&self.source, line.start));
+        let parted = match next {
+            _ if let Some(start) = bare => {
+                // It stays as the row of the first line, or makes way for it.
+                let first = lines[0].start == from + gap.lines[0].start;
+                behind(&block.node, start, depth).map(|parting| match first {
+                    true => Parting {
+                        index: parting.index - 1,
+                        start: start - 1,
+                        ..parting
+                    },
+                    false => parting,
+                })
+            }
+            Some(next) => last
+                .and_then(|last| parting(&block.node, last, next))
+                .or_else(|| {
+                    let (start, mut path) = child_at(&block.node, next, depth)?;
+                    let index = path.pop()?;
+                    Some(Parting { path, index, start })
+                }),
+            None => behind(&block.node, last?, depth),
+        };
+        let Parting { path, index, start } = parted?;
         let container = path.iter().fold(&block.node, |node, &i| node.child(i));
         let list = is_list(container);
+        // Behind the last text the ordinary display can have an empty row.
+        let gone = if next.is_none() || bare.is_some() {
+            index..container.child_count()
+        } else {
+            index..index
+        };
+        let taken: usize = gone.clone().map(|i| container.child(i).node_size()).sum();
         if list && path.is_empty() {
             // The display divides the list; the source is one list or two.
             let head = divided(block, start, index, true)?;
@@ -1075,8 +1141,9 @@ impl Projection {
             path.push(index);
             (path, start)
         };
-        let node = with_siblings(&block.node, &path, &content, usize::from(list))?;
-        let added = node.node_size() - block.node.node_size();
+        let gone = if list { 1 } else { gone.len() };
+        let node = with_siblings(&block.node, &path, &content, gone)?;
+        let added = node.node_size() + taken - block.node.node_size();
         let mut before = first;
         let mut spelled = Vec::new();
         for (i, block) in paragraphs.iter().enumerate() {
@@ -1096,7 +1163,8 @@ impl Projection {
             }
         };
         let split = block.text_map.inline_start;
-        let mut text: Vec<_> = units[..split].iter().map(shift).collect();
+        let kept = |unit: &&Unit| taken == 0 || unit.rich.start < start;
+        let mut text: Vec<_> = units[..split].iter().filter(kept).map(shift).collect();
         let place = text.partition_point(|unit| unit.rich.start < start);
         text.splice(place..place, spelled);
         let inline_start = text.len();
@@ -1120,7 +1188,7 @@ impl Projection {
         let outside = Outside {
             before: start,
             shown: start + added,
-            plain: start,
+            plain: start + taken,
         };
         Some(top(
             before + 1..before + 1 + size,
@@ -1147,25 +1215,51 @@ impl Projection {
     }
 }
 
-/// Where the content of a code block starts, which may have none to go by.
-/// Positions count from in front of `node`.
-fn code_position(doc: &Document, leaf: usize, node: &Node) -> Option<usize> {
-    let codes: Vec<_> = doc
-        .leaves()
-        .filter(|&i| matches!(doc.blocks[i].kind, Kind::Code { .. }))
+/// The position in front of a block in `node`, and the child path to it. A
+/// block without text has nothing else to go by than its place among those of
+/// its kind.
+fn displayed(doc: &Document, block: usize, node: &Node) -> Option<(usize, Vec<usize>)> {
+    fn collect(
+        node: &Node,
+        front: usize,
+        path: &mut Vec<usize>,
+        alike: &dyn Fn(&Node) -> bool,
+        found: &mut Vec<(usize, Vec<usize>)>,
+    ) {
+        if alike(node) {
+            found.push((front, path.clone()));
+        }
+        if node.is_textblock() {
+            return;
+        }
+        let mut at = front + 1;
+        for (i, child) in node.content().iter().enumerate() {
+            path.push(i);
+            collect(child, at, path, alike, found);
+            path.pop();
+            at += child.node_size();
+        }
+    }
+    let name = |kind| match kind {
+        Kind::Code { .. } => Some("codeBlock"),
+        Kind::Heading { .. } => Some("heading"),
+        Kind::Quote => Some("blockquote"),
+        Kind::Rule => Some("horizontalRule"),
+        Kind::List { .. } => Some("list"),
+        _ => None,
+    };
+    let own = name(doc.blocks[block].kind)?;
+    let alike: Vec<_> = (0..doc.blocks.len())
+        .filter(|&i| name(doc.blocks[i].kind) == Some(own))
         .collect();
     let mut shown = Vec::new();
-    if node.ty().name() == "codeBlock" {
-        shown.push(1);
-    }
-    node.descendants(&mut |node, at, _, _| {
-        if node.ty().name() == "codeBlock" {
-            shown.push(at + 2);
-        }
-        true
-    });
-    let index = codes.iter().position(|&i| i == leaf)?;
-    (codes.len() == shown.len()).then(|| shown[index])
+    let same = |node: &Node| match own {
+        "list" => is_list(node),
+        name => node.ty().name() == name,
+    };
+    collect(node, 0, &mut Vec::new(), &same, &mut shown);
+    let index = alike.iter().position(|&i| i == block)?;
+    (alike.len() == shown.len()).then(|| shown.swap_remove(index))
 }
 
 /// The derived parts of a block that a changed copy must compute again.
@@ -1494,21 +1588,33 @@ fn bars(source: &str, lines: &[Range<usize>], spelling: &TextMap) -> Vec<Range<u
     syntax
 }
 
-/// A block marker without anything behind it, while the caret is there.
-fn lone_marker(source: &str, block: &Block, low: usize, high: usize) -> Option<Range<usize>> {
-    let line = block.source.start..line_end(source, block.source.start);
-    let text = source.get(line.clone())?;
-    let marker = text.bytes().all(|b| b == b'#') && text.len() <= 6
-        || matches!(text, "-" | "+" | "*")
-        || text
-            .strip_suffix(['.', ')'])
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    (marker
-        && !text.is_empty()
-        && block.source.end <= line.end
-        && low >= line.start
-        && high <= line.end)
-        .then_some(line)
+/// A heading or list with nothing but its marker, while the caret is there.
+fn lone_marker(
+    doc: &Document,
+    spot: Spot,
+    low: usize,
+    high: usize,
+) -> Option<(usize, Range<usize>)> {
+    let (block, marker) = match spot {
+        Spot::Leaf(leaf) => {
+            if !matches!(doc.blocks[leaf].kind, Kind::Heading { setext: false, .. }) {
+                return None;
+            }
+            let start = doc.blocks[leaf].span.start;
+            let rest = doc.source[start..].trim_start_matches('#');
+            (leaf, start..doc.source.len() - rest.len())
+        }
+        Spot::EmptyItem(item) => {
+            let list = doc.blocks[item].parent?;
+            if doc.children(list).count() > 1 || doc.children(item).next().is_some() {
+                return None;
+            }
+            (list, doc.head(item)?.marker.clone())
+        }
+        Spot::Blank(_) => return None,
+    };
+    (marker.end == line_end(doc.source, marker.end) && low >= marker.start && high <= marker.end)
+        .then_some((block, marker))
 }
 
 /// The text of the table cell around a selection. Its padding is not text,
@@ -1612,6 +1718,18 @@ fn child_at(node: &Node, at: usize, depth: usize) -> Option<(usize, Vec<usize>)>
         start = offset + 1;
         node = child;
     }
+}
+
+/// The place behind the block with this position, `depth` quotes deep.
+fn behind(node: &Node, at: usize, depth: usize) -> Option<Parting> {
+    let (start, mut path) = child_at(node, at, depth)?;
+    let index = path.pop()?;
+    let quote = path.iter().fold(node, |node, &i| node.child(i));
+    Some(Parting {
+        path,
+        index: index + 1,
+        start: start + quote.child(index).node_size(),
+    })
 }
 
 fn with_leaf(node: &Node, path: &[usize], leaf: Node) -> Node {
