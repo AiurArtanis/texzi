@@ -42,7 +42,7 @@ The core uses a read-only Rope snapshot and borrowed text. Windows, NSH, resourc
 
 ## Lines without text
 
-[Blank lines](../../crates/texzi-markdown/src/edit/gap.rs) are places of their own. Each Enter there adds one and each Backspace takes one. On the last empty line of a quote, Enter leaves the innermost quote instead.
+[Blank lines](../../crates/texzi-markdown/src/edit/gap.rs) are places of their own. Each Enter there adds one and each Backspace takes one. On the last empty line of a quote, Enter leaves the innermost quote instead. Backspace on the first line of a quote takes its marker away.
 
 Shift+Enter writes one line break ([split](../../crates/texzi-markdown/src/edit/split.rs)). Behind a text the new line has none yet, so the view notes it as open, by the Store's state token and the caret. What is typed or pasted there goes on with that text. Backspace takes the break back, and Enter acts as it does behind the text. A line of a paragraph whose last character went is open as well. The note is only a reading of the same bytes: another view or a reopened file sees a blank line.
 
@@ -55,6 +55,10 @@ Delete, typing, Enter, cutting and pasting over a selection from one text into a
 The plan is used only if a new parse has the expected blocks, and every mark, link and code span on both sides is still there. An end inside a table, code, a diagram or a raw block refuses the command with a reason. Two things are never taken along: what the view has folded ([`EditorSession::folded`](../../vendor/nsh-base/TEXZI-PATCH.md)), and a raw block such as a link definition between the ends. The rendered text decides about those and says why.
 
 A selection with an end on a row that only the live display has keeps that row in view. If the view cannot show a selection of the Store at all, Backspace, Delete and Enter are refused instead of working at the visible caret.
+
+### One text and the next
+
+Backspace at the start of a text and Delete at its end first take away what sets the text apart: an empty row, the marker of an item, the quote around it. Then both texts become one. The rendered text joins two paragraphs or two items by itself. Where it finds no way, as inside a quote, in a further paragraph of an item or beside a text of several lines, `edit::join` takes the range between both texts as a selection and applies the rule above. Blanks at the end of the upper text stay. The rendered text does not have them, so `run` joins there before it is asked.
 
 ## Copy and paste
 

@@ -37,6 +37,27 @@ fn a_cell_shows_its_own_source_and_a_typed_bar_is_text() {
     );
 }
 
+/// #234. The new row takes the alignment of its columns, or the view would not
+/// show what the source says.
+#[test]
+fn tab_adds_a_row_to_a_table_with_aligned_columns() {
+    for heading in ["|:-:|-|", "| :- | -: |", "| - | :-: |", "| - | - |"] {
+        for tail in ["", "\n", "\n\nEnd"] {
+            let table = format!("| 甲 | b |\n{heading}\n| c | **d**");
+            live(
+                "234-aligned",
+                &format!("{table}¦ |{tail}"),
+                json!([
+                    {"key":"tab","source":format!("{table} |\n| ¦ |  |{tail}"),"ownUndo":true,"save":true},
+                    {"text":"新","source":format!("{table} |\n| 新¦ |  |{tail}")},
+                    {"key":"tab","source":format!("{table} |\n| 新 | ¦ |{tail}"),"unpublished":true},
+                    {"key":"tab","source":format!("{table} |\n| 新 |  |\n| ¦ |  |{tail}"),"ownUndo":true},
+                ]),
+            );
+        }
+    }
+}
+
 #[test]
 fn enter_goes_down_the_column_and_tab_to_the_next_cell() {
     let table = "| a | *b* |\n|---|---|\n| c | `d` |\n\nEnd";
@@ -563,6 +584,115 @@ fn markdown_typed_on_an_empty_line_stays_there() {
 
 /// A definition or HTML between the ends is no text that the user reads there,
 /// and other places can depend on it.
+/// Backspace at the start of a text and Delete at its end, where the rendered
+/// text has no way to join it with the one beside it.
+#[test]
+fn texts_beside_each_other_become_one_in_quotes_and_items_as_well() {
+    for (upper, lower, one) in [
+        ("> A¦\n>\n> B\n\nEnd", "> A\n>\n> ¦B\n\nEnd", "> A¦B\n\nEnd"),
+        ("> A¦\n>\n> B\n> C\n", "> A\n>\n> ¦B\n> C\n", "> A¦B\n> C\n"),
+        ("- A¦\n\n  B\n- C", "- A\n\n  ¦B\n- C", "- A¦B\n- C"),
+        (
+            "- x\n\n  > A¦\n  >\n  > B\n",
+            "- x\n\n  > A\n  >\n  > ¦B\n",
+            "- x\n\n  > A¦B\n",
+        ),
+        ("A\n\nB¦\n\nC", "A\n\nB\n\n¦C", "A\n\nB¦C"),
+    ] {
+        for (before, key) in [(upper, "delete"), (lower, "backspace")] {
+            live(
+                "330-join",
+                before,
+                json!([
+                    {"key":key,"source":one,"ownUndo":true,"save":true},
+                    {"text":"x","source":one.replace('¦', "x¦")},
+                ]),
+            );
+        }
+    }
+    // An item loses its marker first when the key goes backwards.
+    for (before, one) in [
+        ("1. A\n   B¦\n2. C", "1. A\n   B¦C"),
+        ("- A¦\n  - B\n- C", "- A¦B\n- C"),
+        ("- A¦\n\nEnd", "- A¦End"),
+    ] {
+        live(
+            "330-join-item",
+            before,
+            json!([{"key":"delete","source":one,"ownUndo":true,"save":true}]),
+        );
+    }
+    // Code is no text to go on in.
+    live(
+        "330-join-code",
+        "A¦\n\n```\nB\n```",
+        json!([{"key":"delete","source":"A¦\n\n```\nB\n```","unpublished":true,
+            "statusContains":"原文未变"}]),
+    );
+}
+
+/// The source at the caret shows the blanks at the end of a line. They are in
+/// front of the caret, so Delete leaves them alone.
+#[test]
+fn delete_behind_a_blank_keeps_it_when_the_next_text_comes_up() {
+    for (before, after) in [
+        ("A ¦\n\nB", "A ¦B"),
+        ("A  ¦\n\nB\n\nEnd", "A  ¦B\n\nEnd"),
+        ("## A ¦\n\nB", "## A ¦B"),
+        ("- A ¦\n- B\n- C", "- A ¦B\n- C"),
+        ("- [x] A ¦\n- [ ] B", "- [x] A ¦B"),
+        ("- A ¦\n  - B", "- A ¦B"),
+        ("> A ¦\n>\n> B", "> A ¦B"),
+        // Backwards they stay as well.
+        ("A \n\n¦B", "A ¦B"),
+    ] {
+        let key = if before.contains("¦B") {
+            "backspace"
+        } else {
+            "delete"
+        };
+        live(
+            "330-blank",
+            before,
+            json!([{"key":key,"source":after,"ownUndo":true,"save":true}]),
+        );
+    }
+    live(
+        "330-blank-typed",
+        "- A¦\n- B",
+        json!([
+            {"text":" ","source":"- A ¦\n- B"},
+            {"key":"delete","source":"- A ¦B","ownUndo":true},
+        ]),
+    );
+}
+
+#[test]
+fn a_quote_marker_typed_by_mistake_goes_again() {
+    for (before, typed) in [
+        ("> A\n>\n> ¦\n", "> A\n>\n> >¦\n"),
+        ("> ¦\n", "> >¦\n"),
+        ("¦\n\nEnd", ">¦\n\nEnd"),
+        ("- A\n\n  > ¦\n", "- A\n\n  > >¦\n"),
+    ] {
+        live(
+            "330-quote-marker",
+            before,
+            json!([
+                {"text":">","source":typed},
+                {"key":"backspace","source":before},
+                {"text":"x","source":before.replace('¦', "x¦")},
+            ]),
+        );
+    }
+    // The first line of a quote loses the marker, not the quote below it.
+    live(
+        "330-quote-first",
+        "A\n\n> ¦\n> B",
+        json!([{"key":"backspace","source":"A\n\n¦\n> B","ownUndo":true}]),
+    );
+}
+
 #[test]
 fn a_selection_never_takes_a_raw_block_along() {
     for before in [

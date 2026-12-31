@@ -195,6 +195,15 @@ fn leave_quote(doc: &Document, quote: usize, gap: &Gap) -> Reply {
     super::settle(doc, &rows::of(doc), [draft], None)
 }
 
+/// The first line of a quote has no text and nothing of the quote above it. It
+/// loses the marker of this quote.
+fn leave_quote_line(doc: &Document, quote: usize, at: usize) -> Reply {
+    let line = line_start(doc.source, at);
+    let mut draft = Draft::new(Place::Written { edit: 0, offset: 0 });
+    draft.replace(doc.prefix_end(quote, line)..line_end(doc.source, line), "");
+    super::settle(doc, &rows::of(doc), [draft], None)
+}
+
 /// Takes back the break between a text and a line that has none yet.
 pub(super) fn close_line(doc: &Document, at: usize) -> Reply {
     let gap = Gap::at(doc, at).ok_or(Decline::NotMine)?;
@@ -224,6 +233,13 @@ pub(super) fn more(doc: &Document, at: usize) -> Reply {
 pub(super) fn backspace(doc: &Document, at: usize, kept: &[usize]) -> Reply {
     let gap = Gap::at(doc, at).ok_or(Decline::NotMine)?;
     let source = doc.source;
+    if gap.current == 0
+        && gap.above.is_none()
+        && let Some(Spot::Blank(quote)) = doc.spot(at)
+        && doc.blocks[quote].kind == Kind::Quote
+    {
+        return leave_quote_line(doc, quote, at);
+    }
     let shown = gap.shown(kept);
     let joins_row = shown[0] < gap.current;
     let mut range = gap.between(source, &shown).ok_or(Decline::NotMine)?;

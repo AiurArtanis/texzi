@@ -5,7 +5,7 @@ use crate::table_controls::{
 };
 use nsh_base::rich_editor::{
     commands::{BoxCommand, command},
-    model::ResolvedPos,
+    model::{Node, ResolvedPos},
     state::{EditorState, TextSelection, Transaction, TransactionOrigin},
     tables::{
         TableRect, cell_around, colspan, commands::go_to_next_cell, in_same_table, rowspan,
@@ -97,31 +97,47 @@ pub(crate) fn adjacent_end(state: &EditorState, backward: bool) -> Option<Transa
     Some(tr)
 }
 
-pub(crate) struct NestedTableTab {
+pub(crate) struct NewRow {
     block: usize,
     table: usize,
     row: usize,
     column: usize,
+    nested: bool,
 }
 
-/// Match only the Tab which appends a row. Earlier cells, Shift+Tab and
-/// top-level tables follow their existing key bindings.
-pub(crate) fn nested_last_cell(state: &EditorState) -> Option<NestedTableTab> {
+/// Match only the Tab which appends a row to a nested table or to one with an
+/// aligned column. The built-in key would leave the new cells unaligned.
+/// Earlier cells, Shift+Tab and other tables follow their key bindings.
+pub(crate) fn last_cell(state: &EditorState) -> Option<NewRow> {
     let rect = single_text_cell(state)?;
     if rect.rect.right != rect.map.width || rect.rect.bottom != rect.map.height {
         return None;
     }
     let table = rect.table_start.checked_sub(1)?;
     let boundary = state.doc().resolve(table).ok()?;
-    (boundary.depth > 0 && table_container_supported(&boundary)).then(|| NestedTableTab {
+    let nested = boundary.depth > 0;
+    let mine = if nested {
+        table_container_supported(&boundary)
+    } else {
+        let heading = rect.table.child(0);
+        let aligned = |cell: &Node| {
+            let align = cell
+                .maybe_child(0)
+                .map(|text| text.attrs().get("textAlign"));
+            align.flatten().is_some_and(|align| !align.is_null())
+        };
+        (0..heading.child_count()).any(|i| aligned(heading.child(i)))
+    };
+    mine.then(|| NewRow {
         block: boundary.index(0),
         table,
         row: rect.rect.top,
         column: rect.rect.left,
+        nested,
     })
 }
 
-impl NestedTableTab {
+impl NewRow {
     pub(crate) fn append(&self, state: &EditorState) -> Result<Transaction, String> {
         let mut tr = action_at_table(
             state,
@@ -130,7 +146,7 @@ impl NestedTableTab {
             self.row,
             self.column,
             TableAction::RowAfter,
-            true,
+            self.nested,
         )?;
         let table = tr.doc().node_at(self.table).ok_or("表格结果位置无效")?;
         let first = cell_in_table(&table, self.table, self.row + 1, 0).ok_or("表格结果位置无效")?;

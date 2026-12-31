@@ -57,6 +57,9 @@ pub(super) struct Live {
     /// A line without text that still belongs to a paragraph, by the state and
     /// the caret: Shift+Enter began it, or its last character went.
     open_line: Cell<Option<(StateToken, usize)>>,
+    /// The key that is being handled deletes backwards or forwards from a
+    /// caret. At the edge of a text it joins two of them.
+    pub(super) joins: Cell<Option<bool>>,
     /// Which blank lines had a row, for undo and redo to the same state.
     rows: RefCell<HashMap<StateToken, Vec<usize>>>,
 }
@@ -77,6 +80,7 @@ impl RichOwner {
                 false
             }
             InputEvent::Done => {
+                live.joins.set(None);
                 live.busy.set(false);
                 self.settle();
                 false
@@ -549,6 +553,11 @@ impl RichOwner {
             _ => {}
         }
         self.live.pressed.set(false);
+        self.live.joins.set(match event.key.as_str() {
+            "Backspace" => Some(true),
+            "Delete" if !event.shift => Some(false),
+            _ => None,
+        });
         if event.key == "Enter"
             && !modified
             && !event.shift

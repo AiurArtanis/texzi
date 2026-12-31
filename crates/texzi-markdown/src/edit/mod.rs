@@ -277,9 +277,24 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
         (Spot::Leaf(leaf), Command::Enter) if doc.blocks[leaf].kind == Kind::Rule => {
             split::beside_rule(&doc, leaf, range.start)
         }
-        (Spot::Leaf(leaf), Command::Backspace) if doc.blocks[leaf].kind == Kind::Paragraph => {
-            boundary::backspace(&doc, leaf, range.start)
-                .or_else(|_| gap::before(&doc, leaf, range.start))
+        (Spot::Leaf(leaf), Command::Backspace)
+            if matches!(
+                doc.blocks[leaf].kind,
+                Kind::Paragraph | Kind::Heading { .. }
+            ) =>
+        {
+            let reply = boundary::backspace(&doc, leaf, range.start);
+            let free = reply == Err(Decline::NotMine);
+            let reply = match reply {
+                Err(_) if doc.blocks[leaf].kind == Kind::Paragraph => {
+                    gap::before(&doc, leaf, range.start)
+                }
+                reply => reply,
+            };
+            match reply {
+                Err(_) if free => span::join_behind_blanks(&doc, leaf, range.start, true),
+                reply => reply,
+            }
         }
         (Spot::Leaf(leaf), Command::Backspace) => boundary::backspace(&doc, leaf, range.start),
         (Spot::Leaf(leaf), Command::Delete)
@@ -288,8 +303,12 @@ pub fn run(source: &str, caret: Caret, command: Command, settings: Settings) -> 
                 Kind::Paragraph | Kind::Heading { .. }
             ) =>
         {
-            gap::behind(&doc, leaf, range.start)
-                .or_else(|_| boundary::delete(&doc, leaf, range.start))
+            let reply = gap::behind(&doc, leaf, range.start)
+                .or_else(|_| boundary::delete(&doc, leaf, range.start));
+            match reply {
+                Err(Decline::NotMine) => span::join_behind_blanks(&doc, leaf, range.start, false),
+                reply => reply,
+            }
         }
         (Spot::Leaf(leaf), Command::Delete) => boundary::delete(&doc, leaf, range.start),
         (Spot::EmptyItem(item), Command::Enter) => item::leave_empty(&doc, item, true),
@@ -422,6 +441,24 @@ pub fn erase(source: &str, range: Range<usize>) -> Reply {
     }
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
     paste::erase(&doc, range)
+}
+
+/// Backspace at the start of a text or Delete at its end: it becomes one with
+/// the text beside it, whatever holds that. Only a quote opens first. For a
+/// caret where neither a rule of [`run`] nor one of the rendered text applies.
+pub fn join(source: &str, at: usize, backward: bool) -> Reply {
+    if !source.is_char_boundary(at) {
+        return Err(Decline::NotMine);
+    }
+    let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
+    match doc.spot(at) {
+        Some(Spot::Leaf(leaf)) if backward => match boundary::open_quote(&doc, leaf, at) {
+            Err(Decline::NotMine) => span::join(&doc, leaf, at, backward),
+            reply => reply,
+        },
+        Some(Spot::Leaf(leaf)) => span::join(&doc, leaf, at, backward),
+        _ => Err(Decline::NotMine),
+    }
 }
 
 /// Removes a selection over several blocks and joins the text at its ends.

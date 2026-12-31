@@ -290,6 +290,91 @@ pub(super) fn replace(doc: &Document, range: Range<usize>, text: &str) -> Reply 
     Err(Decline::NotMine)
 }
 
+/// Backspace at the start of a text and Delete at its end, where no marker goes
+/// first: the text and the one beside it become one. Blanks at the end of the
+/// upper one stay.
+pub(super) fn join(doc: &Document, leaf: usize, at: usize, backward: bool) -> Reply {
+    let source = doc.source;
+    let beside = beside(doc, leaf, backward)?;
+    if doc.blocks[beside].kind == Kind::Item {
+        // An item without text above takes this one.
+        let (body, start) = doc
+            .head(beside)
+            .zip(doc.region(leaf).first().cloned())
+            .map(|(head, line)| (head.body, line.start))
+            .ok_or(Decline::NotMine)?;
+        if !backward || at > start {
+            return Err(Decline::NotMine);
+        }
+        return beside_blank(doc, body..start);
+    }
+    let (upper, lower) = if backward {
+        (beside, leaf)
+    } else {
+        (leaf, beside)
+    };
+    let line = doc.region(upper).last().ok_or(Decline::NotMine)?.clone();
+    let start = doc.region(lower).first().ok_or(Decline::NotMine)?.start;
+    let text = match doc.blocks[upper].kind {
+        Kind::Heading { setext: false, .. } => doc.text_end(upper).ok_or(Decline::NotMine)?,
+        _ => line.end,
+    };
+    let mut end = if backward { line.end } else { at };
+    if backward && at > start || end < line.start || !is_blank(&source[end.min(text)..text]) {
+        return Err(Decline::NotMine);
+    }
+    if source.get(text..end).is_some_and(|rest| !is_blank(rest)) {
+        // What closes a heading would become text.
+        end = text;
+    }
+    replace(doc, end..start, "")
+}
+
+/// The same where the rendered text joins as well, but knows nothing of the
+/// blanks at the end of the upper one and would lose them.
+pub(super) fn join_behind_blanks(doc: &Document, leaf: usize, at: usize, backward: bool) -> Reply {
+    let spaced = |at: usize| doc.source[..at].ends_with([' ', '\t']);
+    let joins = if backward {
+        let upper = beside(doc, leaf, true)?;
+        let around = doc.blocks[leaf].parent;
+        let line = doc.region(upper).last().map_or(0, |line| line.end);
+        spaced(line)
+            && doc
+                .ancestors(upper)
+                .skip(1)
+                .take_while(|&i| Some(i) != around)
+                .all(|i| matches!(doc.blocks[i].kind, Kind::Item | Kind::List { .. }))
+    } else {
+        spaced(at) && at == line_end(doc.source, at)
+    };
+    if joins {
+        join(doc, leaf, at, backward)
+    } else {
+        Err(Decline::NotMine)
+    }
+}
+
+/// The text directly above or below, whatever holds it, or an item without one.
+fn beside(doc: &Document, leaf: usize, above: bool) -> Result<usize, Decline> {
+    let text = |leaf: usize| {
+        matches!(
+            doc.blocks[leaf].kind,
+            Kind::Paragraph | Kind::Heading { .. }
+        )
+    };
+    let empty = |&block: &usize| doc.is_empty_item(block);
+    let mut places: Vec<_> = doc.leaves().collect();
+    places.extend((1..doc.blocks.len()).filter(empty));
+    let beside = if above {
+        places.into_iter().filter(|&i| i < leaf).max()
+    } else {
+        places.into_iter().filter(|&i| i > leaf).min()
+    };
+    beside
+        .filter(|&beside| text(leaf) && (text(beside) || doc.blocks[beside].kind == Kind::Item))
+        .ok_or(Decline::NotMine)
+}
+
 /// Several items whose complete text is selected go with their markers, if
 /// their list keeps another one.
 pub(super) fn whole_items(doc: &Document, range: &Range<usize>) -> Reply {

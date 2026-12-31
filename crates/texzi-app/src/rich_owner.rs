@@ -194,7 +194,7 @@ impl RichOwner {
             enter_table(state, dispatch)
         });
         let table_tab: BoxCommand = Arc::new(move |state, dispatch| {
-            let Some(target) = crate::table_navigation::nested_last_cell(state) else {
+            let Some(target) = crate::table_navigation::last_cell(state) else {
                 return false;
             };
             let Some(owner) = owner(id) else {
@@ -578,10 +578,12 @@ impl RichOwner {
     fn dispatch(&self, session: &EditorSession, tr: Transaction) -> Result<(), String> {
         let erased = self.erased_text(&tr);
         let across = structure::across_blocks(&session.state()).then(|| tr.clone());
+        let joins = tr.doc_changed().then(|| self.live.joins.take()).flatten();
         let mut result = self.dispatch_unsettled(session, tr);
         if result.is_err()
             && (erased.is_some_and(|range| self.erase_source(range))
-                || across.is_some_and(|tr| self.erase_across(&session.state(), &tr)))
+                || across.is_some_and(|tr| self.erase_across(&session.state(), &tr))
+                || joins.is_some_and(|backward| self.join_texts(backward)))
         {
             result = Ok(());
         }

@@ -1153,6 +1153,240 @@ fn enter_on_the_last_empty_line_of_a_quote_leaves_it() {
     );
 }
 
+/// Whatever is written around two texts, one key that joins them loses nothing
+/// and changes no letter's place. `TEXZI_EDIT_SEED` and `TEXZI_EDIT_DOCUMENTS`
+/// make a longer run.
+#[test]
+fn a_join_keeps_every_letter_and_every_blank() {
+    let number = |name: &str, usual: u64| {
+        std::env::var(name).map_or(usual, |value| value.parse().expect("a number"))
+    };
+    let documents = number("TEXZI_EDIT_DOCUMENTS", 40);
+    let mut generator = Generator(number("TEXZI_EDIT_SEED", 81));
+    let letters =
+        |text: &str| -> String { text.chars().filter(char::is_ascii_lowercase).collect() };
+    let blanks = |text: &str| text.len() - text.trim_end_matches(' ').len();
+    let (mut edited, mut left) = (0, 0);
+    for _ in 0..documents {
+        let lines = [
+            generator.blocks(3),
+            vec![String::new()],
+            generator.blocks(3),
+        ]
+        .concat();
+        let lines = lines.into_iter().map(|line| match generator.below(4) {
+            0 if line.ends_with(|ch: char| ch.is_ascii_lowercase()) => line + " ",
+            _ => line,
+        });
+        let source = lines.collect::<Vec<_>>().join("\n") + "\n";
+        let doc = Document::parse(&source, Dialect::Editor).unwrap();
+        for leaf in doc.leaves().collect::<Vec<_>>() {
+            let region = doc.region(leaf);
+            let (Some(first), Some(last)) = (region.first(), region.last()) else {
+                continue;
+            };
+            for (at, backward) in [(first.start, true), (last.end, false)] {
+                let command = if backward {
+                    Command::Backspace
+                } else {
+                    Command::Delete
+                };
+                for (name, reply) in [
+                    ("join", join(&source, at, backward)),
+                    (
+                        "run",
+                        run(&source, Caret::at(at), command, Settings::default()),
+                    ),
+                ] {
+                    let Ok(Outcome::Edit(plan)) = reply else {
+                        left += 1;
+                        continue;
+                    };
+                    edited += 1;
+                    let text = plan.apply(&source);
+                    let head = plan.caret.head;
+                    let context = || format!("{name} {backward} at {at} {source:?}\n{text:?}");
+                    assert_eq!(
+                        (letters(&source[..at]), letters(&source[at..])),
+                        (letters(&text[..head]), letters(&text[head..])),
+                        "{}",
+                        context()
+                    );
+                    if !backward {
+                        assert!(
+                            blanks(&text[..head]) >= blanks(&source[..at]),
+                            "{}",
+                            context()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!("{edited} edited, {left} left to others");
+    assert!(edited > documents, "{edited} edited, {left} left to others");
+}
+
+fn joined(before: &str, backward: bool) -> String {
+    let (source, caret) = marked(before);
+    match join(&source, caret.head, backward) {
+        Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
+        reply => format!("{reply:?}"),
+    }
+}
+
+#[test]
+fn a_text_becomes_one_with_the_one_beside_it_whatever_holds_that() {
+    let mut failures = Vec::new();
+    // The end of the upper text, the start of the lower one, and both as one.
+    for (upper, lower, one) in [
+        ("A|\n\nB", "A\n\n|B", "A|B"),
+        ("> A|\n>\n> B", "> A\n>\n> |B", "> A|B"),
+        (
+            "> A|\n>\n> B\n> C\n>\n> D",
+            "> A\n>\n> |B\n> C\n>\n> D",
+            "> A|B\n> C\n>\n> D",
+        ),
+        ("> A\n> B|\n>\n> C", "> A\n> B\n>\n> |C", "> A\n> B|C"),
+        ("> > A|\n> >\n> > B", "> > A\n> >\n> > |B", "> > A|B"),
+        ("> A|\n\nB", "> A\n\n|B", "> A|B"),
+        ("- A|\n- B", "- A\n- |B", "- A|B"),
+        ("1. A\n   B|\n2. C", "1. A\n   B\n2. |C", "1. A\n   B|C"),
+        ("- A|\n\n  B\n  C", "- A\n\n  |B\n  C", "- A|B\n  C"),
+        ("- A|\n  - B\n- C", "- A\n  - |B\n- C", "- A|B\n- C"),
+        ("- [ ] A|\n- [x] B", "- [ ] A\n- [x] |B", "- [ ] A|B"),
+        ("- A|\n\nB", "- A\n\n|B", "- A|B"),
+        (
+            "- x\n\n  > A|\n  >\n  > B\n  > C",
+            "- x\n\n  > A\n  >\n  > |B\n  > C",
+            "- x\n\n  > A|B\n  > C",
+        ),
+        ("**A**|\n\nB", "**A**\n\n|B", "**A**|B"),
+        ("A|\n\n**B** c", "A\n\n|**B** c", "A|**B** c"),
+        // Blanks behind the caret and above it stay, and closing hashes go.
+        ("A |\n\nB", "A \n\n|B", "A |B"),
+        ("> A  |\n>\n> B", "> A  \n>\n> |B", "> A  |B"),
+        ("- A\t|\n- B", "- A\t\n- |B", "- A\t|B"),
+        ("## A |\n\nB", "## A \n\n|B", "## A |B"),
+        ("## A| ##\n\nB", "## A ##\n\n|B", "## A|B"),
+        ("A |\n\n## B ##", "A \n\n## |B ##", "A |B"),
+        ("A|\n===\n\nB", "A\n===\n\n|B", "A|B\n==="),
+    ] {
+        for (before, backward) in [(upper, false), (lower, true)] {
+            let after = joined(before, backward);
+            if after != one {
+                failures.push(format!("\n{before:?}\n  want {one:?}\n  got  {after:?}"));
+            }
+        }
+    }
+    // Backwards a quote loses its marker first, and an item without text takes
+    // what comes.
+    for (before, after) in [
+        ("- A\n- \n\n|B", "- A\n- |B"),
+        ("- A\n-\n\n## |B\n\nC", "- A\n- |B\n\nC"),
+        ("1. \n\n|B\nC", "1. |B\n   C"),
+        ("- [ ] \n\n|B", "- [ ] |B"),
+        ("> - \n>\n> |B\n> - C", "> - |B\n> - C"),
+        ("A\n> |B", "A\n\n|B"),
+        ("A\n> |B\n> C\n\nD", "A\n\n|B\nC\n\nD"),
+        ("A\n> |B\n>\n> C", "A\n\n|B\n>\n> C"),
+        ("- A\n  > |B", "- A\n\n  |B"),
+        ("> A\n> > |B", "> A\n>\n> |B"),
+    ] {
+        let opened = joined(before, true);
+        if opened != after {
+            failures.push(format!("\n{before:?}\n  want {after:?}\n  got  {opened:?}"));
+        }
+    }
+    // Nothing but text, and nothing else between.
+    for (before, backward) in [
+        ("A|", false),
+        ("|A", true),
+        ("A|B\n\nC", false),
+        ("A\n\nB|C", true),
+        ("A|\n\n```\nB\n```", false),
+        ("| A |\n| - |\n\n|B", true),
+        ("A|\n\n---\n\nB", false),
+        ("- A|\n-\n- B", false),
+        ("A\n\n[x]: y\n\n|B", true),
+    ] {
+        if before.starts_with("| A") {
+            // The bars of a table are no carets.
+            let source = before.replacen("\n\n|B", "\n\nB", 1);
+            let reply = join(&source, source.len() - 1, backward);
+            assert_eq!(reply, Err(Decline::NotMine), "{before:?}");
+            continue;
+        }
+        let after = joined(before, backward);
+        if after != format!("{:?}", Reply::Err(Decline::NotMine)) {
+            failures.push(format!("\n{before:?}\n  got  {after:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.concat());
+}
+
+#[test]
+fn blanks_beside_a_break_that_goes_stay() {
+    check(
+        Command::Delete,
+        &[
+            ("A |\n\nB", "A |B"),
+            ("A  |\n\nB", "A  |B"),
+            ("## A |\n\nB", "## A |B"),
+            ("- A |\n- B", "- A |B"),
+            ("- A |\n\nB", "- A |B"),
+            ("- A |\n  - B", "- A |B"),
+            ("> A |\n>\n> B", "> A |B"),
+            // Without them, or in front of them, the rendered text knows a way.
+            ("A|\n\nB", "not mine"),
+            ("A| \n\nB", "not mine"),
+            // A marker below goes first.
+            ("A |\n\n- B", "A |\n\nB"),
+            ("A |\n\n> B", "A |\n\nB"),
+        ],
+    );
+    check(
+        Command::Backspace,
+        &[
+            ("A \n\n|B", "A |B"),
+            ("## A \n\n|B", "## A |B"),
+            ("- A \n\n|B", "- A |B"),
+            ("A\n\n|B", "not mine"),
+            // The rendered text moves this one into the quote.
+            ("> A \n\n|B", "not mine"),
+        ],
+    );
+}
+
+#[test]
+fn delete_behind_a_text_never_takes_the_next_one_out_of_their_quote() {
+    check(
+        Command::Delete,
+        &[
+            ("> A|\n>\n> B", "not mine"),
+            ("> A|\n>\n> ## B", "not mine"),
+            ("- x\n\n  > A|\n  >\n  > B", "not mine"),
+            ("> A|\n>\n> > B", "> A|\n>\n> B"),
+        ],
+    );
+}
+
+#[test]
+fn backspace_takes_the_marker_of_a_quote_that_has_nothing_above() {
+    check(
+        Command::Backspace,
+        &[
+            ("> |", "|"),
+            ("> |\n> B", "|\n> B"),
+            ("A\n\n> |\n> B", "A\n\n|\n> B"),
+            ("> > |", "> |"),
+            ("> A\n>\n> >|\n>\n> B", "> A\n>\n> |\n>\n> B"),
+            ("> A\n>\n> > |\n> > B", "> A\n>\n> |\n> > B"),
+            ("- A\n\n  > |", "- A\n\n  |"),
+        ],
+    );
+}
+
 #[test]
 fn a_selection_into_another_container_goes_and_joins_the_text_at_its_ends() {
     check(

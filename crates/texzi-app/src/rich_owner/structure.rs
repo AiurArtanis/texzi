@@ -183,6 +183,28 @@ impl RichOwner {
                 .is_ok()
     }
 
+    /// Makes the text at the caret one with that beside it after the rendered
+    /// text had no way to do it, as in a quote, an item or beside further lines.
+    pub(super) fn join_texts(&self, backward: bool) -> bool {
+        let Some(current) = self.current() else {
+            return false;
+        };
+        let &[(anchor, head)] = current.selections.ranges.as_slice() else {
+            return false;
+        };
+        if anchor != head || !self.shows(&self.session.state(), &current.selections) {
+            return false;
+        }
+        let outcome = edit::join(&self.projection.borrow().source, head, backward);
+        let Ok(Outcome::Edit(plan)) = outcome else {
+            return false;
+        };
+        !self.takes_protected(&plan)
+            && self
+                .commit_plan(&current, plan, texzi_document::InputKind::Structural)
+                .is_ok()
+    }
+
     /// In the ordinary display a new line goes on in the style of the text
     /// before it. Where the source shows, its delimiters say so.
     fn marks_for_new_text(&self, state: &EditorState) -> Option<Vec<Mark>> {

@@ -53,6 +53,10 @@ pub(super) fn delete(doc: &Document, leaf: usize, at: usize) -> Reply {
         .children(parent)
         .find(|&i| i > leaf)
         .ok_or(Decline::NotMine)?;
+    if !doc.blocks[next].kind.is_container() {
+        // Text beside this one has nothing to leave.
+        return Err(Decline::NotMine);
+    }
     // The first text below, and what directly holds it.
     let mut first = next;
     while doc.blocks[first].kind.is_container() {
@@ -84,6 +88,19 @@ pub(super) fn delete(doc: &Document, leaf: usize, at: usize) -> Reply {
         }
         _ => Err(Decline::NotMine),
     }
+}
+
+/// Backspace at the start of a quote opens it, like Delete does from above.
+pub(super) fn open_quote(doc: &Document, leaf: usize, at: usize) -> Reply {
+    let quote = doc.blocks[leaf]
+        .parent
+        .filter(|&i| doc.blocks[i].kind == Kind::Quote && doc.children(i).next() == Some(leaf))
+        .ok_or(Decline::NotMine)?;
+    let start = doc.region(leaf).first().ok_or(Decline::NotMine)?.start;
+    if at > start {
+        return Err(Decline::NotMine);
+    }
+    leave_quote(doc, leaf, quote, start)
 }
 
 /// Takes the first block of a quote out of it.
