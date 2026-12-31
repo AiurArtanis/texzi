@@ -296,6 +296,7 @@ pub(super) fn replace(doc: &Document, range: Range<usize>, text: &str) -> Reply 
 pub(super) fn join(doc: &Document, leaf: usize, at: usize, backward: bool) -> Reply {
     let source = doc.source;
     let beside = beside(doc, leaf, backward)?;
+    let at = outside(doc, leaf, at, backward).ok_or(Decline::NotMine)?;
     if doc.blocks[beside].kind == Kind::Item {
         // An item without text above takes this one.
         let (body, start) = doc
@@ -330,8 +331,48 @@ pub(super) fn join(doc: &Document, leaf: usize, at: usize, backward: bool) -> Re
     replace(doc, end..start, "")
 }
 
+/// The visible caret at an edge of a text can stand inside of a mark or a link
+/// that has no more text on that side. This is the place outside of it.
+fn outside(doc: &Document, leaf: usize, at: usize, backward: bool) -> Option<usize> {
+    let span = |node: &Node| node.position().map(|p| p.start.offset..p.end.offset);
+    let children = doc.node(leaf)?.children()?;
+    let around = children.iter().find_map(|child| {
+        span(child)
+            .filter(|span| span.start < at && at < span.end)
+            .map(|span| (child, span))
+    });
+    let Some((mark, outer)) = around else {
+        return Some(at);
+    };
+    let mut goes_on = false;
+    let mut nodes = vec![mark];
+    while let Some(node) = nodes.pop() {
+        let mut own = span(node)?;
+        if let Some(children) = node.children() {
+            nodes.extend(children);
+            continue;
+        }
+        if let Node::InlineCode(_) = node {
+            let raw = &doc.source[own.clone()];
+            let ticks = raw.len() - raw.trim_start_matches('`').len();
+            own = own.start + ticks..own.end - ticks;
+        }
+        goes_on |= if backward {
+            own.start < at
+        } else {
+            own.end > at
+        };
+    }
+    Some(match (goes_on, backward) {
+        (true, _) => at,
+        (false, true) => outer.start,
+        (false, false) => outer.end,
+    })
+}
+
 /// The same where the rendered text joins as well, but knows nothing of the
-/// blanks at the end of the upper one and would lose them.
+/// blanks at the end of the upper one and would lose them. Those of a heading
+/// it puts behind the joined text.
 pub(super) fn join_behind_blanks(doc: &Document, leaf: usize, at: usize, backward: bool) -> Reply {
     let spaced = |at: usize| doc.source[..at].ends_with([' ', '\t']);
     let joins = if backward {
@@ -339,6 +380,7 @@ pub(super) fn join_behind_blanks(doc: &Document, leaf: usize, at: usize, backwar
         let around = doc.blocks[leaf].parent;
         let line = doc.region(upper).last().map_or(0, |line| line.end);
         spaced(line)
+            && !matches!(doc.blocks[upper].kind, Kind::Heading { .. })
             && doc
                 .ancestors(upper)
                 .skip(1)

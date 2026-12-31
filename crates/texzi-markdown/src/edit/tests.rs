@@ -1263,6 +1263,13 @@ fn a_text_becomes_one_with_the_one_beside_it_whatever_holds_that() {
         ),
         ("**A**|\n\nB", "**A**\n\n|B", "**A**|B"),
         ("A|\n\n**B** c", "A\n\n|**B** c", "A|**B** c"),
+        // The caret can be on the inner side of a mark as well.
+        ("X\n**A|**\n\nB", "X\n**A**\n\n|B", "X\n**A**|B"),
+        ("X\n`A|`\n\nB", "X\n`A`\n\n|B", "X\n`A`|B"),
+        ("X\nA|\n\n**B** c", "X\nA\n\n**|B** c", "X\nA|**B** c"),
+        ("[A|](#)\n\n~~B~~", "[A](#)\n\n~~|B~~", "[A](#)|~~B~~"),
+        ("X [**A**|](#)\n\nB", "X [**A**](#)\n\n|B", "X [**A**](#)|B"),
+        ("A|\n\n[B](#) c", "A\n\n[|B](#) c", "A|[B](#) c"),
         // Blanks behind the caret and above it stay, and closing hashes go.
         ("A |\n\nB", "A \n\n|B", "A |B"),
         ("> A  |\n>\n> B", "> A  \n>\n> |B", "> A  |B"),
@@ -1300,6 +1307,9 @@ fn a_text_becomes_one_with_the_one_beside_it_whatever_holds_that() {
     }
     // Nothing but text, and nothing else between.
     for (before, backward) in [
+        // An underscore closes nothing in front of a letter.
+        ("> _A_|\n>\n> B", false),
+        ("[A|b](#)\n\nB", false),
         ("A|", false),
         ("|A", true),
         ("A|B\n\nC", false),
@@ -1349,8 +1359,9 @@ fn blanks_beside_a_break_that_goes_stay() {
         Command::Backspace,
         &[
             ("A \n\n|B", "A |B"),
-            ("## A \n\n|B", "## A |B"),
             ("- A \n\n|B", "- A |B"),
+            // The rendered text moves the blank of a heading behind the text.
+            ("## A \n\n|B", "not mine"),
             ("A\n\n|B", "not mine"),
             // The rendered text moves this one into the quote.
             ("> A \n\n|B", "not mine"),

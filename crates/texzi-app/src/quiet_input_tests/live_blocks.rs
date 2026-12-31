@@ -598,6 +598,9 @@ fn texts_beside_each_other_become_one_in_quotes_and_items_as_well() {
             "- x\n\n  > A¦B\n",
         ),
         ("A\n\nB¦\n\nC", "A\n\nB\n\n¦C", "A\n\nB¦C"),
+        ("A\n**B**¦\n\nC", "A\n**B**\n\n¦C", "A\n**B**¦C"),
+        ("> A `B`¦\n>\n> C", "> A `B`\n>\n> ¦C", "> A `B`¦C"),
+        ("> [B](#)¦\n>\n> C", "> [B](#)\n>\n> ¦C", "> [B](#)¦C"),
     ] {
         for (before, key) in [(upper, "delete"), (lower, "backspace")] {
             live(
