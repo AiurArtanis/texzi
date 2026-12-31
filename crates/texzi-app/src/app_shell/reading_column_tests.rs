@@ -6,6 +6,7 @@ use nsh_core::{
 };
 use std::{collections::HashMap, time::Instant};
 
+mod editing_work;
 mod image_preview;
 mod image_rhythm;
 mod source_scale;

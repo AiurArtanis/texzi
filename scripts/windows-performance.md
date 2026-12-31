@@ -34,6 +34,7 @@ schema 3 在看到富文选态和可见正文后、请求切换前记录 switchR
 
 - startup_peak 是恢复后首次确认富文正文可见并查询控件、显示信息后，切模式前读取的进程累计峰值工作集。peak 是两稿均核完、关闭前读取的进程累计峰值工作集，含编改大稿。两者都以字节计，缺测留空。
 - 空闲另起进程，在上述启动命令追加 -MeasureIdle，使用独立输出目录。restore-idle-and-edit 在切换前停止自动化操作至少 2 秒，再读一次当前 WorkingSet64，记为 idle。这是固定静置时点，后台任务可能仍在运行。该场 editable 留空，常规 restore-and-edit 的 idle 留空。两种场次分别统计。
+- 同一静置区间前后各读一次进程的 TotalProcessorTime，差值除以区间长度记为 idle_cpu，单位是单个逻辑处理器的百分比，含所有线程。读不到时留空，不填 0。大纲、字数等在停顿后才跟上的任务也会落在区间内，比较时须用同一份稿件。
 
 ## 解读
 
@@ -174,3 +175,29 @@ python scripts/windows_wheel_audit.py $root --qpc-frequency $h.wheelHz --wheel-s
 回执本身不含原账校验和，仍须外部核对同次进程、同包、活动稿和首尾文件摘要。
 不得以诊断场或未拒收的局部段落替代普通场。普通场去掉 DIAGNOSTICS、POINTER
 和 WHEEL_VERDICTS；仅在实际显示模式确为 60 Hz 时对照 60 Hz 预算。
+
+## 每次按键的工作量（无窗口，可在本机和 CI 复跑）
+
+`scripts/markdown_editing_work.py` 在完整工作台里逐字键入，用 DirectWrite 真实排版，不建窗口、不写盘、不碰用户桌面。它回答“改动前后，同一次按键多做或少做了什么”，不回答用户看到的延迟。后者仍用上面的同包测量。
+
+```powershell
+# 先编译优化版测试程序，再从 cargo 输出取得它的路径。
+cargo test --release -p texzi-app --bin texzi-app --no-run --locked
+python scripts/markdown_editing_work.py run --exe $exe --out $new --label after --commit $commit
+python scripts/markdown_editing_work.py compare $old $new
+```
+
+每组一个新进程，在稿件首、中、末三处之一连续键入，默认 200 次。视图有 rich（富文本，光标处为源码）、typewriter（同上并开打字机）、source（纯文本）与 outline（在标题里键入，另等大纲条目跟上）。样本是上面生成器的 short、table、mixed、single 四份，另加 480 个标题的 headings（大纲只读 256 KiB、512 条以内）。
+
+| 字段 | 含义 |
+| --- | --- |
+| handled_us、committed_us、settled_us | 从事件送达起，到文稿和显示已含该字、改动的视图已排好、没有剩余工作 |
+| outlined_us | 大纲条目显示该标题的新文字。应用在停顿 90 ms 后才重读大纲，其中含这段等待 |
+| complete_reads、partial_reads、partial_bytes | 整篇重读的次数、局部重读的次数，以及局部重读交给解析器的字节数 |
+| prepared、laid_out 及其 _bytes | 重新整形、重新排版的文本段数与字节数。没有计入的段落沿用原来的排版 |
+| items | 会送往窗口的改动数 |
+| idle_items、idle_prepared | 200 ms 内没有任何输入时的改动数和整形数。光标闪烁约半秒一次，算 1 项 |
+
+`run.json` 记录程序与样本的 SHA-256、系统、处理器、每组峰值工作集和处理器时间，`raw` 保留每一次按键。少一轮、乱序、超时或进程失败的组照样保留，但整次命令返回非零。`compare` 重算原始轮次，样本、位置或次数不同就拒绝比较。任一组 settled_us 的 p95 超过改动前的 1.25 倍时返回 1，可用 `--limit` 调整。
+
+时间只能在同一台空闲机器上比较。次数和字节数与机器无关，`a_key_in_a_long_text_reads_and_shapes_only_its_neighbourhood` 随普通测试守住它们的上限。小于 60,000 字节的稿件在测试程序里会额外核对每次局部重读，时间偏大，不要用来计时。采集格式和回退检出由 `python scripts/test_markdown_editing_work.py -v` 自检，其中人为放慢一次按键和一整版程序，两者都必须能看出来。

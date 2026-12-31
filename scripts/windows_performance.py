@@ -174,7 +174,7 @@ def rows(raw, package):
     if idle and "switchRequest" in raw and (
             "idleStart" not in raw or raw["switchRequest"] - raw["idleStart"] < 2 * frequency):
         anomalies.add("missing idle interval")
-    if not idle and ("idleStart" in raw or "idleSample" in raw or "idleWorkingSet" in raw):
+    if not idle and any(k in raw for k in ("idleStart", "idleSample", "idleWorkingSet", "idleProcessor")):
         anomalies.add("unexpected idle interval")
     previous = start
     events = raw["events"]
@@ -276,6 +276,11 @@ def rows(raw, package):
                                  raw.get("idleSample", 0) - raw["idleStart"] < 2 * frequency):
             continue
         samples[metric].append(value)
+    # Processor time of all threads in 100 ns units, as a share of one processor.
+    busy = raw.get("idleProcessor")
+    if samples["idle"] and type(busy) is int and busy >= 0:
+        samples["idle_cpu"].append(busy * frequency / (raw["idleSample"] - raw["idleStart"]) / 100_000)
+    units = dict.fromkeys(memory, "bytes") | {"idle_cpu": "percent"}
     for metric, mode, fixture in (
         ("window", "shell", "markdown"), ("readable", raw["mode"], "markdown"),
         ("provider", raw["mode"], "markdown"), ("editable", "source", "markdown"), ("body", raw["mode"], "markdown"),
@@ -283,12 +288,13 @@ def rows(raw, package):
         ("ime_source", "source", "markdown"), ("ime_large", "plain", "large"),
         ("scroll", "plain", "wheelFixture") if manual else ("scroll", "unknown", None), ("peak", "session", None),
         ("startup_peak", "rich", "markdown"), ("idle", "rich", "markdown"),
+        ("idle_cpu", "rich", "markdown"),
     ):
         for index, value in enumerate(samples[metric] or [None]):
             yield dict(base, metric=metric, mode=mode,
                        scenario="manual-wheel" if manual else "restore-idle-and-edit" if idle else "restore-and-edit",
                        fixture=fixture, fixture_sha256=raw.get(fixture) if fixture else None,
-                       sample=index, value=value, unit="bytes" if metric in memory else "ms",
+                       sample=index, value=value, unit=units.get(metric, "ms"),
                        missing=value is None)
 
 

@@ -257,12 +257,17 @@ try {
             $capture.startupSample = [Diagnostics.Stopwatch]::GetTimestamp()
         } catch { } # Unavailable memory counters are not zero.
         if ($MeasureIdle) {
+            $processor = $null
+            try { $processor = $proc.TotalProcessorTime.Ticks } catch { }
             $capture.idleStart = [Diagnostics.Stopwatch]::GetTimestamp()
             Start-Sleep -Milliseconds 2000
             try {
                 $proc.Refresh()
                 $capture.idleWorkingSet = $proc.WorkingSet64
                 $capture.idleSample = [Diagnostics.Stopwatch]::GetTimestamp()
+                if ($null -ne $processor) {
+                    $capture.idleProcessor = $proc.TotalProcessorTime.Ticks - $processor
+                }
             } catch { }
         }
     }

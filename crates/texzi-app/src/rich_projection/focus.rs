@@ -9,6 +9,11 @@ use texzi_markdown::edit::{
     tree::{Document, Kind, Spot, line_end, line_start},
 };
 
+/// A paragraph without any markup reads the same as its source. Beyond this
+/// many UTF-16 units it stays in the ordinary display, where a key is one local
+/// edit and the text is laid out in parts (#129).
+const LONG_PLAIN_TEXT: usize = 1 << 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
     /// The text of one leaf, one range per physical line, without the
@@ -678,6 +683,18 @@ impl Projection {
         if old.child_count() == 1
             && matches!(old.child(0).ty().name(), "image" | equations::NODE)
             && !(opened && old.child(0).ty().name() == "image")
+        {
+            return None;
+        }
+        if size > LONG_PLAIN_TEXT
+            && matches!(kind, Kind::Paragraph)
+            && lines.len() == 1
+            && old.child_count() == 1
+            && old.child(0).marks().is_empty()
+            && old
+                .child(0)
+                .text()
+                .is_some_and(|text| source[first.clone()].trim_end() == text.trim_end())
         {
             return None;
         }

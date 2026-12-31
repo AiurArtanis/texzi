@@ -242,6 +242,25 @@ class Contract(unittest.TestCase):
         self.assertIsNone(result["editable"]["max"])
         self.assertEqual(result["idle"]["scenario"], "restore-idle-and-edit")
 
+    def test_idle_processor_time_is_a_share_of_one_processor(self):
+        t = trace()
+        t.update(startupSample=670, measureIdle=True, idleStart=680, idleSample=2680, idleWorkingSet=200)
+        for key in ("switchRequest", "source", "sourceSaved", "plain", "plainSaved"):
+            t[key] += 2000
+        t["events"][1:] = ["TEXZI_PERF1 change 2804 2804", "TEXZI_PERF1 change_source 2804 2820",
+                           "TEXZI_PERF1 change 3204 3204", "TEXZI_PERF1 change_large 3204 3230"]
+        self.assertIsNone(report(t)["idle_cpu"]["max"])
+        # 50 ms of processor time in 2 s.
+        t["idleProcessor"] = 500_000
+        result = report(t)["idle_cpu"]
+        self.assertEqual((result["max"], result["unit"]), (2.5, "percent"))
+        for bad in (-1, 0.5, True, "0"):
+            t["idleProcessor"] = bad
+            self.assertIsNone(report(t)["idle_cpu"]["max"])
+        t = trace()
+        t["idleProcessor"] = 500_000
+        self.assertEqual(report(t)["window"]["skipped"], 1)
+
     def test_wrong_revision(self):
         t = trace()
         t["events"][2] = "TEXZI_PERF1 change_source 805 820"
@@ -311,7 +330,7 @@ class Contract(unittest.TestCase):
             self.assertEqual((edit["n"], edit["p50"], edit["p95"]), (10, 324, 329))
             with (Path(d) / "samples.csv").open(encoding="utf-8") as samples:
                 rows = list(csv.DictReader(samples))
-                self.assertEqual(len(rows), 130)
+                self.assertEqual(len(rows), 140)
                 inactive = [r for r in rows if r["metric"] in ("scroll", "ime_source", "ime_large")]
                 self.assertEqual(len(inactive), 30)
                 self.assertTrue(all(r["value"] == "" for r in inactive))
@@ -324,7 +343,7 @@ class Contract(unittest.TestCase):
             self.assertEqual(next(g for g in groups if g["metric"] == "editable")["n"], 9)
             with (rejected/"samples.csv").open(encoding="utf-8") as samples:
                 bad = [r for r in csv.DictReader(samples) if r["id"] == "9"]
-                self.assertEqual(len(bad), 13)
+                self.assertEqual(len(bad), 14)
                 self.assertTrue(all("timestamp" in r["reason"] and r["result"] == "failed" for r in bad))
             self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
             self.assertEqual(summary.read_bytes(), original)
