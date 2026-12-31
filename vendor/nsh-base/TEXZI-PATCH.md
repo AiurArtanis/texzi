@@ -208,6 +208,10 @@ the document root. Actual markers still compute their label, numbering,
 depth and terminal width through the existing live selection-independent
 path. See marker_presence_matches_document_parents_including_flattened_rows.
 
+After an edit all of them are looked up again. The positions ascend, so one
+walk over the document finds them, and only a row in view asks for its folding
+button. Check `a_walk_finds_the_node_at_each_position`.
+
 ### Large table layout notifications (#129)
 
 For large tables without saved column widths, the view can use the
