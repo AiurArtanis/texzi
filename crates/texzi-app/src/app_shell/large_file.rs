@@ -101,6 +101,7 @@ pub(super) fn requires_editable(id: &str) -> bool {
                 | "texzi.group.splitDown"
                 | "texzi.editor.toggleWrap"
                 | "texzi.markdown.toggleSource"
+                | super::side_by_side::COMMAND
                 | "texzi.navigation.gotoLine"
         )
         || (id.starts_with("texzi.find.")

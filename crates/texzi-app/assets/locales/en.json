@@ -330,6 +330,7 @@
   "command.texzi.compare.open": "Compare documents",
   "command.texzi.find.openResultsAsDocument": "Open search results as a document",
   "command.texzi.markdown.table.editRowSource": "Edit Table Row Source",
+  "command.texzi.markdown.toggleSideBySide": "Markdown Side by Side (Rich and Source)",
   "resultsDoc.disk": "On disk",
   "compare.title": "Compare documents · Read-only",
   "compare.clipboard": "Compare with clipboard",
@@ -1963,5 +1964,7 @@
   "external.previous": "Previous",
   "resultsDoc.heading": "Search results",
   "resultsDoc.snapshot": "Read-only snapshot",
-  "resultsDoc.groupCount": "{count} matches"
+  "resultsDoc.groupCount": "{count} matches",
+  "sideBySide.label": "Markdown side by side (rich and source)",
+  "sideBySide.sourceOnly": "This document is too large for the rich view and stays in source. Nothing was changed."
 }

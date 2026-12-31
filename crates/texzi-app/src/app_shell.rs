@@ -48,6 +48,7 @@ mod save_overwrite;
 mod save_status;
 #[cfg(test)]
 mod settings_feedback_tests;
+mod side_by_side;
 mod sidebar_search;
 #[path = "source_highlight.rs"]
 mod source_highlight;
@@ -794,6 +795,8 @@ struct Shell {
     disk_checks: RefCell<HashMap<u64, external_change::Check>>,
     writing_modes: writing_modes::State,
     split_down: Signal<bool>,
+    /// The two views of `side_by_side` follow the width of the window.
+    stack_when_narrow: Signal<bool>,
     preferred_split: Signal<bool>,
     split_share: Signal<f32>,
     second_active: Signal<bool>,
@@ -1360,6 +1363,7 @@ impl Shell {
             disk_checks: RefCell::default(),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
+            stack_when_narrow: signal(false),
             preferred_split: signal(false),
             split_share: signal(splitter::EQUAL_SHARE),
             second_active: signal(false),
@@ -1430,6 +1434,7 @@ impl Shell {
         effect(move || set_color_scheme(theme.get()));
         auto_save::install(&s);
         reading::watch_notice(&s);
+        side_by_side::install(&s);
         s.watch_draft_close_focus();
         let split = s.split.clone();
         let notice = s.notice.clone();
@@ -2165,6 +2170,9 @@ impl Shell {
                 || Some(crate::i18n::text("shell.noActiveDocument").into()),
                 |doc| doc.gate.current_link_block_reason(),
             );
+        }
+        if id == side_by_side::COMMAND {
+            return self.side_by_side_blocked().map(Into::into);
         }
         if matches!(id, "texzi.group.splitRight" | "texzi.group.splitDown")
             && self.split.get().is_some()
@@ -4321,6 +4329,7 @@ impl Shell {
                     self.choose_editor_mode(doc, target);
                 }
             }
+            side_by_side::COMMAND => self.toggle_side_by_side(),
             "texzi.find.open" => find_panel::open(self, false),
             "texzi.find.next" => self.find(false),
             "texzi.find.previous" => self.find(true),
@@ -4737,6 +4746,7 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.group.joinAll"
                 | "texzi.group.focusIndex"
                 | "texzi.markdown.toggleSource"
+                | side_by_side::COMMAND
                 | "texzi.find.open"
                 | "texzi.find.next"
                 | "texzi.find.previous"
@@ -4772,6 +4782,7 @@ fn document_action(id: &str) -> bool {
                 | text_transform_panel::COMMAND
                 | crate::rich_links::OPEN_COMMAND
                 | "texzi.markdown.toggleSource"
+                | side_by_side::COMMAND
                 | "texzi.view.toggleZen"
                 | "texzi.group.splitRight"
                 | "texzi.group.splitDown"
@@ -5653,6 +5664,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
 
 fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
     let mode = doc.clone();
+    let views = (shell.clone(), doc.clone());
     view()
         .test_id(workbench_chrome::OMNIBAR_ID)
         .h(px(workbench_chrome::OMNIBAR_HEIGHT))
@@ -5672,6 +5684,10 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
                 .min_w(px(0.0))
                 .child(breadcrumbs::render_document(shell.clone(), doc)),
         )
+        .child(when(
+            move || views.1.editable_body_ready() && views.1.is_markdown(),
+            move || side_by_side::button(views.0.clone()),
+        ))
         .child(when(
             move || can_show_mode_button(&mode) && !mode.displayed_rich(),
             || {

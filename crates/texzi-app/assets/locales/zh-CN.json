@@ -330,6 +330,7 @@
   "command.texzi.compare.open": "主动比较文稿",
   "command.texzi.find.openResultsAsDocument": "将搜索结果打开为文档",
   "command.texzi.markdown.table.editRowSource": "编辑表格整行源码",
+  "command.texzi.markdown.toggleSideBySide": "Markdown 分屏对照（富文本／源码并排）",
   "resultsDoc.disk": "磁盘稿",
   "compare.title": "比较文稿 · 只读",
   "compare.clipboard": "与剪贴板比较",
@@ -1963,5 +1964,7 @@
   "external.previous": "上一处",
   "resultsDoc.heading": "搜索结果",
   "resultsDoc.snapshot": "只读快照",
-  "resultsDoc.groupCount": "{count} 处命中"
+  "resultsDoc.groupCount": "{count} 处命中",
+  "sideBySide.label": "Markdown 分屏对照（富文本／源码并排）",
+  "sideBySide.sourceOnly": "文稿过大，只能用源码编辑，不能并排显示富文本。原文未变。"
 }
