@@ -193,7 +193,7 @@ python scripts/markdown_editing_work.py compare $old $new
 | --- | --- |
 | handled_us、committed_us、settled_us | 从事件送达起，到文稿和显示已含该字、改动的视图已排好、没有剩余工作 |
 | outlined_us | 大纲条目显示该标题的新文字。应用在停顿 90 ms 后才重读大纲，其中含这段等待 |
-| complete_reads、partial_reads、partial_bytes | 整篇重读的次数、局部重读的次数，以及局部重读交给解析器的字节数 |
+| complete_reads、partial_reads、partial_bytes | 整篇重读的次数（含为查找链接而读的）、局部重读的次数，以及局部重读交给解析器的字节数 |
 | prepared、laid_out 及其 _bytes | 重新整形、重新排版的文本段数与字节数。没有计入的段落沿用原来的排版 |
 | items | 会送往窗口的改动数 |
 | idle_items、idle_prepared | 200 ms 内没有任何输入时的改动数和整形数。光标闪烁约半秒一次，算 1 项 |
