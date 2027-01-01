@@ -366,11 +366,15 @@ fn a_row_that_went_is_not_open_when_the_same_text_is_back() {
             )
             .unwrap();
         owner.refresh_external().unwrap();
+        owner.engage();
+        gate.edit_row_source().unwrap();
         owner
             .select_source(&owner.current().unwrap(), Caret::at(13))
             .unwrap();
-        gate.edit_row_source().unwrap();
-        assert!(owner.in_row());
+        owner.settle();
+        // Where the undo puts the caret as well.
+        assert_eq!(owner.current().unwrap().selections, caret(13));
+        assert_eq!(owner.projection.borrow().opened, Opened::Row(12));
         owner.history(true);
         owner.settle();
         assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
