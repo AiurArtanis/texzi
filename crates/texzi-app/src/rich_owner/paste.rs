@@ -79,6 +79,7 @@ impl RichOwner {
     pub(super) fn paste_plain(&self, text: &str) -> bool {
         self.engage();
         self.expect_bars();
+        self.knows_bars(text);
         let pasted = self.paste_letters(&lines(text));
         self.offer_row_of_paste();
         self.settle();

@@ -866,6 +866,37 @@ fn html_with_a_bar_pasted_into_a_cell_is_offered_as_row_source_as_well() {
     run_case(&case, "\n");
 }
 
+/// N06. Bars with their escape are text, whoever reads them, so there is nothing
+/// to offer. Where no source shows, as beside an image that has the cell for
+/// itself, a paste of the text takes another way, and it holds there as well.
+#[test]
+fn escaped_bars_that_are_pasted_as_text_are_not_offered_as_row_source() {
+    let head = "|H|K|\n|---|---|\n";
+    for (cell, shown) in [("![i](u)", ""), ("甲", "甲"), ("", "")] {
+        for (text, written, offers) in [
+            ("1\\|2", "1\\\\\\|2", false),
+            ("1|2", "1\\|2", true),
+            ("1\\|2|3", "1\\\\\\|2\\|3", true),
+            ("12", "12", false),
+        ] {
+            for live in [true, false] {
+                let raw = format!("{head}|{cell}|d|");
+                let after = format!("{head}|{cell}{written}|d|");
+                let read = format!("{shown}{text}");
+                let case = json!({
+                    "id": format!("N06 {cell:?} {text:?}"), "source": raw, "live": live,
+                    "caretByte": head.len() + 1 + cell.len(), "switchFromSource": true,
+                    "steps": [
+                        {"plainPaste": text, "raw": after, "offersRow": offers, "ownUndo": true, "save": true},
+                        {"key": "escape", "raw": after, "textContent": read},
+                    ],
+                });
+                run_case(&case, "\n");
+            }
+        }
+    }
+}
+
 /// #234. The new row takes the alignment of its columns, or the view would not
 /// show what the source says.
 #[test]
