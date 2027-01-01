@@ -429,6 +429,21 @@ impl Mounted {
             EventPayload::Map(answer),
         );
     }
+    /// Selects a part of the source in the first view.
+    fn select_source(&mut self, live: bool, from: usize, to: usize) {
+        self.action(move |(_, gates)| {
+            gates[0].set_live_source(live);
+            let owner = gates[0].active.borrow().as_ref().unwrap().clone();
+            owner.engage();
+            // The caret first, so that the source there shows.
+            for anchor in [to, from] {
+                let current = owner.current().unwrap();
+                let caret = texzi_markdown::edit::Caret { anchor, head: to };
+                owner.select_source(&current, caret).unwrap();
+                owner.settle();
+            }
+        });
+    }
     fn place(&mut self, a: usize, h: usize) {
         self.action(move |(_, g)| {
             let session = g[0].session();
@@ -1027,20 +1042,6 @@ fn a_cut_deletes_nothing_until_the_clipboard_has_it() {
                 continue;
             }
             with_doc(TEXT, |w| {
-                let select = move |w: &mut Mounted| {
-                    w.action(move |(_, gates)| {
-                        gates[0].set_live_source(live);
-                        let owner = gates[0].active.borrow().as_ref().unwrap().clone();
-                        owner.engage();
-                        // The caret first, so that the source there shows.
-                        for anchor in [to, from] {
-                            let current = owner.current().unwrap();
-                            let caret = texzi_markdown::edit::Caret { anchor, head: to };
-                            owner.select_source(&current, caret).unwrap();
-                            owner.settle();
-                        }
-                    });
-                };
                 // The text, the selection and what the view says.
                 let look = |w: &mut Mounted| {
                     w.action(|(source, gates)| {
@@ -1049,7 +1050,7 @@ fn a_cut_deletes_nothing_until_the_clipboard_has_it() {
                         (text, rich.selections, gates[0].status.get_untracked())
                     })
                 };
-                select(w);
+                w.select_source(live, from, to);
                 let before = look(w);
                 assert_eq!(before.1.ranges, [(from, to)], "{what} {live}");
                 w.key("ctrl+x");
@@ -1064,7 +1065,7 @@ fn a_cut_deletes_nothing_until_the_clipboard_has_it() {
                 w.clipboard_answers(true);
                 assert_eq!(look(w).0, TEXT, "{what} {live}");
                 // Of two cuts the last one counts, and it deletes once.
-                select(w);
+                w.select_source(live, from, to);
                 w.key("ctrl+x");
                 w.key("ctrl+x");
                 w.clipboard_answers(true);
@@ -1080,6 +1081,39 @@ fn a_cut_deletes_nothing_until_the_clipboard_has_it() {
                 assert_eq!(look(w).0, after.0);
                 w.undo();
                 assert_eq!(look(w).0, TEXT, "{what} {live}: one step");
+            });
+        }
+    }
+}
+
+/// N04. What only the shown source has is cut in another way than the rest. The
+/// clipboard can take one of them and refuse the next, which then stays.
+#[test]
+fn a_cut_never_goes_by_the_answer_to_another_one() {
+    const TEXT: &str = "甲 丁 [戊](http://x.y) 己";
+    let at = |text: &str| TEXT.find(text).unwrap();
+    let (word, address) = ((at("丁"), at(" [")), (at("http"), at(") 己")));
+    for (first, second) in [(word, address), (address, word)] {
+        for (written, left) in [
+            (false, TEXT.to_owned()),
+            (true, {
+                let mut left = TEXT.to_owned();
+                left.replace_range(second.0..second.1, "");
+                left
+            }),
+        ] {
+            with_doc(TEXT, |w| {
+                let text = |w: &mut Mounted| {
+                    w.action(|(source, _)| source.snapshot().unwrap().rope.to_string())
+                };
+                for (from, to) in [first, second] {
+                    w.select_source(true, from, to);
+                    w.key("ctrl+x");
+                }
+                w.clipboard_answers(true);
+                assert_eq!(text(w), TEXT, "{first:?}, {second:?}");
+                w.clipboard_answers(written);
+                assert_eq!(text(w), left, "{first:?}, {second:?}");
             });
         }
     }

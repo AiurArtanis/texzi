@@ -453,4 +453,6 @@ editor does on Windows. A platform that cannot tell counts as one that took it.
 `InputEvent::Cut` and `InputEvent::CutWritten` let the host say whether the same
 is still selected, because it can show that place in another way by then. Without
 a host the document and the selection are compared. Before, the text was deleted
-at once. Check `outline_fold_tests::a_cut_deletes_nothing_until_the_clipboard_has_it`.
+at once. A host that also cuts by itself has to tell its own answers from these.
+Check `outline_fold_tests::a_cut_deletes_nothing_until_the_clipboard_has_it` and
+`a_cut_never_goes_by_the_answer_to_another_one`.

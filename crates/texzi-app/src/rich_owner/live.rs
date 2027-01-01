@@ -93,9 +93,9 @@ pub(super) struct Live {
     /// Text with bars is being pasted into a cell: the revision before it, and
     /// how many bars were text in this row.
     pub(super) pasted: Cell<Option<(u64, usize)>>,
-    /// What the last cut put on the clipboard, until that has it.
-    cut: RefCell<Option<Selected>>,
-    /// The number of the last cut of shown source. Only that one still deletes.
+    /// What the last cut put on the clipboard, until that has it. What only the
+    /// shown source has comes with a number: no other cut answers for it.
+    cut: RefCell<Option<(Option<u64>, Selected)>>,
     cuts: Cell<u64>,
     /// Which blank lines had a row, for undo and redo to the same state.
     rows: RefCell<HashMap<StateToken, Vec<usize>>>,
@@ -125,10 +125,10 @@ impl RichOwner {
                 false
             }
             InputEvent::Cut => {
-                *live.cut.borrow_mut() = Selected::of(self);
+                *live.cut.borrow_mut() = Selected::of(self).map(|cut| (None, cut));
                 true
             }
-            InputEvent::CutWritten(written) => self.gives_up_cut(written),
+            InputEvent::CutWritten(written) => self.gives_up_cut(None, written),
             _ if self.composing() => false,
             InputEvent::Key(event) => {
                 // Escape only leaves. Once nothing is open here, it is for the
@@ -973,14 +973,13 @@ impl RichOwner {
     /// What only the shown source can express goes when the clipboard has it, as
     /// `Rv::cut` does with the rest.
     fn cut_shown_source(&self, written: Answer<ClipboardWrite>) {
-        let (owner, cut) = (self.id, self.live.cuts.get() + 1);
-        self.live.cuts.set(cut);
-        *self.live.cut.borrow_mut() = Selected::of(self);
+        let (owner, number) = (self.id, self.live.cuts.get() + 1);
+        self.live.cuts.set(number);
+        *self.live.cut.borrow_mut() = Selected::of(self).map(|cut| (Some(number), cut));
         spawn(async move {
             let written = written.await != ClipboardWrite::Failed;
             if let Some(owner) = super::owner(owner)
-                && owner.live.cuts.get() == cut
-                && owner.gives_up_cut(written)
+                && owner.gives_up_cut(Some(number), written)
             {
                 owner.erase_shown_source();
             }
@@ -988,10 +987,12 @@ impl RichOwner {
     }
 
     /// Whether what was cut may go, now that the clipboard answered. Everything
-    /// stays if that took nothing, or if something else is selected by now.
-    fn gives_up_cut(&self, written: bool) -> bool {
-        let cut = self.live.cut.take();
-        if cut.is_none() || cut != Selected::of(self) || !self.session.is_editable() {
+    /// stays if that took nothing, if something else is selected by now, or if a
+    /// later cut still waits for an answer of its own.
+    fn gives_up_cut(&self, number: Option<u64>, written: bool) -> bool {
+        let last = self.live.cut.borrow_mut().take_if(|cut| cut.0 == number);
+        let Some((_, cut)) = last else { return false };
+        if Some(cut) != Selected::of(self) || !self.session.is_editable() {
             return false;
         }
         if !written {
