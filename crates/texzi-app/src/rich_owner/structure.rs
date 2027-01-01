@@ -502,7 +502,10 @@ fn head_of(selections: &ExternalSelections) -> usize {
 }
 
 /// References that stay text because their definition is missing.
-fn moved_notes(notes: &[usize], edits: &[(std::ops::Range<usize>, String)]) -> Vec<usize> {
+pub(super) fn moved_notes(
+    notes: &[usize],
+    edits: &[(std::ops::Range<usize>, String)],
+) -> Vec<usize> {
     notes
         .iter()
         .filter_map(|&note| {

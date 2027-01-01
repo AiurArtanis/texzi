@@ -561,6 +561,10 @@ fn text_on_a_blank_line_gets_only_the_separators_it_needs() {
 }
 
 fn pasted(before: &str, text: &str) -> String {
+    pasted_as(paste, before, text)
+}
+
+fn pasted_as(paste: fn(&str, Caret, &str) -> Reply, before: &str, text: &str) -> String {
     let (source, caret) = marked(before);
     match paste(&source, caret, text) {
         Ok(Outcome::Edit(plan)) => show(&plan.apply(&source), plan.caret),
@@ -690,6 +694,51 @@ fn a_bar_pasted_into_a_cell_is_text_and_a_pasted_table_keeps_its_bars() {
             }
             _ => String::new(),
         };
+        assert_eq!(actual, after, "{before:?} <- {text:?}");
+    }
+}
+
+/// One line goes on in the line it lands in. A fence needs no other one there,
+/// and a table no row.
+#[test]
+fn a_line_with_signs_of_a_block_is_text_beside_text() {
+    for (before, text, after) in [
+        ("A|B", "```", "A```|B"),
+        ("- a|b\n- c", "~~~js", "- a~~~js|b\n- c"),
+        ("P|\nQ", "```", "P```|\nQ"),
+        ("A|B", "# x", "A# x|B"),
+        ("A|B", "---", "A---|B"),
+        ("A|B", "- x", "A- x|B"),
+        // Several lines are blocks, and a fence is closed in front of the text.
+        ("A|B", "```\nx", "A\n\n```\nx|\n```\n\nB"),
+    ] {
+        assert_eq!(pasted(before, text), after, "{before:?} <- {text:?}");
+    }
+}
+
+/// N02. What is pasted as characters makes paragraphs and nothing else. If that
+/// is not so, this is not the way to write them.
+#[test]
+fn letters_are_only_taken_where_they_are_text() {
+    for (before, text, after) in [
+        ("A|B", "- a\n\n\\- b", "A- a\n\n\\- b|B"),
+        ("A|\n", "```\n\nx", "A```\n\nx|\n"),
+        ("A|B\n", "\n\nx\n\n", "A\n\nx\n\n|B\n"),
+        ("> A|\n\nQ", "\n\n\n\nx", "> A\n>\n>\n>\n> x|\n\nQ"),
+        ("- |\n- b", "x\n\n  \n\ny", "- x\n\n  \n\n  y|\n- b"),
+        ("# A|B", "x\n\ny", "# Ax\n\ny|B"),
+        ("P\n\n|\n\nQ", "x\n\n\n\ny", "P\n\nx\n\n\n\ny|\n\nQ"),
+        ("```\na|\n```", "- x\n- y", "```\na- x\n- y|\n```"),
+        // These would be a heading, a list, a rule and code.
+        ("A\n|B", "# x", "not mine"),
+        ("1|", ". x", "not mine"),
+        ("- |", "- x", "not mine"),
+        ("P\n\n|\n\nQ", "x\n\n---", "not mine"),
+        ("P\n\n|\n\nQ", "    x", "not mine"),
+        ("A|\n", "x\n\n```\n\ny", "not mine"),
+        ("甲\n|乙", "===\n\n", "not mine"),
+    ] {
+        let actual = pasted_as(paste_letters, before, text);
         assert_eq!(actual, after, "{before:?} <- {text:?}");
     }
 }

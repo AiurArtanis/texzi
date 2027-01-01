@@ -39,6 +39,9 @@ use unicode_segmentation::UnicodeSegmentation;
 #[cfg(test)]
 mod tests;
 
+/// The caret is in markup that only this display has.
+pub(super) const NOTHING_HERE: &str = "此处没有可以这样修改的文字；原文未变";
+
 /// Why the shell offers the source of the row at the caret, and the revision
 /// that this is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,7 +458,7 @@ impl RichOwner {
     /// Returns to the ordinary display for a key or a command that works there.
     /// Refused if the caret's place exists in this view only: the caret would
     /// be lent to a neighbour, and the edit would change that one.
-    fn plain_in_place(&self) -> Result<(), String> {
+    pub(super) fn plain_in_place(&self) -> Result<(), String> {
         let place = {
             let p = self.projection.borrow();
             p.focused().map(|focus| {
@@ -479,7 +482,7 @@ impl RichOwner {
         Err(if blank {
             "光标在两段之间的空行上，请先输入文字再使用此命令；原文未变"
         } else {
-            "此处没有可以这样修改的文字；原文未变"
+            NOTHING_HERE
         }
         .into())
     }

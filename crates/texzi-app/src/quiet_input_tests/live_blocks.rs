@@ -465,6 +465,113 @@ fn a_plain_paste_goes_to_the_caret_in_the_shown_source() {
     }
 }
 
+/// N02. Blanks, tabs and empty lines are a part of the text. Lines are paragraphs
+/// as in the ordinary display, so an empty line is an empty one.
+#[test]
+fn a_plain_paste_keeps_every_blank_and_every_empty_line() {
+    for (before, text, after) in [
+        ("A¦B", " ", "A ¦B"),
+        ("A¦B", "\t", "A\t¦B"),
+        ("A¦B", " x ", "A x ¦B"),
+        ("P **a** b¦", "  ", "P **a** b  ¦"),
+        ("P **a** b¦\n", "\r\nX\r\n", "P **a** b\n\nX\n\n¦\n"),
+        ("P **a** b¦ c\n", "x\n\ny", "P **a** bx\n\n\n\ny¦ c\n"),
+        (
+            "P **a** b¦\n\nQ",
+            "x\n\n\ny",
+            "P **a** bx\n\n\n\n\n\ny¦\n\nQ",
+        ),
+        (
+            "P **a** b¦\n",
+            "x \n  \n  y\t",
+            "P **a** bx \n\n  \n\n  y\t¦\n",
+        ),
+        ("P\n\n¦\n\nQ", "\t", "P\n\n\t¦\n\nQ"),
+        ("P\n\n¦\n\nQ", "\nx\n", "P\n\n\n\nx\n\n¦\n\nQ"),
+        ("- **a**¦\n- b", " ", "- **a** ¦\n- b"),
+        ("- **a**¦\n- b", "x\n\ny", "- **a**x\n\n\n\n  y¦\n- b"),
+        ("> **a**¦\n\nQ", "\nx", "> **a**\n>\n> x¦\n\nQ"),
+        ("# *T*¦\n\nQ", " \tx ", "# *T* \tx ¦\n\nQ"),
+        ("| **a**¦ | c |\n|-|-|", " x ", "| **a** x ¦ | c |\n|-|-|"),
+        ("```\na¦\n```", " \n\n\tb", "```\na \n\n\tb¦\n```"),
+        // Over a selection, whichever way that goes.
+        ("P **‹a b›** c", " ", "P ** ¦** c"),
+        ("P ‹**a** b›c\n", "\n", "P \n\n¦c\n"),
+        ("‹a\n\n**b**› c", "x\n\ny", "x\n\n\n\ny¦ c"),
+        // Only what would make code of a paragraph is written as an entity.
+        ("P\n\n¦\n\nQ", "   x", "P\n\n   x¦\n\nQ"),
+        ("P\n\n¦\n\nQ", "    x", "P\n\n&#32;   x¦\n\nQ"),
+        ("P **a**¦\n", "x\n\ty", "P **a**x\n\n&#9;y¦\n"),
+    ] {
+        let paste = json!({"plainPaste": text, "source": after, "ownUndo": true, "save": true});
+        live(
+            &format!("plain {before:?} {text:?}"),
+            before,
+            json!([paste]),
+        );
+    }
+    // A cell has one line, and nothing of the others is lost without a word.
+    let cell = "| **a**¦ | c |\n|-|-|";
+    for text in ["\n", "\nx", "x\n\n", "x\ny"] {
+        live(
+            "plain lines in a cell",
+            cell,
+            json!([{"plainPaste": text, "source": cell, "unpublished": true, "statusContains": "原文未变"}]),
+        );
+    }
+    // The line break that a spreadsheet puts behind a cell is not in the cell.
+    live(
+        "plain cell",
+        cell,
+        json!([{"plainPaste": "x\r\n", "source": "| **a**x¦ | c |\n|-|-|"}]),
+    );
+}
+
+/// N02. What is pasted as text is no list, no heading and no code, whatever is
+/// beside it, and it makes none of that either.
+#[test]
+fn a_plain_paste_is_text_wherever_it_lands() {
+    for (before, text, after) in [
+        ("A¦B\n", "- a\n- b", "A- a\n\n\\- b¦B\n"),
+        ("P **a**¦\n", "```\nx", "P **a**```\n\nx¦\n"),
+        ("P **a**¦\n", "1. x\ny", "P **a**1. x\n\ny¦\n"),
+        ("**甲**\n¦乙", "# x", "**甲**\n\\# x¦乙"),
+        ("**甲**\n¦", "===", "**甲**\n\n\\===¦"),
+        ("1¦", ". x", "1\\. x¦"),
+        ("P ¦*b*", "x\\", "P x\\\\¦*b*"),
+        ("P **a** x¦\nb", "\\", "P **a** x\\\\¦\nb"),
+        ("P ¦b_ c", "_a", "P \\_a¦b_ c"),
+        ("P `a¦b` c", "*x*", "P `a*x*¦b` c"),
+        ("P **a** ¦", "snake_case", "P **a** snake_case¦"),
+        // In an address each character is what it is, but it makes no block.
+        ("P [**甲**](¦u) c\n", "x_y", "P [**甲**](x_y¦u) c\n"),
+        (
+            "P [**甲**](¦u) c\n",
+            "- x\n- y",
+            "P [**甲**](- x\n\n\\- y¦u) c\n",
+        ),
+        ("P **a*¦* c\n", "```\nx", "P **a*```\nx¦* c\n"),
+        // A paragraph that is only shown as it is written is one all the same.
+        (
+            "P <b>甲</b> ¦乙\n",
+            "- x\n- y",
+            "P <b>甲</b> - x\n\n\\- y¦乙\n",
+        ),
+        ("P <b>甲</b> ¦乙\n", "a_b *c*", "P <b>甲</b> a_b *c*¦乙\n"),
+        // On its side of a mark, which the ordinary display does not know.
+        ("P **a**¦ c", "_x_", "P **a**\\_x\\_¦ c"),
+        ("P ¦**a**", "_x_", "P \\_x\\_¦**a**"),
+        ("P a¦*b*", "*x", "P a\\*x¦*b*"),
+    ] {
+        let paste = json!({"plainPaste": text, "source": after, "ownUndo": true, "save": true});
+        live(
+            &format!("plain {before:?} {text:?}"),
+            before,
+            json!([paste]),
+        );
+    }
+}
+
 /// C08. `goto_line::tests::source_edits` has the same for the source view.
 #[test]
 fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {

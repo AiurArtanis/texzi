@@ -13,29 +13,41 @@ use super::{
 };
 use std::ops::Range;
 
-pub(super) fn run(doc: &Document, caret: Caret, text: &str, blocks: bool) -> Reply {
+/// What a paste brings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum What {
+    /// Characters, spelled for the place they come to. They are text there, or
+    /// this is not the way to write them.
+    Letters,
+    /// Markdown as it came.
+    Markdown,
+    /// Rendered content, written as Markdown. Its markers are no text.
+    Blocks,
+}
+
+pub(super) fn run(doc: &Document, caret: Caret, text: &str, what: What) -> Reply {
     if text.is_empty() || text.contains('\r') {
         return Err(Decline::NotMine);
     }
     let read = |text| Document::fragment(text).map_err(|_| Decline::NotMine);
     let payload = Payload {
         doc: read(text)?,
-        blocks,
+        what,
         fence: 0,
     };
-    let Some(fence) = missing_fence(&payload.doc) else {
+    let Some(fence) = missing_fence(&payload) else {
         return place(doc, caret, &payload);
     };
     let complete = format!("{text}\n{fence}");
     let complete = || {
         let payload = Payload {
             doc: read(&complete)?,
-            blocks,
+            what,
             fence: fence.len(),
         };
         place(doc, caret, &payload)
     };
-    if blocks {
+    if what == What::Blocks {
         // Code from rendered content is complete, wherever it was cut.
         return complete();
     }
@@ -51,7 +63,7 @@ fn place(doc: &Document, caret: Caret, payload: &Payload) -> Reply {
         Spot::Blank(container) if caret.empty() => on_blank(doc, container, range.start, payload),
         Spot::Blank(_) => Err(Decline::NotMine),
         Spot::EmptyItem(item) if caret.empty() => {
-            if let Some(items) = Items::of(&payload.doc) {
+            if let Some(items) = Items::of(payload) {
                 return items.fill(doc, item);
             }
             let head = doc.head(item).ok_or(Decline::NotMine)?;
@@ -67,7 +79,7 @@ fn place(doc: &Document, caret: Caret, payload: &Payload) -> Reply {
             Kind::Table => in_cell(doc, leaf, range, payload.doc.source),
             Kind::Paragraph | Kind::Heading { .. } => {
                 if caret.empty()
-                    && let Some(items) = Items::of(&payload.doc)
+                    && let Some(items) = Items::of(payload)
                     && let Some(item) = doc.blocks[leaf]
                         .parent
                         .filter(|&item| doc.first_paragraph(item) == Some(leaf))
@@ -110,7 +122,7 @@ pub(super) fn erase(doc: &Document, range: Range<usize>) -> Reply {
         Kind::Paragraph | Kind::Heading { .. } => {
             let nothing = Payload {
                 doc: Document::fragment("").map_err(|_| Decline::NotMine)?,
-                blocks: false,
+                what: What::Markdown,
                 fence: 0,
             };
             within(doc, leaf, range, "", &nothing)
@@ -123,8 +135,7 @@ pub(super) fn erase(doc: &Document, range: Range<usize>) -> Reply {
 /// What is pasted.
 struct Payload<'a> {
     doc: Document<'a>,
-    /// Its markers are no text.
-    blocks: bool,
+    what: What,
     /// Bytes of a fence that was added as a last line. The caret stays before
     /// it.
     fence: usize,
@@ -180,7 +191,11 @@ fn lines(text: &str, prefix: &str, joined: bool) -> String {
 }
 
 /// A code block without its closing fence would take in what follows.
-fn missing_fence(payload: &Document) -> Option<String> {
+fn missing_fence(payload: &Payload) -> Option<String> {
+    if payload.what == What::Letters {
+        return None;
+    }
+    let payload = &payload.doc;
     let last = payload.leaves().last()?;
     let Kind::Code { fenced: true } = payload.blocks[last].kind else {
         return None;
@@ -195,6 +210,16 @@ fn missing_fence(payload: &Document) -> Option<String> {
         region.len() > 1 && close.len() >= fence.len() && close.chars().all(|ch| ch == mark);
     let line = line_start(payload.source, payload.blocks[last].span.start);
     (!closed).then(|| payload.continuation(last, line) + &fence)
+}
+
+/// Whether all rows are paragraphs in the containers of `path`. The text of a
+/// heading goes on in one that is a heading as well.
+fn are_text(rows: &[Row], path: &[Step], own: Kind) -> bool {
+    rows.iter().all(|row| {
+        let text =
+            row.kind == Kind::Paragraph || row.kind == own && matches!(own, Kind::Heading { .. });
+        text && row.path.len() == path.len()
+    })
 }
 
 fn first_accepted(
@@ -227,10 +252,12 @@ fn on_blank(doc: &Document, container: usize, at: usize, payload: &Payload) -> R
         .iter()
         .take_while(|row| doc.blocks[row.block].span.start < line)
         .count();
-    expected.splice(
-        index..index,
-        rooted(doc, &payload.doc, &rows::path(doc, container)),
-    );
+    let path = rows::path(doc, container);
+    let new = rooted(doc, &payload.doc, &path);
+    if payload.what == What::Letters && !are_text(&new, &path, Kind::Paragraph) {
+        return Err(Decline::NotMine);
+    }
+    expected.splice(index..index, new);
     let separator = marker;
     let body = lines(payload.doc.source, &prefix, end > at);
     let start = if own.len() > marker.len() || marker.is_empty() {
@@ -319,7 +346,8 @@ fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &
         row.is_none_or(|row| row.kind == Kind::Paragraph && row.path.is_empty() && !row.absorbed)
     };
     // One line of text continues the line it lands in.
-    let inline = !whole.blocks && !payload.source.contains('\n');
+    let letters = whole.what == What::Letters;
+    let inline = letters || whole.what == What::Markdown && !payload.source.contains('\n');
     let front =
         text_before && !inline && !paragraph(new.first()) && !payload.source.starts_with('\n');
     let back = text_after && !inline && !paragraph(new.last()) && !payload.source.ends_with('\n');
@@ -329,7 +357,7 @@ fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &
         .position(|row| row.block == leaf)
         .ok_or(Decline::NotMine)?;
     let path = expected[index].path.clone();
-    let fence = missing_fence(payload).filter(|_| text_after);
+    let fence = missing_fence(whole).filter(|_| text_after && !inline);
     let mut plain = before;
     if front {
         plain.push_str("\n\n");
@@ -345,6 +373,9 @@ fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &
     plain.push_str(&after);
     let plain = Document::fragment(&plain).map_err(|_| Decline::NotMine)?;
     let mut merged = rooted(doc, &plain, &path);
+    if letters && !are_text(&merged, &path, doc.blocks[leaf].kind) {
+        return Err(Decline::NotMine);
+    }
     if merged.is_empty() {
         if !payload.source.is_empty() {
             return Err(Decline::NotMine);
@@ -363,7 +394,7 @@ fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &
     }
     expected.splice(index..=index, merged);
     let body = lines(payload.source, &prefix, text_after && !back);
-    let open_end = missing_fence(payload).filter(|_| fence.is_none());
+    let open_end = missing_fence(whole).filter(|_| fence.is_none() && !inline);
     let attempts = [
         (front, back, false),
         (front, back, true),
@@ -373,7 +404,11 @@ fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &
     ];
     let drafts = attempts
         .into_iter()
-        .take(if payload.source.is_empty() { 1 } else { 5 })
+        .take(if payload.source.is_empty() || letters {
+            1
+        } else {
+            5
+        })
         .filter(|&(front, _, close)| (!close || open_end.is_some()) && (!front || text_before))
         .map(|(front, back, close)| {
             let mut text = lead.to_owned();
@@ -500,7 +535,11 @@ struct Items<'a, 'b> {
 }
 
 impl<'a, 'b> Items<'a, 'b> {
-    fn of(payload: &'a Document<'b>) -> Option<Self> {
+    fn of(payload: &'a Payload<'b>) -> Option<Self> {
+        if payload.what == What::Letters {
+            return None;
+        }
+        let payload = &payload.doc;
         let mut items = Vec::new();
         for block in payload.children(0) {
             if !matches!(payload.blocks[block].kind, Kind::List { .. }) {

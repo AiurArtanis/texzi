@@ -23,6 +23,7 @@ mod verbatim;
 
 pub use clip::{Clip, clip, has_line_alone, heading_at, heading_text};
 pub use gap::{Gap, rows as blank_rows};
+use paste::What;
 use tree::{Dialect, Document, Kind, Spot};
 
 /// A directed selection in UTF-8 byte offsets of the logical source.
@@ -382,25 +383,31 @@ pub fn type_on_blank(source: &str, at: usize, text: &str) -> Reply {
 /// Text from elsewhere at the caret or over a selection. A single line goes on
 /// in the line it lands in, whatever it would be alone.
 pub fn paste(source: &str, caret: Caret, text: &str) -> Reply {
-    insert(source, caret, text, false)
+    insert(source, caret, text, What::Markdown)
+}
+
+/// The same for characters that were spelled so that they stay text. This is
+/// not the way to write them if some of them would be a marker at this place.
+pub fn paste_letters(source: &str, caret: Caret, text: &str) -> Reply {
+    insert(source, caret, text, What::Letters)
 }
 
 /// The same for rendered content that was written as Markdown. Its markers are
 /// no text, so a single heading or item gets a line of its own.
 pub fn paste_blocks(source: &str, caret: Caret, markdown: &str) -> Reply {
-    insert(source, caret, markdown, true)
+    insert(source, caret, markdown, What::Blocks)
 }
 
-fn insert(source: &str, caret: Caret, text: &str, blocks: bool) -> Reply {
+fn insert(source: &str, caret: Caret, text: &str, what: What) -> Reply {
     if source.get(caret.range()).is_none() {
         return Err(Decline::NotMine);
     }
     let doc = Document::parse(source, Dialect::Editor).map_err(|_| Decline::NotMine)?;
-    match paste::run(&doc, caret, text, blocks) {
+    match paste::run(&doc, caret, text, what) {
         Err(Decline::NotMine) if !caret.empty() => {
             let gone = across(&doc, caret.range(), "", Decline::NotMine)?;
             followed(source, gone, |source, caret| {
-                insert(source, caret, text, blocks)
+                insert(source, caret, text, what)
             })
         }
         reply => reply,

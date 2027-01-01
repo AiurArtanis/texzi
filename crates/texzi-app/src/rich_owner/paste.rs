@@ -2,15 +2,20 @@
 //! is spelled, and everything around it stays. Table matrices, native slices
 //! and other targets without a plain place in the source keep their own ways.
 use super::{
-    EditorState, RichOwner, live::ordinary_spelling, prepared::Unfinished, quiet_clipboard,
+    EditorState, RichOwner,
+    live::{NOTHING_HERE, ordinary_spelling},
+    prepared::Unfinished,
+    quiet_clipboard,
+    structure::moved_notes,
 };
 use crate::rich_projection::focus::Place;
 use nsh_base::rich_editor::{
     extensions::link,
     formats::MarkdownFormat,
-    model::{Attrs, Fragment, ResolvedPos},
+    model::{Attrs, Fragment, ResolvedPos, Schema},
     tables::CellSelection,
 };
+use std::ops::Range;
 use texzi_document::InputKind;
 use texzi_markdown::edit::{self, Caret, Decline, Outcome, Plan, tree::Kind};
 
@@ -73,41 +78,91 @@ impl RichOwner {
     /// open as source each character is what it is.
     pub(super) fn paste_plain(&self, text: &str) -> bool {
         self.engage();
-        let text = lines(text);
+        let pasted = self.paste_letters(&lines(text));
+        self.settle();
+        pasted
+    }
+
+    fn paste_letters(&self, text: &str) -> bool {
+        let Some(place) = self.projection.borrow().focused().map(|f| f.place.clone()) else {
+            return self.session.paste_text(text);
+        };
         let state = self.session.state();
-        let place = self.projection.borrow().focused().map(|focus| {
-            let code = matches!(
-                &focus.place,
-                Place::Leaf { kind, .. } if matches!(kind, Kind::Code { .. } | Kind::Html)
-            );
-            code || matches!(focus.place, Place::Row { .. })
-        });
-        let Some(verbatim) = place else {
-            return self.session.paste_text(&text);
+        let lines = match &place {
+            Place::Leaf { lines, .. } | Place::Row { lines } => lines.as_slice(),
+            Place::Blank { line } => std::slice::from_ref(line),
         };
-        let verbatim = verbatim || self.in_markup(&state);
-        let written = if verbatim {
-            text.clone()
-        } else {
-            // Beside text less has to be escaped than at the start of a line.
-            let schema = state.schema();
-            let spell = |text: &str| ordinary_spelling(schema, text, &[]).0;
-            let beside = state.selection().resolved_from().parent_offset > 0;
-            let texts = text.split('\n').filter(|line| !line.trim().is_empty());
-            let spelled = texts.enumerate().map(|(i, line)| match i == 0 && beside {
-                true => spell(&format!("a{line}")).split_off(1),
-                false => spell(line),
-            });
-            spelled.collect::<Vec<_>>().join("\n\n")
+        let kind = match &place {
+            Place::Leaf { kind, .. } => Some(*kind),
+            _ => None,
         };
-        if written.is_empty() || self.write_paste(|_, _, _| Some(Incoming::Text(written))) {
-            self.settle();
-            return true;
+        // A spreadsheet puts a line break behind a cell.
+        let cell = kind == Some(Kind::Table);
+        let text = match text.strip_suffix('\n') {
+            Some(one) if cell && !one.is_empty() => one,
+            _ => text,
+        };
+        if cell && text.contains('\n') {
+            return self.paste_natively(text);
         }
-        // The Store was not asked. The caret is at a marker, beside the text.
+        if matches!(kind, Some(Kind::Code { .. })) || matches!(place, Place::Row { .. }) {
+            let incoming = Incoming::Text(text.to_owned());
+            return self.write_paste(|_, _, _| Some(incoming)) || self.paste_natively(text);
+        }
+        let around = {
+            let p = self.projection.borrow();
+            let selection = state.selection();
+            let at = p.source_position(selection.from());
+            let end = p.source_position(selection.to());
+            let holds =
+                |line: &Range<usize>| at.is_some_and(|at| line.start <= at && at <= line.end);
+            let line = lines.iter().position(holds);
+            Around {
+                before: line
+                    .zip(at)
+                    .map_or("", |(i, at)| &p.source[lines[i].start..at])
+                    .to_owned(),
+                opens: line.is_none_or(|i| i == 0),
+                after: end.and_then(|at| p.source[at..].chars().next()),
+            }
+        };
+        // With no more escapes than it needs, with all of them, and as it is, for
+        // code between words. The first that reads like the text is right. In
+        // shown markup, and in a block that only shows as it is written, nothing
+        // has to read like it.
+        let written = kind == Some(Kind::Html);
+        let markup = written || self.in_markup(&state);
+        let ways = match markup {
+            true => [Escapes::None, Escapes::Needed, Escapes::All],
+            false => [Escapes::Needed, Escapes::All, Escapes::None],
+        };
+        let done = ways.into_iter().any(|escapes| {
+            let reads = !(written || markup && escapes == Escapes::None);
+            let incoming = Incoming::Letters {
+                spelled: spelled_lines(state.schema(), text, &around, escapes),
+                text: reads.then(|| text.to_owned()),
+            };
+            self.write_paste(|_, _, _| Some(incoming))
+        });
+        done || self.paste_natively(text)
+    }
+
+    /// The Store was not asked. What the ordinary display can do, and what it
+    /// says, if its caret stands at the same place.
+    fn paste_natively(&self, text: &str) -> bool {
         self.finishing(|| {
-            self.plain();
-            self.session.paste_text(&text)
+            let stands = self.plain_in_place().and_then(|()| {
+                let now = self.current().map(|current| current.selections);
+                let same = now.is_some_and(|now| self.shows(&self.session.state(), &now));
+                same.then_some(()).ok_or(NOTHING_HERE.into())
+            });
+            match stands {
+                Ok(()) => self.session.paste_text(text),
+                Err(reason) => {
+                    self.status.set(reason);
+                    true
+                }
+            }
         })
     }
 
@@ -160,7 +215,11 @@ impl RichOwner {
         let Some(incoming) = incoming(&state, row, alone) else {
             return false;
         };
-        let (Incoming::Text(markdown) | Incoming::Blocks(markdown)) = &incoming;
+        let (Incoming::Text(markdown)
+        | Incoming::Blocks(markdown)
+        | Incoming::Letters {
+            spelled: markdown, ..
+        }) = &incoming;
         if row {
             let text = markdown.strip_suffix('\n').unwrap_or(markdown);
             let covered = caret.range();
@@ -178,17 +237,23 @@ impl RichOwner {
             }
             return true;
         }
-        let outcome = match &incoming {
-            Incoming::Text(text) if !text.contains('\n') && self.in_open_line(caret) => {
-                Ok(Outcome::Edit(Plan {
-                    caret: Caret::at(head + text.len()),
-                    edits: vec![(head..head, text.clone())],
-                }))
-            }
-            Incoming::Text(text) => edit::paste(&self.projection.borrow().source, caret, text),
-            Incoming::Blocks(text) => {
-                edit::paste_blocks(&self.projection.borrow().source, caret, text)
-            }
+        let paste = match &incoming {
+            Incoming::Text(_) => edit::paste,
+            Incoming::Blocks(_) => edit::paste_blocks,
+            Incoming::Letters { .. } => edit::paste_letters,
+        };
+        let blocks = matches!(incoming, Incoming::Blocks(_));
+        let outcome = if !blocks && !markdown.contains('\n') && self.in_open_line(caret) {
+            Ok(Outcome::Edit(Plan {
+                caret: Caret::at(head + markdown.len()),
+                edits: vec![(head..head, markdown.clone())],
+            }))
+        } else {
+            paste(&self.projection.borrow().source, caret, markdown)
+        };
+        let reads = match &incoming {
+            Incoming::Letters { text, .. } => text.as_deref(),
+            _ => None,
         };
         // One line goes in as if it was typed. A rule, a fence and the line below
         // a heading are text while they show, and an empty line is a place.
@@ -219,7 +284,11 @@ impl RichOwner {
             }
             _ => return false,
         };
-        if edit::cell::escape_bars("", markdown) == *markdown {
+        if reads.is_some_and(|text| !self.writes_letters(&plan, caret, text)) {
+            return false;
+        }
+        let bars = reads.unwrap_or(markdown);
+        if edit::cell::escape_bars("", bars) == bars {
             // Its bars were text already where it comes from.
             self.live.pasted.set(None);
         }
@@ -237,6 +306,23 @@ impl RichOwner {
                 true
             }
         }
+    }
+
+    /// Whether all characters of a pasted text are text where a plan puts them.
+    /// What is beside them can make markup of them, and they of that.
+    fn writes_letters(&self, plan: &Plan, over: Caret, text: &str) -> bool {
+        let p = self.projection.borrow();
+        let notes = moved_notes(&p.literal_footnotes, &plan.edits);
+        let Ok(next) = p.follow(plan.apply(&p.source), notes, None) else {
+            return false;
+        };
+        // A bar that the row needs in front of the text moves it.
+        let front = over.range().start;
+        let added = plan.edits.iter().filter(|(range, _)| range.end < front);
+        let start = added.fold(front, |at, (range, text)| at + text.len() - range.len());
+        let shown = next.text_of(&(start..plan.caret.head));
+        let letters = text.chars().filter(|ch| !ch.is_whitespace());
+        shown.chars().filter(|ch| !ch.is_whitespace()).eq(letters)
     }
 
     /// Whether the selection is inside of markup, which only this display has.
@@ -278,6 +364,101 @@ enum Incoming {
     Text(String),
     /// Rendered content, written as Markdown.
     Blocks(String),
+    /// Text that makes no blocks, and what it has to read like at its place.
+    Letters {
+        spelled: String,
+        text: Option<String>,
+    },
+}
+
+/// What is beside a pasted text.
+struct Around {
+    /// What the line of the caret has in front of it.
+    before: String,
+    /// That line is the first one of its paragraph.
+    opens: bool,
+    after: Option<char>,
+}
+
+/// Which characters of a pasted text are written with a backslash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    Needed,
+    All,
+    None,
+}
+
+/// Lines of text as Markdown that reads like them: a paragraph for each, as in
+/// the ordinary display, and an empty line for an empty one. Blanks stay as they
+/// are.
+fn spelled_lines(schema: &Schema, text: &str, around: &Around, escapes: Escapes) -> String {
+    const BLANKS: [char; 2] = [' ', '\t'];
+    if escapes == Escapes::None {
+        return text.to_owned();
+    }
+    let all = |text: &str| -> String {
+        let escaped = text.chars().flat_map(|ch| {
+            let slash = ch.is_ascii_punctuation().then_some('\\');
+            slash.into_iter().chain([ch])
+        });
+        escaped.collect()
+    };
+    let spell = |text: &str| match escapes {
+        Escapes::All => all(text),
+        _ => ordinary_spelling(schema, text, &[]).0,
+    };
+    let count = text.matches('\n').count();
+    let lines = text.split('\n').enumerate().map(|(i, line)| {
+        let (before, opens) = match i {
+            0 => (around.before.as_str(), around.opens),
+            _ => ("", true),
+        };
+        let words = line.trim_matches(BLANKS);
+        let front = line.len() - line.trim_start_matches(BLANKS).len();
+        let (front, behind) = (&line[..front], &line[front + words.len()..]);
+        if words.is_empty() {
+            return line.to_owned();
+        }
+        let (beside, last) = (!before.trim_matches(BLANKS).is_empty(), i == count);
+        let mut words = if escapes == Escapes::All {
+            spell(words)
+        } else if beside {
+            // Less has to be escaped there than at the start of a line. What a
+            // star means depends on the character in front of it.
+            let like = match before.chars().next_back().filter(|_| front.is_empty()) {
+                Some(ch) if ch.is_alphanumeric() => "a",
+                Some(ch) if !ch.is_whitespace() => "a,",
+                _ => "a ",
+            };
+            let line = spell(&format!("{like}{words}"));
+            line.strip_prefix(like)
+                .map_or_else(|| all(words), str::to_owned)
+        } else if words.bytes().all(|byte| byte == b'=') {
+            // It would underline what is above.
+            format!("\\{words}")
+        } else {
+            spell(words)
+        };
+        // One backslash at the end is what it is, unless it finds something.
+        let slashes = words.len() - words.trim_end_matches('\\').len();
+        let found = around.after.filter(|_| last && behind.is_empty());
+        let finds = found.is_some_and(|ch| ch == '\n' || ch.is_ascii_punctuation());
+        if finds && slashes % 2 == 1 {
+            words.push('\\');
+        }
+        if beside {
+            return [front, &words, behind].concat();
+        }
+        // Four columns in front of a paragraph make code of it.
+        let wide = opens && (front.contains('\t') || before.len() + front.len() > 3);
+        let front = match front.chars().next().filter(|_| wide) {
+            Some('\t') => format!("&#9;{}", &front[1..]),
+            Some(_) => format!("&#32;{}", &front[1..]),
+            None => front.to_owned(),
+        };
+        [&front, &words, behind].concat()
+    });
+    lines.collect::<Vec<_>>().join("\n\n")
 }
 
 /// What to insert, or `None` if another way knows better. `alone` is a place

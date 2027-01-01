@@ -243,6 +243,18 @@ impl Projection {
             .collect()
     }
 
+    /// The characters that the ordinary display shows for a part of the source.
+    pub(crate) fn text_of(&self, source: &Range<usize>) -> String {
+        let blocks = self.plain_blocks().into_iter();
+        let blocks = blocks.filter(|b| b.source.start < source.end && source.start < b.source.end);
+        let shown = blocks.filter_map(|block| {
+            let rich = block.text_map.rich_span_of_source(source)?;
+            let (from, to) = (rich.start - 1, rich.end - 1);
+            Some(block.node.text_between(from, to, None, None))
+        });
+        shown.collect()
+    }
+
     /// Whether a position is in a block that is displayed as unknown syntax.
     pub(crate) fn is_opaque_at(&self, at: usize) -> bool {
         self.blocks
