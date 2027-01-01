@@ -44,9 +44,12 @@ impl Shown {
     /// Takes the marks around the caret. False if they should be other ones, and
     /// nothing may move now.
     fn follow(&mut self, caret: usize, still: bool, doc: &Node) -> bool {
+        let all = self.text.len();
         let at = self.text.partition_point(|mark| mark.from < caret) / NEAR;
-        let end = self.text.len().min((at + 2) * NEAR);
-        let near = at.saturating_sub(1) * NEAR..end;
+        let near = match all <= 2 * NEAR {
+            true => 0..all,
+            false => at.saturating_sub(1) * NEAR..all.min((at + 2) * NEAR),
+        };
         let same = self.near.as_ref() == Some(&near);
         if same || still && self.near.is_some() {
             return same;

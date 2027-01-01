@@ -100,6 +100,7 @@ fn a_paragraph_of_thousands_of_lines_has_its_signs_around_the_caret() {
     use nsh_base::rich_editor::state::DecorationKind;
     for (line, lines, each) in [
         ("words", 200, 1),
+        ("words", 257, 1),
         ("words", 5_000, 1),
         ("\\-words", 5_000, 2),
         ("**w**", 5_000, 3),
@@ -122,8 +123,9 @@ fn a_paragraph_of_thousands_of_lines_has_its_signs_around_the_caret() {
                 let all = lines * each - 1;
                 let before = signs.iter().filter(|mark| mark.from < head).count();
                 let behind = signs.len() - before;
-                if lines == 200 {
-                    assert_eq!(signs.len(), all);
+                if lines < 300 {
+                    // All of them, up to 256.
+                    assert_eq!(signs.len(), all, "{at}");
                     continue;
                 }
                 assert!(signs.len() < 400, "{line:?} {at}: {}", signs.len());
@@ -134,7 +136,7 @@ fn a_paragraph_of_thousands_of_lines_has_its_signs_around_the_caret() {
                 let near = signs.iter().any(|mark| mark.from.abs_diff(head) <= reach);
                 assert!(near, "{line:?} {at}");
             }
-            if lines == 200 {
+            if lines < 300 {
                 return;
             }
             // Nothing moves below a pointer that is down.
