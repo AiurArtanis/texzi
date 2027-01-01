@@ -1402,16 +1402,15 @@ impl Store {
         let selected = match &entry.selection_before {
             Some(set) if entry.bulk.is_none() && redo => covered(set).collect(),
             Some(set) if entry.bulk.is_none() => {
-                // Where those ranges are in the text that the edit made.
-                let at = |at, affinity| {
-                    crate::anchors::mapped(&entry.forward, at, affinity)
-                        .ok_or(Error::InvalidBoundary)
-                };
-                let there = covered(set).map(|range| {
-                    Ok(at(range.start, crate::Affinity::Before)?
-                        ..at(range.end, crate::Affinity::After)?)
-                });
-                there.collect::<Result<_, Error>>()?
+                // Where those ranges are in the text that the edit made. Both are
+                // in order, so each side takes one pass.
+                let side = |affinity| crate::anchors::Mapper::new(&entry.forward, affinity);
+                let mut start = side(crate::Affinity::Before);
+                let mut end = side(crate::Affinity::After);
+                let there =
+                    covered(set).map(|range| Some(start.at(range.start)?..end.at(range.end)?));
+                let there = there.collect::<Option<_>>();
+                there.ok_or(Error::InvalidBoundary)?
             }
             _ => vec![],
         };
