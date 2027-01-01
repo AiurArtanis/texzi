@@ -14,6 +14,7 @@ mod heading_spaces;
 #[cfg(test)]
 mod markdown_analysis_tests;
 mod reorder;
+mod rewrites;
 mod search;
 mod terminal_break;
 pub(crate) use files::SaveError;
@@ -21,6 +22,7 @@ pub(crate) use files::{
     MAX_EDIT_BYTES, MAX_RECOVERY_TEXT_BYTES, PrepareError, PreparedFile, RecoveryText,
     SourcePreparation, check_recovery_text_size, line_limit_message,
 };
+pub(crate) use rewrites::{Rewrite, Rewritten};
 pub(crate) use search::SearchScope;
 
 // Only the latest notification on this Store can describe an insertion.
@@ -39,6 +41,7 @@ pub struct Owner {
     search_scopes: search::ScopeRegistry,
     heading_spaces: heading_spaces::History,
     pending_breaks: terminal_break::History,
+    rewrites: rewrites::History,
     store: RefCell<doc::Store>,
     changed: Signal<(u64, Option<RichInsert>)>,
     clock: Instant,
@@ -336,6 +339,7 @@ impl NativeView {
                 search_scopes: RefCell::default(),
                 heading_spaces: RefCell::default(),
                 pending_breaks: RefCell::default(),
+                rewrites: RefCell::default(),
                 store: RefCell::new(store),
                 changed: signal((0, None)),
                 clock: Instant::now(),

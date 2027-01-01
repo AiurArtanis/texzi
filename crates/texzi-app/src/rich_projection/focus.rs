@@ -2,6 +2,7 @@
 //! line it is on. Every other block keeps its ordinary display, and leaving
 //! puts back the exact earlier nodes. Text in focus maps one to one to bytes.
 use super::{Block, Projection, equations, table_rows, text_map::TextMap, text_map::Unit};
+use crate::editor_owner::Rewritten;
 use nsh_base::rich_editor::model::{Fragment, Mark, Node};
 use std::ops::{Range, RangeInclusive};
 use texzi_markdown::edit::{
@@ -55,21 +56,28 @@ pub(crate) enum Opened {
 }
 
 impl Opened {
-    /// The same thing after a change of the text: its line and all below stayed
-    /// as they were, or all in front of it did. Otherwise it is closed.
-    fn followed(self, old: &str, new: &str) -> Self {
+    /// The same thing after edits. Its line went along with the text around it,
+    /// or the user of this view wrote in it. It is closed where that is not
+    /// certain: another row can read the same, or come to the same byte.
+    pub(super) fn followed(self, old: &str, new: &str, by: &Rewritten) -> Self {
         let (Self::Row(start) | Self::Image(start)) = self else {
             return self;
         };
-        let line = line_start(old, start);
-        let (Some(front), Some(below)) = (old.get(..start), old.get(line..)) else {
+        if !old.is_char_boundary(start) {
             return Self::Nothing;
+        }
+        let (top, line) = (line_start(old, start), start..line_end(old, start));
+        // It begins its line behind the same markers.
+        let leads = |&at: &usize| {
+            new.is_char_boundary(at) && new[line_start(new, at)..at] == old[top..start]
         };
-        let moved = new.strip_suffix(below).map(str::len);
-        match moved.filter(|&at| line_start(new, at) == at) {
-            Some(at) if matches!(self, Self::Row(_)) => Self::Row(at + start - line),
-            Some(at) => Self::Image(at + start - line),
-            None if new.starts_with(front) => self,
+        let whole = |at: &Range<usize>| line_end(new, at.start) == at.end;
+        let moved = by.followed(&line, old, new);
+        let moved = moved.filter(|(at, _)| whole(at));
+        let moved = moved.map(|(at, _)| at.start).filter(leads);
+        match moved.or_else(|| by.written_in(&line, top).filter(leads)) {
+            Some(at) if matches!(self, Self::Row(_)) => Self::Row(at),
+            Some(at) => Self::Image(at),
             None => Self::Nothing,
         }
     }
@@ -441,11 +449,6 @@ impl Projection {
         self.doc = focus.doc;
         self.recall(focus.known);
         true
-    }
-
-    /// What was opened in the text that this one came from.
-    pub(crate) fn keep_opened(&mut self, before: &Self) {
-        self.opened = before.opened.followed(&before.source, &self.source);
     }
 
     /// Shows the leaf or blank line that holds this selection as source.

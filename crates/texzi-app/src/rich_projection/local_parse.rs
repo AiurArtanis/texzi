@@ -21,14 +21,14 @@ thread_local! {
 
 /// What differs between two texts.
 #[derive(Clone, Copy)]
-pub(super) struct Change {
+struct Change {
     start: usize,
     old_end: usize,
     new_end: usize,
 }
 
 impl Change {
-    pub(super) fn between(old: &str, new: &str) -> Self {
+    fn between(old: &str, new: &str) -> Self {
         const STEP: usize = 1024;
         let (old, new) = (old.as_bytes(), new.as_bytes());
         let steps = old.chunks_exact(STEP).zip(new.chunks_exact(STEP));
@@ -45,20 +45,6 @@ impl Change {
             start,
             old_end: old.len() - tail,
             new_end: new.len() - tail,
-        }
-    }
-
-    /// Where the text of a range is now, and whether the change was in it.
-    /// `None` if the change took away what was at one of its ends.
-    pub(super) fn followed(&self, range: &Range<usize>) -> Option<(Range<usize>, bool)> {
-        let moved = |at: usize| at + self.new_end - self.old_end;
-        if range.end <= self.start {
-            Some((range.clone(), false))
-        } else if self.old_end <= range.start {
-            Some((moved(range.start)..moved(range.end), false))
-        } else {
-            let inside = range.start < self.start && self.old_end < range.end;
-            inside.then(|| (range.start..moved(range.end), true))
         }
     }
 
@@ -116,17 +102,6 @@ impl Block {
 impl Projection {
     /// The projection of another source, usually of this one after an edit.
     pub(crate) fn follow(
-        &self,
-        source: String,
-        notes: Vec<usize>,
-        pending: Option<PendingBreak>,
-    ) -> Result<Self, String> {
-        let mut next = self.follow_text(source, notes, pending)?;
-        next.keep_places(self);
-        Ok(next)
-    }
-
-    fn follow_text(
         &self,
         source: String,
         notes: Vec<usize>,

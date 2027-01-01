@@ -80,6 +80,15 @@ pub struct Receipt {
     /// Bulk changes install the snapshot root and keep the exact anchor map here.
     pub bulk: Option<BulkMap>,
     pub changed: bool,
+    /// What the view that made this edit had selected, as ranges of the previous
+    /// text. All of it was written over, also where `forward` only names what
+    /// differs. Undo and Redo have the ranges of the edit that they move.
+    pub selected: Vec<Range<usize>>,
+}
+/// The selections with text in them.
+fn covered(set: &SelectionSet) -> impl Iterator<Item = Range<usize>> + '_ {
+    let ranges = set.selections.iter().map(crate::Selection::range);
+    ranges.filter(|range| !range.is_empty())
 }
 impl Receipt {
     pub fn is_bulk(&self) -> bool {
@@ -989,6 +998,7 @@ impl Store {
                 inverse,
                 bulk: None,
                 changed: false,
+                selected: vec![],
             };
             let views =
                 self.prepare_views(&receipt, context.map(|v| (v.view, &v.selection_after)))?;
@@ -1043,6 +1053,7 @@ impl Store {
                 inverse: vec![],
                 bulk: None,
                 changed: false,
+                selected: vec![],
             });
         }
         let mut body = (*s.body).clone();
@@ -1134,6 +1145,7 @@ impl Store {
                     inverse: vec![],
                     bulk: None,
                     changed: false,
+                    selected: vec![],
                 });
             };
             store.commit_with_selection(
@@ -1184,6 +1196,7 @@ impl Store {
                 inverse: vec![],
                 bulk: None,
                 changed: false,
+                selected: vec![],
             });
         };
         self.commit_prepared(
@@ -1250,9 +1263,14 @@ impl Store {
             inverse: inverse.clone(),
             bulk: map.clone(),
             changed: true,
+            selected: vec![],
         };
         let views = self.prepare_views(&preview, selection)?;
         let before_selection = selection.map(|(id, _)| d.views[&id].selection.clone());
+        let selected = match &before_selection {
+            Some(set) if map.is_none() => covered(set).collect(),
+            _ => vec![],
+        };
         let field = merged_field(d, &s, &body, &forward, context).filter(|(_, _, extra)| {
             *extra <= self.budget.document.saturating_sub(doc_charge + charge)
                 && *extra <= self.budget.process.saturating_sub(process_charge + charge)
@@ -1330,6 +1348,7 @@ impl Store {
             inverse,
             bulk: map,
             changed: true,
+            selected,
         };
         self.observer.pending_content = Some(receipt.clone());
         Ok(receipt)
@@ -1380,6 +1399,22 @@ impl Store {
             token,
             body,
         };
+        let selected = match &entry.selection_before {
+            Some(set) if entry.bulk.is_none() && redo => covered(set).collect(),
+            Some(set) if entry.bulk.is_none() => {
+                // Where those ranges are in the text that the edit made.
+                let at = |at, affinity| {
+                    crate::anchors::mapped(&entry.forward, at, affinity)
+                        .ok_or(Error::InvalidBoundary)
+                };
+                let there = covered(set).map(|range| {
+                    Ok(at(range.start, crate::Affinity::Before)?
+                        ..at(range.end, crate::Affinity::After)?)
+                });
+                there.collect::<Result<_, Error>>()?
+            }
+            _ => vec![],
+        };
         let receipt = Receipt {
             history_group: Some(entry.group),
             snapshot: next.clone(),
@@ -1392,6 +1427,7 @@ impl Store {
                 .as_ref()
                 .map(|m| if redo { m.clone() } else { m.inverse() }),
             changed: true,
+            selected,
         };
         // Bulk history uses its own map. Serialization-only history keeps every
         // current position because it has no edits in logical source coordinates.

@@ -1,6 +1,6 @@
 //! What a view remembers about its display, while the text below it changes.
 use super::*;
-use crate::editor_owner::NativeView;
+use crate::editor_owner::{NativeView, Rewrite};
 use std::rc::Rc;
 
 fn caret(at: usize) -> ExternalSelections {
@@ -29,6 +29,13 @@ fn beside(raw: &str, at: usize, test: impl FnOnce(&Rc<NativeView>, &ModeGate, &R
 
 /// A change in the other view, which the rich one follows.
 fn elsewhere(source: &NativeView, owner: &RichOwner, range: Range<usize>, text: &str) {
+    unseen(source, range, text);
+    owner.refresh_external().unwrap();
+    owner.settle();
+}
+
+/// The same before the rich view hears of it.
+fn unseen(source: &NativeView, range: Range<usize>, text: &str) {
     let now = source.snapshot().unwrap();
     source
         .edit_scoped(
@@ -39,8 +46,6 @@ fn elsewhere(source: &NativeView, owner: &RichOwner, range: Range<usize>, text: 
             InputKind::Structural,
         )
         .unwrap();
-    owner.refresh_external().unwrap();
-    owner.settle();
 }
 
 fn shown(gate: &ModeGate) -> String {
@@ -139,6 +144,121 @@ fn a_row_open_as_source_is_never_exchanged_for_another_one() {
     }
 }
 
+/// C01. Another view takes the row away. What is in front of it stays as it was,
+/// and the next row begins at the same byte: that one was never opened.
+#[test]
+fn a_row_that_goes_in_another_view_leaves_its_source_to_no_other_one() {
+    let raw = "|H|K|\n|-|-|\n|a|b|\n|c|d|";
+    let typed = "|H|K|\n|-|-|\n|c\\||d|";
+    // The line with the break behind it or in front of it, the same seen one
+    // character further, and the row with another one written over it.
+    let gone = [(12..18, ""), (11..17, ""), (13..19, ""), (10..16, "")];
+    let over = [(12..17, "|c|d|"), (13..16, "c|d"), (12..18, "|c|d|\n")];
+    for (range, text) in gone.into_iter().chain(over) {
+        beside(raw, 13, |source, gate, owner| {
+            gate.edit_row_source().unwrap();
+            assert_eq!(shown(gate), "|a|b|");
+            if text == "c|d" {
+                // All of the row was selected, and only the difference written.
+                let now = source.snapshot().unwrap();
+                let all = ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(12, 17)],
+                };
+                source.select(now.revision, now.view_epoch, all).unwrap();
+            }
+            elsewhere(source, owner, range.clone(), text);
+            assert_eq!(owner.projection.borrow().opened, Opened::Nothing);
+            assert!(!owner.in_row(), "{range:?} {text:?}");
+            // In a cell a bar is text.
+            let current = owner.current().unwrap();
+            owner.select_source(&current, Caret::at(14)).unwrap();
+            owner.settle();
+            assert_eq!(shown(gate), "c");
+            let composed = false;
+            assert!(owner.input(InputEvent::Text {
+                text: "|",
+                composed
+            }));
+            owner.input(InputEvent::Done);
+            let now = source.snapshot().unwrap().rope.to_string();
+            let rest = if text.is_empty() { "" } else { "\n|c|d|" };
+            assert_eq!(now, format!("{typed}{rest}"), "{range:?} {text:?}");
+        });
+    }
+}
+
+/// C01. Several edits can be there before the view hears of the first. Each one
+/// says where the row went.
+#[test]
+fn a_row_open_as_source_is_followed_through_every_edit_that_was_missed() {
+    let raw = "|H|K|\n|-|-|\n|a|b|\n|a|b|\n|a|b|";
+    let second = 18..23;
+    for (edits, open) in [
+        // The one above it goes: three equal rows, and it is the first of two.
+        (vec![(12..18, "")], Some(12)),
+        (vec![(12..18, ""), (0..0, "甲\n\n")], Some(17)),
+        (vec![(20..21, "x"), (12..18, "")], Some(12)),
+        (vec![(23..29, ""), (18..18, "|x|y|\n")], Some(24)),
+        // It goes itself, and another one comes.
+        (vec![(18..24, "")], None),
+        (vec![(18..24, ""), (18..18, "|a|b|\n")], None),
+        (vec![(12..18, ""), (12..18, "")], None),
+        // Two halves of it are no row, and neither is one with more behind it.
+        (vec![(20..20, "\n")], None),
+        (vec![(23..23, "|x|y|")], None),
+        (vec![(23..24, "")], None),
+        (vec![(17..18, "")], None),
+    ] {
+        beside(raw, second.start + 1, |source, gate, owner| {
+            gate.edit_row_source().unwrap();
+            for (range, text) in &edits {
+                unseen(source, range.clone(), text);
+            }
+            owner.refresh_external().unwrap();
+            owner.settle();
+            let opened = owner.projection.borrow().opened;
+            let wanted = open.map_or(Opened::Nothing, Opened::Row);
+            assert_eq!(opened, wanted, "{edits:?}");
+            assert_eq!(owner.in_row(), open.is_some(), "{edits:?}");
+        });
+    }
+}
+
+/// C01. Whatever the user writes in the opened row belongs to it, and also what
+/// is taken back.
+#[test]
+fn a_row_stays_open_while_its_own_user_writes_all_of_it_anew() {
+    let raw = "|H|K|\n|-|-|\n|a|b|\n|c|d|";
+    beside(raw, 13, |source, gate, owner| {
+        gate.edit_row_source().unwrap();
+        let type_over = |from: usize, to: usize, text: &str| {
+            let current = owner.current().unwrap();
+            let all = Caret {
+                anchor: from,
+                head: to,
+            };
+            owner.select_source(&current, all).unwrap();
+            let composed = false;
+            assert!(owner.input(InputEvent::Text { text, composed }));
+            owner.input(InputEvent::Done);
+        };
+        type_over(12, 17, "|x|y|");
+        assert_eq!(shown(gate), "|x|y|", "{}", gate.status.get());
+        type_over(12, 12, "|");
+        assert_eq!(shown(gate), "||x|y|");
+        type_over(18, 18, "z");
+        assert_eq!(shown(gate), "||x|y|z");
+        for text in ["||x|y|", "|x|y|", "|a|b|"] {
+            owner.history(true);
+            owner.settle();
+            assert_eq!(shown(gate), text, "{}", gate.status.get());
+            assert!(owner.in_row());
+        }
+        assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
+    });
+}
+
 /// C01. An image that was opened by hand is held in the same way.
 #[test]
 fn an_image_open_as_source_moves_along_with_the_text_above_it() {
@@ -157,20 +277,37 @@ fn an_image_open_as_source_moves_along_with_the_text_above_it() {
         assert_eq!(shown(gate), "![a](b.png)", "{}", gate.status.get());
         elsewhere(source, owner, 0..6, "é");
         assert_eq!(shown(gate), "![a](b.png)", "{}", gate.status.get());
-        // Without it nothing is open any more, once the caret is elsewhere.
-        elsewhere(source, owner, 4..4 + "![a](b.png)".len(), "字");
-        owner
-            .select_source(&owner.current().unwrap(), Caret::at(0))
-            .unwrap();
-        owner.settle();
+        // Another one that is written over it is not open.
+        elsewhere(source, owner, 4..4 + "![a](b.png)".len(), "![c](d.png)");
         assert_eq!(owner.projection.borrow().opened, Opened::Nothing);
+        assert_ne!(shown(gate), "![c](d.png)");
+    });
+    // The next one comes to the same byte.
+    let raw = "甲\n\n![a](b.png)\n\n![c](d.png)\n\n末";
+    beside(raw, 0, |source, gate, owner| {
+        owner.engage();
+        let state = gate.session().state();
+        let pos = owner.projection.borrow().rich_position(at).unwrap();
+        let mut tr = state.tr();
+        tr.set_selection(NodeSelection::create(state.doc(), pos));
+        gate.session().dispatch(tr).unwrap();
+        assert!(owner.open_image(), "{}", gate.status.get());
+        elsewhere(source, owner, at..at + "![a](b.png)\n\n".len(), "");
+        assert_eq!(owner.projection.borrow().opened, Opened::Nothing);
+        assert_ne!(shown(gate), "![c](d.png)");
     });
 }
 
 const SEEDS: u64 = 40;
 
-/// The lines that are open as source because the user asked for them.
-fn opened(owner: &RichOwner) -> Option<(Range<usize>, String)> {
+/// A row or an image that is open because the user asked for it, and where the
+/// line begins that it is in.
+struct Open {
+    top: usize,
+    line: Range<usize>,
+}
+
+fn opened(owner: &RichOwner) -> Option<Open> {
     let p = owner.projection.borrow();
     let focus = p.focused()?;
     let open = match (p.opened, &focus.place) {
@@ -189,16 +326,45 @@ fn opened(owner: &RichOwner) -> Option<(Range<usize>, String)> {
         }
         _ => return None,
     };
-    let line = line_start(&p.source, open.start)..open.end;
-    let text = p.source[line.clone()].to_owned();
-    Some((line, text))
+    Some(Open {
+        top: line_start(&p.source, open.start),
+        line: open,
+    })
 }
 
-/// C01. Whatever the other view, undo and redo change around it, what is open is
-/// still the row or image that was opened, or it is closed.
+/// A name for each byte of a text, which stays with it through every edit.
+struct Names {
+    now: Vec<u32>,
+    last: u32,
+    /// Undo and Redo bring the same bytes back.
+    states: HashMap<StateToken, Vec<u32>>,
+}
+
+impl Names {
+    fn write(&mut self, range: Range<usize>, len: usize) {
+        let first = self.last + 1;
+        self.last += len as u32;
+        self.now.splice(range, first..=self.last);
+    }
+
+    /// The first and the last byte of what is open, and the breaks around it.
+    fn of(&self, open: &Open) -> [Option<u32>; 4] {
+        let Open { top, line } = open;
+        let places = [
+            Some(line.start),
+            line.end.checked_sub(1),
+            top.checked_sub(1),
+            Some(line.end),
+        ];
+        places.map(|at| at.and_then(|at| self.now.get(at).copied()))
+    }
+}
+
+/// C01. Whatever the other view, undo and redo change, what is open is still the
+/// row or image that was opened, or it is closed.
 #[test]
 fn what_is_open_as_source_is_itself_after_any_change_or_closed() {
-    const TEXT: &str = "甲乙\n\n|表|é|\n|-|-|\n|丙|丁|\n|戊😀|己|\n\n![图](b.png)\n\n> |庚|辛|\n> |-|-|\n> |壬|癸|\n\n末";
+    const TEXT: &str = "甲乙\n\n|表|é|\n|-|-|\n|丙|丁|\n|丙|丁|\n|戊😀|己|\n\n![图](b.png)\n\n> |庚|辛|\n> |-|-|\n> |壬|癸|\n\n末";
     const WORDS: [&str; 10] = [
         "",
         "字",
@@ -222,18 +388,27 @@ fn what_is_open_as_source_is_itself_after_any_change_or_closed() {
                 (state % of as u64) as usize
             };
             let text = || source.snapshot().unwrap().rope.to_string();
+            let token = || source.body_snapshot().unwrap().token;
+            let revision = || source.snapshot().unwrap().revision;
+            let mut names = Names {
+                now: (0..TEXT.len() as u32).collect(),
+                last: TEXT.len() as u32,
+                states: HashMap::new(),
+            };
+            names.states.insert(token(), names.now.clone());
             for step in 0..30 {
-                let (old, open) = (text(), opened(owner));
+                let (old, open, before) = (text(), opened(owner), revision());
+                let was = open.map(|open| names.of(&open));
                 let mut places: Vec<_> = old.char_indices().map(|(at, _)| at).collect();
                 places.push(old.len());
                 let at = pick(places.len());
-                let around = match pick(12) {
+                let kind = pick(13);
+                match kind {
                     0 | 1 => {
                         let current = owner.current().unwrap();
                         let _ = owner.select_source(&current, Caret::at(places[at]));
                         owner.settle();
                         let _ = gate.edit_row_source();
-                        false
                     }
                     2 => {
                         owner.plain();
@@ -250,25 +425,40 @@ fn what_is_open_as_source_is_itself_after_any_change_or_closed() {
                             assert!(owner.open_image(), "{}", gate.status.get());
                         }
                         owner.settle();
-                        false
                     }
-                    kind @ 3..=6 => {
-                        let to = (at + pick(if kind == 3 { 30 } else { 3 })).min(places.len() - 1);
-                        let word = WORDS[pick(WORDS.len())];
-                        elsewhere(source, owner, places[at]..places[to], word);
-                        true
-                    }
-                    kind @ 7..=9 => {
-                        owner.history(kind != 9);
+                    3..=7 => {
+                        // Up to three edits at once, also of whole lines.
+                        for _ in 0..1 + pick(3) * usize::from(kind == 7) {
+                            let old = text();
+                            let mut places: Vec<_> = old.char_indices().map(|(at, _)| at).collect();
+                            places.push(old.len());
+                            let at = pick(places.len());
+                            let to =
+                                (at + pick(if kind == 3 { 30 } else { 3 })).min(places.len() - 1);
+                            let mut range = places[at]..places[to];
+                            if kind == 6 {
+                                let line = line_start(&old, range.start);
+                                range = line..(line_end(&old, line) + 1).min(old.len());
+                            }
+                            let word = WORDS[pick(WORDS.len())];
+                            unseen(source, range.clone(), word);
+                            if old[range.clone()] != *word {
+                                names.write(range, word.len());
+                            }
+                            names.states.insert(token(), names.now.clone());
+                        }
+                        owner.refresh_external().unwrap();
                         owner.settle();
-                        true
                     }
-                    10 => {
+                    8..=10 => {
+                        owner.history(kind != 10);
+                        owner.settle();
+                    }
+                    11 => {
                         press(
                             owner,
                             ["Backspace", "Delete", "Enter", "ArrowLeft"][pick(4)],
                         );
-                        false
                     }
                     _ => {
                         let text = WORDS[1 + pick(6)];
@@ -279,35 +469,40 @@ fn what_is_open_as_source_is_itself_after_any_change_or_closed() {
                             let _ = gate.session().dispatch(tr);
                         }
                         owner.input(InputEvent::Done);
-                        false
                     }
-                };
+                }
                 let (new, now) = (text(), opened(owner));
                 assert_eq!(owner.projection.borrow().source, new);
-                let (Some((was, row)), true) = (open, around) else {
+                match names.states.get(&token()) {
+                    Some(known) => names.now = known.clone(),
+                    None => {
+                        for made in before..revision() {
+                            let steps = source.rewrites(made, made + 1).unwrap();
+                            let [Rewrite::Edits { edits, .. }] = &steps[..] else {
+                                panic!("one edit")
+                            };
+                            for (range, len) in edits.iter().rev() {
+                                names.write(range.clone(), *len);
+                            }
+                        }
+                        names.states.insert(token(), names.now.clone());
+                    }
+                }
+                assert_eq!(names.now.len(), new.len());
+                let (Some(was), 3..=10) = (was, kind) else {
                     continue;
                 };
-                // What differs is above the lines or below them.
-                let front = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b);
-                let front = front.count();
-                let ends = old.bytes().rev().zip(new.bytes().rev());
-                let behind = ends.take_while(|(a, b)| a == b).count();
-                let above = old.len() - behind.min(old.len() - front) < was.start;
-                if !above && front <= was.end {
-                    continue;
-                }
-                let Some((is, now)) = now else {
+                let Some(open) = now else {
                     closed += 1;
                     continue;
                 };
+                // Another view leaves the line both its ends. What this view takes
+                // back can be all of it, but it begins where it began.
+                let is = names.of(&open);
+                let itself = is[..2] == was[..2];
+                let back = kind >= 8 && (is[0] == was[0] || is[2] == was[2]);
+                assert!(itself || back, "{seed}/{step} {old:?} {new:?}");
                 kept += 1;
-                assert_eq!(now, row, "{seed}/{step} {old:?} {new:?}");
-                let from = if above {
-                    was.start + new.len() - old.len()
-                } else {
-                    was.start
-                };
-                assert_eq!(is.start, from, "{seed}/{step} {old:?} {new:?}");
             }
         });
     }

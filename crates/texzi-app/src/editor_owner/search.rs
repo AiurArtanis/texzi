@@ -74,6 +74,7 @@ impl NativeView {
         tracked.push(Rc::downgrade(&scope));
         Ok(scope)
     }
+    /// Every edit that the Store takes comes by here.
     pub(super) fn advance_search_scopes(&self, receipt: &doc::Receipt) {
         if !receipt.changed {
             return;
@@ -86,6 +87,7 @@ impl NativeView {
                 false
             }
         });
+        self.note_rewrite(receipt);
     }
     pub(crate) fn find_select(&self, revision: u64, ranges: &[Range<usize>]) -> Result<(), String> {
         if ranges.is_empty() {

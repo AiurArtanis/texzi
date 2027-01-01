@@ -328,3 +328,53 @@ fn passive_selection_snap_is_explicit_and_noop_mode_is_not_content() {
     assert_eq!(st.snapshot(s.doc).unwrap().revision, revision);
     assert_eq!(st.history_depth(s.doc).unwrap(), depth);
 }
+
+/// An edit can name only what differs. Whoever follows the text has to hear that
+/// all of the selection was written over, and the same when that is taken back.
+#[test]
+fn a_receipt_names_what_was_selected_where_the_edit_was_made() {
+    let (mut st, s, a, b) = setup("甲 |a|b| 乙");
+    let select = |st: &mut Store, view: ViewId, from: usize, to: usize| {
+        let epoch = st.view(view).unwrap().epoch;
+        let now = st.snapshot(s.doc).unwrap();
+        let mut set = SelectionSet::caret(&now, from);
+        set.selections[0].head.position = SourceByte::at(&now, to);
+        st.set_selection(view, epoch, set).unwrap()
+    };
+    let row = select(&mut st, a.id, 9, 4);
+    let only = vec![(5..8, "xx|y".to_owned())];
+    let plan = st
+        .plan_view_edits(
+            a.id,
+            s.revision,
+            row.epoch,
+            only,
+            vec![(10, 10)],
+            0,
+            InputKind::Paste,
+            0,
+        )
+        .unwrap();
+    let done = st.submit_view(plan).unwrap();
+    assert_eq!(done.snapshot.body.source().to_string(), "甲 |xx|y| 乙");
+    assert_eq!(
+        (done.forward[0].range.clone(), done.selected),
+        (5..8, vec![4..9])
+    );
+    // Undo and Redo from the other view, with another selection by then.
+    let other = select(&mut st, b.id, 0, 3);
+    let undone = st.undo_view(b.id, other.epoch).unwrap();
+    assert_eq!(
+        (undone.forward[0].range.clone(), undone.selected),
+        (5..9, vec![4..10])
+    );
+    let other = select(&mut st, b.id, 0, 3);
+    let again = st.redo_view(b.id, other.epoch).unwrap();
+    assert_eq!(
+        (again.forward[0].range.clone(), again.selected),
+        (5..8, vec![4..9])
+    );
+    // A caret covers nothing.
+    let plain = type_text(&mut st, a.id, "z", 0);
+    assert!(plain.changed && plain.selected.is_empty());
+}

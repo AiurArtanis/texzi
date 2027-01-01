@@ -5,7 +5,10 @@ use super::{
     mode_selection,
     prepared::{self, Unfinished},
 };
-use crate::rich_projection::Block;
+use crate::{
+    editor_owner::{Rewrite, Rewritten},
+    rich_projection::Block,
+};
 use nsh_base::rich_editor::{
     extensions::clear_document::PREVENT_CLEAR_DOCUMENT,
     model::{Fragment, Mark, Node, Slice, marks_kept_on_split},
@@ -313,10 +316,17 @@ impl RichOwner {
         };
         let (projected, update) = {
             let p = self.projection.borrow();
-            p.note_selected(&current.selections);
             let source = plan.apply(&p.source);
             let notes = moved_notes(&p.literal_footnotes, &plan.edits);
             let mut projected = p.follow(source, notes, None)?;
+            let steps = [Rewrite::new(&plan.edits, &current.selections)];
+            projected.keep_places(
+                &p,
+                Some(Rewritten {
+                    steps: &steps,
+                    own: true,
+                }),
+            );
             projected.carry_generated_spaces(&p, &plan.edits);
             let marks = (kind == texzi_document::InputKind::Structural)
                 .then(|| self.marks_for_new_text(&old))

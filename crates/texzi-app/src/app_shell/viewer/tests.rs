@@ -714,6 +714,105 @@ fn a_new_diagram_never_shows_the_picture_of_the_one_before_it() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// C11. In one step there is no moment without a diagram, and the two begin and
+/// end alike. The other view wrote over all of it, or over all between its
+/// fences, as it was pasted or cut down to what differs.
+#[test]
+fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
+    use nsh_base::editor::ExternalSelections;
+    const GOOD: &str = "~~~mermaid\nflowchart LR\n A --> B\n~~~";
+    const WRONG: &str = "~~~mermaid\nflowchart LR\n C -->[\n~~~";
+    /// What is written, what was selected there, whether it is the same diagram.
+    type Step = (&'static str, &'static str, &'static str, bool);
+    const STEPS: [Step; 5] = [
+        (GOOD, WRONG, "", false),
+        ("A --> B", "C -->[", GOOD, false),
+        ("flowchart LR\n A --> B", "flowchart LR\n C -->[", "", false),
+        ("A --> B", "C -->[", "flowchart LR\n A --> B", false),
+        ("A --> B", "C -->[", "A --> B", true),
+    ];
+    let root = sample_dir();
+    let path = root.join("over.md");
+    for (from, to, selected, same) in STEPS {
+        fs::write(&path, format!("前文\n\n{GOOD}\n\n后文")).unwrap();
+        mounted(path.clone(), true, false, |core, s, _| {
+            until_picture(core);
+            let doc = inspect(core, move || s.current().unwrap());
+            let invalid = inspect(core, || tr("viewer.invalid"));
+            // Whether the picture is there when the card says what is wrong.
+            let watch = |core: &mut TestCore| {
+                let (mut kept, mut said) = (false, false);
+                let start = Instant::now();
+                while !said && start.elapsed() < Duration::from_secs(5) {
+                    settle_layout(core, |item| match item {
+                        MountItem::ViewProps { props, .. }
+                            if props.test_id.as_deref() == Some("texzi.mermaid.kept") =>
+                        {
+                            kept = true;
+                        }
+                        MountItem::Text { text, .. } if text.text.contains(invalid) => said = true,
+                        _ => {}
+                    });
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert!(said, "{from:?} {selected:?}");
+                kept
+            };
+            let d = doc.clone();
+            inspect(core, move || {
+                let source = d.source.sibling_source().unwrap();
+                let now = source.snapshot().unwrap();
+                let text = now.rope.to_string();
+                let place = |part: &str| {
+                    let at = text.find(part).unwrap();
+                    at..at + part.len()
+                };
+                let all = place(selected);
+                let now = source
+                    .select(
+                        now.revision,
+                        now.view_epoch,
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(all.start, all.end)],
+                        },
+                    )
+                    .unwrap();
+                let at = place(from);
+                let after = ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(at.start + to.len(), at.start + to.len())],
+                };
+                let kind = texzi_document::InputKind::Paste;
+                source
+                    .edit_scoped(
+                        now.revision,
+                        now.view_epoch,
+                        vec![(at, to.into())],
+                        after,
+                        kind,
+                    )
+                    .unwrap();
+                source.notify();
+            });
+            assert_eq!(watch(core), same, "{from:?} {selected:?}");
+            // Taken back, and written again, by the view that did not write it.
+            for undo in [true, false] {
+                let d = doc.clone();
+                inspect(core, move || d.gate.shell_history(undo).unwrap());
+                if undo {
+                    until_picture(core);
+                }
+            }
+            assert_eq!(watch(core), same, "again {from:?} {selected:?}");
+            let d = doc.clone();
+            let expected = format!("前文\n\n{WRONG}\n\n后文");
+            inspect(core, move || assert_eq!(d.source.text().unwrap(), expected));
+        });
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn all_nine_documented_fences_mount_offline_without_changing_source() {
     let root = sample_dir();

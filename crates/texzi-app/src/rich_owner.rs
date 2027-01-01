@@ -42,7 +42,7 @@ mod source_handoff;
 mod structure;
 mod tags;
 use crate::{
-    editor_owner::{CursorFeedback, NativeView},
+    editor_owner::{CursorFeedback, NativeView, Rewrite, Rewritten},
     markdown_adapter::InputBasis,
     rich_links::{self, LinkTarget},
     rich_projection::{FrontmatterField, Projection, manager},
@@ -408,10 +408,19 @@ impl RichOwner {
         } else {
             None
         };
-        let (projected, selection) = if let Some(pair) = local {
-            pair
+        // What another view wrote. Without its edits nothing stays open here.
+        let steps = self
+            .native
+            .rewrites(self.revision.get_untracked(), current.revision);
+        let by = steps
+            .as_deref()
+            .map(|steps| Rewritten { steps, own: false });
+        let (projected, selection) = if let Some((mut p, selection)) = local {
+            p.keep_places(&self.projection.borrow(), by);
+            (p, selection)
         } else {
             let mut p = self.projection.borrow().follow(source, notes, pending)?;
+            p.keep_places(&self.projection.borrow(), by);
             p.generated_spaces = spaces;
             if let &[(anchor, head)] = current.selections.ranges.as_slice() {
                 self.place(&mut p, anchor, head, &[]);
@@ -815,8 +824,14 @@ impl RichOwner {
                 applied.push(conversion);
             }
             projected.carry_generated_spaces(&p, &edits);
-            p.note_selected(&current.selections);
-            projected.keep_places(&p);
+            let steps = [Rewrite::new(&edits, &current.selections)];
+            projected.keep_places(
+                &p,
+                Some(Rewritten {
+                    steps: &steps,
+                    own: true,
+                }),
+            );
             let input_caret = edited_caret(&projected, &next, &edits, self.engaged());
             let mut after = source_selection(&projected, next.selection(), |pos| {
                 input_caret.or_else(|| projected.source_position(pos))
@@ -1175,12 +1190,17 @@ impl RichOwner {
                     return;
                 }
                 let state = self.session.state();
+                let steps = self
+                    .native
+                    .rewrites(self.revision.get_untracked(), u.snapshot.revision);
+                let by = steps.as_deref().map(|steps| Rewritten { steps, own: true });
                 let followed = self.projection.borrow().follow(
                     u.snapshot.rope.to_string(),
                     self.history_literal_notes(),
                     self.native.pending_break(u.snapshot.revision),
                 );
                 match followed.and_then(|mut p| {
+                    p.keep_places(&self.projection.borrow(), by);
                     p.generated_spaces = self.native.generated_heading_spaces(u.snapshot.revision);
                     if let &[(anchor, head)] = u.snapshot.selections.ranges.as_slice() {
                         self.place(&mut p, anchor, head, &self.recorded_rows());
