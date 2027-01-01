@@ -439,7 +439,8 @@ attribute nothing changes. Check
 What an input method composes goes where it was begun. Until it is done, a
 press, a drag, a long press, dropped text, a block handle and a check box
 change neither the selection nor the document (`Rv::pointer_rests`), and a
-gesture that was under way when it began is dropped. The press still keeps the
-focus. Before, a press in another paragraph moved the caret, and the committed
-text went there. Check
-`composing::a_press_while_an_input_method_composes_moves_nothing`.
+gesture that was under way when it began is dropped, with the line that showed
+where a dragged row or column would go. The press still keeps the focus. Before,
+a press in another paragraph moved the caret, and the committed text went there.
+Check `composing::a_press_while_an_input_method_composes_moves_nothing` and
+`composing::a_table_drag_that_an_input_method_ends_leaves_no_line_behind`.

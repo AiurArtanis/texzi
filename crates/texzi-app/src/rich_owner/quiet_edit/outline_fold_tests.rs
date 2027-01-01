@@ -34,6 +34,9 @@ mod table_group_move;
 mod wiki_picture_tests;
 mod wiki_transfer;
 
+/// The line that shows where a dragged row or column goes.
+const DROP_INK: nsh_core::Color = nsh_core::Color(0x13abcdff);
+
 type Sources = (Rc<NativeView>, [Rc<ModeGate>; 2]);
 type Action = Box<dyn FnOnce(&Sources)>;
 thread_local! {
@@ -79,6 +82,10 @@ fn FoldWorkbench() -> impl IntoElement {
             )])
             .into(),
         );
+        let ink = nsh_core::PropertyValue::Color(Some(DROP_INK));
+        let ink =
+            nsh_core::element::Style::default().with(nsh_core::StyleKey::BackgroundColor, ink);
+        styles.table_drop_indicator = Some(ink.into());
         view().label(label).flex_1().min_w(px(0.)).child(
             rich_editor()
                 .classes(|| {
@@ -137,6 +144,7 @@ struct Mounted {
     live_text: BTreeSet<u32>,
     peak_text: usize,
     multi_boxes: BTreeMap<u32, String>,
+    drop_lines: BTreeSet<u32>,
     parents: BTreeMap<u32, u32>,
     inputs: Vec<u32>,
     content: BTreeSet<u32>,
@@ -225,6 +233,7 @@ impl Mounted {
             live_text: Default::default(),
             peak_text: 0,
             multi_boxes: Default::default(),
+            drop_lines: Default::default(),
             parents: Default::default(),
             inputs: vec![],
             content: BTreeSet::new(),
@@ -288,6 +297,7 @@ impl Mounted {
                         }
                         MountItem::Remove { id } => {
                             self.parents.remove(&id);
+                            self.drop_lines.remove(&id);
                         }
                         MountItem::Delete { id } => {
                             self.parents.remove(&id);
@@ -295,6 +305,7 @@ impl Mounted {
                             self.cursors.remove(&id);
                             self.live_text.remove(&id);
                             self.multi_boxes.remove(&id);
+                            self.drop_lines.remove(&id);
                             self.content.remove(&id);
                         }
                         MountItem::Create {
@@ -314,6 +325,9 @@ impl Mounted {
                         } => self.last_clip = Some((item.text, item.html.unwrap_or_default())),
                         MountItem::ViewStyle { id, style } => {
                             self.cursors.insert(id, style.cursor);
+                            if style.background_color == DROP_INK {
+                                self.drop_lines.insert(id);
+                            }
                         }
                         MountItem::Command {
                             id,

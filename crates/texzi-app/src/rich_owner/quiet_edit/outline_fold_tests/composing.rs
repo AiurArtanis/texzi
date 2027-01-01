@@ -162,3 +162,95 @@ fn a_press_while_an_input_method_composes_moves_nothing() {
         }
     }
 }
+
+/// N03. A row or a column that is dragged shows a line where it would go. An
+/// input method that begins ends the drag, and the line goes with it.
+#[test]
+fn a_table_drag_that_an_input_method_ends_leaves_no_line_behind() {
+    use crate::{
+        rich_projection::table_alignment::tests::rectangle, table_controls::cell_position,
+    };
+    const TABLE: &str = "邻\n\n| a | b |\n|---|---|\n| c | d |\n| e | f |\n";
+    for column in [false, true] {
+        with_doc(TABLE, |w| {
+            let sink = w.left_sink();
+            w.event(sink, EventKind::Focus, EventPayload::None);
+            let session = w.sessions()[0].clone();
+            let (line, moved) = if column {
+                (
+                    [1, 0, 0, 2, 0],
+                    "邻\n\n| b | a |\n|---|---|\n| d | c |\n| f | e |\n",
+                )
+            } else {
+                (
+                    [1, 1, 0, 1, 1],
+                    "邻\n\n| a | b |\n|---|---|\n| e | f |\n| c | d |\n",
+                )
+            };
+            for composed in [true, false] {
+                w.action(move |(_, gates)| {
+                    let session = gates[0].session();
+                    let state = session.state();
+                    let mut tr = state.tr();
+                    tr.set_selection(rectangle(&state, &serde_json::json!(line)));
+                    session.dispatch(tr).unwrap();
+                });
+                let doc = session.state().doc().clone();
+                let table = doc.child(0).node_size();
+                let grid = session.table_viewport(table);
+                let grid = grid.or_else(|| session.node_rect(table)).unwrap();
+                let cell = |row, col| {
+                    let at = cell_position(&doc, 1, row, col).unwrap() - 2;
+                    session.node_rect(at).unwrap()
+                };
+                let grip = |row, col| {
+                    let cell = cell(row, col);
+                    let middle = cell.size * 0.5;
+                    match column {
+                        true => Point::new(cell.origin.x + middle.width, grid.origin.y),
+                        false => Point::new(grid.origin.x, cell.origin.y + middle.height),
+                    }
+                };
+                let (from, to) = match column {
+                    true => (grip(0, 0), grip(0, 1)),
+                    false => (grip(1, 0), grip(2, 0)),
+                };
+                let content = *w.content.iter().find(|&&id| w.left(id)).unwrap();
+                let mut mouse = MouseEvent::default();
+                (mouse.position, mouse.page_position) = (from, from);
+                w.event(content, EventKind::MouseMove, EventPayload::Mouse(mouse));
+                let press = PressEvent {
+                    position: from,
+                    page_position: from,
+                    clicks: 1,
+                    ..Default::default()
+                };
+                w.event(content, EventKind::PressDown, EventPayload::Press(press));
+                session.drag_to(to);
+                w.settle();
+                assert_eq!(w.drop_lines.len(), 1, "column {column}");
+                if composed {
+                    compose(w, true, "zhong");
+                    input(w, "zhong");
+                    assert!(w.drop_lines.is_empty(), "column {column}");
+                }
+                // The pointer goes on all the same, and comes up.
+                session.drag_to(from);
+                session.drag_to(to);
+                w.settle();
+                assert_eq!(w.drop_lines.is_empty(), composed, "column {column}");
+                session.end_drag();
+                w.settle();
+                assert!(w.drop_lines.is_empty());
+                if composed {
+                    input(w, "");
+                    compose(w, false, "");
+                    assert_eq!(text(w), TABLE);
+                }
+            }
+            assert_eq!(text(w), moved);
+            w.undo();
+            assert_eq!(text(w), TABLE);
+        });
+    }
+}
