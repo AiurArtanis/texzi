@@ -424,6 +424,84 @@ fn an_image_and_a_diagram_that_went_are_not_the_ones_in_the_same_text() {
     });
 }
 
+/// C11. A view hears of each edit, or of several at once. Each one is judged by
+/// the text that it was made in, so both ways end with the same diagram or with
+/// another one.
+#[test]
+fn a_diagram_is_the_same_one_however_many_edits_come_at_once() {
+    let raw = "甲\n\n~~~mermaid\nflowchart LR\n A --> B\n~~~\n\n末";
+    // By bytes of the block. All words of it are written over in two parts.
+    let (code, arrow) = (11..24, 24..32);
+    let mut cases = Vec::new();
+    for (at, text, same) in [
+        // Blanks behind the code, in front of it, between its lines, and in
+        // front of the fence.
+        (32, " ", false),
+        (32, "\n\n", false),
+        (33, "\n", false),
+        (33, "  ", false),
+        (11, " ", false),
+        (10, "\n", false),
+        (24, " ", false),
+        // A word that stays.
+        (32, " x", true),
+        (33, "x\n", true),
+        (11, "x ", true),
+        (10, "\nx", true),
+        (24, "x\n", true),
+        // The fences are no code, whatever they say.
+        (10, " x", false),
+        (33, "~", false),
+    ] {
+        let start = |from: usize| from + if from >= at { text.len() } else { 0 };
+        let end = |to: usize| to + if to > at { text.len() } else { 0 };
+        let all = vec![
+            (start(code.start)..end(code.end), "flowchart TD\n"),
+            (start(arrow.start)..end(arrow.end), " C -->["),
+        ];
+        cases.push((vec![vec![(at..at, text)], all], same));
+    }
+    let all = |by: usize| {
+        vec![
+            (code.start + by..code.end + by, "flowchart TD\n"),
+            (arrow.start + by..arrow.end + by, " C -->["),
+        ]
+    };
+    // A new first line comes letter by letter. A word comes and goes again.
+    let line = vec![vec![(10..10, "\n")], vec![(11..11, "x")], all(2)];
+    let word = vec![vec![(32..32, " x")], vec![(33..34, "")], all(0)];
+    cases.extend([(line, true), (word, false), (vec![all(0)], false)]);
+    for (steps, same) in cases {
+        for at_once in [false, true] {
+            beside(raw, 0, |source, _, owner| {
+                let id = || {
+                    let p = owner.projection.borrow();
+                    let end = p.source.rfind("\n\n末").unwrap();
+                    p.identity(&(5..end))
+                };
+                let before = id();
+                for edits in &steps {
+                    let edits = edits
+                        .iter()
+                        .map(|(at, text)| (at.start + 5..at.end + 5, (*text).to_owned()));
+                    let now = source.snapshot().unwrap();
+                    let (revision, epoch) = (now.revision, now.view_epoch);
+                    let kind = InputKind::Structural;
+                    source
+                        .edit_scoped(revision, epoch, edits.collect(), caret(0), kind)
+                        .unwrap();
+                    if !at_once {
+                        owner.refresh_external().unwrap();
+                        id();
+                    }
+                }
+                owner.refresh_external().unwrap();
+                assert_eq!(id() == before, same, "{steps:?} at once: {at_once}");
+            });
+        }
+    }
+}
+
 /// C01. Whatever the user writes in the opened row belongs to it, and also what
 /// is taken back.
 #[test]

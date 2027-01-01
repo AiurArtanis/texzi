@@ -20,8 +20,10 @@ pub(crate) enum Rewrite {
         edits: Vec<(Range<usize>, usize)>,
         /// What went, from the front. All that was selected where an edit was
         /// made is new, also where the edit itself only names what differs. Parts
-        /// with nothing but blanks between them are one.
-        gone: Vec<Range<usize>>,
+        /// with nothing but blanks between them are one. Each comes with the lines
+        /// of the text that is left beside it, from the start of the one in front
+        /// to the end of the one behind, because this text is not kept.
+        gone: Vec<(Range<usize>, Range<usize>)>,
     },
     /// Many places in one go, or blocks that changed places.
     Bulk(doc::BulkMap),
@@ -46,10 +48,26 @@ impl Rewrite {
     ) -> Self {
         let edits = edits.iter().map(|(at, text)| (at.clone(), text.len()));
         let selected = selections.ranges.iter().map(|&(a, h)| a.min(h)..a.max(h));
-        Self::edits(edits.collect(), selected, |gap| {
+        let blank = |gap: Range<usize>| {
             let gap = old.get(gap);
             gap.is_some_and(|text| text.chars().all(char::is_whitespace))
-        })
+        };
+        // They come in order, so that no line is looked through twice.
+        let (mut seen, mut lines) = (0, 0..0);
+        let beside = |part: &Range<usize>| {
+            let front = old.get(..part.start).unwrap_or_default();
+            let front = front.trim_end().len();
+            let line = old.get(seen..front).and_then(|text| text.rfind('\n'));
+            lines.start = line.map_or(lines.start, |at| seen + at + 1);
+            seen = front;
+            let behind = old.get(part.end..).unwrap_or_default().trim_start();
+            let at = old.len() - behind.len();
+            if lines.end < at {
+                lines.end = at + behind.find('\n').unwrap_or(behind.len());
+            }
+            lines.clone()
+        };
+        Self::edits(edits.collect(), selected, blank, beside)
     }
 
     fn of(receipt: &doc::Receipt) -> Option<Self> {
@@ -62,18 +80,35 @@ impl Rewrite {
         }
         let edits = receipt.forward.iter();
         let edits = edits.map(|d| (d.range.clone(), d.text.len()));
-        let old = receipt.previous_body.source();
+        let body = &receipt.previous_body;
+        let old = body.source();
         let selected = receipt.selected.iter().cloned();
-        Some(Self::edits(edits.collect(), selected, |gap| {
+        let blank = |gap: Range<usize>| {
             let gap = old.get_byte_slice(gap);
             gap.is_some_and(|text| text.chars().all(char::is_whitespace))
-        }))
+        };
+        let line = |at| {
+            let (line, _) = body.line_column(at).ok()?;
+            body.logical_line_bytes(line - 1)
+        };
+        let beside = |part: &Range<usize>| {
+            let mut front = old.chars_at(old.byte_to_char(part.start));
+            let front = std::iter::from_fn(|| front.prev());
+            let front = front.take_while(|ch| ch.is_whitespace());
+            let front = part.start - front.map(char::len_utf8).sum::<usize>();
+            let behind = old.chars_at(old.byte_to_char(part.end));
+            let behind = behind.take_while(|ch| ch.is_whitespace());
+            let behind = part.end + behind.map(char::len_utf8).sum::<usize>();
+            line(front).map_or(0, |line| line.start)..line(behind).map_or(0, |line| line.end)
+        };
+        Some(Self::edits(edits.collect(), selected, blank, beside))
     }
 
     fn edits(
         edits: Vec<(Range<usize>, usize)>,
         selected: impl Iterator<Item = Range<usize>>,
         blank: impl Fn(Range<usize>) -> bool,
+        mut beside: impl FnMut(&Range<usize>) -> Range<usize>,
     ) -> Self {
         let written = |all: &Range<usize>| {
             let first = edits.partition_point(|(range, _)| range.end <= all.start);
@@ -95,15 +130,23 @@ impl Rewrite {
                 _ => gone.push(part),
             }
         }
+        let gone = gone.into_iter().map(|part| {
+            let lines = beside(&part);
+            (part, lines)
+        });
+        let gone = gone.collect();
         Self::Edits { edits, gone }
     }
 
     /// Where a part of the text is afterwards, and whether some of it is new.
     /// `None` if one of its ends went, or if it was written over as a whole.
     fn followed(&self, part: &Range<usize>) -> Option<(Range<usize>, bool)> {
-        let Self::Edits { edits, .. } = self else {
-            let there = self.at(part.start, After)..self.at(part.end, Before);
-            return (there.start + part.len() == there.end).then_some((there, false));
+        let edits = match self {
+            Self::Edits { edits, .. } => edits,
+            Self::Bulk(map) => {
+                let there = map.map_offset(part.start, After)..map.map_offset(part.end, Before);
+                return (there.start + part.len() == there.end).then_some((there, false));
+            }
         };
         let (mut start, mut end, mut inside) = (part.start, part.end, false);
         for (range, len) in edits {
@@ -121,39 +164,24 @@ impl Rewrite {
         (!inside || !self.replaces(part)).then_some((start..end, inside))
     }
 
-    /// Whether nothing is left of a part of the text that has no blanks around
-    /// it, whoever wrote how much of it.
-    pub(crate) fn replaces(&self, part: &Range<usize>) -> bool {
+    /// Whether nothing is left of a part of the text, whoever wrote how much of
+    /// it.
+    fn replaces(&self, part: &Range<usize>) -> bool {
         let Self::Edits { edits, gone } = self else {
             return false;
         };
         let covers = |all: &Range<usize>| all.start <= part.start && part.end <= all.end;
         let touches = |range: &Range<usize>| range.start < part.end && part.start < range.end;
-        gone.iter().any(covers) && edits.iter().any(|(range, _)| touches(range))
+        gone.iter().any(|(all, _)| covers(all)) && edits.iter().any(|(range, _)| touches(range))
     }
 
-    /// Where an offset is afterwards.
-    pub(crate) fn at(&self, offset: usize, affinity: doc::Affinity) -> usize {
-        let edits = match self {
-            Self::Bulk(map) => return map.map_offset(offset, affinity),
-            Self::Edits { edits, .. } => edits,
+    /// Whether all that is left of a block is in its first and its last line.
+    fn empties(&self, block: &Range<usize>) -> bool {
+        let Self::Edits { gone, .. } = self else {
+            return false;
         };
-        let mut at = offset;
-        for (range, len) in edits {
-            if offset < range.start || offset == range.start && affinity == Before {
-                break;
-            }
-            if offset < range.end {
-                let start = at - (offset - range.start);
-                return if affinity == After {
-                    start + len
-                } else {
-                    start
-                };
-            }
-            at = at + len - range.len();
-        }
-        at
+        let covers = |all: &Range<usize>| all.start <= block.start && block.end <= all.end;
+        gone.iter().any(|(_, lines)| covers(lines))
     }
 }
 
@@ -180,13 +208,18 @@ impl Rewritten<'_> {
         (same || changed && !bulk).then_some((at, changed))
     }
 
-    /// Whether one of the edits left nothing of a part of the text.
-    pub(crate) fn replaces(&self, part: &Range<usize>) -> bool {
-        let mut at = part.clone();
+    /// Whether one of the edits in a block left nothing but blanks between its
+    /// first and its last line. Each one is judged by the text that it was made
+    /// in, so it is all the same how many of them a view takes at once.
+    pub(crate) fn empties(&self, block: &Range<usize>) -> bool {
+        let mut at = block.clone();
         self.steps.iter().any(|step| {
-            let gone = step.replaces(&at);
-            at = step.at(at.start, Before)..step.at(at.end, After);
-            gone
+            let Some((next, inside)) = step.followed(&at) else {
+                return true;
+            };
+            let empty = inside && step.empties(&at);
+            at = next;
+            empty
         })
     }
 
@@ -329,8 +362,8 @@ mod tests {
     fn what_several_edits_write_over_together_is_gone() {
         let runtime = nsh_core::element::Runtime::default();
         let _entered = runtime.enter();
-        let raw = "甲\nab cd\n  ef\n乙";
-        let code = "ab cd\n  ef";
+        let raw = "前\n甲\nab cd\n  ef\n乙\n后";
+        let block = "甲\nab cd\n  ef\n乙";
         let place = |text: &str, part: &str| {
             let at = text.find(part).unwrap();
             at..at + part.len()
@@ -346,7 +379,8 @@ mod tests {
             // The other part was selected, and an edit is in that as well.
             (vec![("ab", "x"), ("c", "y")], "cd\n  ef", true),
             (vec![("ab", "x")], "cd\n  ef", false),
-            (vec![("甲", "x")], raw, false),
+            (vec![("前", "x")], raw, false),
+            (vec![("甲", "甲 x")], "", false),
             // Text between its letters leaves all of them.
             (vec![("b cd", "b x cd")], "", false),
         ] {
@@ -357,7 +391,10 @@ mod tests {
             let new = edits.iter().map(|(from, to)| {
                 let at = place(raw, from);
                 match to.strip_prefix(from.split(' ').next().unwrap()) {
-                    Some(text) if text.ends_with("cd") => (at.start + 1..at.start + 1, " x".into()),
+                    Some(_) => {
+                        let first = from.chars().next().unwrap().len_utf8();
+                        (at.start + first..at.start + first, " x".into())
+                    }
                     _ => (at, (*to).to_owned()),
                 }
             });
@@ -369,16 +406,16 @@ mod tests {
                     steps: &steps,
                     own: false,
                 };
-                by.replaces(&part)
+                by.empties(&part)
             };
-            assert_eq!(replaced(0, place(raw, code)), gone, "{edits:?}");
+            assert_eq!(replaced(0, place(raw, block)), gone, "{edits:?}");
             // The same way back, and once more.
             let text = view.snapshot().unwrap().rope.to_string();
-            let new = place(raw, code).start..text.find("\n乙").unwrap();
+            let new = text.find("甲").unwrap()..text.find("\n后").unwrap();
             view.undo_redo(true).unwrap();
             assert_eq!(replaced(1, new), gone, "undo {edits:?}");
             view.undo_redo(false).unwrap();
-            assert_eq!(replaced(2, place(raw, code)), gone, "redo {edits:?}");
+            assert_eq!(replaced(2, place(raw, block)), gone, "redo {edits:?}");
         }
     }
 
@@ -393,6 +430,49 @@ mod tests {
         let Rewrite::Edits { gone, .. } = Rewrite::new(&old, &edits, &selections) else {
             panic!("edits are edits");
         };
-        assert_eq!(gone, [3..4, 9..13]);
+        assert_eq!(gone, [(3..4, 0..5), (9..13, 6..14)]);
+    }
+
+    /// C11. What the view wrote itself and what the Store tells of it name the
+    /// same lines, in text of any kind.
+    #[test]
+    fn the_lines_beside_an_edit_are_the_same_from_both_sides() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let texts = [
+            "甲 乙\n\n  丙\u{3000}\n丁",
+            "\n\n a\u{2028}b \n\t\nc\n",
+            " \n \n",
+            "a",
+        ];
+        for text in texts {
+            let ends: Vec<_> = (0..=text.len())
+                .filter(|&at| text.is_char_boundary(at))
+                .collect();
+            for (i, &start) in ends.iter().enumerate() {
+                for &end in &ends[i + 1..] {
+                    let view = NativeView::fixture(text);
+                    write(&view, vec![(start..end, "x".into())], start);
+                    let steps = view.rewrites(0, view.snapshot().unwrap().revision).unwrap();
+                    let caret = ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(0, 0)],
+                    };
+                    let own = Rewrite::new(text, &[(start..end, "x".into())], &caret);
+                    let [Rewrite::Edits { gone: told, .. }] = steps.as_slice() else {
+                        panic!("{text:?} {start} {end}");
+                    };
+                    let Rewrite::Edits { gone, .. } = own else {
+                        panic!("edits are edits");
+                    };
+                    let lines = |gone: &[(Range<usize>, Range<usize>)]| {
+                        let end = |at: usize| at - usize::from(text[..at].ends_with('\n'));
+                        let lines = gone.iter().map(|(_, lines)| lines.start..end(lines.end));
+                        lines.collect::<Vec<_>>()
+                    };
+                    assert_eq!(lines(&gone), lines(told), "{text:?} {start} {end}");
+                }
+            }
+        }
     }
 }

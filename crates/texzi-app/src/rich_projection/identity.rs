@@ -19,16 +19,6 @@ struct Known {
     source: Range<usize>,
 }
 
-/// What is between the fences of a block, without the blanks around it.
-fn inside(text: &str, block: &Range<usize>) -> Option<Range<usize>> {
-    let raw = text.get(block.clone())?;
-    let (start, end) = (raw.find('\n')? + 1, raw.rfind('\n')? + 1);
-    let code = raw.get(start..end)?;
-    let front = code.len() - code.trim_start().len();
-    let start = block.start + start + front;
-    Some(start..start + code.trim().len())
-}
-
 impl Identities {
     /// The same blocks after edits that are known one by one. A block that goes,
     /// or whose first or last character does, is no longer known. What is written
@@ -38,7 +28,7 @@ impl Identities {
         let known = self.0.borrow();
         let kept = known.iter().filter_map(|block| {
             let (source, changed) = by.followed(&block.source, old, new)?;
-            let another = changed && by.replaces(&inside(old, &block.source)?);
+            let another = changed && by.empties(&block.source);
             (!another).then_some(Known {
                 id: block.id,
                 source,

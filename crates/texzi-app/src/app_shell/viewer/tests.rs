@@ -747,9 +747,14 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
         (&[("flowchart LR", "flowchart TD"), LAST], "", false),
         (&[("LR", "TD"), LAST], "", true),
     ];
+    // Written behind the code before that, without a look at it. A blank is
+    // nothing of the diagram that could be left, and a line is.
+    let [.., parts, _, _] = STEPS;
+    let unseen = [(" ", parts), ("\n B --> D", (parts.0, parts.1, true))];
+    let steps = STEPS.into_iter().map(|step| ("", step)).chain(unseen);
     let root = sample_dir();
     let path = root.join("over.md");
-    for (edits, selected, same) in STEPS {
+    for (first, (edits, selected, same)) in steps {
         fs::write(&path, format!("前文\n\n{GOOD}\n\n后文")).unwrap();
         mounted(path.clone(), true, false, |core, s, _| {
             until_picture(core);
@@ -771,13 +776,27 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
                     });
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                assert!(said, "{edits:?} {selected:?}");
+                assert!(said, "{first:?} {edits:?} {selected:?}");
                 kept
             };
             let d = doc.clone();
             inspect(core, move || {
                 let source = d.source.sibling_source().unwrap();
-                let now = source.snapshot().unwrap();
+                let kind = texzi_document::InputKind::Paste;
+                let caret = |at: usize| ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(at, at)],
+                };
+                let mut now = source.snapshot().unwrap();
+                if !first.is_empty() {
+                    let at = now.rope.to_string().find("B\n~~~").unwrap() + 1;
+                    let (revision, epoch) = (now.revision, now.view_epoch);
+                    let edit = vec![(at..at, first.to_owned())];
+                    source
+                        .edit_scoped(revision, epoch, edit, caret(at), kind)
+                        .unwrap();
+                    now = source.snapshot().unwrap();
+                }
                 let text = now.rope.to_string();
                 let place = |part: &str| {
                     let at = text.find(part).unwrap();
@@ -796,19 +815,14 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
                     .unwrap();
                 // Each one is as long as what it replaces, but for the last one.
                 let (from, to) = edits.last().unwrap();
-                let at = place(from).start + to.len();
-                let after = ExternalSelections {
-                    primary: 0,
-                    ranges: vec![(at, at)],
-                };
-                let kind = texzi_document::InputKind::Paste;
+                let after = caret(place(from).start + to.len());
                 let edits = edits.iter().map(|(from, to)| (place(from), to.to_string()));
                 source
                     .edit_scoped(now.revision, now.view_epoch, edits.collect(), after, kind)
                     .unwrap();
                 source.notify();
             });
-            assert_eq!(watch(core), same, "{edits:?} {selected:?}");
+            assert_eq!(watch(core), same, "{first:?} {edits:?} {selected:?}");
             // Taken back, and written again, by the view that did not write it.
             for undo in [true, false] {
                 let d = doc.clone();
@@ -817,11 +831,12 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
                     until_picture(core);
                 }
             }
-            assert_eq!(watch(core), same, "again {edits:?} {selected:?}");
+            assert_eq!(watch(core), same, "again {first:?} {edits:?} {selected:?}");
             let d = doc.clone();
+            let good = GOOD.replace("B\n~~~", &format!("B{first}\n~~~"));
             let wrong = edits
                 .iter()
-                .fold(GOOD.to_owned(), |text, (from, to)| text.replace(from, to));
+                .fold(good, |text, (from, to)| text.replacen(from, to, 1));
             let expected = format!("前文\n\n{wrong}\n\n后文");
             inspect(core, move || assert_eq!(d.source.text().unwrap(), expected));
         });
