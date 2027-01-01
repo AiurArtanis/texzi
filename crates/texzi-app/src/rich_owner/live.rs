@@ -6,7 +6,7 @@ use super::{
     ModeGate, NodeSelection, Projection, RichOwner, Selection, TextSelection, Transaction,
     mode_selection, parallel,
     quiet_clipboard::Selected,
-    slash,
+    restored_selection, slash,
     structure::{before_blanks, behind_blanks, shown, whole_blocks},
 };
 use crate::rich_projection::{
@@ -48,8 +48,16 @@ pub(super) const NOTHING_HERE: &str = "此处没有可以这样修改的文字�
 pub(crate) enum RowOffer {
     /// A paste wrote its bars as text. The other reading takes it back first.
     Escaped(u64),
-    /// A cell could not take an edit without moving its border.
-    Refused(u64),
+    /// A cell could not take an edit without moving its border, and where the
+    /// caret was in it.
+    Refused(u64, Caret),
+}
+
+impl RowOffer {
+    fn revision(self) -> u64 {
+        let (Self::Escaped(revision) | Self::Refused(revision, _)) = self;
+        revision
+    }
 }
 
 /// The display state of one view. Nothing here is saved or undone.
@@ -142,10 +150,7 @@ impl RichOwner {
             InputEvent::Paste { text, html } => {
                 self.engage();
                 live.busy.set(true);
-                let bars = self.bars_as_text();
-                let bars = bars.filter(|_| cell::escape_bars("", text) != text);
-                let revision = self.revision.get_untracked();
-                live.pasted.set(bars.map(|bars| (revision, bars)));
+                self.expect_bars(text);
                 if self.paste(text, html) {
                     return true;
                 }
@@ -160,20 +165,35 @@ impl RichOwner {
         self.live.engaged.get()
     }
 
-    /// How many bars are text in the row of the cell that holds the caret.
+    /// How many bars are text in the row of the cell that holds the caret. Those
+    /// that are selected go when something is written there.
     fn bars_as_text(&self) -> Option<usize> {
         let current = self.current()?;
-        let &[(_, head)] = current.selections.ranges.as_slice() else {
+        let &[(anchor, head)] = current.selections.ranges.as_slice() else {
             return None;
         };
         let p = self.projection.borrow();
-        let row = p.source.get(p.row_lines(head)?.row)?;
-        Some(row.matches('|').count() - cell::bars(row).len())
+        let row = p.row_lines(head)?.row;
+        let text = p.source.get(row.clone())?;
+        let (bars, over) = (cell::bars(text), Caret { anchor, head }.range());
+        let stays = |&(at, _): &(usize, &str)| {
+            bars.binary_search(&at).is_err() && !over.contains(&(row.start + at))
+        };
+        Some(text.match_indices('|').filter(stays).count())
+    }
+
+    /// Before a paste into a cell: text with bars of its own can be read in two
+    /// ways.
+    pub(super) fn expect_bars(&self, text: &str) {
+        let bars = self.bars_as_text();
+        let bars = bars.filter(|_| cell::escape_bars("", text) != text);
+        let revision = self.revision.get_untracked();
+        self.live.pasted.set(bars.map(|bars| (revision, bars)));
     }
 
     /// Whichever way a paste took, the reader hears of bars that it wrote as
     /// text, and can have them as bars instead.
-    fn offer_row_of_paste(&self) {
+    pub(super) fn offer_row_of_paste(&self) {
         let revision = self.revision.get_untracked();
         if let Some((before, bars)) = self.live.pasted.take()
             && before.checked_add(1) == Some(revision)
@@ -185,13 +205,17 @@ impl RichOwner {
 
     /// An edit of the text in one cell. The other cells of the row stay as they
     /// are, or nothing is written and the reader can edit the row instead.
-    fn in_cell(&self, range: Range<usize>, text: &str) -> Result<Plan, &'static str> {
+    pub(super) fn in_cell(&self, range: Range<usize>, text: &str) -> Result<Plan, &'static str> {
         let p = self.projection.borrow();
         let lines = p.row_lines(range.start);
         let plan = lines.and_then(|lines| cell::write(&p.source, &lines, range, text));
         plan.ok_or_else(|| {
-            let refused = RowOffer::Refused(self.revision.get_untracked());
-            self.row_offer.set(Some(refused));
+            let ranges = self.current().map(|current| current.selections.ranges);
+            if let Some(&[(anchor, head)]) = ranges.as_deref() {
+                let revision = self.revision.get_untracked();
+                let refused = RowOffer::Refused(revision, Caret { anchor, head });
+                self.row_offer.set(Some(refused));
+            }
             crate::i18n::text("table.cellBordersWouldMove")
         })
     }
@@ -237,6 +261,23 @@ impl RichOwner {
         }
         self.select_exactly(source)?;
         self.redraw(&self.session.state(), source, None);
+        Ok(())
+    }
+
+    /// The Store gets exactly this selection, and the view one beside it until
+    /// the source of that place shows.
+    fn select_nearby(&self, anchor: usize, head: usize) -> Result<(), String> {
+        let source = ExternalSelections {
+            primary: 0,
+            ranges: vec![(anchor, head)],
+        };
+        let state = self.session.state();
+        let selection = restored_selection(&self.projection.borrow(), &source);
+        let mut tr = state.tr();
+        tr.set_selection(selection.ok_or("选区暂不能保真映射，已保留原选区")?);
+        let applied = state.apply_transaction(tr).map_err(|e| e.to_string())?;
+        self.select_exactly(&source)?;
+        self.session.commit(applied.0, &applied.1);
         Ok(())
     }
 
@@ -1300,6 +1341,11 @@ impl ModeGate {
     /// row comes with the line of the alignments. It stays open until the
     /// caret leaves the row, or until Enter or Escape. Writes nothing.
     pub(crate) fn edit_row_source(&self) -> Result<(), String> {
+        self.open_row_source(None)
+    }
+
+    /// The same for the row of `caret`, wherever the caret is now.
+    fn open_row_source(&self, caret: Option<Caret>) -> Result<(), String> {
         const STALE: &str = "table.tablePositionExpired";
         if self.busy() {
             return Err(crate::i18n::text("table.finishOrCancelCompositionBeforeATable").into());
@@ -1309,7 +1355,10 @@ impl ModeGate {
             .filter(|_| self.rich_mode.get_untracked())
             .ok_or(crate::i18n::text("paragraph.switchToRichTextFirst"))?;
         let current = owner.current().ok_or(crate::i18n::text(STALE))?;
-        let (anchor, head) = current.selections.ranges[current.selections.primary];
+        let (anchor, head) = match caret {
+            Some(caret) => (caret.anchor, caret.head),
+            None => current.selections.ranges[current.selections.primary],
+        };
         let row = owner.projection.borrow().table_row_at(head);
         let (_, lines) = row.ok_or(crate::i18n::text("table.placeTheCaretInACellFirst"))?;
         let start = lines[0].start;
@@ -1319,7 +1368,9 @@ impl ModeGate {
         owner.live.engaged.set(true);
         owner.close_opened();
         owner.plain();
-        if current.selections.ranges.len() > 1 || !inside.contains(&anchor) {
+        if caret.is_some() {
+            owner.select_nearby(anchor, head)?;
+        } else if current.selections.ranges.len() > 1 || !inside.contains(&anchor) {
             owner.select_source(&current, Caret::at(head))?;
         }
         owner.projection.borrow_mut().opened = Opened::Row(start);
@@ -1344,29 +1395,32 @@ impl ModeGate {
         let owner = self.active.borrow().as_ref()?.clone();
         let offer = owner.row_offer.get()?;
         owner.row_offer.set(None);
-        let (RowOffer::Escaped(revision) | RowOffer::Refused(revision)) = offer;
-        (owner.revision.get_untracked() == revision).then_some(offer)
+        (owner.revision.get_untracked() == offer.revision()).then_some(offer)
     }
 
     /// Opens the row that `offer` is about as source, for a paste after taking
-    /// it back. Refused after any other change, since undo would take back the
-    /// wrong one.
+    /// it back. Refused after any other change: undo would take back the wrong
+    /// one, and the row can be another one or none.
     pub(crate) fn accept_row_offer(&self, offer: RowOffer) -> Result<(), String> {
-        let (RowOffer::Escaped(revision) | RowOffer::Refused(revision)) = offer;
         let current = self
             .active
             .borrow()
             .as_ref()
             .and_then(|owner| owner.current());
-        let changed = current.is_none_or(|current| current.revision != revision);
+        let changed = current.is_none_or(|current| current.revision != offer.revision());
         match offer {
             RowOffer::Escaped(_) if changed => {
-                return Err(crate::i18n::text("table.changedSinceThePaste").into());
+                Err(crate::i18n::text("table.changedSinceThePaste").into())
             }
-            RowOffer::Escaped(_) => self.shell_history(true)?,
-            RowOffer::Refused(_) => {}
+            RowOffer::Refused(..) if changed => {
+                Err(crate::i18n::text("table.changedSinceTheRefusal").into())
+            }
+            RowOffer::Escaped(_) => {
+                self.shell_history(true)?;
+                self.edit_row_source()
+            }
+            RowOffer::Refused(_, caret) => self.open_row_source(Some(caret)),
         }
-        self.edit_row_source()
     }
 
     /// The state and projection that a command would work on.
@@ -1463,7 +1517,7 @@ pub(crate) fn open_selected_image(owner: u64) -> bool {
 
 /// The kind of leaf around a caret beside an image or a formula that has the
 /// leaf for itself. It is shown as an object, and text beside it ends that.
-fn beside_object(state: &EditorState) -> Option<Kind> {
+pub(super) fn beside_object(state: &EditorState) -> Option<Kind> {
     let head = state.selection().resolved_head();
     let text = head.parent();
     let alone = text.is_textblock()

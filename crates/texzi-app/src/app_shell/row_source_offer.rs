@@ -23,7 +23,7 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>) {
                 "table.barsStayInTheCell",
                 "table.undoAndEditRowSource",
             ],
-            RowOffer::Refused(_) => [
+            RowOffer::Refused(..) => [
                 "table.cellKeptAsItWas",
                 "table.cellBordersWouldMove",
                 "table.editRowSource",

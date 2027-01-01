@@ -1,7 +1,9 @@
 //! One place shown as its own source: the leaf at the caret, or the blank
 //! line it is on. Every other block keeps its ordinary display, and leaving
 //! puts back the exact earlier nodes. Text in focus maps one to one to bytes.
-use super::{Block, Projection, equations, table_rows, text_map::TextMap, text_map::Unit};
+use super::{
+    Block, Projection, equations, table_header, table_rows, text_map::TextMap, text_map::Unit,
+};
 use crate::editor_owner::Rewritten;
 use nsh_base::rich_editor::model::{Fragment, Mark, Node};
 use std::ops::{Range, RangeInclusive};
@@ -538,6 +540,7 @@ impl Projection {
         let block = &self.blocks[index];
         let start = line_start(source, block.source.start);
         if !block.opaque && block.node.ty().name() == "table" {
+            let start = start + table_header::prefix_len(source.get(start..)?).unwrap_or(0);
             let head = start..line_end(source, start);
             let marks = source.get(head.end + 1..)?;
             let marks = head.end + 1..head.end + 1 + line_end(marks, 0);
@@ -648,7 +651,12 @@ impl Projection {
         }
         let start = line_start(source, block.source.start);
         if block.node.ty().name() == "table" {
-            return self.cell_display(at, start, line.max(start)..end, low, high);
+            // A table without a heading has a comment in front that says so.
+            let start = start + table_header::prefix_len(source.get(start..)?).unwrap_or(0);
+            if line < start {
+                return None;
+            }
+            return self.cell_display(at, start, line..end, low, high);
         }
         if block.node.ty().name() == "paragraph"
             && is_long_plain_text(source, start..end, &block.node)

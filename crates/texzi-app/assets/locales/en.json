@@ -1557,6 +1557,7 @@
   "table.cellBordersWouldMove": "This would move the border of a cell, so the source is unchanged. Edit the row source instead.",
   "table.cellKeptAsItWas": "The cell was left as it was",
   "table.changedSinceThePaste": "The text changed after that paste, so nothing was undone. Undo it yourself, then edit the row source",
+  "table.changedSinceTheRefusal": "The text has changed since, so this offer no longer applies. Put the caret in the cell, then edit the row source.",
   "table.columnAfter": "Insert Column After",
   "table.columnBefore": "Insert Column Before",
   "table.deleteColumn": "Delete Column",

@@ -526,12 +526,60 @@ fn an_edit_that_would_move_a_cell_offers_the_source_of_its_row() {
             gate.status.get()
         );
         let offer = gate.take_row_offer().expect("an offer");
-        assert!(matches!(offer, RowOffer::Refused(_)));
+        assert!(matches!(offer, RowOffer::Refused(..)));
         assert_eq!(gate.take_row_offer(), None);
         gate.accept_row_offer(offer).unwrap();
         assert_eq!(shown(gate), "|a\\|b|C|");
         press(owner, "Backspace");
         assert_eq!(text(), "|H|K|\n|-|-|\n|a|b|C|");
         assert_eq!(gate.take_row_offer(), None);
+    });
+}
+
+/// C02. The offer is about one row and one text. It opens that row from wherever
+/// the caret is by then, and nothing after another edit.
+#[test]
+fn an_offer_of_a_row_is_for_that_row_and_for_the_text_it_was_made_for() {
+    let raw = "|H|K|\n|-|-|\n|a\\|b|C|\n|c|d|\n\n末 **尾**\n\n![图](b.png)";
+    let at = raw.find('\\').unwrap() + 1;
+    let refuse = |gate: &ModeGate, owner: &RichOwner| {
+        let html = "";
+        assert!(owner.input(InputEvent::Paste { text: "\\", html }));
+        owner.input(InputEvent::Done);
+        gate.take_row_offer().expect("an offer")
+    };
+    for away in ["|c|", "末", "尾", "|H|", "![图]"] {
+        beside(raw, at - 1, |source, gate, owner| {
+            let offer = refuse(gate, owner);
+            let place = raw.find(away).unwrap() + 1;
+            if away.starts_with('!') {
+                owner.plain();
+                let state = gate.session().state();
+                let pos = owner.projection.borrow().rich_position(place - 1).unwrap();
+                let mut tr = state.tr();
+                tr.set_selection(NodeSelection::create(state.doc(), pos));
+                gate.session().dispatch(tr).unwrap();
+            } else {
+                let caret = Caret::at(raw.find(away).unwrap() + usize::from(away.starts_with('|')));
+                owner
+                    .select_source(&owner.current().unwrap(), caret)
+                    .unwrap();
+            }
+            owner.settle();
+            gate.accept_row_offer(offer).unwrap();
+            assert_eq!(shown(gate), "|a\\|b|C|", "{away}");
+            assert_eq!(owner.current().unwrap().selections, caret(at - 1));
+            assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
+        });
+    }
+    beside(raw, at - 1, |source, gate, owner| {
+        let offer = refuse(gate, owner);
+        // The same row is another one now, and then there is none at the place.
+        for (range, text) in [(0..0, "甲\n\n"), (0..raw.len(), "字")] {
+            elsewhere(source, owner, range, text);
+            let error = gate.accept_row_offer(offer).unwrap_err();
+            assert!(error.contains("失效"), "{error}");
+            assert!(!owner.in_row());
+        }
     });
 }

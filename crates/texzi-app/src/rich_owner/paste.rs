@@ -3,7 +3,7 @@
 //! and other targets without a plain place in the source keep their own ways.
 use super::{
     EditorState, RichOwner,
-    live::{NOTHING_HERE, ordinary_spelling},
+    live::{NOTHING_HERE, beside_object, ordinary_spelling},
     prepared::Unfinished,
     quiet_clipboard,
     structure::moved_notes,
@@ -78,7 +78,9 @@ impl RichOwner {
     /// open as source each character is what it is.
     pub(super) fn paste_plain(&self, text: &str) -> bool {
         self.engage();
+        self.expect_bars(text);
         let pasted = self.paste_letters(&lines(text));
+        self.offer_row_of_paste();
         self.settle();
         pasted
     }
@@ -144,7 +146,21 @@ impl RichOwner {
             };
             self.write_paste(|_, _, _| Some(incoming))
         });
-        done || self.paste_natively(text)
+        done || cell && self.refused_by_cell(text) || self.paste_natively(text)
+    }
+
+    /// Whether the cell at the caret has no place for a text, whoever writes it.
+    /// The reader hears of that, and can go on in the source of the row.
+    fn refused_by_cell(&self, text: &str) -> bool {
+        let current = self.current().map(|current| current.selections.ranges);
+        let Some(&[(anchor, head)]) = current.as_deref() else {
+            return false;
+        };
+        let plan = self.in_cell(Caret { anchor, head }.range(), text);
+        plan.is_err_and(|reason| {
+            self.status.set(reason.into());
+            true
+        })
     }
 
     /// The Store was not asked. What the ordinary display can do, and what it
@@ -251,9 +267,9 @@ impl RichOwner {
         } else {
             paste(&self.projection.borrow().source, caret, markdown)
         };
-        let reads = match &incoming {
-            Incoming::Letters { text, .. } => text.as_deref(),
-            _ => None,
+        let (letters, reads) = match &incoming {
+            Incoming::Letters { text, .. } => (true, text.as_deref()),
+            _ => (false, None),
         };
         // One line goes in as if it was typed. A rule, a fence and the line below
         // a heading are text while they show, and an empty line is a place.
@@ -261,6 +277,18 @@ impl RichOwner {
             Err(Decline::NotMine) if !markdown.contains('\n') => {
                 let p = self.projection.borrow();
                 match p.focused().map(|focus| &focus.place) {
+                    // What one cell cannot hold is for the source of its row, and
+                    // for nobody else.
+                    Some(Place::Leaf {
+                        kind: Kind::Table, ..
+                    }) if !letters => {
+                        let plan = self.in_cell(caret.range(), markdown);
+                        plan.map(Outcome::Edit).map_err(Decline::Refused)
+                    }
+                    None if self.live_source() && beside_object(&state) == Some(Kind::Table) => {
+                        let plan = self.in_cell(caret.range(), markdown);
+                        plan.map(Outcome::Edit).map_err(Decline::Refused)
+                    }
                     Some(Place::Leaf { kind, .. }) if *kind != Kind::Table => {
                         let range = caret.range();
                         Ok(Outcome::Edit(Plan {

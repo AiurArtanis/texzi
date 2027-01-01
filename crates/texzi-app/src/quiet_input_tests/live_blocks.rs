@@ -572,6 +572,78 @@ fn a_plain_paste_is_text_wherever_it_lands() {
     }
 }
 
+/// C02. A cell that cannot hold what is pasted refuses it like a typed one, and
+/// the other ways to paste do not get to see it.
+#[test]
+fn a_paste_that_would_move_a_cell_changes_nothing_and_offers_the_row() {
+    for (before, paste) in [
+        ("|a¦\\|b|C|", json!({"text": "\\"})),
+        ("|a¦\\|b|C|", json!({"text": "C:\\"})),
+        ("|a‹\\›|b|C|", json!({"text": "x"})),
+        (
+            "|a¦\\|b|C|",
+            json!({"text": "C:\\", "html": "<span style='color:red'>C:\\</span>"}),
+        ),
+        // The text alone as well, over a backslash that the bar needs.
+        ("|a‹\\›|b|C|", json!("x")),
+        // Beside an object that has the cell for itself.
+        ("|![i](u)¦\\|b|C|", json!({"text": "\\"})),
+    ] {
+        for head in [
+            "|H|K|\n|---|---|\n",
+            "<!-- texzi:table-no-header -->\n|a|b|\n|---|---|\n",
+        ] {
+            for tail in ["", "\n|c|d|\n\nEnd"] {
+                let source = format!("{head}{before}{tail}");
+                let way = match paste.is_string() {
+                    true => "plainPaste",
+                    false => "matrixPaste",
+                };
+                let refused = json!({way: paste, "source": source, "unpublished": true,
+                    "statusContains": "单元格的边界", "offersRow": true});
+                live("C02-paste", &source, json!([refused, refused]));
+            }
+        }
+    }
+    // Cells go into cells, and lines have no place in one.
+    live(
+        "C02-cells",
+        "|H|K|\n|---|---|\n|a¦\\|b|C|",
+        json!([{"matrixPaste": {"text": "1\t2"}, "source": "|H|K|\n|---|---|\n|‹1›|2|", "offersRow": false}]),
+    );
+}
+
+/// C02. The comment in front of a table without a heading is no row of it.
+#[test]
+fn a_table_without_a_heading_is_read_from_its_first_row_on() {
+    let head = "<!-- texzi:table-no-header -->\n|a|b|\n|---|---|\n";
+    for (before, step, after) in [
+        ("|c¦|d|", json!({"text": "|"}), "|c\\|¦|d|"),
+        ("|![i](u)¦|d|", json!({"text": "x"}), "|![i](u)x¦|d|"),
+        ("|$y$¦|d|", json!({"text": "x"}), "|$y$x¦|d|"),
+        ("|c|d¦|", json!({"text": "\\"}), "|c|d\\¦ |"),
+        (
+            "|c¦|d|",
+            json!({"matrixPaste": {"text": "1|2"}, "offersRow": true}),
+            "|c1\\|2¦|d|",
+        ),
+    ] {
+        for eol in ["", "\n\nEnd"] {
+            let mut step = step.clone();
+            step["source"] = json!(format!("{head}{after}{eol}"));
+            live("no heading", &format!("{head}{before}{eol}"), json!([step]));
+        }
+    }
+    live(
+        "no heading, first row",
+        "<!-- texzi:table-no-header -->\n|a¦|b|\n|---|---|",
+        json!([
+            {"text": "|", "source": "<!-- texzi:table-no-header -->\n|a\\|¦|b|\n|---|---|"},
+            {"command": ROW, "textContent": "|a\\||b|\n|---|---|", "unpublished": true},
+        ]),
+    );
+}
+
 /// C08. `goto_line::tests::source_edits` has the same for the source view.
 #[test]
 fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {
@@ -627,6 +699,39 @@ fn html_with_a_bar_pasted_into_a_cell_is_offered_as_row_source_as_well() {
             });
             run_case(&case, "\n");
         }
+    }
+    // As many bars as there were before, and the paste of the text alone.
+    let span = "<span>1|2</span>";
+    for (cell, written) in [
+        ("|‹a\\|b›|C|", "|1\\|2¦|C|"),
+        ("|x‹\\|\\|›y|C|", "|x1\\|2¦y|C|"),
+        ("|a\\|‹b›|C|", "|a\\|1\\|2¦|C|"),
+        ("|a¦|C|", "|a1\\|2¦|C|"),
+    ] {
+        for paste in [
+            json!({"matrixPaste": {"text": "1|2"}}),
+            json!({"matrixPaste": {"text": "1|2", "html": span}}),
+            json!({"plainPaste": "1|2"}),
+        ] {
+            let head = "|H|K|\n|---|---|\n";
+            let mut paste = paste;
+            paste["source"] = json!(format!("{head}{written}"));
+            paste["offersRow"] = json!(true);
+            paste["ownUndo"] = json!(true);
+            let next = written.replace('¦', "x¦");
+            let next = json!({"text": "x", "source": format!("{head}{next}"), "offersRow": false});
+            live("C10-equal", &format!("{head}{cell}"), json!([paste, next]));
+        }
+    }
+    // Text that has its escapes already, or none, says nothing new.
+    for (paste, written) in [
+        (json!({"matrixPaste": {"text": "1\\|2"}}), "|1\\|2¦|C|"),
+        (json!({"plainPaste": "12"}), "|12¦|C|"),
+    ] {
+        let mut paste = paste;
+        paste["source"] = json!(format!("|H|K|\n|---|---|\n{written}"));
+        paste["offersRow"] = json!(false);
+        live("C10-plain", "|H|K|\n|---|---|\n|‹a\\|b›|C|", json!([paste]));
     }
     // Cells go into cells, and nothing is offered.
     let cells = "<table><tr><td>1|2</td><td>3</td></tr></table>";

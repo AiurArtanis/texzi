@@ -1557,6 +1557,7 @@
   "table.cellBordersWouldMove": "这样会移动单元格的边界，原文未变；可以改用“编辑整行源码”",
   "table.cellKeptAsItWas": "这一格没有改动",
   "table.changedSinceThePaste": "粘贴之后正文又有改动，没有自动撤销；请先自行撤销，再编辑整行源码",
+  "table.changedSinceTheRefusal": "正文之后又有改动，这条提示已经失效；请把光标放进单元格，再编辑整行源码",
   "table.columnAfter": "后插一列",
   "table.columnBefore": "前插一列",
   "table.deleteColumn": "删除当前列",
