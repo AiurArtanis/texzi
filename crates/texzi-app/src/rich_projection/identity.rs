@@ -1,7 +1,7 @@
 //! Which block behind an edit is the one from before it. The picture of a
 //! diagram outlives its text while the author writes, and must never appear
 //! beside another diagram that came to the same place.
-use super::Projection;
+use super::{Projection, focus::Opened};
 use crate::editor_owner::Rewritten;
 use std::{
     cell::RefCell,
@@ -10,9 +10,10 @@ use std::{
 };
 
 /// The blocks that something refers to.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Identities(RefCell<Vec<Known>>);
 
+#[derive(PartialEq)]
 struct Known {
     id: u64,
     source: Range<usize>,
@@ -75,6 +76,16 @@ impl Projection {
         let (old, new) = (before.source.as_str(), self.source.as_str());
         self.opened = before.opened.followed(old, new, &by);
         self.identities = before.identities.followed(old, new, &by);
+    }
+
+    /// Whether edits that led back to the same text left all of that in its place.
+    pub(crate) fn places_stay(&self, by: Option<Rewritten>) -> bool {
+        let Some(by) = by else {
+            return self.opened == Opened::Nothing && self.identities.0.borrow().is_empty();
+        };
+        let text = self.source.as_str();
+        self.opened.followed(text, text, &by) == self.opened
+            && self.identities.followed(text, text, &by) == self.identities
     }
 }
 

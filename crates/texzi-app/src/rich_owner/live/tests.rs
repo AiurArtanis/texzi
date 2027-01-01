@@ -289,6 +289,135 @@ fn a_row_open_as_source_is_followed_through_every_edit_that_was_missed() {
     }
 }
 
+/// C01. The text and the caret can be what they were when the view hears of the
+/// edits. What was open can be another thing all the same.
+#[test]
+fn a_row_that_went_is_not_open_when_the_same_text_is_back() {
+    let raw = "|H|K|\n|-|-|\n|a|b|\n|a|b|\n|a|b|";
+    for (edits, open) in [
+        // All of the row but its first bar goes, and the next one comes up.
+        (vec![(13..19, ""), (18..18, "|a|b|\n")], false),
+        (
+            vec![(0..0, "x"), (14..20, ""), (19..19, "|a|b|\n"), (0..1, "")],
+            false,
+        ),
+        // Above it, below it and in another cell of it.
+        (vec![(0..0, "甲\n\n"), (0..5, "")], true),
+        (vec![(18..24, ""), (18..18, "|a|b|\n")], true),
+        (vec![(15..16, "x"), (15..16, "b")], true),
+    ] {
+        beside(raw, 13, |source, gate, owner| {
+            gate.edit_row_source().unwrap();
+            for (range, text) in &edits {
+                unseen(source, range.clone(), text);
+            }
+            let text = || source.snapshot().unwrap().rope.to_string();
+            assert_eq!(text(), raw);
+            owner.refresh_external().unwrap();
+            owner.settle();
+            let opened = owner.projection.borrow().opened;
+            let wanted = if open {
+                Opened::Row(12)
+            } else {
+                Opened::Nothing
+            };
+            assert_eq!(opened, wanted, "{edits:?}");
+            assert_eq!(owner.in_row(), open, "{edits:?}");
+            assert_eq!(owner.current().unwrap().selections, caret(13));
+            // A bar is text in a cell, and the border of one in an open row.
+            let composed = false;
+            assert!(owner.input(InputEvent::Text {
+                text: "|",
+                composed
+            }));
+            owner.input(InputEvent::Done);
+            let bar = if open { "||" } else { "|\\|" };
+            let now = format!("{}{bar}{}", &raw[..12], &raw[13..]);
+            assert_eq!(text(), now, "{edits:?}");
+        });
+    }
+    // Other line ends in the file are no other text.
+    beside(raw, 13, |source, gate, owner| {
+        gate.edit_row_source().unwrap();
+        let before = owner.revision.get_untracked();
+        assert!(
+            source
+                .convert_line_endings(texzi_document::Eol::CrLf)
+                .unwrap()
+        );
+        owner.refresh_external().unwrap();
+        owner.settle();
+        assert!(owner.revision.get_untracked() > before);
+        assert!(owner.in_row());
+    });
+    // And so it is when this view takes back an edit that changed nothing.
+    beside(raw, 13, |source, gate, owner| {
+        let now = source.snapshot().unwrap();
+        let moved = vec![(12..18, String::new()), (24..24, "|a|b|\n".into())];
+        source
+            .edit_scoped(
+                now.revision,
+                now.view_epoch,
+                moved,
+                caret(0),
+                InputKind::Structural,
+            )
+            .unwrap();
+        owner.refresh_external().unwrap();
+        owner
+            .select_source(&owner.current().unwrap(), Caret::at(13))
+            .unwrap();
+        gate.edit_row_source().unwrap();
+        assert!(owner.in_row());
+        owner.history(true);
+        owner.settle();
+        assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
+        assert!(!owner.in_row(), "{}", gate.status.get());
+        assert_ne!(owner.projection.borrow().opened, Opened::Row(12));
+    });
+}
+
+/// C01, C11. The same for an image that was opened and for two equal diagrams.
+#[test]
+fn an_image_and_a_diagram_that_went_are_not_the_ones_in_the_same_text() {
+    let raw = "![a](u)\n\n![a](u)\n\n末";
+    beside(raw, 0, |source, gate, owner| {
+        owner.engage();
+        let state = gate.session().state();
+        let pos = owner.projection.borrow().rich_position(0).unwrap();
+        let mut tr = state.tr();
+        tr.set_selection(NodeSelection::create(state.doc(), pos));
+        gate.session().dispatch(tr).unwrap();
+        assert!(owner.open_image(), "{}", gate.status.get());
+        owner
+            .select_source(&owner.current().unwrap(), Caret::at(1))
+            .unwrap();
+        owner.settle();
+        assert_eq!(owner.projection.borrow().opened, Opened::Image(0));
+        unseen(source, 1..10, "");
+        unseen(source, 7..7, "\n\n![a](u)");
+        assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
+        owner.refresh_external().unwrap();
+        owner.settle();
+        assert_eq!(owner.projection.borrow().opened, Opened::Nothing);
+    });
+    let diagram = "~~~mermaid\nflowchart LR\n A --> B\n~~~";
+    let raw = format!("甲\n\n{diagram}\n\n{diagram}\n\n末");
+    beside(&raw, 0, |source, _, owner| {
+        let first = 5..5 + diagram.len();
+        let second = first.end + 2..first.end + 2 + diagram.len();
+        let id = |at: &Range<usize>| owner.projection.borrow().identity(at);
+        let (a, b) = (id(&first), id(&second));
+        unseen(source, first.start..second.start, "");
+        unseen(source, first.end..first.end, &format!("\n\n{diagram}"));
+        assert_eq!(source.snapshot().unwrap().rope.to_string(), raw);
+        owner.refresh_external().unwrap();
+        // The second one moved up, and what stands there now is new.
+        assert_eq!(id(&first), b);
+        assert!(![a, b].contains(&id(&second)));
+    });
+}
+
 /// C01. Whatever the user writes in the opened row belongs to it, and also what
 /// is taken back.
 #[test]

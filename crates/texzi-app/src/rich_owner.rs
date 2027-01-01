@@ -456,8 +456,19 @@ impl RichOwner {
         {
             return false;
         }
+        let shown = self.revision.get_untracked();
+        if shown != current.revision {
+            // Edits can also lead back to the same text, with another row or block
+            // where the old one was.
+            let steps = self.native.rewrites(shown, current.revision);
+            let by = steps.as_deref();
+            let by = by.map(|steps| Rewritten { steps, own: false });
+            if !projection.places_stay(by) {
+                return false;
+            }
+        }
         drop(projection);
-        if self.revision.get_untracked() != current.revision {
+        if shown != current.revision {
             self.projection.borrow_mut().generated_spaces =
                 self.native.generated_heading_spaces(current.revision);
         }
