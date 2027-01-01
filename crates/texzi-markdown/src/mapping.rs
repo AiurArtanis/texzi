@@ -54,8 +54,72 @@ fn entity(raw: &str) -> Option<String> {
     markdown::decode_named(body, true)
 }
 
-// A token owns all of its original bytes. An entity that expands to several
-// scalars has only two exact source boundaries, not invented interior offsets.
+/// What quotes, items and indentation put in front of a line of their text.
+fn is_marker(byte: &u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'>')
+}
+
+/// The bytes that spell the next character of `text`, and what they show. An
+/// entity can show several characters.
+fn token<'a>(
+    tail: &'a str,
+    text: &str,
+    code: bool,
+    table_code_pipe: bool,
+) -> Option<(usize, Cow<'a, str>)> {
+    Some(if table_code_pipe && tail.starts_with("\\|") {
+        // GFM removes a pipe's escape before interpreting a code span in
+        // a table cell. This exception does not apply to ordinary code.
+        (2, "|".into())
+    } else if !code
+        && tail.starts_with('\\')
+        && tail.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation)
+    {
+        (2, Cow::Borrowed(&tail[1..2]))
+    } else if !code && tail.starts_with('&') {
+        tail.as_bytes()
+            .iter()
+            .take(33)
+            .position(|&b| b == b';')
+            .and_then(|at| entity(&tail[..=at]).map(|v| (at + 1, Cow::Owned(v))))
+            .unwrap_or_else(|| (1, "&".into()))
+    } else if tail.starts_with("\r\n") && !text.starts_with("\r\n") {
+        (2, "\n".into())
+    } else {
+        let len = tail.chars().next()?.len_utf8();
+        (len, Cow::Borrowed(&tail[..len]))
+    })
+}
+
+/// How many bytes in front of a line are no part of its `text`. The text can
+/// begin with the same characters, as they are or as escapes and entities, so
+/// those that it has are counted against those of the line.
+fn markers(line: &str, text: &str, code: bool) -> usize {
+    let front = line.bytes().take_while(is_marker).count();
+    if front == 0 {
+        return 0;
+    }
+    let mut own = text.bytes().take_while(is_marker).count();
+    let mut rest = &line[front..];
+    // A blank in front of the line break is not shown.
+    let hidden = |rest: &str| !code && rest.starts_with(" \n");
+    while own > 0
+        && !hidden(rest)
+        && let Some((length, value)) = token(rest, "", code, false)
+        && value.bytes().all(|byte| is_marker(&byte))
+    {
+        own = own.saturating_sub(value.len());
+        rest = &rest[length..];
+    }
+    let skip = front.saturating_sub(own);
+    let last = hidden(&line[front - 1..]) && !text.starts_with(&line[skip..front]);
+    skip.saturating_sub(usize::from(last))
+}
+
+/// Pairs what a leaf shows with the bytes that spell it, in one pass over its
+/// lines. A token owns all of its original bytes. An entity that expands to
+/// several scalars has only two exact source boundaries, not invented interior
+/// offsets.
 fn decoded_atom(
     raw: &str,
     expected: &str,
@@ -67,87 +131,29 @@ fn decoded_atom(
     let mut units = Vec::new();
     let (mut a, mut b) = (0, 0);
     while a < raw.len() && b < expected.len() {
-        let tail = &raw[a..];
-        let (length, value): (usize, Cow<'_, str>) = if table_code_pipe && tail.starts_with("\\|") {
-            // GFM removes a pipe's escape before interpreting a code span in
-            // a table cell. This exception does not apply to ordinary code.
-            (2, "|".into())
-        } else if !code
-            && tail.starts_with('\\')
-            && tail.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation)
-        {
-            (2, Cow::Borrowed(&tail[1..2]))
-        } else if !code && tail.starts_with('&') {
-            tail.as_bytes()
-                .iter()
-                .take(33)
-                .position(|&b| b == b';')
-                .and_then(|at| entity(&tail[..=at]).map(|v| (at + 1, Cow::Owned(v))))
-                .unwrap_or_else(|| (1, "&".into()))
-        } else if tail.starts_with("\r\n") && !expected[b..].starts_with("\r\n") {
-            (2, "\n".into())
-        } else {
-            let len = tail.chars().next()?.len_utf8();
-            (len, Cow::Borrowed(&tail[..len]))
-        };
-        if expected[b..].starts_with(value.as_ref()) {
-            units.push((b..b + value.len(), start + a..start + a + length));
-            b += value.len();
-            a += length;
-            continue;
-        }
-        // A single trailing space is discarded by mdast before a soft
-        // line ending. The next LF still owns only its original byte.
-        if !code && tail.starts_with(" \n") && expected[b..].starts_with('\n') {
-            a += 1;
-            continue;
-        }
+        let text = &expected[b..];
         // mdast removes quote/list continuation prefixes. Map each remaining
         // line independently; never attach those structural bytes to text.
         if a == 0 || raw[..a].ends_with('\n') {
-            let line_end = tail.find('\n').unwrap_or(tail.len());
-            let mut found = None;
-            for (skip, _) in tail[..line_end].char_indices() {
-                if !tail[..skip]
-                    .bytes()
-                    .all(|b| matches!(b, b' ' | b'\t' | b'>'))
-                {
-                    break;
-                }
-                let first = tail[skip..].chars().next()?;
-                // An escape and an entity begin with a character of their own.
-                let spelled = !code && matches!(first, '\\' | '&');
-                if skip > 0 && (spelled || expected[b..].starts_with(first)) {
-                    if let Some(rest) = decoded_atom(
-                        &tail[skip..],
-                        &expected[b..],
-                        start + a + skip,
-                        code,
-                        table_code_pipe,
-                    ) {
-                        found = Some((skip, rest));
-                        break;
-                    }
-                }
-            }
-            if let Some((_, rest)) = found {
-                units.extend(
-                    rest.units
-                        .into_iter()
-                        .map(|(r, s)| (b + r.start..b + r.end, s)),
-                );
-                return Some(DecodedLeaf {
-                    text: expected.into(),
-                    units,
-                });
-            }
+            a += markers(&raw[a..], text, code);
         }
-        return None;
+        let tail = &raw[a..];
+        let (length, value) = token(tail, text, code, table_code_pipe)?;
+        if text.starts_with(value.as_ref()) {
+            units.push((b..b + value.len(), start + a..start + a + length));
+            b += value.len();
+            a += length;
+        } else if !code && tail.starts_with(" \n") && text.starts_with('\n') {
+            // A single trailing space is discarded by mdast before a soft
+            // line ending. The next LF still owns only its original byte.
+            a += 1;
+        } else {
+            return None;
+        }
     }
     // Behind the last line break there can be the prefix alone, if the next leaf
     // begins the line. A backtick that closes code is such a place as well.
-    let prefix =
-        raw[..a].ends_with('\n') && raw[a..].bytes().all(|b| matches!(b, b' ' | b'\t' | b'>'));
+    let prefix = raw[..a].ends_with('\n') && raw[a..].bytes().all(|byte| is_marker(&byte));
     (b == expected.len() && (a == raw.len() || prefix)).then(|| DecodedLeaf {
         text: expected.into(),
         units,
@@ -612,6 +618,70 @@ mod tests {
         // Code has neither, and a character that is not there has no place.
         assert!(DecodedLeaf::prose("A\n> \\-B", "A\n+B", 0).is_none());
         assert!(decoded_atom("A\n> \\-B", "A\n-B", 0, true, false).is_none());
+    }
+
+    /// What is in front of a line can look like the beginning of its text.
+    #[test]
+    fn a_wrapped_line_keeps_the_signs_that_are_its_own() {
+        for (raw, rendered, code, own) in [
+            // Four columns in, a quote sign is text.
+            ("A\n>      > B", "A\n> B", false, vec![9, 10, 11]),
+            ("A\n> \\> B", "A\n> B", false, vec![4, 6, 7]),
+            ("A\n> &gt;> B", "A\n>> B", false, vec![4, 8, 9, 10]),
+            ("A\n> &#32;\n> B", "A\n \nB", false, vec![4, 9, 12]),
+            ("A\n>      > \nB", "A\n>\nB", false, vec![9, 11, 12]),
+            // In code every blank behind the marker is one.
+            (
+                "> a\n>   > b\n>\n>\t",
+                "a\n  > b\n\n\t",
+                true,
+                vec![2, 3, 6],
+            ),
+        ] {
+            let leaf = decoded_atom(raw, rendered, 0, code, false);
+            let units = leaf.unwrap_or_else(|| panic!("{raw:?}")).into_byte_units();
+            assert_eq!(units.len(), rendered.chars().count(), "{raw:?}");
+            let from = if code { 0 } else { 2 };
+            let starts = units[from..].iter().map(|(_, source)| source.start);
+            assert_eq!(starts.take(own.len()).collect::<Vec<_>>(), own, "{raw:?}");
+        }
+    }
+
+    /// Every line of these was one more call inside of the last one, which
+    /// copied all that the lines below had found.
+    #[test]
+    fn a_leaf_of_any_length_is_read_in_one_pass_and_without_recursion() {
+        const MANY: usize = 200_000;
+        let deep = "> ".repeat(MANY);
+        let wide = " ".repeat(MANY);
+        let cases = [
+            ("A\n".to_owned() + &"> \\-B\n".repeat(MANY), "-B\n", false),
+            (
+                "A\n".to_owned() + &"> > &lt;甲\n".repeat(MANY),
+                "<甲\n",
+                false,
+            ),
+            ("A\n".to_owned() + &"   B \n".repeat(MANY), "B\n", false),
+            ("A\n".to_owned() + &">\n".repeat(MANY), "\n", true),
+            (format!("A\n{deep}\\>\n"), ">\n", false),
+            (format!("A\n> {wide}x\n"), "", true),
+        ];
+        for (raw, line, code) in cases {
+            let text = match line {
+                "" => format!("A\n{wide}x\n"),
+                line => format!("A\n{}", line.repeat(raw.matches('\n').count() - 1)),
+            };
+            let read = move || {
+                let units = decoded_atom(&raw, &text, 7, code, false).unwrap();
+                let units = units.into_byte_units();
+                assert_eq!(units.len(), text.chars().count());
+                let end = (text.len(), 7 + raw.len());
+                assert!(units.last().is_some_and(|(r, s)| (r.end, s.end) == end));
+            };
+            // Much less than the thread of a window has.
+            let small = std::thread::Builder::new().stack_size(128 * 1024);
+            small.spawn(read).unwrap().join().unwrap();
+        }
     }
 
     #[test]

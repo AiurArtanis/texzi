@@ -390,6 +390,28 @@ mod tests {
         }
     }
 
+    /// N01. Opening such a draft ended the program: each of its lines took a
+    /// part of the stack.
+    #[test]
+    fn a_quote_of_many_wrapped_lines_has_a_place_for_each_of_them() {
+        const LINES: usize = 20_000;
+        let schema = manager().schema().clone();
+        for (line, shown) in [("> \\-B\n", "-B"), ("> &lt;B\n", "<B"), ("> B\n", "B")] {
+            let raw = format!("> A\n{}> 末", line.repeat(LINES));
+            let p = Projection::parse(&schema, raw.clone()).unwrap();
+            let text = p.doc.text_content();
+            assert_eq!(text, format!("A\n{}末", format!("{shown}\n").repeat(LINES)));
+            let units = p.blocks[0].text_map.parts().0;
+            assert_eq!(units.len(), text.chars().count(), "{line:?}");
+            // The end of the text, and the start of a line in the middle.
+            let at = p.rich_position(raw.len()).unwrap();
+            assert_eq!(p.source_position(at), Some(raw.len()));
+            let middle = "> A\n".len() + line.len() * (LINES / 2) + "> ".len();
+            let at = p.rich_position(middle).unwrap();
+            assert_eq!(p.source_position(at), Some(middle), "{line:?}");
+        }
+    }
+
     #[test]
     fn verbatim_mounted_supplementary_letter_round_trips_with_its_neighbors() {
         let raw = "中甲 e\u{301} 😀 | 文字  \n\nTail __keep__ &amp;\n";
