@@ -723,17 +723,33 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
     const GOOD: &str = "~~~mermaid\nflowchart LR\n A --> B\n~~~";
     const WRONG: &str = "~~~mermaid\nflowchart LR\n C -->[\n~~~";
     /// What is written, what was selected there, whether it is the same diagram.
-    type Step = (&'static str, &'static str, &'static str, bool);
-    const STEPS: [Step; 5] = [
-        (GOOD, WRONG, "", false),
-        ("A --> B", "C -->[", GOOD, false),
-        ("flowchart LR\n A --> B", "flowchart LR\n C -->[", "", false),
-        ("A --> B", "C -->[", "flowchart LR\n A --> B", false),
-        ("A --> B", "C -->[", "A --> B", true),
+    type Step = (&'static [(&'static str, &'static str)], &'static str, bool);
+    const LAST: (&str, &str) = ("A --> B", "C -->[");
+    const STEPS: [Step; 8] = [
+        (&[(GOOD, WRONG)], "", false),
+        (&[LAST], GOOD, false),
+        (
+            &[("flowchart LR\n A --> B", "flowchart LR\n C -->[")],
+            "",
+            false,
+        ),
+        (&[LAST], "flowchart LR\n A --> B", false),
+        (&[LAST], "A --> B", true),
+        // Side by side, with a line break between them, and with a word left.
+        (
+            &[
+                ("flowchart LR\n", "flowchart TD\n"),
+                (" A --> B", " C -->["),
+            ],
+            "",
+            false,
+        ),
+        (&[("flowchart LR", "flowchart TD"), LAST], "", false),
+        (&[("LR", "TD"), LAST], "", true),
     ];
     let root = sample_dir();
     let path = root.join("over.md");
-    for (from, to, selected, same) in STEPS {
+    for (edits, selected, same) in STEPS {
         fs::write(&path, format!("前文\n\n{GOOD}\n\n后文")).unwrap();
         mounted(path.clone(), true, false, |core, s, _| {
             until_picture(core);
@@ -755,7 +771,7 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
                     });
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                assert!(said, "{from:?} {selected:?}");
+                assert!(said, "{edits:?} {selected:?}");
                 kept
             };
             let d = doc.clone();
@@ -778,24 +794,21 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
                         },
                     )
                     .unwrap();
-                let at = place(from);
+                // Each one is as long as what it replaces, but for the last one.
+                let (from, to) = edits.last().unwrap();
+                let at = place(from).start + to.len();
                 let after = ExternalSelections {
                     primary: 0,
-                    ranges: vec![(at.start + to.len(), at.start + to.len())],
+                    ranges: vec![(at, at)],
                 };
                 let kind = texzi_document::InputKind::Paste;
+                let edits = edits.iter().map(|(from, to)| (place(from), to.to_string()));
                 source
-                    .edit_scoped(
-                        now.revision,
-                        now.view_epoch,
-                        vec![(at, to.into())],
-                        after,
-                        kind,
-                    )
+                    .edit_scoped(now.revision, now.view_epoch, edits.collect(), after, kind)
                     .unwrap();
                 source.notify();
             });
-            assert_eq!(watch(core), same, "{from:?} {selected:?}");
+            assert_eq!(watch(core), same, "{edits:?} {selected:?}");
             // Taken back, and written again, by the view that did not write it.
             for undo in [true, false] {
                 let d = doc.clone();
@@ -804,9 +817,12 @@ fn a_diagram_written_over_in_one_step_never_shows_the_picture_before() {
                     until_picture(core);
                 }
             }
-            assert_eq!(watch(core), same, "again {from:?} {selected:?}");
+            assert_eq!(watch(core), same, "again {edits:?} {selected:?}");
             let d = doc.clone();
-            let expected = format!("前文\n\n{WRONG}\n\n后文");
+            let wrong = edits
+                .iter()
+                .fold(GOOD.to_owned(), |text, (from, to)| text.replace(from, to));
+            let expected = format!("前文\n\n{wrong}\n\n后文");
             inspect(core, move || assert_eq!(d.source.text().unwrap(), expected));
         });
     }

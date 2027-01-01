@@ -835,7 +835,7 @@ impl RichOwner {
                 applied.push(conversion);
             }
             projected.carry_generated_spaces(&p, &edits);
-            let steps = [Rewrite::new(&edits, &current.selections)];
+            let steps = [Rewrite::new(&p.source, &edits, &current.selections)];
             projected.keep_places(
                 &p,
                 Some(Rewritten {

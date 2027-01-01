@@ -319,7 +319,7 @@ impl RichOwner {
             let source = plan.apply(&p.source);
             let notes = moved_notes(&p.literal_footnotes, &plan.edits);
             let mut projected = p.follow(source, notes, None)?;
-            let steps = [Rewrite::new(&plan.edits, &current.selections)];
+            let steps = [Rewrite::new(&p.source, &plan.edits, &current.selections)];
             projected.keep_places(
                 &p,
                 Some(Rewritten {

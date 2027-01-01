@@ -18,9 +18,10 @@ pub(crate) enum Rewrite {
     Edits {
         /// From the front, each with the length of what is there now.
         edits: Vec<(Range<usize>, usize)>,
-        /// What was selected where the edit was made. All of that is new, also
-        /// where the edit itself only names what differs.
-        selected: Vec<Range<usize>>,
+        /// What went, from the front. All that was selected where an edit was
+        /// made is new, also where the edit itself only names what differs. Parts
+        /// with nothing but blanks between them are one.
+        gone: Vec<Range<usize>>,
     },
     /// Many places in one go, or blocks that changed places.
     Bulk(doc::BulkMap),
@@ -37,15 +38,18 @@ pub(crate) struct Rewritten<'a> {
 pub(super) type History = RefCell<VecDeque<(doc::DocId, u64, Option<Rewrite>)>>;
 
 impl Rewrite {
-    pub(crate) fn new(edits: &[(Range<usize>, String)], selections: &ExternalSelections) -> Self {
+    /// Edits of the text `old`, made with these selections.
+    pub(crate) fn new(
+        old: &str,
+        edits: &[(Range<usize>, String)],
+        selections: &ExternalSelections,
+    ) -> Self {
+        let edits = edits.iter().map(|(at, text)| (at.clone(), text.len()));
         let selected = selections.ranges.iter().map(|&(a, h)| a.min(h)..a.max(h));
-        Self::Edits {
-            edits: edits
-                .iter()
-                .map(|(at, text)| (at.clone(), text.len()))
-                .collect(),
-            selected: selected.filter(|range| !range.is_empty()).collect(),
-        }
+        Self::edits(edits.collect(), selected, |gap| {
+            let gap = old.get(gap);
+            gap.is_some_and(|text| text.chars().all(char::is_whitespace))
+        })
     }
 
     fn of(receipt: &doc::Receipt) -> Option<Self> {
@@ -53,11 +57,45 @@ impl Rewrite {
             let small = map.run_count() <= PLACES && map.spill_bytes() == 0;
             return small.then(|| Self::Bulk(map.clone()));
         }
+        if receipt.forward.len() > PLACES {
+            return None;
+        }
         let edits = receipt.forward.iter();
-        (receipt.forward.len() <= PLACES).then(|| Self::Edits {
-            edits: edits.map(|d| (d.range.clone(), d.text.len())).collect(),
-            selected: receipt.selected.clone(),
-        })
+        let edits = edits.map(|d| (d.range.clone(), d.text.len()));
+        let old = receipt.previous_body.source();
+        let selected = receipt.selected.iter().cloned();
+        Some(Self::edits(edits.collect(), selected, |gap| {
+            let gap = old.get_byte_slice(gap);
+            gap.is_some_and(|text| text.chars().all(char::is_whitespace))
+        }))
+    }
+
+    fn edits(
+        edits: Vec<(Range<usize>, usize)>,
+        selected: impl Iterator<Item = Range<usize>>,
+        blank: impl Fn(Range<usize>) -> bool,
+    ) -> Self {
+        let written = |all: &Range<usize>| {
+            let first = edits.partition_point(|(range, _)| range.end <= all.start);
+            let first = edits.get(first);
+            !all.is_empty() && first.is_some_and(|(range, _)| range.start < all.end)
+        };
+        let own = edits.iter().map(|(range, _)| range.clone());
+        let parts = own
+            .filter(|range| !range.is_empty())
+            .chain(selected.filter(written));
+        let mut parts: Vec<_> = parts.collect();
+        parts.sort_unstable_by_key(|range| range.start);
+        let mut gone: Vec<Range<usize>> = Vec::new();
+        for part in parts {
+            match gone.last_mut() {
+                Some(last) if part.start <= last.end || blank(last.end..part.start) => {
+                    last.end = last.end.max(part.end);
+                }
+                _ => gone.push(part),
+            }
+        }
+        Self::Edits { edits, gone }
     }
 
     /// Where a part of the text is afterwards, and whether some of it is new.
@@ -83,15 +121,15 @@ impl Rewrite {
         (!inside || !self.replaces(part)).then_some((start..end, inside))
     }
 
-    /// Whether nothing is left of a part of the text.
+    /// Whether nothing is left of a part of the text that has no blanks around
+    /// it, whoever wrote how much of it.
     pub(crate) fn replaces(&self, part: &Range<usize>) -> bool {
-        let Self::Edits { edits, selected } = self else {
+        let Self::Edits { edits, gone } = self else {
             return false;
         };
         let covers = |all: &Range<usize>| all.start <= part.start && part.end <= all.end;
         let touches = |range: &Range<usize>| range.start < part.end && part.start < range.end;
-        edits.iter().any(|(range, _)| covers(range))
-            || selected.iter().any(covers) && edits.iter().any(|(range, _)| touches(range))
+        gone.iter().any(covers) && edits.iter().any(|(range, _)| touches(range))
     }
 
     /// Where an offset is afterwards.
@@ -283,5 +321,78 @@ mod tests {
         assert!(view.rewrites(now - KEPT as u64 - 1, now).is_none());
         assert!(view.rewrites(now, now - 1).is_none());
         assert_eq!(view.rewrites(now, now).map(|steps| steps.len()), Some(0));
+    }
+
+    /// C11. Several edits of one step can leave nothing of a text together, each
+    /// with a part of it.
+    #[test]
+    fn what_several_edits_write_over_together_is_gone() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let raw = "甲\nab cd\n  ef\n乙";
+        let code = "ab cd\n  ef";
+        let place = |text: &str, part: &str| {
+            let at = text.find(part).unwrap();
+            at..at + part.len()
+        };
+        for (edits, selected, gone) in [
+            // Side by side, and with only blanks between them.
+            (vec![("ab ", "x"), ("cd\n  ef", "y z")], "", true),
+            (vec![("ab", "x"), ("cd", "y"), ("ef", "z")], "", true),
+            // One letter is left of it.
+            (vec![("ab ", "x"), ("d\n  ef", "y")], "", false),
+            (vec![("a", "x"), ("cd\n  ef", "y")], "", false),
+            (vec![("ab", "x"), ("ef", "z")], "", false),
+            // The other part was selected, and an edit is in that as well.
+            (vec![("ab", "x"), ("c", "y")], "cd\n  ef", true),
+            (vec![("ab", "x")], "cd\n  ef", false),
+            (vec![("甲", "x")], raw, false),
+            // Text between its letters leaves all of them.
+            (vec![("b cd", "b x cd")], "", false),
+        ] {
+            let view = NativeView::fixture(raw);
+            if !selected.is_empty() {
+                select(&view, place(raw, selected));
+            }
+            let new = edits.iter().map(|(from, to)| {
+                let at = place(raw, from);
+                match to.strip_prefix(from.split(' ').next().unwrap()) {
+                    Some(text) if text.ends_with("cd") => (at.start + 1..at.start + 1, " x".into()),
+                    _ => (at, (*to).to_owned()),
+                }
+            });
+            write(&view, new.collect(), 0);
+            let replaced = |from: u64, part: Range<usize>| {
+                let now = view.snapshot().unwrap().revision;
+                let steps = view.rewrites(from, now).unwrap();
+                let by = Rewritten {
+                    steps: &steps,
+                    own: false,
+                };
+                by.replaces(&part)
+            };
+            assert_eq!(replaced(0, place(raw, code)), gone, "{edits:?}");
+            // The same way back, and once more.
+            let text = view.snapshot().unwrap().rope.to_string();
+            let new = place(raw, code).start..text.find("\n乙").unwrap();
+            view.undo_redo(true).unwrap();
+            assert_eq!(replaced(1, new), gone, "undo {edits:?}");
+            view.undo_redo(false).unwrap();
+            assert_eq!(replaced(2, place(raw, code)), gone, "redo {edits:?}");
+        }
+    }
+
+    /// N05. Little is kept of an edit, however much was selected for it.
+    #[test]
+    fn a_column_of_many_rows_is_kept_by_what_was_written() {
+        let rows = 5_000;
+        let old = "ab\n".repeat(rows);
+        let ranges = (0..rows).map(|row| (row * 3, row * 3 + 1)).collect();
+        let selections = ExternalSelections { primary: 0, ranges };
+        let edits = [(3..4, "x".to_owned()), (9..13, String::new())];
+        let Rewrite::Edits { gone, .. } = Rewrite::new(&old, &edits, &selections) else {
+            panic!("edits are edits");
+        };
+        assert_eq!(gone, [3..4, 9..13]);
     }
 }

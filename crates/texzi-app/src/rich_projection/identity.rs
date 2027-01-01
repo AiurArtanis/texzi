@@ -113,13 +113,28 @@ mod tests {
         text: &str,
         selected: Range<usize>,
     ) -> Projection {
+        edited_at(p, &[(range, text)], selected)
+    }
+
+    /// The same for several edits of one step.
+    fn edited_at(
+        p: &Projection,
+        edits: &[(Range<usize>, &str)],
+        selected: Range<usize>,
+    ) -> Projection {
+        let edits = edits
+            .iter()
+            .map(|(at, text)| (at.clone(), text.to_string()));
+        let edits: Vec<_> = edits.collect();
         let mut source = p.source.clone();
-        source.replace_range(range.clone(), text);
+        for (range, text) in edits.iter().rev() {
+            source.replace_range(range.clone(), text);
+        }
         let selections = ExternalSelections {
             primary: 0,
             ranges: vec![(selected.end, selected.start)],
         };
-        let steps = [Rewrite::new(&[(range, text.into())], &selections)];
+        let steps = [Rewrite::new(&p.source, &edits, &selections)];
         let by = Rewritten {
             steps: &steps,
             own: false,
@@ -198,6 +213,34 @@ mod tests {
             assert_eq!(next.source, first.source.replace(A, B));
             let now = next.identity(&place(&next, B));
             assert_eq!(now == a, same, "{range:?} {selected:?}");
+        }
+        // The same in several parts, side by side or a blank apart. Any word that
+        // is left makes it an edit of the same diagram.
+        let word = |text: &str| {
+            let at = whole.start + A.find(text).unwrap();
+            at..at + text.len()
+        };
+        for (parts, same) in [
+            (vec!["flowchart LR\n", " A --> B"], false),
+            (vec!["flowchart LR", "A --> B"], false),
+            (vec!["flowchart", "LR", "A", "-->", "B"], false),
+            (vec!["flowchart LR\n A", " --> B\n"], false),
+            (vec!["LR", "A --> B"], true),
+            (vec!["flowchart LR\n", "A", "B"], true),
+        ] {
+            let edits = parts.iter().map(|part| {
+                let text = part.replace("LR", "TD").replace('A', "C").replace('B', "D");
+                (word(part), text)
+            });
+            let edits: Vec<_> = edits.collect();
+            let edits: Vec<_> = edits
+                .iter()
+                .map(|(at, text)| (at.clone(), &**text))
+                .collect();
+            let next = edited_at(&first, &edits, 0..0);
+            let start = next.source.find("~~~").unwrap();
+            let end = next.source.rfind("~~~").unwrap() + 3;
+            assert_eq!(next.identity(&(start..end)) == a, same, "{parts:?}");
         }
         // An edit of other selected text leaves it what it is.
         let bold = edited(&first, 0..3, "**甲**", 0..text.len());
