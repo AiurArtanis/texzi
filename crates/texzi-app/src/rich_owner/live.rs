@@ -69,7 +69,9 @@ pub(super) struct Live {
     /// source at their caret, until Escape.
     engaged: Cell<bool>,
     /// The pointer is down; nothing may move below it.
-    pressed: Cell<bool>,
+    pub(super) pressed: Cell<bool>,
+    /// The marks of a long paragraph are not around the caret because of that.
+    pub(super) marks_wait: Cell<bool>,
     /// The last press changed what is drawn below the pointer.
     moved: Cell<bool>,
     /// An input is being handled. The display settles when it is complete.
@@ -113,7 +115,13 @@ impl RichOwner {
             InputEvent::PointerUp => {
                 live.pressed.set(false);
                 live.engaged.set(true);
-                live.moved.set(self.settle());
+                let settled = self.settle();
+                let marked = live.marks_wait.take();
+                if marked {
+                    // The view asks for them once more.
+                    self.session.update_state(self.session.state());
+                }
+                live.moved.set(settled || marked);
                 false
             }
             InputEvent::Done => {

@@ -413,6 +413,10 @@ and take no pointer events, so the text keeps its place. Offsets in the
 shaped text are mapped by the existing runs. Check
 `quiet_input_tests::live_blocks` and `reading_column_tests::mark_reach`.
 
+The pieces of a text are cut in one pass. Before, each one was counted from the
+start of the text, which is the square of a long text with many decorations.
+Check `many_cuts_give_the_same_pieces_as_one_at_a_time`.
+
 Each mounted block hears of its own decorations only (`Rv::watch_marks`), and
 the decorations of its text count from its own start. Before, a single
 decoration made every block look at all of them after every edit, which is one

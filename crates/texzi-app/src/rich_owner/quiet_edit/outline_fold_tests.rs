@@ -1005,6 +1005,42 @@ fn wrapped_paragraph_has_one_physical_marker_in_both_panes() {
     });
 }
 
+/// N01. A paragraph of many lines has the signs of its line ends around the caret.
+/// They come along with a click when that is done. While the button is down
+/// nothing moves below the pointer.
+#[test]
+fn the_signs_of_a_long_paragraph_follow_a_click_when_it_is_done() {
+    let raw = ["words"; 600].join("\n");
+    with_doc(&raw, |w| {
+        w.action(|(_, gates)| gates[0].set_live_source(true));
+        w.place(3, 3);
+        let sink = w.left_sink();
+        w.event(sink, EventKind::Focus, EventPayload::None);
+        w.key("right");
+        let session = w.sessions()[0].clone();
+        // Where a line ends, behind its sign if it has one.
+        let end = |line: usize| session.coords_at_pos(line * 6 + 6).unwrap();
+        let signs = || [0, 500].map(|line| end(line).origin.x);
+        let [sign, bare] = signs();
+        assert!(sign.0 > bare.0 + 5., "{sign:?} {bare:?}");
+        let (content, line) = (*w.content.iter().find(|&&id| w.left(id)).unwrap(), end(500));
+        let at = Point::new(px(bare.0 - 2.), line.origin.y + line.size.height * 0.5);
+        let press = PressEvent {
+            position: at,
+            page_position: at,
+            clicks: 1,
+            ..Default::default()
+        };
+        w.event(content, EventKind::PressDown, EventPayload::Press(press));
+        assert_eq!(session.state().selection().head(), 500 * 6 + 6);
+        assert_eq!(signs(), [sign, bare]);
+        session.end_drag();
+        w.settle();
+        assert_eq!(signs(), [bare, sign]);
+        assert_eq!(session.state().selection().head(), 500 * 6 + 6);
+    });
+}
+
 /// N04. What is cut goes when the clipboard has it, and only from where it was
 /// selected. Until then, and if another program holds the clipboard, the text
 /// stays and nothing happens to the selection.

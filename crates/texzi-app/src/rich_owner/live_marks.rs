@@ -13,6 +13,7 @@ use nsh_base::rich_editor::{
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    ops::Range,
     sync::{Arc, Mutex},
 };
 use texzi_markdown::edit::tree::Kind;
@@ -20,9 +21,41 @@ use texzi_markdown::edit::tree::Kind;
 const INK: &str = "text-(--comment-readable)";
 const BAR: &str = "bg-(--iris-border) rounded-full";
 
+/// Each mark makes pieces of the text, and the text engine takes the square of
+/// their number. A paragraph of thousands of lines has its marks around the
+/// caret, at least this many on either side.
+const NEAR: usize = 128;
+
 struct Marks {
     owner: u64,
-    last: Mutex<Option<((u64, u64), DecorationSet)>>,
+    last: Mutex<Option<Shown>>,
+}
+
+/// The marks of one display, and which of those in the text are drawn.
+struct Shown {
+    display: (u64, u64),
+    text: Vec<Decoration>,
+    beside: Vec<Decoration>,
+    near: Option<Range<usize>>,
+    set: DecorationSet,
+}
+
+impl Shown {
+    /// Takes the marks around the caret. False if they should be other ones, and
+    /// nothing may move now.
+    fn follow(&mut self, caret: usize, still: bool, doc: &Node) -> bool {
+        let at = self.text.partition_point(|mark| mark.from < caret) / NEAR;
+        let end = self.text.len().min((at + 2) * NEAR);
+        let near = at.saturating_sub(1) * NEAR..end;
+        let same = self.near.as_ref() == Some(&near);
+        if same || still && self.near.is_some() {
+            return same;
+        }
+        let marks = self.text[near.clone()].iter().chain(&self.beside);
+        self.set = DecorationSet::create(doc, marks.cloned().collect());
+        self.near = Some(near);
+        true
+    }
 }
 
 pub(super) fn plugin(owner: u64) -> Plugin {
@@ -44,19 +77,26 @@ impl PluginSpec for Marks {
         }
         let shown = owner.display_key()?;
         let mut last = self.last.lock().ok()?;
-        if let Some((saved, set)) = last.as_ref()
-            && *saved == shown
-        {
-            return Some(set.clone());
+        if last.as_ref().is_none_or(|last| last.display != shown) {
+            let projection = owner.projection.try_borrow().ok()?;
+            let (mut text, beside) = projection
+                .focused()
+                .filter(|_| projection.doc == *state.doc())
+                .map_or_else(Default::default, |focus| marks(&projection, focus));
+            text.sort_by_key(|mark| mark.from);
+            *last = Some(Shown {
+                display: shown,
+                text,
+                beside,
+                near: None,
+                set: DecorationSet::empty(),
+            });
         }
-        let projection = owner.projection.try_borrow().ok()?;
-        let marks = projection
-            .focused()
-            .filter(|_| projection.doc == *state.doc())
-            .map_or_else(Vec::new, |focus| marks(&projection, focus));
-        let set = DecorationSet::create(state.doc(), marks);
-        *last = Some((shown, set.clone()));
-        Some(set)
+        let last = last.as_mut()?;
+        let (caret, live) = (state.selection().head(), &owner.live);
+        let there = last.follow(caret, live.pressed.get(), state.doc());
+        live.marks_wait.set(!there);
+        Some(last.set.clone())
     }
 }
 
@@ -74,28 +114,29 @@ fn attrs(values: &[(&str, &str)]) -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn marks(p: &Projection, focus: &Focus) -> Vec<Decoration> {
+/// The marks in the text, and those beside it.
+fn marks(p: &Projection, focus: &Focus) -> (Vec<Decoration>, Vec<Decoration>) {
     let Place::Leaf { kind, .. } = &focus.place else {
-        return Vec::new();
+        return Default::default();
     };
-    let mut marks: Vec<_> = focus
+    let mut text: Vec<_> = focus
         .syntax
         .iter()
         .map(|range| Decoration::inline(range.start, range.end, attrs(&[("class", INK)])))
         .collect();
     if matches!(kind, Kind::Paragraph | Kind::Item) {
-        line_ends(p, focus, &mut marks);
+        line_ends(p, focus, &mut text);
     }
     if *kind == Kind::Table {
-        return marks;
+        return (text, Vec::new());
     }
     let (start, end) = (focus.text.start - 1, focus.text.end + 1);
     if matches!(kind, Kind::Code { .. } | Kind::Html) {
         // Outside of the card, which is 14 wide beside its text.
         let bar = attrs(&[("data-bar", BAR), ("data-bar-gap", "26")]);
-        marks.push(Decoration::node(start, end, bar));
-        return marks;
+        return (text, vec![Decoration::node(start, end, bar)]);
     }
+    let mut beside = Vec::new();
     let spelled = p.source.get(focus.prefix.clone()).unwrap_or_default();
     let marker = spelled.trim_end_matches([' ', '\t']);
     let own = marker
@@ -112,7 +153,7 @@ fn marks(p: &Projection, focus: &Focus) -> Vec<Decoration> {
         && let Some(marker) = item_marker(p, focus)
     {
         let item = at.before(at.depth);
-        marks.push(Decoration::node(
+        beside.push(Decoration::node(
             item,
             item + at.parent().node_size(),
             attrs(&[("data-marker", marker), ("data-marker-class", INK)]),
@@ -129,8 +170,8 @@ fn marks(p: &Projection, focus: &Focus) -> Vec<Decoration> {
     if let Some(pictures) = pictures(p, focus) {
         bar.extend(attrs(&[("data-footer", &pictures)]));
     }
-    marks.push(Decoration::node(start, end, bar));
-    marks
+    beside.push(Decoration::node(start, end, bar));
+    (text, beside)
 }
 
 /// The images that the ordinary display has in this place. Only what decides

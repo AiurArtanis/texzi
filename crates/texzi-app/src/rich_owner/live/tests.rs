@@ -92,6 +92,70 @@ fn escape_leaves_a_block_without_markup_as_well() {
     }
 }
 
+/// N01. Each sign is a piece of its own for the text engine, which takes the
+/// square of their number: a key in a paragraph of 4,000 lines took a second. So
+/// a long one has its signs around the caret, wherever that goes.
+#[test]
+fn a_paragraph_of_thousands_of_lines_has_its_signs_around_the_caret() {
+    use nsh_base::rich_editor::state::DecorationKind;
+    for (line, lines, each) in [
+        ("words", 200, 1),
+        ("words", 5_000, 1),
+        ("\\-words", 5_000, 2),
+        ("**w**", 5_000, 3),
+    ] {
+        let raw = vec![line; lines].join("\n");
+        beside(&raw, 1, |_, _, owner| {
+            owner.engage();
+            let plugin = crate::rich_owner::live_marks::plugin(owner.id);
+            for at in [1, raw.len() / 2, raw.len(), 1] {
+                let current = owner.current().unwrap();
+                owner.select_source(&current, Caret::at(at)).unwrap();
+                owner.settle();
+                let state = owner.session.state();
+                let head = state.selection().head();
+                let set = plugin.decorations(&state).unwrap();
+                let (bar, signs): (Vec<_>, Vec<_>) = set
+                    .iter()
+                    .partition(|mark| matches!(mark.kind, DecorationKind::Node { .. }));
+                assert_eq!(bar.len(), 1);
+                let all = lines * each - 1;
+                let before = signs.iter().filter(|mark| mark.from < head).count();
+                let behind = signs.len() - before;
+                if lines == 200 {
+                    assert_eq!(signs.len(), all);
+                    continue;
+                }
+                assert!(signs.len() < 400, "{line:?} {at}: {}", signs.len());
+                // Those on both sides of the caret, as far as there are any.
+                assert!(before >= 128 || at == 1, "{line:?} {at}: {before}");
+                assert!(behind >= 128 || at == raw.len(), "{line:?} {at}: {behind}");
+                let reach = line.len() + 1;
+                let near = signs.iter().any(|mark| mark.from.abs_diff(head) <= reach);
+                assert!(near, "{line:?} {at}");
+            }
+            if lines == 200 {
+                return;
+            }
+            // Nothing moves below a pointer that is down.
+            let signs = || plugin.decorations(&owner.session.state()).unwrap();
+            let before = signs();
+            owner.input(InputEvent::PointerDown { clicks: 1 });
+            let current = owner.current().unwrap();
+            owner
+                .select_source(&current, Caret::at(raw.len() / 2))
+                .unwrap();
+            assert!(signs().iter().eq(before.iter()));
+            owner.input(InputEvent::PointerUp);
+            assert!(!signs().iter().eq(before.iter()));
+            // So the second click of two goes by the caret of the first one.
+            assert!(owner.input(InputEvent::PointerDown { clicks: 2 }));
+            owner.input(InputEvent::PointerUp);
+            assert!(!owner.input(InputEvent::PointerDown { clicks: 2 }));
+        });
+    }
+}
+
 /// C01. The row was opened at byte 5. With 乙 above it, that byte is inside of
 /// a character, and the row begins at byte 8.
 #[test]

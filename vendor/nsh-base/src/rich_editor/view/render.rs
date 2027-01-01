@@ -31,7 +31,7 @@ use crate::{
     input,
     link_hint::{HintAt, link_hint},
     rich_editor::{
-        model::{DomOutputSpec, Mark, Node, utf16_len, utf16_slice},
+        model::{DomOutputSpec, Mark, Node, utf16_len, utf16_to_byte},
         state::{Decoration, DecorationKind},
         tables::{TableRole, table_role},
     },
@@ -1880,13 +1880,15 @@ fn inline_of(
                 points.sort_unstable();
                 points.dedup();
                 let mut from = offset;
+                // The text that is left, and where it begins. To count from the
+                // start for each piece takes the square of a long text.
+                let (mut rest, mut rest_at) = (text, offset);
                 for to in points.into_iter().chain([offset + len]) {
                     emit_widgets(&mut out, &mut text_at, from, true);
-                    let piece = if from == offset && to == offset + len {
-                        text.to_owned()
-                    } else {
-                        utf16_slice(text, from - offset, to - offset).to_owned()
-                    };
+                    let (piece, behind) = rest.split_at(utf16_to_byte(rest, to - rest_at));
+                    rest_at += utf16_len(piece);
+                    rest = behind;
+                    let piece = piece.to_owned();
                     let mut covering = inline
                         .iter()
                         .filter(|style| style.range.start <= from && style.range.end >= to);
@@ -3206,6 +3208,37 @@ mod tests {
         // Position 4 (offset 3) is after the widget that sticks before it.
         assert_eq!(inline.map.to_text(3), 4);
         assert_eq!(inline.map.len, 6);
+    }
+
+    /// Each piece goes on where the last one ended, also if that was inside of
+    /// a character of two units.
+    #[test]
+    fn many_cuts_give_the_same_pieces_as_one_at_a_time() {
+        use crate::rich_editor::model::utf16_slice;
+        let text = "甲💡a\n💡💡é";
+        let doc = starter::schema()
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+            ]}))
+            .unwrap();
+        let end = utf16_len(text);
+        for cuts in 0..1usize << (end - 1) {
+            let cuts = (1..end).filter(|at| cuts >> (at - 1) & 1 == 1);
+            let cuts: Vec<_> = [0].into_iter().chain(cuts).chain([end]).collect();
+            let class = [("class".into(), json!("x"))];
+            let marks: Vec<_> = cuts
+                .windows(2)
+                .step_by(2)
+                .map(|cut| Decoration::inline(cut[0] + 1, cut[1] + 1, class.clone().into()))
+                .collect();
+            let inline = inline_of(doc.child(0), 1, &marks, None, |_| None);
+            let pieces = inline.pieces.iter().map(|piece| match piece {
+                Piece::Text { text, .. } => text.as_str(),
+                other => panic!("{other:?}"),
+            });
+            let same = cuts.windows(2).map(|cut| utf16_slice(text, cut[0], cut[1]));
+            assert!(pieces.eq(same), "{cuts:?}");
+        }
     }
 
     #[test]
