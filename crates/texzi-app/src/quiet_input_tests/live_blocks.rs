@@ -572,6 +572,99 @@ fn a_plain_paste_is_text_wherever_it_lands() {
     }
 }
 
+/// N02. A blank behind a dash or a number makes an item of a line, one behind a
+/// hash a heading, and a tab in front of it code. Pasted as text it is a blank, and
+/// the line is what it was when the caret has left.
+#[test]
+fn a_blank_that_is_pasted_as_text_makes_no_other_block() {
+    let item = "doc/bulletList/listItem/paragraph";
+    for (before, text, after, path, shown) in [
+        ("-¦foo", " x", "-&#32;x¦foo", "doc/paragraph", "- xfoo"),
+        ("-¦foo", " ", "-&#32;¦foo", "doc/paragraph", "- foo"),
+        ("-¦foo", "  ", "-&#32; ¦foo", "doc/paragraph", "-  foo"),
+        ("-¦foo", "\t", "-&#9;¦foo", "doc/paragraph", "-\tfoo"),
+        ("+¦甲", " - y", "+&#32;- y¦甲", "doc/paragraph", "+ - y甲"),
+        ("1.¦foo", " x", "1.&#32;x¦foo", "doc/paragraph", "1. xfoo"),
+        ("#¦foo", " ", "#&#32;¦foo", "doc/paragraph", "# foo"),
+        (
+            "甲\n-¦乙",
+            " ",
+            "甲\n-&#32;¦乙",
+            "doc/paragraph",
+            "甲\n- 乙",
+        ),
+        ("- [x]¦a\n- b", " ", "- [x]&#32;¦a\n- b", item, "[x] a"),
+        ("- ¦a\n  - b", " x", "- &#32;x¦a\n  - b", item, " xa"),
+        ("¦-foo", "\t", "&#9;¦-foo", "doc/paragraph", "\t-foo"),
+        // In place of what was there before.
+        ("-‹x›foo", " ", "-&#32;¦foo", "doc/paragraph", "- foo"),
+        ("‹甲›-foo", "\t", "&#9;¦-foo", "doc/paragraph", "\t-foo"),
+        // The first of several lines, and an empty line below a list.
+        (
+            "¦foo\n\n乙",
+            "-\n x",
+            "\\-\n\n x¦foo\n\n乙",
+            "doc/paragraph",
+            "xfoo",
+        ),
+        (
+            "-¦foo\n\n乙",
+            " x\ny",
+            "-&#32;x\n\ny¦foo\n\n乙",
+            "doc/paragraph",
+            "yfoo",
+        ),
+        (
+            "- a\n\n¦\n\n乙",
+            "  x",
+            "- a\n\n&#32; x¦\n\n乙",
+            "doc/paragraph",
+            "  x",
+        ),
+        // A rule is one with a blank in front of it, and text beside letters.
+        ("-¦--", " x", "-&#32;x¦--", "doc/paragraph", "- x--"),
+        ("甲\n=¦==", " ", "甲\n= ¦==", "doc/paragraph", "甲\n= =="),
+        // Where a blank is nothing else it is written as it is.
+        ("- ¦foo", " x", "-  x¦foo", item, "xfoo"),
+        ("--¦foo", " x", "-- x¦foo", "doc/paragraph", "-- xfoo"),
+    ] {
+        let paste = json!({"plainPaste": text, "source": after, "ownUndo": true, "save": true});
+        let leave = json!({"key": "escape", "source": after, "path": path, "textContent": shown});
+        live(
+            &format!("blank {before:?} {text:?}"),
+            before,
+            json!([paste, leave]),
+        );
+    }
+    for (before, text, after) in [
+        ("甲\n\n¦---\n\n乙", " ", "甲\n\n ¦---\n\n乙"),
+        // All that is written shows in an unknown block, and in plain text.
+        ("-¦<b>x</b> 乙", " x", "- x¦<b>x</b> 乙"),
+        ("¦[a]: u\n\n乙", "x", "x¦[a]: u\n\n乙"),
+    ] {
+        let paste = json!({"plainPaste": text, "source": after, "ownUndo": true, "save": true});
+        live(
+            &format!("blank {before:?} {text:?}"),
+            before,
+            json!([paste]),
+        );
+    }
+    // A line that has just been opened in an item is a part of its text.
+    live(
+        "blank line of an item",
+        "- 甲¦\n- b",
+        json!([
+            {"key": "shift+enter", "source": "- 甲\n  ¦\n- b"},
+            {"plainPaste": "|-|", "source": "- 甲\n  \\|\\-\\|¦\n- b", "ownUndo": true},
+            {"key": "escape", "path": item, "textContent": "甲\n|-|"},
+        ]),
+    );
+    // Code is neither of them.
+    let html = "¦<div>\n甲\n</div>";
+    let refused = json!({"plainPaste": "\t", "source": html, "unpublished": true, "statusContains": "原文未变"});
+    live("blank in front of a block", html, json!([refused]));
+}
+
 /// C02. A cell that cannot hold what is pasted refuses it like a typed one, and
 /// the other ways to paste do not get to see it.
 #[test]

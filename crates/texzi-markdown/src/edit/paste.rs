@@ -88,6 +88,8 @@ fn place(doc: &Document, caret: Caret, payload: &Payload) -> Reply {
                 }
                 within(doc, leaf, range, "", payload)
             }
+            // Beside other characters a rule is text.
+            Kind::Rule if payload.what == What::Letters => within(doc, leaf, range, "", payload),
             _ if payload.fence > 0 => Err(Decline::NotMine),
             _ => verbatim(doc, leaf, range, payload.doc.source),
         },
@@ -213,11 +215,12 @@ fn missing_fence(payload: &Payload) -> Option<String> {
 }
 
 /// Whether all rows are paragraphs in the containers of `path`. The text of a
-/// heading goes on in one that is a heading as well.
+/// heading goes on in one that is a heading as well, and blanks leave a rule what
+/// it is.
 fn are_text(rows: &[Row], path: &[Step], own: Kind) -> bool {
     rows.iter().all(|row| {
-        let text =
-            row.kind == Kind::Paragraph || row.kind == own && matches!(own, Kind::Heading { .. });
+        let text = row.kind == Kind::Paragraph
+            || row.kind == own && matches!(own, Kind::Heading { .. } | Kind::Rule);
         text && row.path.len() == path.len()
     })
 }
@@ -305,7 +308,8 @@ fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &
     };
     let mut first = from.start.min(range.start);
     if let Kind::Heading { setext, .. } = doc.blocks[leaf].kind {
-        if setext && range.end > to.end {
+        // So is the line below a heading.
+        if setext && range.end > to.end && whole.what != What::Letters {
             return Err(Decline::NotMine);
         }
         // The hashes and the underline belong to it as well.
@@ -377,13 +381,15 @@ fn within(doc: &Document, leaf: usize, range: Range<usize>, lead: &str, whole: &
         return Err(Decline::NotMine);
     }
     if merged.is_empty() {
-        if !payload.source.is_empty() {
+        let blanks = letters && empty_item && !payload.source.contains('\n');
+        if !payload.source.is_empty() && !blanks {
             return Err(Decline::NotMine);
         }
-        // An item without its text is still an item.
+        // An item without its text is still an item, and with blanks as well.
         let item = doc.blocks[leaf]
             .parent
-            .filter(|&item| doc.first_paragraph(item) == Some(leaf));
+            .filter(|&item| doc.first_paragraph(item) == Some(leaf))
+            .or_else(|| empty_item.then_some(leaf));
         merged.extend(item.map(|item| Row {
             kind: Kind::Item,
             lines: Vec::new(),

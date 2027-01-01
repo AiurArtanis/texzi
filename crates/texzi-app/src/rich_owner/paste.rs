@@ -2,7 +2,7 @@
 //! is spelled, and everything around it stays. Table matrices, native slices
 //! and other targets without a plain place in the source keep their own ways.
 use super::{
-    EditorState, RichOwner,
+    EditorState, Projection, RichOwner,
     live::{NOTHING_HERE, beside_object, ordinary_spelling},
     prepared::Unfinished,
     quiet_clipboard,
@@ -111,6 +111,8 @@ impl RichOwner {
             let incoming = Incoming::Text(text.to_owned());
             return self.write_paste(|_, _, _| Some(incoming)) || self.paste_natively(text);
         }
+        // What is in a block that only shows as it is written is not read.
+        let written = kind == Some(Kind::Html);
         let around = {
             let p = self.projection.borrow();
             let selection = state.selection();
@@ -124,24 +126,31 @@ impl RichOwner {
                     .zip(at)
                     .map_or("", |(i, at)| &p.source[lines[i].start..at])
                     .to_owned(),
-                opens: line.is_none_or(|i| i == 0),
+                opens: !written && line.is_none_or(|i| i == 0),
                 after: end.and_then(|at| p.source[at..].chars().next()),
             }
         };
         // With no more escapes than it needs, with all of them, and as it is, for
         // code between words. The first that reads like the text is right. In
-        // shown markup, and in a block that only shows as it is written, nothing
-        // has to read like it.
-        let written = kind == Some(Kind::Html);
+        // shown markup, and in such a block, nothing has to read like it.
         let markup = written || self.in_markup(&state);
         let ways = match markup {
             true => [Escapes::None, Escapes::Needed, Escapes::All],
             false => [Escapes::Needed, Escapes::All, Escapes::None],
         };
-        let done = ways.into_iter().any(|escapes| {
+        // Behind a dash or a number a blank makes an item of the line, and some
+        // in front of it make code. There the first one is written as an entity.
+        let blank = !written && text.starts_with([' ', '\t']);
+        let ways = ways.into_iter().flat_map(|escapes| {
+            let firm = blank && escapes != Escapes::None;
+            [(escapes, false)]
+                .into_iter()
+                .chain(firm.then_some((escapes, true)))
+        });
+        let done = ways.into_iter().any(|(escapes, firm)| {
             let reads = !(written || markup && escapes == Escapes::None);
             let incoming = Incoming::Letters {
-                spelled: spelled_lines(state.schema(), text, &around, escapes),
+                spelled: spelled_lines(state.schema(), text, &around, escapes, firm),
                 text: reads.then(|| text.to_owned()),
             };
             self.write_paste(|_, _, _| Some(incoming))
@@ -244,10 +253,7 @@ impl RichOwner {
                     .set(crate::i18n::text("table.rowSourceTakesOneLine").into());
                 return true;
             }
-            let plan = Plan {
-                caret: Caret::at(caret.range().start + text.len()),
-                edits: vec![(caret.range(), text.to_owned())],
-            };
+            let plan = over_selected(caret, text);
             if let Err(error) = self.commit_plan(&current, plan, InputKind::Paste) {
                 self.status.set(error.into());
             }
@@ -274,6 +280,30 @@ impl RichOwner {
         // One line goes in as if it was typed. A rule, a fence and the line below
         // a heading are text while they show, and an empty line is a place.
         let outcome = match outcome {
+            // Characters would make another block of a text here, and most of all
+            // their blanks. They have two other places: a line without any text,
+            // and a block that shows as it is written, as long as it does.
+            Err(Decline::NotMine) if letters && !markdown.contains('\n') => {
+                let p = self.projection.borrow();
+                match p.focused().map(|focus| &focus.place) {
+                    Some(Place::Blank { .. })
+                        if caret.empty() && !markdown.starts_with([' ', '\t']) =>
+                    {
+                        edit::type_on_blank(&p.source, head, markdown)
+                    }
+                    Some(Place::Leaf {
+                        kind: Kind::Html, ..
+                    }) => {
+                        let plan = over_selected(caret, markdown);
+                        let new = caret.range().start..plan.caret.head;
+                        let next = self.followed(&plan);
+                        next.filter(|next| next.shows_as_written(&new))
+                            .map(|_| Outcome::Edit(plan))
+                            .ok_or(Decline::NotMine)
+                    }
+                    _ => Err(Decline::NotMine),
+                }
+            }
             Err(Decline::NotMine) if !markdown.contains('\n') => {
                 let p = self.projection.borrow();
                 match p.focused().map(|focus| &focus.place) {
@@ -281,7 +311,7 @@ impl RichOwner {
                     // for nobody else.
                     Some(Place::Leaf {
                         kind: Kind::Table, ..
-                    }) if !letters => {
+                    }) => {
                         let plan = self.in_cell(caret.range(), markdown);
                         plan.map(Outcome::Edit).map_err(Decline::Refused)
                     }
@@ -289,13 +319,7 @@ impl RichOwner {
                         let plan = self.in_cell(caret.range(), markdown);
                         plan.map(Outcome::Edit).map_err(Decline::Refused)
                     }
-                    Some(Place::Leaf { kind, .. }) if *kind != Kind::Table => {
-                        let range = caret.range();
-                        Ok(Outcome::Edit(Plan {
-                            caret: Caret::at(range.start + markdown.len()),
-                            edits: vec![(range, markdown.clone())],
-                        }))
-                    }
+                    Some(Place::Leaf { .. }) => Ok(Outcome::Edit(over_selected(caret, markdown))),
                     Some(Place::Blank { .. }) if caret.empty() => {
                         edit::type_on_blank(&p.source, head, markdown)
                     }
@@ -336,12 +360,19 @@ impl RichOwner {
         }
     }
 
+    /// How the text reads after a plan.
+    fn followed(&self, plan: &Plan) -> Option<Projection> {
+        let p = self.projection.borrow();
+        let notes = moved_notes(&p.literal_footnotes, &plan.edits);
+        p.follow(plan.apply(&p.source), notes, None).ok()
+    }
+
     /// Whether all characters of a pasted text are text where a plan puts them.
     /// What is beside them can make markup of them, and they of that.
     fn writes_letters(&self, plan: &Plan, over: Caret, text: &str) -> bool {
-        let p = self.projection.borrow();
-        let notes = moved_notes(&p.literal_footnotes, &plan.edits);
-        let Ok(next) = p.follow(plan.apply(&p.source), notes, None) else {
+        // Unknown syntax shows all that is written, and is no text.
+        let next = self.followed(plan);
+        let Some(next) = next.filter(|next| !next.is_opaque_at(plan.caret.head)) else {
             return false;
         };
         // A bar that the row needs in front of the text moves it.
@@ -399,6 +430,15 @@ enum Incoming {
     },
 }
 
+/// A text for what is selected, as it is, with the caret behind it.
+fn over_selected(caret: Caret, text: &str) -> Plan {
+    let range = caret.range();
+    Plan {
+        caret: Caret::at(range.start + text.len()),
+        edits: vec![(range, text.to_owned())],
+    }
+}
+
 /// What is beside a pasted text.
 struct Around {
     /// What the line of the caret has in front of it.
@@ -418,8 +458,14 @@ enum Escapes {
 
 /// Lines of text as Markdown that reads like them: a paragraph for each, as in
 /// the ordinary display, and an empty line for an empty one. Blanks stay as they
-/// are.
-fn spelled_lines(schema: &Schema, text: &str, around: &Around, escapes: Escapes) -> String {
+/// are, but for the first one if that has to be `firm`.
+fn spelled_lines(
+    schema: &Schema,
+    text: &str,
+    around: &Around,
+    escapes: Escapes,
+    firm: bool,
+) -> String {
     const BLANKS: [char; 2] = [' ', '\t'];
     if escapes == Escapes::None {
         return text.to_owned();
@@ -443,9 +489,20 @@ fn spelled_lines(schema: &Schema, text: &str, around: &Around, escapes: Escapes)
         };
         let words = line.trim_matches(BLANKS);
         let front = line.len() - line.trim_start_matches(BLANKS).len();
-        let (front, behind) = (&line[..front], &line[front + words.len()..]);
+        let (front, behind) = line.split_at(front);
+        let behind = &behind[words.len()..];
+        // Four columns in front of a paragraph make code of it.
+        let wide = opens
+            && !words.is_empty()
+            && before.trim_matches(BLANKS).is_empty()
+            && (front.contains('\t') || before.len() + front.len() > 3);
+        let blanks = match front.chars().next().filter(|_| wide || firm && i == 0) {
+            Some('\t') => format!("&#9;{}", &front[1..]),
+            Some(_) => format!("&#32;{}", &front[1..]),
+            None => front.to_owned(),
+        };
         if words.is_empty() {
-            return line.to_owned();
+            return blanks;
         }
         let (beside, last) = (!before.trim_matches(BLANKS).is_empty(), i == count);
         let mut words = if escapes == Escapes::All {
@@ -474,17 +531,7 @@ fn spelled_lines(schema: &Schema, text: &str, around: &Around, escapes: Escapes)
         if finds && slashes % 2 == 1 {
             words.push('\\');
         }
-        if beside {
-            return [front, &words, behind].concat();
-        }
-        // Four columns in front of a paragraph make code of it.
-        let wide = opens && (front.contains('\t') || before.len() + front.len() > 3);
-        let front = match front.chars().next().filter(|_| wide) {
-            Some('\t') => format!("&#9;{}", &front[1..]),
-            Some(_) => format!("&#32;{}", &front[1..]),
-            None => front.to_owned(),
-        };
-        [&front, &words, behind].concat()
+        [&blanks, &words, behind].concat()
     });
     lines.collect::<Vec<_>>().join("\n\n")
 }

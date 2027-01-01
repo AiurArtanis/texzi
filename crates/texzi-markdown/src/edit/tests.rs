@@ -737,6 +737,22 @@ fn letters_are_only_taken_where_they_are_text() {
         ("P\n\n|\n\nQ", "    x", "not mine"),
         ("A|\n", "x\n\n```\n\ny", "not mine"),
         ("甲\n|乙", "===\n\n", "not mine"),
+        // A blank makes a marker of what is in front of it, and code of a line.
+        ("-|foo", " x", "not mine"),
+        ("-|foo", "&#32;x", "-&#32;x|foo"),
+        ("1.|foo", " ", "not mine"),
+        ("#|foo", " ", "not mine"),
+        ("- [|] a", " ", "not mine"),
+        ("|-foo", "\t", "not mine"),
+        ("- |a\n\n  b", " ", "not mine"),
+        ("- a\n- |", " ", "- a\n-  |"),
+        ("- a\n-|", "  ", "- a\n-   |"),
+        // A rule and the line below a heading are text beside other characters.
+        ("P\n\n-|--", "x", "P\n\n-x|--"),
+        ("-|--", " x", "not mine"),
+        ("|---", " ", " |---"),
+        ("> A\n> =|==", "x", "> A\n> =x|=="),
+        ("A\n-|--", " ", "not mine"),
     ] {
         let actual = pasted_as(paste_letters, before, text);
         assert_eq!(actual, after, "{before:?} <- {text:?}");

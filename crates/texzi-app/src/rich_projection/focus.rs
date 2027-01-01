@@ -257,6 +257,21 @@ impl Projection {
         shown.collect()
     }
 
+    /// Whether the blocks with a part of the source show all that is written in
+    /// them, as unknown syntax or as text without any markup.
+    pub(crate) fn shows_as_written(&self, source: &Range<usize>) -> bool {
+        let blocks = self.plain_blocks().into_iter();
+        let mut blocks =
+            blocks.filter(|b| b.source.start < source.end && source.start < b.source.end);
+        blocks.all(|block| {
+            let shown = block.node.text_content();
+            let written = self.source.get(block.source.clone()).unwrap_or_default();
+            let text = block.node.ty().name() == "paragraph";
+            let lines = shown.lines().map(str::trim);
+            block.opaque || text && lines.eq(written.lines().map(str::trim))
+        })
+    }
+
     /// Whether a position is in a block that is displayed as unknown syntax.
     pub(crate) fn is_opaque_at(&self, at: usize) -> bool {
         self.blocks
