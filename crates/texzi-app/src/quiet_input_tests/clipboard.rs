@@ -15,22 +15,54 @@ fn press(core: &mut Core<ApproxTextEngine>, keys: &Keymap, name: &str) {
     ));
 }
 
+thread_local! {
+    /// Another program holds the clipboard, and it takes no text.
+    pub(super) static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn is_write(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SetClipboard(_) | Command::SetClipboardItem(_)
+    )
+}
+
+/// What Windows says after each write, and what the editor does with that.
+pub(super) fn answer(core: &mut Core<ApproxTextEngine>) {
+    let written = vec![("written", PayloadValue::Bool(!HELD.get()))];
+    core.component_event(
+        ROOT_ID,
+        EventKind::ClipboardWrite,
+        &EventPayload::Map(written),
+    );
+    for _ in 0..3 {
+        core.run_component_tasks();
+        core.commit();
+    }
+}
+
 fn command<T>(
     core: &mut Core<ApproxTextEngine>,
     mut select: impl FnMut(Command) -> Option<T>,
 ) -> T {
-    (0..8)
+    let (wrote, found) = (0..8)
         .find_map(|_| {
             core.run_component_tasks();
             core.commit()?
                 .items
                 .into_iter()
                 .find_map(|item| match item {
-                    MountItem::Command { command, .. } => select(command),
+                    MountItem::Command { command, .. } => {
+                        Some((is_write(&command), select(command)?))
+                    }
                     _ => None,
                 })
         })
-        .expect("focused clipboard action must issue a platform request")
+        .expect("focused clipboard action must issue a platform request");
+    if wrote {
+        answer(core);
+    }
+    found
 }
 
 pub(crate) fn read_plain(core: &mut Core<ApproxTextEngine>, keys: &Keymap) -> u32 {

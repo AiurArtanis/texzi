@@ -1032,6 +1032,7 @@
   "richCommand.cannotMapThisChangeToOriginalUnchanged": "Cannot map this change to the source. Original unchanged.",
   "richCommand.cannotPreserveTheOriginalSourceOriginalUnchanged": "Cannot preserve the original source for this command. Original unchanged.",
   "richCommand.cannotToggleThisFormatInCurrentSelection": "Cannot toggle this format in the current selection",
+  "richCommand.clipboardTookNothing": "The clipboard did not take the text, so nothing was cut. The text and the selection are unchanged; try again.",
   "richCommand.commandParametersMustBeAnAnObject": "Command parameters must be an object",
   "richCommand.documentRevisionLimitReached": "Document revision limit reached",
   "richCommand.editNestedTablesInSource": "Edit nested tables in Source",

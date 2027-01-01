@@ -321,6 +321,12 @@ pub enum InputEvent<'a> {
         clicks: u32,
     },
     PointerUp,
+    /// The selection is on its way to the clipboard, to be cut. Taking this, the
+    /// host says itself whether the same is selected when the clipboard answers.
+    Cut,
+    /// Whether the clipboard took the last cut. Only if the host takes this, the
+    /// selection goes.
+    CutWritten(bool),
     /// The input is complete, whoever handled it.
     Done,
 }

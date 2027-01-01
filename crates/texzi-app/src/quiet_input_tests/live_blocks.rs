@@ -333,7 +333,10 @@ fn what_is_selected_in_the_shown_source_is_what_goes_to_the_clipboard() {
     ] {
         let copies = json!({"key": "ctrl+c", "clipboard": copied, "source": before});
         let cuts = json!({"key": "ctrl+x", "clipboard": copied, "source": after});
-        live(before, before, json!([copies, cuts]));
+        // N04. Another program can hold the clipboard, and then nothing goes.
+        let refused = json!({"key": "ctrl+x", "clipboard": copied, "clipboardHeld": true,
+            "source": before, "unpublished": true, "statusContains": "剪贴板没有接收"});
+        live(before, before, json!([copies, refused, refused, cuts]));
         // A cut takes what the Backspace key takes.
         live(
             before,
@@ -354,6 +357,9 @@ fn what_is_selected_in_the_shown_source_is_what_goes_to_the_clipboard() {
                 json!([{"key": key, "source": after, "ownUndo": true}]),
             );
         }
+        let refused = json!({"key": "ctrl+x", "clipboardHeld": true, "source": before,
+            "unpublished": true, "statusContains": "剪贴板没有接收"});
+        live(before, before, json!([refused]));
     }
 }
 

@@ -1,5 +1,6 @@
 //! Translate only the incoming clipboard fragment. The surrounding source,
 //! transaction, resource drops and undo remain owned by the mounted editor.
+use super::RichOwner;
 use nsh_base::editor::{ExternalDocument, ExternalSelections};
 use nsh_base::rich_editor::{
     formats::{MarkdownFormat, slice_from_text},
@@ -358,38 +359,50 @@ pub(super) fn external(text: &str, html: &str, indent: usize) -> Option<External
     })
 }
 
-/// A clipboard read is asynchronous. Bind it to the source view and actual
-/// selection that requested it, including when two views share a document. The
+/// The clipboard answers later. Bind that to the source view and actual
+/// selection that asked, including when two views share a document. The
 /// selection is the one of the Store: until the answer comes this view can show
 /// the caret's block in another way, where the same place has another number.
 #[derive(PartialEq)]
-struct PasteDestination {
+pub(super) struct Selected {
     owner: u64,
     revision: u64,
     epoch: u64,
     selections: ExternalSelections,
 }
 
-impl PasteDestination {
-    fn capture(id: u64) -> Option<Self> {
-        let owner = super::owner(id)?;
-        if !owner.session.is_focused() || owner.session.composing() || owner.native.is_composing() {
+impl Selected {
+    /// `None` while an input method composes.
+    pub(super) fn of(owner: &RichOwner) -> Option<Self> {
+        if owner.composing() {
             return None;
         }
         let source = owner.native.snapshot().ok()?;
         Some(Self {
-            owner: id,
+            owner: owner.id,
             revision: source.revision,
             epoch: source.view_epoch,
             selections: source.selections,
         })
     }
+}
+
+/// Where a pasted text goes, if the view still has the focus by then.
+#[derive(PartialEq)]
+struct PasteDestination(Selected);
+
+impl PasteDestination {
+    fn capture(id: u64) -> Option<Self> {
+        let owner = super::owner(id)?;
+        let selected = Selected::of(&owner)?;
+        owner.session.is_focused().then_some(Self(selected))
+    }
 
     fn apply(&self, text: &str) -> bool {
-        if text.is_empty() || Self::capture(self.owner).as_ref() != Some(self) {
+        if text.is_empty() || Self::capture(self.0.owner).as_ref() != Some(self) {
             return false;
         }
-        super::owner(self.owner).is_some_and(|owner| owner.paste_plain(text))
+        super::owner(self.0.owner).is_some_and(|owner| owner.paste_plain(text))
     }
 }
 

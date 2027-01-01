@@ -4,7 +4,9 @@
 use super::{
     EditorState, EditorStateConfig, ExternalDocument, ExternalSelections, ExternalSnapshot,
     ModeGate, NodeSelection, Projection, RichOwner, Selection, TextSelection, Transaction,
-    mode_selection, parallel, slash,
+    mode_selection, parallel,
+    quiet_clipboard::Selected,
+    slash,
     structure::{before_blanks, behind_blanks, shown, whole_blocks},
 };
 use crate::rich_projection::{
@@ -18,7 +20,10 @@ use nsh_base::rich_editor::{
     transform::{MapResult, Mappable, StepMap},
     view::InputEvent,
 };
-use nsh_core::prelude::set_clipboard;
+use nsh_core::{
+    element::Answer,
+    prelude::{ClipboardWrite, set_clipboard, spawn},
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -77,6 +82,10 @@ pub(super) struct Live {
     /// Text with bars is being pasted into a cell: the revision before it, and
     /// how many bars were text in this row.
     pub(super) pasted: Cell<Option<(u64, usize)>>,
+    /// What the last cut put on the clipboard, until that has it.
+    cut: RefCell<Option<Selected>>,
+    /// The number of the last cut of shown source. Only that one still deletes.
+    cuts: Cell<u64>,
     /// Which blank lines had a row, for undo and redo to the same state.
     rows: RefCell<HashMap<StateToken, Vec<usize>>>,
 }
@@ -104,6 +113,11 @@ impl RichOwner {
                 self.settle();
                 false
             }
+            InputEvent::Cut => {
+                *live.cut.borrow_mut() = Selected::of(self);
+                true
+            }
+            InputEvent::CutWritten(written) => self.gives_up_cut(written),
             _ if self.composing() => false,
             InputEvent::Key(event) => {
                 // Escape only leaves. Once nothing is open here, it is for the
@@ -232,7 +246,7 @@ impl RichOwner {
         Ok(())
     }
 
-    fn composing(&self) -> bool {
+    pub(super) fn composing(&self) -> bool {
         self.session.composing() || self.native.is_composing()
     }
 
@@ -658,9 +672,9 @@ impl RichOwner {
             && !(event.alt || event.shift)
             && let Some(text) = self.only_in_source()
         {
-            drop(set_clipboard(text));
-            if cuts && let Err(reason) = self.edit_source(Command::Delete, false) {
-                self.status.set(reason);
+            let written = set_clipboard(text);
+            if cuts {
+                self.cut_shown_source(written);
             }
             return true;
         }
@@ -910,6 +924,37 @@ impl RichOwner {
             self.keep_line_open();
         }
         Ok(true)
+    }
+
+    /// What only the shown source can express goes when the clipboard has it, as
+    /// `Rv::cut` does with the rest.
+    fn cut_shown_source(&self, written: Answer<ClipboardWrite>) {
+        let (owner, cut) = (self.id, self.live.cuts.get() + 1);
+        self.live.cuts.set(cut);
+        *self.live.cut.borrow_mut() = Selected::of(self);
+        spawn(async move {
+            let written = written.await != ClipboardWrite::Failed;
+            if let Some(owner) = super::owner(owner)
+                && owner.live.cuts.get() == cut
+                && owner.gives_up_cut(written)
+            {
+                owner.erase_shown_source();
+            }
+        });
+    }
+
+    /// Whether what was cut may go, now that the clipboard answered. Everything
+    /// stays if that took nothing, or if something else is selected by now.
+    fn gives_up_cut(&self, written: bool) -> bool {
+        let cut = self.live.cut.take();
+        if cut.is_none() || cut != Selected::of(self) || !self.session.is_editable() {
+            return false;
+        }
+        if !written {
+            let reason = crate::i18n::text("richCommand.clipboardTookNothing");
+            self.status.set(reason.into());
+        }
+        written
     }
 
     /// The second half of a cut, behind the copy that needed the ordinary

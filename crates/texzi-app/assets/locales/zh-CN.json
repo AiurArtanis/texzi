@@ -1032,6 +1032,7 @@
   "richCommand.cannotMapThisChangeToOriginalUnchanged": "此命令不能局部映射到原文，原文未变",
   "richCommand.cannotPreserveTheOriginalSourceOriginalUnchanged": "此命令不能保真往返，原文未变",
   "richCommand.cannotToggleThisFormatInCurrentSelection": "当前选区不能切换此格式",
+  "richCommand.clipboardTookNothing": "剪贴板没有接收内容，所以没有剪切；原文和选区都没变，请再试一次",
   "richCommand.commandParametersMustBeAnAnObject": "命令参数必须是对象",
   "richCommand.documentRevisionLimitReached": "文档版本计数已耗尽",
   "richCommand.editNestedTablesInSource": "嵌套表格请编辑源码",

@@ -217,6 +217,7 @@ pub(crate) fn run_observed_case(
     let mut core = Core::new(ApproxTextEngine, Size::new(px(800.), px(600.)));
     let mut env = Environment::default();
     env.os = os;
+    env.clipboard_write_result = os == Os::Windows;
     core.set_environment(env);
     core.set_task_runtime(rt.handle().clone());
     core.mount_root(&Root::new::<QuietWorkbench>(|| ()));
@@ -343,10 +344,12 @@ pub(crate) fn run_observed_case(
             let batch = core.commit();
             through_commit.push(start.elapsed().as_micros());
             for item in batch.into_iter().flat_map(|batch| batch.items) {
-                if let MountItem::InputValue { id, text, .. } = item
-                    && id == sink
-                {
-                    held = Some(text);
+                match item {
+                    MountItem::InputValue { id, text, .. } if id == sink => held = Some(text),
+                    MountItem::Command { command, .. } if clipboard::is_write(&command) => {
+                        clipboard::answer(&mut core);
+                    }
+                    _ => {}
                 }
             }
         }};

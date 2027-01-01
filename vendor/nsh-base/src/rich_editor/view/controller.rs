@@ -14,6 +14,7 @@ use std::{
 };
 
 use nsh_core::{
+    element::Answer,
     input::PRESS_SLOP,
     keymap::{Keystroke, Modifiers, When},
     platform::Os,
@@ -453,6 +454,8 @@ pub(crate) struct Rv {
     pastes: Rc<RefCell<VecDeque<(String, String)>>>,
     /// A task is pasting the waiting pastes.
     pasting: Rc<Cell<bool>>,
+    /// The number of the last cut. Only that one still deletes.
+    cuts: Rc<Cell<u64>>,
     /// The content point less the page point of the last pointer over the
     /// content, and the scroll offset then: how a drag the app starts
     /// from a page point (a drag handle's) maps into the content.
@@ -567,6 +570,7 @@ impl Rv {
             completed_click: Rc::default(),
             pastes: Rc::default(),
             pasting: Rc::default(),
+            cuts: Rc::default(),
             pointer: Rc::default(),
             link_point: Rc::default(),
             link_cursor: signal(false),
@@ -1823,14 +1827,11 @@ impl Rv {
         }
         if event.mod_key && !event.alt && !event.shift {
             match event.key.as_str() {
-                "c" => return self.copy(),
-                "x" => {
+                "c" => {
                     self.copy();
-                    if editable {
-                        self.delete_copied_selection();
-                    }
                     return;
                 }
+                "x" => return self.cut(),
                 "a" => return self.select_all(),
                 _ => {}
             }
@@ -2369,17 +2370,48 @@ impl Rv {
     /// `clipboard_text_serializer`'s, else the slice's text) and, in the
     /// same write, as HTML (the schema's `to_dom`), marked with the
     /// slice's open depths so a paste into an editor gets the same nodes
-    /// back.
-    pub(crate) fn copy(&self) {
+    /// back. The answer says whether the clipboard took it.
+    pub(crate) fn copy(&self) -> Option<Answer<ClipboardWrite>> {
         let state = self.session.state();
         if state.selection().empty() {
+            return None;
+        }
+        let slice = self.visible_clipboard_slice(&state)?;
+        let item = super::clipboard_item_for_slice(&state, slice);
+        Some(set_clipboard_item(item))
+    }
+
+    /// A copy of a selection that goes once the clipboard has it. Another
+    /// program can hold the clipboard, which then refuses the text, and that
+    /// stays where it is. So does everything if something else is selected by
+    /// then. A platform that cannot tell counts as one that took it.
+    pub(crate) fn cut(&self) {
+        let Some(written) = self.copy() else { return };
+        if !self.editable() {
             return;
         }
-        if let Some(slice) = self.visible_clipboard_slice(&state) {
-            drop(set_clipboard_item(super::clipboard_item_for_slice(
-                &state, slice,
-            )));
-        }
+        let cut = self.cuts.get() + 1;
+        self.cuts.set(cut);
+        let hosted = self.session.guard(InputEvent::Cut);
+        let before = self.session.state();
+        let rv = self.clone();
+        spawn(async move {
+            let written = written.await != ClipboardWrite::Failed;
+            if rv.cuts.get() != cut || rv.sink.borrow().composing || !rv.editable() {
+                return;
+            }
+            let goes = if hosted {
+                rv.session.guard(InputEvent::CutWritten(written))
+            } else {
+                let now = rv.session.state();
+                let same = now.doc().ptr_eq(before.doc()) && now.selection() == before.selection();
+                written && same
+            };
+            if goes {
+                rv.delete_copied_selection();
+            }
+            rv.session.guard(InputEvent::Done);
+        });
     }
 
     /// A paste of `text` and, when the clipboard had it, the same content as

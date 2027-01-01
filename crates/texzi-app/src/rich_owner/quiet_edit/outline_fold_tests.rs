@@ -420,6 +420,15 @@ impl Mounted {
             EventPayload::Value(PayloadValue::Number(command as f64)),
         );
     }
+    /// What Windows says after a copy or a cut.
+    fn clipboard_answers(&mut self, written: bool) {
+        let answer = vec![("written", PayloadValue::Bool(written))];
+        self.event(
+            ROOT_ID,
+            EventKind::ClipboardWrite,
+            EventPayload::Map(answer),
+        );
+    }
     fn place(&mut self, a: usize, h: usize) {
         self.action(move |(_, g)| {
             let session = g[0].session();
@@ -981,6 +990,101 @@ fn wrapped_paragraph_has_one_physical_marker_in_both_panes() {
     });
 }
 
+/// N04. What is cut goes when the clipboard has it, and only from where it was
+/// selected. Until then, and if another program holds the clipboard, the text
+/// stays and nothing happens to the selection.
+#[test]
+fn a_cut_deletes_nothing_until_the_clipboard_has_it() {
+    const TEXT: &str = "甲 **乙丙** 丁 [戊](http://x.y) 己\n\n- 庚\n- 辛\n\n| a | b |\n|---|---|\n| c | d |\n\n末段";
+    let at = |text: &str| TEXT.find(text).unwrap();
+    for (what, from, to, left) in [
+        ("a word", at("丁"), at("丁") + 3, TEXT.replace(" 丁 ", "  ")),
+        ("marked", at("乙"), at("丙"), TEXT.replace("乙", "")),
+        // Only the source at the caret can express these.
+        (
+            "an address",
+            at("http"),
+            at(") 己"),
+            TEXT.replace("http://x.y", ""),
+        ),
+        ("a marker", at("**"), at("乙"), TEXT.replacen("**", "", 1)),
+        (
+            "in a cell",
+            at("c |"),
+            at("c |") + 1,
+            TEXT.replace("| c |", "|  |"),
+        ),
+        (
+            "blocks",
+            at("丁"),
+            at("末") + 3,
+            TEXT.replace(&TEXT[at("丁")..at("段")], ""),
+        ),
+        ("a list", at("- 庚"), at("辛") + 3, String::new()),
+    ] {
+        for live in [true, false] {
+            if !live && matches!(what, "an address" | "a marker") {
+                continue;
+            }
+            with_doc(TEXT, |w| {
+                let select = move |w: &mut Mounted| {
+                    w.action(move |(_, gates)| {
+                        gates[0].set_live_source(live);
+                        let owner = gates[0].active.borrow().as_ref().unwrap().clone();
+                        owner.engage();
+                        // The caret first, so that the source there shows.
+                        for anchor in [to, from] {
+                            let current = owner.current().unwrap();
+                            let caret = texzi_markdown::edit::Caret { anchor, head: to };
+                            owner.select_source(&current, caret).unwrap();
+                            owner.settle();
+                        }
+                    });
+                };
+                // The text, the selection and what the view says.
+                let look = |w: &mut Mounted| {
+                    w.action(|(source, gates)| {
+                        let rich = gates[0].selection_view().snapshot().unwrap();
+                        let text = source.snapshot().unwrap().rope.to_string();
+                        (text, rich.selections, gates[0].status.get_untracked())
+                    })
+                };
+                select(w);
+                let before = look(w);
+                assert_eq!(before.1.ranges, [(from, to)], "{what} {live}");
+                w.key("ctrl+x");
+                assert_eq!(look(w), before, "{what} {live}");
+                w.clipboard_answers(false);
+                let now = look(w);
+                assert_eq!((now.0, now.1), (before.0.clone(), before.1.clone()));
+                assert!(now.2.contains("剪贴板没有接收"), "{what} {}", now.2);
+                // An answer that comes too late is for a selection of the past.
+                w.key("ctrl+x");
+                w.place(1, 1);
+                w.clipboard_answers(true);
+                assert_eq!(look(w).0, TEXT, "{what} {live}");
+                // Of two cuts the last one counts, and it deletes once.
+                select(w);
+                w.key("ctrl+x");
+                w.key("ctrl+x");
+                w.clipboard_answers(true);
+                assert_eq!(look(w).0, TEXT, "{what} {live}");
+                w.clipboard_answers(true);
+                let after = look(w);
+                if !left.is_empty() {
+                    assert_eq!(after.0, left, "{what} {live}");
+                }
+                assert_ne!(after.0, TEXT, "{what} {live}");
+                assert_eq!(after.2, "", "{what} {live}");
+                w.clipboard_answers(true);
+                assert_eq!(look(w).0, after.0);
+                w.undo();
+                assert_eq!(look(w).0, TEXT, "{what} {live}: one step");
+            });
+        }
+    }
+}
+
 /// Edits of the source go past the view that has the folds. What is folded must
 /// neither vanish with them nor change unseen.
 #[test]
@@ -1013,6 +1117,9 @@ fn an_edit_of_the_source_never_takes_folded_text_along() {
                     match act {
                         "type" => w.type_q(),
                         key => w.key(key),
+                    }
+                    if act == "ctrl+x" {
+                        w.clipboard_answers(true);
                     }
                     let place = w.position("private") + 1;
                     let shown = w.geometry(place)[0];

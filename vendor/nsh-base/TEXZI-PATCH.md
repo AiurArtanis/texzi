@@ -444,3 +444,13 @@ where a dragged row or column would go. The press still keeps the focus. Before,
 a press in another paragraph moved the caret, and the committed text went there.
 Check `composing::a_press_while_an_input_method_composes_moves_nothing` and
 `composing::a_table_drag_that_an_input_method_ends_leaves_no_line_behind`.
+
+## A cut waits for the clipboard (#330)
+
+Another program can hold the clipboard, which then refuses a text. `Rv::cut`
+deletes the selection when the clipboard answered that it has it, as the source
+editor does on Windows. A platform that cannot tell counts as one that took it.
+`InputEvent::Cut` and `InputEvent::CutWritten` let the host say whether the same
+is still selected, because it can show that place in another way by then. Without
+a host the document and the selection are compared. Before, the text was deleted
+at once. Check `outline_fold_tests::a_cut_deletes_nothing_until_the_clipboard_has_it`.

@@ -187,6 +187,7 @@ pub(super) fn replay(
         if step["loseReceipt"] == true {
             crate::rich_owner::LOSE_RECEIPT.set(true);
         }
+        super::clipboard::HELD.set(step["clipboardHeld"] == true);
         let now = if let Some(args) = step.get("equation") {
             act(Command::Equation(args.clone()))
         } else if let Some(args) = step.get("slash") {
