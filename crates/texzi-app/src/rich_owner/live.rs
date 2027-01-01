@@ -158,9 +158,13 @@ impl RichOwner {
             InputEvent::Paste { text, html } => {
                 self.engage();
                 live.busy.set(true);
-                self.expect_bars(text);
+                self.expect_bars();
                 if self.paste(text, html) {
                     return true;
+                }
+                // The other ways read the text, if there are bars in it.
+                if text.contains('|') {
+                    self.knows_bars(text);
                 }
                 self.plain();
                 false
@@ -190,13 +194,20 @@ impl RichOwner {
         Some(text.match_indices('|').filter(stays).count())
     }
 
-    /// Before a paste into a cell: text with bars of its own can be read in two
-    /// ways.
-    pub(super) fn expect_bars(&self, text: &str) {
-        let bars = self.bars_as_text();
-        let bars = bars.filter(|_| cell::escape_bars("", text) != text);
+    /// Before a paste into a cell: bars in what it brings can be read in two
+    /// ways. In the source of a row they are what they are.
+    pub(super) fn expect_bars(&self) {
+        let bars = self.bars_as_text().filter(|_| !self.in_row());
         let revision = self.revision.get_untracked();
         self.live.pasted.set(bars.map(|bars| (revision, bars)));
+    }
+
+    /// What is pasted there. Bars that have their escape where they come from
+    /// are text, whoever reads them.
+    pub(super) fn knows_bars(&self, markdown: &str) {
+        if cell::escape_bars("", markdown) == markdown {
+            self.live.pasted.set(None);
+        }
     }
 
     /// Whichever way a paste took, the reader hears of bars that it wrote as

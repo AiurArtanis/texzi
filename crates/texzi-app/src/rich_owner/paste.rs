@@ -78,7 +78,7 @@ impl RichOwner {
     /// open as source each character is what it is.
     pub(super) fn paste_plain(&self, text: &str) -> bool {
         self.engage();
-        self.expect_bars(text);
+        self.expect_bars();
         let pasted = self.paste_letters(&lines(text));
         self.offer_row_of_paste();
         self.settle();
@@ -339,11 +339,7 @@ impl RichOwner {
         if reads.is_some_and(|text| !self.writes_letters(&plan, caret, text)) {
             return false;
         }
-        let bars = reads.unwrap_or(markdown);
-        if edit::cell::escape_bars("", bars) == bars {
-            // Its bars were text already where it comes from.
-            self.live.pasted.set(None);
-        }
+        self.knows_bars(reads.unwrap_or(markdown));
         match self.commit_plan(&current, plan, InputKind::Paste) {
             Ok(()) => true,
             Err(Unfinished::NotTaken(error)) => {

@@ -816,6 +816,36 @@ fn html_with_a_bar_pasted_into_a_cell_is_offered_as_row_source_as_well() {
             live("C10-equal", &format!("{head}{cell}"), json!([paste, next]));
         }
     }
+    // Some programs copy no text at all, or another one than the HTML. What is
+    // written in the cell decides.
+    for (text, html, written, offers) in [
+        ("", "<b>1|2</b>", "a**1\\|2**", true),
+        ("", "<b>1&#124;2</b>", "a**1\\|2**", true),
+        ("12", "<b>1|2</b>", "a**1\\|2**", true),
+        ("1\\|2", "<b>1|2</b>", "a**1\\|2**", true),
+        ("1|2", "<b>12</b>", "a**12**", false),
+        ("", "<b>12</b>", "a**12**", false),
+    ] {
+        for live in [true, false] {
+            let raw = "|H|K|\n|---|---|\n|a|C|";
+            let case = json!({
+                "id": "C10-html", "source": raw, "caretByte": 18, "live": live,
+                "switchFromSource": true,
+                "steps": [{"matrixPaste": {"text": text, "html": html}, "raw": raw.replace("|a|", &format!("|{written}|")), "offersRow": offers, "ownUndo": true},
+                          {"text": "x", "offersRow": false}],
+            });
+            run_case(&case, "\n");
+        }
+    }
+    // In the source of the row a bar is what it is.
+    live(
+        "C10-row",
+        "|H|K|\n|---|---|\n|a¦|C|",
+        json!([
+            {"command": ROW, "unpublished": true},
+            {"matrixPaste": {"text": "1\\|2"}, "source": "|H|K|\n|---|---|\n|a1\\|2¦|C|", "offersRow": false},
+        ]),
+    );
     // Text that has its escapes already, or none, says nothing new.
     for (paste, written) in [
         (json!({"matrixPaste": {"text": "1\\|2"}}), "|1\\|2¦|C|"),
