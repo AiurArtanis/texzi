@@ -395,6 +395,9 @@ fn main() -> std::process::ExitCode {
                 }
             }
         };
+        // The performance probes accept only a launch in their own folder. They
+        // start with the first window, when this process has left it.
+        nsh_platform_windows::remember_synthetic_launch();
         if let Err(error) = std::env::current_exe()
             .and_then(|program| startup.leave_launch_folder(program.parent().unwrap_or(&program)))
         {

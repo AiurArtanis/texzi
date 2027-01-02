@@ -269,7 +269,22 @@ fn same_dir(left: &std::path::Path, right: &std::path::Path) -> bool {
     left == right || matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// The isolated root this process was launched for, or that there is none. Only
+/// a path: a handle would keep the folder in use. Unset means disabled.
+static LAUNCH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Check once whether this is an isolated synthetic run. The working directory
+/// is part of that, so call this before the process leaves the folder it was
+/// started in. Every probe goes by this answer, and a later call changes nothing.
+pub fn remember_launch() {
+    LAUNCH.get_or_init(isolated_launch);
+}
+
 fn enabled() -> Option<std::path::PathBuf> {
+    LAUNCH.get().cloned().flatten()
+}
+
+fn isolated_launch() -> Option<std::path::PathBuf> {
     let root = std::path::PathBuf::from(std::env::var_os("TEXZI_SYNTHETIC_TRACE")?);
     allowed(
         &root,
@@ -969,5 +984,162 @@ mod trace_file_tests {
             trace.presented(right);
             assert_eq!(trace.emitted.get(), 3);
         }
+    }
+}
+
+// The working directory, the environment and the answer belong to the whole
+// process. So each case runs this test program again as its own child.
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use crate::surface::Surface;
+    use std::{
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    const CASE: &str = "TEXZI_TEST_PROBE_LAUNCH";
+
+    /// Leave the launch folder the way the application does.
+    fn leave() {
+        let program = std::env::current_exe().unwrap();
+        std::env::set_current_dir(program.parent().unwrap()).unwrap();
+    }
+
+    fn page() -> Option<&'static FirstPage> {
+        let root = PathBuf::from(std::env::var_os("TEXZI_SYNTHETIC_TRACE")?);
+        let path = root.join("fixtures/large.txt").canonicalize().ok()?;
+        FirstPage::claim(&path)
+    }
+
+    /// Run the named test again in `cwd`, as a launch for `root`.
+    fn child(test: &str, case: &str, probe: &str, root: &Path, cwd: &Path) -> Command {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("TEXZI_SYNTHETIC_") {
+                child.env_remove(name);
+            }
+        }
+        child
+            .args(["--exact", &format!("performance::launch_tests::{test}")])
+            .current_dir(cwd)
+            .env(CASE, case)
+            .env("TEXZI_SYNTHETIC_TRACE", root)
+            .env("LOCALAPPDATA", root.join("local"))
+            .env("APPDATA", root.join("roaming"));
+        match probe {
+            "calibration" => child
+                .env("TEXZI_SYNTHETIC_TRACE_FILE", "1")
+                .env("TEXZI_SYNTHETIC_CALIBRATION", "load-v1")
+                .env(
+                    calibration::TEST_DOCUMENT,
+                    root.join("fixtures").join("large.txt"),
+                ),
+            "edits" => child
+                .env("TEXZI_SYNTHETIC_TRACE_FILE", "1")
+                .env("TEXZI_SYNTHETIC_EDITS", "short-first-rich-10"),
+            _ => &mut child,
+        };
+        child
+    }
+
+    fn passes(mut child: Command, what: &str) {
+        let done = child.output().unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(
+            done.status.success() && said.contains("1 passed"),
+            "{what}: {said}{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    /// The folders of an isolated run, in `parent`.
+    fn isolated(parent: &Path, label: &str) -> PathBuf {
+        let root = parent.join(format!("texzi-startup-{label}-{}", std::process::id()));
+        for folder in ["fixtures", "local", "roaming"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["short.md", "large.txt"] {
+            std::fs::write(root.join("fixtures").join(file), b"synthetic").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn probes_work_after_the_process_left_its_launch_folder() {
+        if let Some(probe) = std::env::var_os(CASE) {
+            let fixtures = std::env::current_dir().unwrap();
+            // Nothing runs on the environment alone.
+            assert!(Trace::new().is_none() && page().is_none());
+            remember_launch();
+            leave();
+            assert!(!same_dir(&std::env::current_dir().unwrap(), &fixtures));
+            remember_launch();
+            let surface = Surface::new(Default::default());
+            let trace = surface.performance.as_ref().expect("a trace");
+            assert_eq!(trace.calibration.is_some(), probe == "calibration");
+            assert_eq!(page().is_some(), probe == "calibration");
+            assert_eq!(trace.edits.is_some(), probe == "edits");
+            assert_eq!(edits::configuration().is_some(), probe == "edits");
+            // The answer is no handle: the folder can be renamed meanwhile.
+            let root = fixtures.parent().unwrap();
+            let moved = root.with_extension("moved");
+            std::fs::rename(root, &moved).unwrap();
+            std::fs::rename(&moved, root).unwrap();
+            return;
+        }
+        let root = isolated(&std::env::temp_dir(), "leave");
+        let test = "probes_work_after_the_process_left_its_launch_folder";
+        for probe in ["trace", "calibration", "edits"] {
+            let child = child(test, probe, probe, &root, &root.join("fixtures"));
+            passes(child, probe);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn no_probe_starts_without_an_isolated_launch() {
+        if let Some(case) = std::env::var_os(CASE) {
+            let started_in = std::env::current_dir().unwrap();
+            if case == "late" {
+                leave();
+            }
+            if case != "unasked" {
+                remember_launch();
+            }
+            if case == "late" {
+                // Coming back does not make up for it.
+                std::env::set_current_dir(started_in).unwrap();
+                remember_launch();
+            }
+            assert!(Trace::new().is_none());
+            assert!(Surface::new(Default::default()).performance.is_none());
+            assert!(page().is_none());
+            assert!(edits::configuration().is_none() && edits::active().is_none());
+            return;
+        }
+        let temp = std::env::temp_dir();
+        let root = isolated(&temp, "refuse");
+        // Everything is right about this one, except where it is.
+        let nested = isolated(&root, "nested");
+        let fixtures = root.join("fixtures");
+        let test = "no_probe_starts_without_an_isolated_launch";
+        for probe in ["trace", "calibration", "edits"] {
+            let run = |case: &str, root: &Path, cwd: &Path| child(test, case, probe, root, cwd);
+            passes(run("unasked", &root, &fixtures), "never asked");
+            passes(run("late", &root, &fixtures), "asked too late");
+            passes(run("cwd", &root, &root), "another launch folder");
+            let inside = nested.join("fixtures");
+            passes(run("parent", &nested, &inside), "another parent");
+            for name in ["LOCALAPPDATA", "APPDATA"] {
+                let mut child = run("profile", &root, &fixtures);
+                child.env(name, &temp);
+                passes(child, name);
+            }
+            let mut plain = run("plain", &root, &fixtures);
+            plain.env_remove("TEXZI_SYNTHETIC_TRACE");
+            passes(plain, "no configuration");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

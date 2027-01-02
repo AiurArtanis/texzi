@@ -58,6 +58,8 @@ mod performance;
 pub use performance::FirstPage as SyntheticFirstPage;
 #[doc(hidden)]
 pub use performance::edits as synthetic_edits;
+#[doc(hidden)]
+pub use performance::remember_launch as remember_synthetic_launch;
 mod picker;
 mod presence;
 mod render;

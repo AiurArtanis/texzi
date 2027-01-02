@@ -124,6 +124,16 @@ sample. Run only_the_declared_workbench_can_pair_input_and_present for routing.
 
 The optional trace in `src/performance.rs` observes committed ChangeText, the synthetic body, complete source heading and short first large-file row drawn by DirectWrite, successful Present calls on the first declared main AppWindow swap chain, and wheel-driven scroll changes. It does not change frame scheduling, input, document contents or drawing. Without the per-process test environment and matching isolated directories, each Surface keeps an empty option and does not allocate a recorder. An enabled run uses QPC and bounded stderr records (at most 16,384), including synchronous write overhead. No path, document text, input payload, handle or coordinates are emitted. Use `scripts/test_windows_performance.py` for correlation and exclusion controls and the same-package Windows startup check for the native path. Presentation means a successful DXGI submission, not panel scan-out.
 
+The isolation is checked once, when the application calls
+`remember_synthetic_launch` at process start: the root's parent is the
+temporary folder, its name, the launch folder is its `fixtures`, and both
+profile folders are inside. The application then leaves the launch folder
+(#347), so a later look at the working directory would reject every valid
+run. `Trace`, the calibration and the sequential edits all read the one
+stored answer, a path without a handle. Before that call, or after a failed
+check, they stay off. Their own further conditions are unchanged. See
+performance::launch_tests.
+
 The additional manual-wheel trial requires both the isolated trace and
 `TEXZI_SYNTHETIC_WHEEL=1`. In `scroll.rs` it observes mouse notches and
 vertical motion. In `render.rs` and `text.rs` the painted document row links
