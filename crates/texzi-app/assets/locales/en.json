@@ -1580,6 +1580,7 @@
   "table.removeHeaderFromCurrentRow": "Remove Header from Current Row",
   "table.rowAfter": "Insert Row Below",
   "table.rowBefore": "Insert Row Above",
+  "table.rowOfferExpired": "This offer no longer applies and nothing was changed. Put the caret in the table cell, then edit the row source",
   "table.rowSourceTakesOneLine": "The source of a row is one line of text. Nothing was changed",
   "table.tableChangedReopenThePanel": "Table changed. Reopen the panel.",
   "table.tablePanelIsOutOfAndReopen": "Table panel is out of date. Cancel and reopen.",

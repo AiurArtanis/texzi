@@ -1428,6 +1428,14 @@ impl ModeGate {
             .as_ref()
             .and_then(|owner| owner.current());
         let changed = current.is_none_or(|current| current.revision != offer.revision());
+        // What would stop the second step has to stop the first one too.
+        if self.busy() {
+            let composing = "table.finishOrCancelCompositionBeforeATable";
+            return Err(crate::i18n::text(composing).into());
+        }
+        if !self.rich_mode.get_untracked() {
+            return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
+        }
         match offer {
             RowOffer::Escaped(_) if changed => {
                 Err(crate::i18n::text("table.changedSinceThePaste").into())

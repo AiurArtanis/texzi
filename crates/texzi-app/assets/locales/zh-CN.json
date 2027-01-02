@@ -1580,6 +1580,7 @@
   "table.removeHeaderFromCurrentRow": "取消当前行表头",
   "table.rowAfter": "后插一行",
   "table.rowBefore": "前插一行",
+  "table.rowOfferExpired": "这条提示已经失效，正文没有改动；请把光标放进表格单元格，再编辑整行源码",
   "table.rowSourceTakesOneLine": "整行源码只能放一行文字；原文未变",
   "table.tableChangedReopenThePanel": "表格版本已变化，请重新打开面板",
   "table.tablePanelIsOutOfAndReopen": "表格面板版本已过期，请取消后重新打开",
