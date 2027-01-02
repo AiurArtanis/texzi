@@ -79,6 +79,11 @@ pub(super) fn items(query: &str, empty: bool) -> Vec<SlashItem> {
             &["wujibiaoti", "wjbt", "标题5", "heading5", "header5", "h5"],
         ),
         (
+            Heading(6),
+            crate::i18n::text("slash.heading6"),
+            &["liujibiaoti", "ljbt", "标题6", "heading6", "header6", "h6"],
+        ),
+        (
             Ordered,
             crate::i18n::text("slash.numberedList"),
             &["youxuliebiao", "yxlb", "numbered", "ordered", "list"],

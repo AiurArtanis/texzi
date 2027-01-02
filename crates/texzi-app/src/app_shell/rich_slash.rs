@@ -153,6 +153,8 @@ impl SlashPicker {
                     let icon = if kind == SlashKind::Todo {
                         // The catalog's alternate task-checkbox art is Unchecked.
                         state_glyph(icon, 16.0, || true)
+                    } else if let SlashKind::Heading(level) = kind {
+                        crate::origami_icons::heading_glyph(level, 16.0)
                     } else {
                         glyph(icon, 16.0)
                     };

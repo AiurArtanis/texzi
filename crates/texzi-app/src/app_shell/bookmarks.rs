@@ -381,7 +381,23 @@ pub(super) fn saved(shell: &Shell, doc: &Document, path: &Path) {
     }
 }
 
-pub(super) fn moved(shell: &Shell, from: &Path, to: &Path) {
+/// Every marked file, for a caller that asks the disk about them on a worker.
+pub(super) fn marked_paths(shell: &Shell) -> Vec<PathBuf> {
+    if !shell.settings.has_reading_marks() {
+        return Vec::new();
+    }
+    let marks = shell.settings.reading_marks::<Mark>();
+    marks.into_iter().map(|mark| mark.path).collect()
+}
+
+/// Marks follow a file or folder from one place to another. `now_at` tells what
+/// the caller has found at a new place. This does not ask the disk itself.
+pub(super) fn moved(
+    shell: &Shell,
+    from: &Path,
+    to: &Path,
+    now_at: impl Fn(&Path) -> Option<FileIdentity>,
+) {
     if !shell.settings.has_reading_marks() {
         return;
     }
@@ -396,7 +412,7 @@ pub(super) fn moved(shell: &Shell, from: &Path, to: &Path) {
             } else {
                 to.join(suffix)
             };
-            if FileIdentity::read(&path).ok() == Some(mark.identity) {
+            if now_at(&path) == Some(mark.identity) {
                 mark.path = path;
                 changed = true
             }

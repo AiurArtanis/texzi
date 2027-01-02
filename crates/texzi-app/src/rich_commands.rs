@@ -37,6 +37,23 @@ pub(crate) enum Outcome {
     Form(FormRequest),
 }
 
+/// One command per Markdown heading level. No default shortcut.
+pub(crate) const HEADINGS: [&str; 6] = [
+    "texzi.markdown.heading1",
+    "texzi.markdown.heading2",
+    "texzi.markdown.heading3",
+    "texzi.markdown.heading4",
+    "texzi.markdown.heading5",
+    "texzi.markdown.heading6",
+];
+
+pub(crate) fn heading_level(id: &str) -> Option<u8> {
+    HEADINGS
+        .iter()
+        .position(|heading| *heading == id)
+        .map(|at| at as u8 + 1)
+}
+
 const COMMAND_IDS: &[&str] = &[
     crate::rich_owner::COPY_MARKDOWN,
     INDENT_LIST,
@@ -59,7 +76,7 @@ const COMMAND_IDS: &[&str] = &[
     "texzi.markdown.table.alignColumn",
 ];
 pub(crate) fn handles(id: &str) -> bool {
-    COMMAND_IDS.contains(&id)
+    COMMAND_IDS.contains(&id) || heading_level(id).is_some()
 }
 
 pub(crate) const INDENT_LIST: &str = "texzi.edit.indent";
@@ -199,6 +216,8 @@ fn check_context(
         if !marks::available(state, &mark) {
             return Err(crate::i18n::text("richCommand.noEligibleTextInThisSelection").into());
         }
+    } else if heading_level(id).is_some() {
+        crate::block_controls::target(state, projection)?;
     } else if id == "texzi.markdown.toggleTask" {
         if !crate::rich_owner::can_toggle_tasks(state) {
             return Err(crate::i18n::text("richCommand.placeTheCaretOrSelectionTaskFirst").into());
@@ -393,6 +412,10 @@ fn build(
         return Ok(Ok(made.ok_or(crate::i18n::text(
             "richCommand.noFormattingChangeWasApplied",
         ))?));
+    }
+    if let Some(level) = heading_level(id) {
+        let position = crate::block_controls::target(state, projection)?;
+        return crate::block_controls::transaction(state, position, Some(level)).map(Ok);
     }
     if id == "texzi.markdown.spaceCjk" {
         return spacing::transaction(state, projection).map(Ok);
@@ -657,6 +680,47 @@ mod tests {
         gate.session().dispatch(tr).unwrap();
         assert!(gate.status.get().is_empty(), "{}", gate.status.get());
     }
+    #[test]
+    fn heading_commands_cover_h1_to_h6_and_change_only_the_marker() {
+        runtime(|| {
+            for (at, id) in HEADINGS.into_iter().enumerate() {
+                let marker = "#".repeat(at + 1);
+                for raw in ["正文 **粗**\n\n尾段\n", "### 正文 **粗**\n\n尾段\n"] {
+                    let (source, gate) = setup(raw);
+                    select(&source, &gate, "正文", false);
+                    assert_eq!(availability(&gate, &source, id, true), Ok(()));
+                    let expected = format!("{marker} 正文 **粗**\n\n尾段\n");
+                    assert_eq!(
+                        run(&gate, &source, id, true),
+                        Ok(Outcome::Applied {
+                            body_changed: raw != expected
+                        })
+                    );
+                    assert_eq!(bytes(&source), expected.as_bytes());
+                    if raw != expected {
+                        assert!(source.inspect(|store, id| {
+                            store.history_depth(store.view(id).unwrap().doc).unwrap().0 == 1
+                        }));
+                    }
+                }
+            }
+            for id in ["texzi.markdown.heading0", "texzi.markdown.heading7"] {
+                assert!(!handles(id));
+            }
+            // Seven marks are body text. No command turns them into a level.
+            let raw = "####### 七个井号\n\n```\n###### 代码\n```\n";
+            let (source, gate) = setup(raw);
+            assert_eq!(
+                gate.session().state().doc().child(0).ty().name(),
+                "paragraph"
+            );
+            select(&source, &gate, "代码", false);
+            assert!(availability(&gate, &source, HEADINGS[5], true).is_err());
+            assert!(run(&gate, &source, HEADINGS[5], true).is_err());
+            assert_eq!(bytes(&source), raw.as_bytes());
+        });
+    }
+
     #[test]
     fn selected_bold_checks_only_a_current_owned_projection_and_preserves_diagnostics() {
         runtime(|| {

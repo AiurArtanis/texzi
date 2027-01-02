@@ -2,14 +2,107 @@
 //! the displayed bytes and file ID again under the ordinary save lock.
 use super::*;
 use crate::editor_owner::{MAX_EDIT_BYTES, PreparedFile};
-use std::sync::atomic::AtomicBool as Stop;
+use std::sync::{Mutex, atomic::AtomicBool as Stop};
 use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
 
 #[derive(Clone)]
 pub(super) struct Check {
+    place: PathBuf,
     file: Arc<FileSource>,
     baseline: Arc<[u8]>,
 }
+impl Check {
+    pub(super) fn release(self, releases: &file_release::Releases) {
+        // A check in progress may be reading this file at the same moment.
+        self.file.revoke();
+        let file = self.file;
+        releases.close(&self.place, move || file.close());
+    }
+}
+
+/// Lets a test act on the worker, right before a comparison asks the disk and
+/// right after it has opened the file.
+#[cfg(test)]
+pub(super) type Probe = Arc<dyn Fn(&Path, reopen_tab::Stage) + Send + Sync>;
+
+/// One background comparison of an open tab with its file, while it runs. The
+/// folder counts as in use until the worker is done with it and whatever it has
+/// opened is closed or belongs to the tab. Closing the tab revokes it.
+#[derive(Default)]
+pub(super) struct Reading {
+    place: PathBuf,
+    stop: Stop,
+    // Only what this comparison has opened itself. The file of an earlier one
+    // stays with its `Check`, which alone may revoke it.
+    file: Mutex<Option<Arc<FileSource>>>,
+    // Dropped after the file. None under a save, which no folder move overlaps.
+    held: Option<file_release::Held>,
+    #[cfg(test)]
+    probe: Option<Probe>,
+}
+impl Reading {
+    #[cfg(test)]
+    fn probe(&self, path: &Path, stage: reopen_tab::Stage) {
+        if let Some(probe) = &self.probe {
+            probe(path, stage);
+        }
+    }
+
+    fn open(&self, path: &Path) -> Option<Arc<FileSource>> {
+        let mut slot = self.file.lock().ok()?;
+        if self.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let file = Arc::new(match &self.held {
+            Some(held) => file_location::open_covered(path, held)?,
+            None => FileSource::open(path).ok()?,
+        });
+        *slot = Some(file.clone());
+        Some(file)
+    }
+
+    fn take(&self) -> Option<Arc<FileSource>> {
+        self.file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Stop the comparison and return. The worker below waits for the slot, so
+    /// it also closes a file whose slow open had not finished yet.
+    pub(super) fn release(self: Arc<Self>, releases: &file_release::Releases) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(slot) = self.file.try_lock() {
+            match slot.as_ref() {
+                Some(file) => file.revoke(),
+                // Nothing is open and nothing will be. The worker may still be
+                // looking at the name, which its own ticket covers.
+                None => {
+                    if let Some(held) = &self.held {
+                        held.closing();
+                    }
+                    return;
+                }
+            }
+        }
+        let place = self.place.clone();
+        releases.close(&place, move || {
+            if let Some(file) = self.take() {
+                file.close();
+            }
+        });
+    }
+}
+
+/// A comparison that waits for its turn. Another tab can keep it waiting for
+/// any time, so it holds no file, no ticket and not even the tab.
+struct Turn {
+    doc: std::rc::Weak<Document>,
+    path: PathBuf,
+    revision: u64,
+    baseline: Arc<[u8]>,
+}
+
 pub(super) struct Change {
     source: Rc<NativeView>,
     revision: u64,
@@ -29,28 +122,32 @@ fn read(
     baseline: &[u8],
     original: Option<SaveFileIdentity>,
     previous: Option<Arc<FileSource>>,
+    reading: &Reading,
 ) -> Option<(Arc<FileSource>, Option<PreparedFile>)> {
+    #[cfg(test)]
+    reading.probe(path, reopen_tab::Stage::Before);
     if let Some(old) = previous
         && old.verify_path(path).is_ok()
     {
         return Some((old, None));
     }
-    let file = Arc::new(FileSource::open(path).ok()?);
-    let cancel = Stop::new(false);
+    let file = reading.open(path)?;
+    #[cfg(test)]
+    reading.probe(path, reopen_tab::Stage::After);
     if file.len > MAX_EDIT_BYTES {
         return None;
     }
     let same = Some(file.save_identity().ok()?) == original
         && file.len == baseline.len() as u64
         && file
-            .complete_bytes(MAX_EDIT_BYTES, &cancel)
+            .complete_bytes(MAX_EDIT_BYTES, &reading.stop)
             .ok()?
             .as_slice()
             == baseline;
     let prepared = if same {
         None
     } else {
-        Some(PreparedFile::from_source(&file, MAX_EDIT_BYTES, &cancel, None).ok()?)
+        Some(PreparedFile::from_source(&file, MAX_EDIT_BYTES, &reading.stop, None).ok()?)
     };
     file.verify_path(path).ok()?;
     Some((file, prepared))
@@ -61,9 +158,10 @@ pub(super) async fn comparison(doc: &Document, path: &Path) -> Option<Change> {
     let original = doc.source.save_baseline_identity();
     let baseline = doc.source.recovery_format().1?;
     let target = path.to_owned();
-    let (file, Some(prepared)) = blocking(move || read(&target, &baseline, original, None))
-        .await
-        .ok()??
+    let (file, Some(prepared)) =
+        blocking(move || read(&target, &baseline, original, None, &Reading::default()))
+            .await
+            .ok()??
     else {
         return None;
     };
@@ -173,64 +271,139 @@ impl Shell {
             let Ok(snapshot) = doc.source.snapshot() else {
                 continue;
             };
-            let prior = self
-                .disk_checks
-                .borrow()
-                .get(&doc.id)
-                .filter(|check| Arc::ptr_eq(&check.baseline, &bytes))
-                .map(|x| x.file.clone());
-            let identity = doc.source.save_baseline_identity();
-            pending.push((doc, path, snapshot.revision, bytes, identity, prior));
+            pending.push(Turn {
+                doc: Rc::downgrade(&doc),
+                path,
+                revision: snapshot.revision,
+                baseline: bytes,
+            });
         }
         if pending.is_empty() {
             return;
         }
         self.polling_contents.set(true);
         let weak = Rc::downgrade(self);
+        let releases = self.releases.clone();
         self.owner.run(|| {
             spawn(async move {
-                for (doc, path, revision, baseline, identity, prior) in pending {
-                    let input = baseline.clone();
-                    let target = path.clone();
-                    let Ok(Some((file, change))) =
-                        blocking(move || read(&target, &input, identity, prior)).await
-                    else {
+                for turn in pending {
+                    let Some(shell) = weak.upgrade() else { return };
+                    let doc = turn.doc.upgrade();
+                    let Some(doc) = doc.filter(|doc| shell.still_compares(doc, &turn)) else {
                         continue;
                     };
-                    let Some(shell) = weak.upgrade() else { return };
-                    if !shell.can_refresh()
-                        || !shell.current_version(&doc, &path, revision)
-                        || doc.needs_close_confirmation()
-                        || !doc
-                            .source
-                            .recovery_format()
-                            .1
-                            .is_some_and(|b| Arc::ptr_eq(&b, &baseline))
-                    {
+                    let Some(reading) = shell.start_reading(&doc, &turn) else {
                         continue;
-                    }
-                    if let Some(prepared) = change {
-                        if file.verify_path(&path).is_err() {
-                            continue;
-                        }
-                        let Ok(source) = shell.owner.run(|| prepared.attach()) else {
-                            continue;
-                        };
-                        if shell.replace_from_disk(&doc, &path, source).is_err() {
-                            continue;
-                        }
-                    } else {
-                        shell
+                    };
+                    let found = {
+                        let prior = shell
                             .disk_checks
-                            .borrow_mut()
-                            .insert(doc.id, Check { file, baseline });
+                            .borrow()
+                            .get(&doc.id)
+                            .filter(|check| Arc::ptr_eq(&check.baseline, &turn.baseline))
+                            .map(|check| check.file.clone());
+                        let identity = doc.source.save_baseline_identity();
+                        let (path, baseline) = (turn.path.clone(), turn.baseline.clone());
+                        let reading = reading.clone();
+                        drop(shell);
+                        blocking(move || read(&path, &baseline, identity, prior, &reading)).await
+                    };
+                    // Whatever the answer is, this comparison ends here and not
+                    // with the last one of the batch.
+                    let Some(shell) = weak.upgrade() else {
+                        reading.release(&releases);
+                        return;
+                    };
+                    let wanted = shell.end_reading(doc.id, &reading);
+                    if let Ok(Some((file, change))) = found
+                        && wanted
+                    {
+                        shell.publish_reading(&doc, &turn, &reading, file, change);
                     }
+                    // Closes what the tab did not take over, on a worker.
+                    reading.release(&releases);
                 }
                 if let Some(shell) = weak.upgrade() {
                     shell.polling_contents.set(false);
                 }
             })
         });
+    }
+
+    /// Whether the tab still shows what `turn` is about, and may be changed.
+    fn still_compares(&self, doc: &Rc<Document>, turn: &Turn) -> bool {
+        self.can_refresh()
+            && self.current_version(doc, &turn.path, turn.revision)
+            && !doc.needs_close_confirmation()
+            && doc
+                .source
+                .recovery_format()
+                .1
+                .is_some_and(|bytes| Arc::ptr_eq(&bytes, &turn.baseline))
+    }
+
+    /// None while this window moves the folder. The next regular check asks
+    /// again, and files elsewhere get their turn.
+    fn start_reading(&self, doc: &Document, turn: &Turn) -> Option<Arc<Reading>> {
+        let place = self.place_of(doc.id, &turn.path);
+        let held = self.releases.compare(&place)?;
+        let reading = Arc::new(Reading {
+            place,
+            held: Some(held),
+            #[cfg(test)]
+            probe: self.read_probe.borrow().clone(),
+            ..Reading::default()
+        });
+        self.disk_reads.borrow_mut().insert(doc.id, reading.clone());
+        Some(reading)
+    }
+
+    /// False if the tab was closed meanwhile. That has revoked the file, even if
+    /// the same tab is open again by now.
+    fn end_reading(&self, id: u64, reading: &Arc<Reading>) -> bool {
+        let mut reads = self.disk_reads.borrow_mut();
+        let current = reads.get(&id).is_some_and(|now| Arc::ptr_eq(now, reading));
+        if current {
+            reads.remove(&id);
+        }
+        current
+    }
+
+    /// Show the version on disk, or keep the unchanged file for the next check.
+    /// Anything that stays with `reading` is closed by the caller.
+    fn publish_reading(
+        self: &Rc<Self>,
+        doc: &Rc<Document>,
+        turn: &Turn,
+        reading: &Reading,
+        file: Arc<FileSource>,
+        change: Option<PreparedFile>,
+    ) {
+        if !self.still_compares(doc, turn) {
+            return;
+        }
+        if let Some(prepared) = change {
+            if file.verify_path(&turn.path).is_err() {
+                return;
+            }
+            if let Ok(source) = self.owner.run(|| prepared.attach()) {
+                let _ = self.replace_from_disk(doc, &turn.path, source);
+            }
+            return;
+        }
+        // It belongs to the tab from now on, like the pin.
+        reading.take();
+        let check = Check {
+            place: self.place_of(doc.id, &turn.path),
+            file: file.clone(),
+            baseline: turn.baseline.clone(),
+        };
+        let before = self.disk_checks.borrow_mut().insert(doc.id, check);
+        if let Some(before) = before
+            && !Arc::ptr_eq(&before.file, &file)
+        {
+            before.release(&self.releases);
+        }
     }
 
     fn current_version(&self, doc: &Rc<Document>, path: &Path, revision: u64) -> bool {

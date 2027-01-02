@@ -238,21 +238,30 @@ mod app {
             (1, 26.0, 36.0, 24.0, 10.0),
             (2, 21.0, 30.0, 20.0, 8.0),
             (3, 18.0, 26.0, 16.0, 6.0),
-            (4, 16.0, 24.0, 12.0, 4.0),
-            (5, 15.0, 23.0, 12.0, 4.0),
-            (6, 14.0, 22.0, 12.0, 4.0),
+            (4, 16.0, 26.0, 12.0, 4.0),
+            (5, 15.0, 26.0, 12.0, 4.0),
+            (6, 14.0, 24.0, 12.0, 4.0),
         ] {
-            // The workbench design reserves the lighter prose inks for
-            // large titles. Small titles use the same hue as outline text.
+            // Light H1 and H2 prose inks meet contrast at title size only.
+            // Below that size they use the outline ink of the same level.
             let (large, small) = crate::origami::heading_tokens(level);
-            let ink = if size * scale >= 21.0 { large } else { small };
-            let weight = if level <= 2 { "font-bold " } else { "" };
+            let ink = if level > 2 || size * scale >= 21.0 {
+                large
+            } else {
+                small
+            };
+            // H6 has the size of small body text; the tracking sets it apart.
+            let shape = match level {
+                1 | 2 => "font-bold ",
+                6 => "tracking-[0.02em] ",
+                _ => "",
+            };
             nodes.insert(
                 format!("heading[level={level}]"),
                 typography(
                     size,
                     leading,
-                    &format!("{weight}text-(--{ink}) {}", margins(top, bottom)),
+                    &format!("{shape}text-(--{ink}) {}", margins(top, bottom)),
                 ),
             );
         }
@@ -365,7 +374,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let startup = if args.len() == 1 && args[0] == workspace::STARTUP_FAULT {
+        let mut startup = if args.len() == 1 && args[0] == workspace::STARTUP_FAULT {
             if let Err(error) = startup_fault::arm() {
                 log::error!("Cannot arm TX00 startup fixture (not an NSH failure result): {error}");
                 return std::process::ExitCode::FAILURE;
@@ -386,6 +395,14 @@ fn main() -> std::process::ExitCode {
                 }
             }
         };
+        // The performance probes accept only a launch in their own folder. They
+        // start with the first window, when this process has left it.
+        nsh_platform_windows::remember_synthetic_launch();
+        if let Err(error) = std::env::current_exe()
+            .and_then(|program| startup.leave_launch_folder(program.parent().unwrap_or(&program)))
+        {
+            log::warn!("Cannot leave the launch folder: {error}");
+        }
         app::run(startup)
     }
     #[cfg(not(windows))]

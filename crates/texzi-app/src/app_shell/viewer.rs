@@ -174,10 +174,26 @@ pub(super) fn tab(s: Rc<Shell>, shelf: bool) -> impl IntoElement {
             tab_drag::reveal_when_active(&s, here, move || active.get());
         }
         let title = p.file_name()?.to_string_lossy().into_owned();
+        let tabs = use_context::<selection_motion::Tabs>();
+        cleanup(move || {
+            if let Some(tabs) = tabs {
+                tabs.forget(selection_motion::Tab::Viewer);
+            }
+        });
         let (select, exit) = (s.clone(), s.clone());
         Some(
             view()
                 .element_ref(&here)
+                .on_layout(move |b: &Bounds<Points>| {
+                    let (at, size) = if shelf {
+                        (b.origin.y.0, b.size.height.0)
+                    } else {
+                        (b.origin.x.0, b.size.width.0)
+                    };
+                    if let Some(tabs) = tabs {
+                        tabs.report(selection_motion::Tab::Viewer, at, size);
+                    }
+                })
                 .h(px(if shelf { bookshelf::ROW_HEIGHT } else { 32. }))
                 .flex_row()
                 .items_center()

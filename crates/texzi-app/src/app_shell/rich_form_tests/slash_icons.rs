@@ -13,6 +13,7 @@ const UNFILTERED: &[&str] = &[
     "三级标题",
     "四级标题",
     "五级标题",
+    "六级标题",
     "有序列表",
     "无序列表",
     "任务",
@@ -21,7 +22,6 @@ const UNFILTERED: &[&str] = &[
     "分隔线",
     "链接",
     "图片",
-    "表格",
 ];
 
 struct Mounted {
@@ -213,7 +213,8 @@ macro_rules! outline {
 fn expected_outline(label: &str) -> &str {
     match label {
         "文本" => outline!("markdown-doc"),
-        "一级标题" | "二级标题" | "三级标题" | "四级标题" | "五级标题" => {
+        "一级标题" | "二级标题" | "三级标题" | "四级标题" | "五级标题" | "六级标题" =>
+        {
             outline!("heading")
         }
         "有序列表" => outline!("list-ordered"),
@@ -245,7 +246,7 @@ fn slash_options_draw_their_origami_glyphs_inside_the_same_accessible_row() {
     let _entered = runtime.enter();
     let mut missing = Vec::new();
     let mut task_art = Vec::new();
-    for query in ["", "text", "h5", "common", "table"] {
+    for query in ["", "text", "h5", "h6", "common", "table"] {
         let mut mounted = Mounted::new(&runtime);
         mounted.input("/");
         if !query.is_empty() {
@@ -254,9 +255,11 @@ fn slash_options_draw_their_origami_glyphs_inside_the_same_accessible_row() {
         match query {
             "text" => mounted.assert_options(&["文本"], Some("文本")),
             "h5" => mounted.assert_options(&["五级标题"], Some("五级标题")),
+            "h6" => mounted.assert_options(&["六级标题"], Some("六级标题")),
             "common" => mounted.assert_options(&["任务", "链接", "图片", "表格"], Some("任务")),
             "table" => mounted.assert_options(&["表格"], Some("表格")),
             _ => {
+                // The scroller mounts two viewports of 7 rows. 表格 is row 15.
                 mounted.assert_options(UNFILTERED, Some("一级标题"));
                 let list = mounted.measure(mounted.list().unwrap()).frame.size;
                 assert_eq!(list.height, px(28.0 * 7.0));
@@ -307,6 +310,18 @@ fn slash_options_draw_their_origami_glyphs_inside_the_same_accessible_row() {
             assert!(offset >= px(24.0), "{label} title must follow its icon");
             let first = first_label_offset.get_or_insert(offset);
             assert_eq!(offset, *first, "consistent title start");
+            // Headings share one icon in the ink of their level.
+            let ink = ["一", "二", "三", "四", "五", "六"]
+                .iter()
+                .position(|name| label.strip_suffix("级标题") == Some(*name))
+                .map_or(ink, |level| {
+                    let name = format!("outline-h{}", level + 1);
+                    crate::origami::initial_tokens()
+                        .color(&name)
+                        .unwrap()
+                        .light
+                        .into()
+                });
             let expected = nsh_core::svg::drawing(expected_outline(label))
                 .unwrap()
                 .painted(
@@ -331,7 +346,7 @@ fn slash_options_draw_their_origami_glyphs_inside_the_same_accessible_row() {
                 assert_eq!(
                     drawing.as_ref(),
                     &expected,
-                    "{label} must paint its Origami outline in the row ink"
+                    "{label} must paint its Origami outline in its ink"
                 );
             }
         }

@@ -54,7 +54,6 @@ struct MountedMotion {
     focus: Vec<NodeId>,
     nodes: BTreeMap<NodeId, String>,
     labels: BTreeMap<NodeId, String>,
-    durations: BTreeMap<NodeId, f32>,
     bindings: BTreeMap<NodeId, Vec<(AnimationProp, NodeId)>>,
     animator: Animator,
     starts: Vec<(NodeId, f32, f32, Easing, AnimationId)>,
@@ -84,10 +83,6 @@ impl MountedMotion {
                     self.labels.insert(id, label.to_string());
                 }
             }
-            MountItem::ViewStyle { id, style } => {
-                self.durations
-                    .insert(id, style.transition.map_or(0.0, |value| value.duration));
-            }
             MountItem::AnimationBindings { id, bindings } => {
                 self.bindings.insert(id, bindings);
             }
@@ -105,7 +100,6 @@ impl MountedMotion {
             MountItem::Delete { id } => {
                 self.nodes.remove(&id);
                 self.labels.remove(&id);
-                self.durations.remove(&id);
                 self.bindings.remove(&id);
             }
             _ => {}
@@ -126,6 +120,26 @@ impl MountedMotion {
             .iter()
             .find_map(|&(kind, node)| (kind == property).then_some(node))
             .unwrap()
+    }
+
+    /// Runs the display for `ms` at 60 Hz, observing `node` after each frame.
+    fn run(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        ms: u64,
+        node: NodeId,
+        mut seen: impl FnMut(f32),
+    ) {
+        let start = nsh_core::time::Instant::now();
+        for at in (16..=ms).step_by(16) {
+            core.run_component_tasks();
+            core.run_frame(start + std::time::Duration::from_millis(at));
+            core.run_component_tasks();
+            if let Some(batch) = core.commit() {
+                batch.items.into_iter().for_each(|item| self.observe(item));
+            }
+            seen(self.animator.value(node));
+        }
     }
 
     fn press(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
@@ -284,11 +298,10 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             let _entered = runtime.enter();
             let (mut core, mut mounted, shell) = mount_switch(&runtime, reduced);
             let rail = mounted.clock(MARKER, AnimationProp::Transform(0));
-            let accents = mounted.ids(ACCENT);
-            assert_eq!(accents.len(), 2);
-            for id in &accents {
-                assert_eq!(mounted.durations[id], if reduced { 0.0 } else { TAB_MS });
-            }
+            let axis = AnimationProp::Transform(0);
+            let accent = mounted.clock(ACCENT, axis);
+            mounted.run(&mut core, 480, accent, |_| {});
+            let first_tab = mounted.animator.value(accent);
             let source = inspect(&mut core, {
                 let shell = shell.clone();
                 move || shell.current().unwrap().body.node().unwrap()
@@ -296,10 +309,21 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             let bounds = core.measure(source).unwrap();
             mounted.press(&mut core, SECOND);
             assert_eq!(
-                mounted.ids(ACCENT),
-                accents,
-                "the tab controls and their accents stay mounted"
+                mounted.clock(ACCENT, axis),
+                accent,
+                "one accent moves from tab to tab"
             );
+            let left = mounted.animator.value(accent);
+            let mut most = left;
+            mounted.run(&mut core, 480, accent, |at| most = most.max(at));
+            let second_tab = mounted.animator.value(accent);
+            assert!(second_tab > first_tab, "{first_tab} to {second_tab}");
+            if reduced {
+                assert_eq!((left, most), (second_tab, second_tab));
+            } else {
+                assert!(left < second_tab, "{left} is there already");
+                assert!(most <= second_tab + 4.0, "{most} passes {second_tab}");
+            }
             let paper = mounted.clock(CONTENT, AnimationProp::Opacity);
             assert_eq!(
                 mounted
@@ -333,17 +357,18 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             assert_eq!(bounds.frame.size, next_bounds.frame.size);
             assert_eq!(bounds.page, next_bounds.page);
 
-            // Drive the mounted graph in seconds, independently of layout pumps.
             let files = mounted.animator.value(rail);
-            let mut interrupted = None;
-            let mut outgoing = files;
             assert!(inspect(&mut core, {
                 let shell = shell.clone();
                 move || active_activity(&shell) == Some(Activity::Files)
             }));
-            for (button, activity) in [
-                ("文字工具箱", Activity::Toolbox),
-                ("资源管理器", Activity::Files),
+            let mut toolbox = None;
+            for (button, activity, ms) in [
+                ("文字工具箱", Activity::Toolbox, 480),
+                ("资源管理器", Activity::Files, 48),
+                // Back before the last trip is over.
+                ("文字工具箱", Activity::Toolbox, 480),
+                ("资源管理器", Activity::Files, 480),
             ] {
                 mounted.press(&mut core, button);
                 assert!(
@@ -353,78 +378,33 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
                     }),
                     "{button} did not become the selected activity"
                 );
-                assert_eq!(mounted.clock(MARKER, AnimationProp::Transform(0)), rail);
-                let mut bound = mounted.starts.iter().filter(|(node, ..)| *node == rail);
+                assert_eq!(mounted.clock(MARKER, axis), rail);
+                let left = mounted.animator.value(rail);
+                let mut range = (left, left);
+                mounted.run(&mut core, ms, rail, |at| {
+                    range = (range.0.min(at), range.1.max(at));
+                });
                 let now = mounted.animator.value(rail);
-                if reduced {
-                    assert!(bound.next().is_none());
-                    if activity == Activity::Toolbox {
-                        assert!(now > files);
-                    } else {
-                        assert_eq!(now, files);
-                    }
-                    let times = if activity == Activity::Toolbox {
-                        [1.0, 1.016, 1.032]
-                    } else {
-                        [1.048, 1.176, 1.352]
-                    };
-                    for t in times {
-                        mounted.animator.tick_frame(t);
-                        assert_eq!(mounted.animator.value(rail), now);
-                    }
-                    eprintln!("bookshelf={bookshelf} reduced rail={rail} immediate={now}");
+                if ms < 480 {
+                    let toolbox: f32 = toolbox.unwrap();
+                    assert!(
+                        reduced || files < now && now < toolbox,
+                        "{now} is under way"
+                    );
+                    continue;
+                }
+                let end = if activity == Activity::Files {
+                    files
                 } else {
-                    let &(_, duration, to, easing, id) = bound.next().expect("one rail timing");
-                    assert!(bound.next().is_none());
-                    assert_eq!((duration, easing), (RAIL_MS, SETTLE));
-                    if activity == Activity::Toolbox {
-                        interrupted = Some(id);
-                        assert_eq!(now, files);
-                        mounted.animator.tick_frame(1.0);
-                        for t in [1.016, 1.032] {
-                            mounted.animator.tick_frame(t);
-                            let y = mounted.animator.value(rail);
-                            assert!(
-                                outgoing < y && y < to,
-                                "outgoing {outgoing} -> {y}, target {to}"
-                            );
-                            outgoing = y;
-                            eprintln!("bookshelf={bookshelf} t={t} rail={rail} y={y} target={to}");
-                        }
-                    } else {
-                        let old = interrupted.unwrap();
-                        assert_ne!(id, old);
-                        assert_eq!(to, files);
-                        assert_eq!(now, outgoing, "replacing the driver must not jump");
-                        let mut previous = now;
-                        // Cross both deadlines, then watch another full duration for a queued return.
-                        for frame in 1..=20 {
-                            mounted.animator.tick_frame(1.032 + frame as f64 * 0.016);
-                            let y = mounted.animator.value(rail);
-                            assert!(
-                                files <= y && y <= previous,
-                                "return {previous} -> {y}, target {files}"
-                            );
-                            if frame <= 2 {
-                                assert!(files < y && y < previous);
-                            }
-                            if frame >= 9 {
-                                assert_eq!(y, files);
-                            }
-                            previous = y;
-                        }
-                        let ends: Vec<_> = mounted
-                            .animator
-                            .finished
-                            .iter()
-                            .filter(|end| end.animation == old || end.animation == id)
-                            .map(|end| (end.animation, end.finished))
-                            .collect();
-                        assert_eq!(ends, [(old, false), (id, true)]);
-                        eprintln!(
-                            "bookshelf={bookshelf} rail={rail} retarget={now} final={previous} ends={ends:?}"
-                        );
-                    }
+                    *toolbox.get_or_insert(now)
+                };
+                assert_eq!(now, end, "{button} is reached in time");
+                if reduced {
+                    assert_eq!(range, (end, end), "no trip");
+                } else if activity == Activity::Files {
+                    assert!(range.0 >= files - 4.0 && left > files, "{range:?}");
+                } else {
+                    assert!(range.1 <= end + 4.0 && left < end, "{range:?}");
                 }
                 assert_eq!(
                     inspect(&mut core, {
@@ -441,7 +421,6 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             }));
             mounted.press(&mut core, "文字工具箱");
             assert_eq!(mounted.clock(MARKER, AnimationProp::Transform(0)), rail);
-            assert!(!mounted.starts.iter().any(|(node, ..)| *node == rail));
         }
     }
 }

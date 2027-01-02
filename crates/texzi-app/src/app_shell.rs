@@ -15,13 +15,16 @@ mod draft_close;
 mod external_change;
 mod file_actions;
 mod file_location;
+mod file_release;
 pub(crate) mod find_panel;
 mod folder_motion;
 mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+mod opening;
 mod reading;
+mod reopen_tab;
 use sidebar_search::results;
 mod hints;
 #[cfg(all(test, windows))]
@@ -45,6 +48,7 @@ mod rich_slash_insert;
 mod rich_toolbar;
 mod save_overwrite;
 mod save_status;
+mod selection_motion;
 #[cfg(test)]
 mod settings_feedback_tests;
 mod sidebar_search;
@@ -754,6 +758,7 @@ struct Shell {
     quick_all_miss: Signal<bool>,
     quick_generation: Cell<u64>,
     link_index_epoch: Cell<u64>,
+    link_scans: RefCell<HashMap<u64, std::sync::Weak<link_completion::Scan>>>,
     quick_focus_origin: RefCell<Option<QuickFocusOrigin>>,
     quick_command: ComponentRef<nsh_base::Command>,
     quick_composing: Signal<bool>,
@@ -791,6 +796,17 @@ struct Shell {
     checking_file_locations: Cell<bool>,
     polling_contents: Cell<bool>,
     disk_checks: RefCell<HashMap<u64, external_change::Check>>,
+    disk_reads: RefCell<HashMap<u64, Arc<external_change::Reading>>>,
+    closed_file_locations: RefCell<HashMap<u64, file_location::ClosedLocation>>,
+    releases: file_release::Releases,
+    // Reopen requests waiting for the running one. None when idle.
+    reopening: Cell<Option<usize>>,
+    #[cfg(test)]
+    disk_probe: RefCell<Option<reopen_tab::Probe>>,
+    #[cfg(test)]
+    read_probe: RefCell<Option<external_change::Probe>>,
+    // The window is going away. Nothing may enter its tabs or record any more.
+    leaving: Cell<bool>,
     writing_modes: writing_modes::State,
     split_down: Signal<bool>,
     preferred_split: Signal<bool>,
@@ -825,7 +841,13 @@ struct Shell {
     discovery_watch: RefCell<Option<directory_watch::Watch>>,
 }
 enum ClosedTab {
+    /// The tab with its text and history. A named one also has a
+    /// [`file_location::ClosedLocation`], and binds to that same file again or
+    /// to none at all.
     Document(Rc<Document>),
+    /// Only a path, for files too large to keep in memory and for saved copies.
+    /// Reopening reads whatever file has this name then, exactly like opening
+    /// it from the folder. No text was kept that could be confused with it.
     File(PathBuf),
 }
 pub(crate) fn foreground() -> Hsla {
@@ -1320,6 +1342,7 @@ impl Shell {
             quick_all_miss: signal(false),
             quick_generation: Cell::new(0),
             link_index_epoch: Cell::new(0),
+            link_scans: RefCell::default(),
             quick_focus_origin: RefCell::new(None),
             quick_command: component_ref(),
             quick_composing: signal(false),
@@ -1357,6 +1380,15 @@ impl Shell {
             checking_file_locations: Cell::new(false),
             polling_contents: Cell::new(false),
             disk_checks: RefCell::default(),
+            disk_reads: RefCell::default(),
+            closed_file_locations: RefCell::default(),
+            releases: file_release::Releases::default(),
+            reopening: Cell::new(None),
+            #[cfg(test)]
+            disk_probe: RefCell::default(),
+            #[cfg(test)]
+            read_probe: RefCell::default(),
+            leaving: Cell::new(false),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
             preferred_split: signal(false),
@@ -1501,13 +1533,15 @@ impl Shell {
                 if changed {
                     quick.cancel_quick(false);
                     quick.limited_scan.take();
+                    quick.cancel_link_scans(|_| true);
                     quick.quick_files.set(vec![]);
                     quick.quick_notice.set(SearchStatus::default());
                     quick.quick_origin.set(root.clone());
                     quick.quick_rules.replace(rules);
-                    quick
-                        .discovery_watch
-                        .replace(root.as_deref().and_then(directory_watch::Watch::new));
+                    quick.discovery_watch.replace(
+                        root.as_deref()
+                            .and_then(|root| directory_watch::Watch::new(root, &quick.releases)),
+                    );
                 }
                 if files {
                     if changed || !quick.quick_scanning.get_untracked() {
@@ -1520,6 +1554,13 @@ impl Shell {
                     quick.quick_composing.set(false);
                 }
             });
+        });
+        // Tabs also leave through drag handoff and pane changes.
+        let files = Rc::downgrade(&s);
+        effect(move || {
+            let Some(shell) = files.upgrade() else { return };
+            let _ = shell.docs.get();
+            untracked(|| shell.release_closed_files());
         });
         s.add_blank();
         let mut attributes = WindowAttributes::default();
@@ -1892,6 +1933,21 @@ impl Shell {
         large: Option<Rc<LargeFile>>,
         start_rich: bool,
     ) -> Rc<Document> {
+        let pin = path
+            .as_deref()
+            .and_then(|named| self.pin_of(&source, named));
+        self.make_pinned_document(id, source, path, large, start_rich, pin)
+    }
+    /// `pin` was opened together with the content, so this does no file I/O.
+    fn make_pinned_document(
+        &self,
+        id: u64,
+        source: Rc<NativeView>,
+        path: Option<PathBuf>,
+        large: Option<Rc<LargeFile>>,
+        start_rich: bool,
+        pin: Option<file_location::FileLocation>,
+    ) -> Rc<Document> {
         let untitled_number = path.is_none().then(|| {
             let number = self.next_untitled.get();
             self.next_untitled.set(number + 1);
@@ -1912,7 +1968,7 @@ impl Shell {
         let controls = self.owner.run(|| RichControlSet::new(&gate, &source));
         let wrap = self.owner.run(|| signal(None));
         if let Some(named) = path.get_untracked() {
-            self.pin_file_location(id, &named);
+            self.track_file_location(id, &named, pin);
         }
         Rc::new(Document {
             id,
@@ -1956,10 +2012,89 @@ impl Shell {
         self.notice.set(String::new());
     }
 
-    fn pin_file_location(&self, id: u64, path: &Path) {
+    /// Let go of every file that no tab shows any more. Windows blocks a rename
+    /// of any folder above an open file, so this starts with the close itself,
+    /// not with the next background check. Pending reads are revoked here; the
+    /// handles close on a worker, because a read in progress may hold them.
+    fn release_closed_files(&self) {
+        let is_open = |id: &u64| {
+            self.docs
+                .with_untracked(|docs| docs.iter().any(|doc| doc.id == *id))
+        };
+        let closed = self.closed.borrow();
+        let reopenable = |id: &u64| {
+            closed
+                .iter()
+                .any(|entry| matches!(entry, ClosedTab::Document(doc) if doc.id == *id))
+        };
+        let generation = self.folder_replace.published();
+        let mut remembered = self.closed_file_locations.borrow_mut();
+        self.tracked_file_locations
+            .borrow_mut()
+            .retain(|id, entry| {
+                if is_open(id) {
+                    return true;
+                }
+                if reopenable(id) {
+                    remembered.insert(*id, entry.pinned.remember(&entry.path, generation));
+                }
+                let pinned = entry.pinned.clone();
+                let place = pinned.place(&entry.path);
+                self.releases.close(&place, move || pinned.close());
+                false
+            });
+        remembered.retain(|id, _| reopenable(id));
+        for (_, check) in self
+            .disk_checks
+            .borrow_mut()
+            .extract_if(|id, _| !is_open(id))
+        {
+            check.release(&self.releases);
+        }
+        for (_, reading) in self
+            .disk_reads
+            .borrow_mut()
+            .extract_if(|id, _| !is_open(id))
+        {
+            reading.release(&self.releases);
+        }
+        self.cancel_link_scans(|id| !is_open(id));
+    }
+
+    fn cancel_link_scans(&self, ended: impl Fn(&u64) -> bool) {
+        for (_, scan) in self.link_scans.borrow_mut().extract_if(|id, _| ended(id)) {
+            if let Some(scan) = scan.upgrade() {
+                scan.cancel();
+            }
+        }
+    }
+
+    /// The pin of the file that `source` was read from or saved to. The name is
+    /// opened after that, and may lead to another file by then. Such a file is
+    /// not pinned: the tab must not follow it, nor be recognized by it later.
+    fn pin_of(&self, source: &NativeView, path: &Path) -> Option<file_location::FileLocation> {
+        let pin = file_location::FileLocation::pin(path).ok()?;
+        source
+            .save_baseline_identity()
+            .is_none_or(|saved| pin.is(saved))
+            .then_some(pin)
+    }
+
+    /// Where the file of a tab is, to be compared with folders that are moved.
+    /// The pin knows the real name, also of a file that was saved through a
+    /// short one. Asks no disk.
+    fn place_of(&self, id: u64, path: &Path) -> PathBuf {
+        self.tracked_file_locations
+            .borrow()
+            .get(&id)
+            .filter(|entry| entry.path == path)
+            .map_or_else(|| path.to_owned(), |entry| entry.pinned.place(path))
+    }
+
+    fn track_file_location(&self, id: u64, path: &Path, pin: Option<file_location::FileLocation>) {
         let mut locations = self.tracked_file_locations.borrow_mut();
-        match file_location::FileLocation::pin(path) {
-            Ok(pinned) => {
+        match pin {
+            Some(pinned) => {
                 locations.insert(
                     id,
                     TrackedFileLocation {
@@ -1968,7 +2103,7 @@ impl Shell {
                     },
                 );
             }
-            Err(_) => {
+            None => {
                 locations.remove(&id);
             }
         }
@@ -1980,6 +2115,7 @@ impl Shell {
         self.owner.run(|| {
             set_timeout(std::time::Duration::from_millis(950), move || {
                 if let Some(shell) = weak.upgrade() {
+                    shell.report_late_releases();
                     shell.poll_discovery_changes();
                     shell.check_open_file_locations();
                     shell.poll_external_changes();
@@ -1998,23 +2134,13 @@ impl Shell {
         {
             return;
         }
-        let docs = self.docs.get();
-        let retained = self.closed.borrow();
-        let mut tracked = self.tracked_file_locations.borrow_mut();
-        let is_open = |id| docs.iter().any(|doc| doc.id == id);
-        tracked.retain(|id, _| {
-            is_open(*id)
-                || retained
-                    .iter()
-                    .any(|entry| matches!(entry, ClosedTab::Document(doc) if doc.id == *id))
-        });
-        let inputs: Vec<_> = tracked
+        self.release_closed_files();
+        let inputs: Vec<_> = self
+            .tracked_file_locations
+            .borrow()
             .iter()
-            .filter(|(id, _)| is_open(**id))
             .map(|(&id, entry)| (id, entry.path.clone(), entry.pinned.clone()))
             .collect();
-        drop(tracked);
-        drop(retained);
         if inputs.is_empty() {
             return;
         }
@@ -2069,6 +2195,7 @@ impl Shell {
                             .cloned()
                     });
                     if still_original && let Some(doc) = doc {
+                        let identity = pin.identity();
                         if let Some(large) = &doc.large {
                             large.moved_to(new.clone());
                         }
@@ -2079,7 +2206,7 @@ impl Shell {
                                 pinned: pin,
                             },
                         );
-                        bookmarks::moved(&shell, &old, &new);
+                        bookmarks::moved(&shell, &old, &new, |_| Some(identity));
                         shell.bind_saved_path(&doc, &new);
                         changed = true;
                     }
@@ -2257,7 +2384,7 @@ impl Shell {
                 return;
             }
             self.discovery_watch
-                .replace(directory_watch::Watch::new(&path));
+                .replace(directory_watch::Watch::new(&path, &self.releases));
             self.start_quick_for(root, "watch-revalidate");
             return;
         }
@@ -2411,90 +2538,61 @@ impl Shell {
         if self.folder_replace.reserves(&path, None) || self.handoff_pending.get() {
             return Err(crate::i18n::text("shell.waitForReplacementUndoOrThisFile").into());
         }
-        let opened = save_status::opened_document(self, &path).or_else(|| {
-            let destination = file_location::FileLocation::pin(&path).ok()?;
-            let tracked = self.tracked_file_locations.borrow();
-            self.docs.with(|docs| {
-                docs.iter()
-                    .find(|doc| {
-                        tracked
-                            .get(&doc.id)
-                            .is_some_and(|entry| entry.pinned.same_directory_entry(&destination))
-                    })
-                    .cloned()
-            })
-        });
-        if let Some(doc) = opened {
-            if texzi_document::files::paged::FileSource::open(&path)
-                .is_ok_and(|file| self.folder_replace.reserves(&path, Some(&file)))
-            {
-                return Err(crate::i18n::text("shell.waitForCrossFileReplacementThisFile").into());
-            }
-            self.remember(&path);
-            if !self.focus_open_document(doc.id) {
-                return Err(crate::i18n::text("shell.thisWindowCannotSwitchTabsRightNow").into());
-            }
-            return Ok(doc);
-        }
-        let file =
-            texzi_document::files::paged::FileSource::open(&path).map_err(|e| e.to_string())?;
-        if self.folder_replace.reserves(&path, Some(&file)) {
+        let named = save_status::opened_document(self, &path);
+        let target = match (file_location::Target::open(&path), &named) {
+            (Ok(target), _) => Some(target),
+            // A tab whose file is gone or locked can still be shown.
+            (Err(_), Some(_)) => None,
+            (Err(error), None) => return Err(error.to_string()),
+        };
+        if target
+            .as_ref()
+            .is_some_and(|target| self.folder_replace.reserves(&path, Some(&target.file)))
+        {
             return Err(crate::i18n::text("shell.waitForCrossFileReplacementThisFile").into());
         }
-        if file.len >= LARGE_BYTES
-            || large_file::pages::has_record(&path)
-            || restored_view.is_some()
-                && session_recovery::restoring_archived_original(self, self.next.get(), &path)
-        {
-            return Ok(self.open_large(path, Arc::new(file), None, restored_view, None));
-        }
-        let prepared = match crate::editor_owner::PreparedFile::from_source(
-            &file,
-            LARGE_BYTES - 1,
-            &AtomicBool::new(false),
-            encoding,
-        ) {
-            Ok(prepared) => prepared,
-            Err(crate::editor_owner::PrepareError::LineLimit(encoding)) => {
-                return Ok(self.open_large(
+        let pin = target.as_ref().and_then(|target| target.pin.as_ref());
+        let shown = named.or_else(|| self.document_of(pin?));
+        match (shown, target) {
+            (Some(doc), _) => {
+                self.remember(&path);
+                if !self.focus_open_document(doc.id) {
+                    return Err(
+                        crate::i18n::text("shell.thisWindowCannotSwitchTabsRightNow").into(),
+                    );
+                }
+                Ok(doc)
+            }
+            (None, Some(target)) => {
+                let archived = restored_view.is_some()
+                    && session_recovery::restoring_archived_original(self, self.next.get(), &path);
+                let opened = opening::Opened::read(
                     path,
-                    Arc::new(file),
-                    Some(encoding),
-                    restored_view,
-                    None,
-                ));
+                    target,
+                    encoding,
+                    archived,
+                    &AtomicBool::new(false),
+                )?;
+                self.show_opened(opened, restored_view, defer_restored_rich)
             }
-            Err(crate::editor_owner::PrepareError::BytePreview(preview)) => {
-                return Ok(self.open_byte_preview(path, Arc::new(file), preview));
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        let source = self.owner.run(|| prepared.attach())?;
-        if let Some(view) = &restored_view {
-            view.restore_source(&source);
+            (None, None) => unreachable!("an unreadable file without a tab is an error"),
         }
-        let defer_rich = defer_restored_rich
-            && restored_view
-                .as_ref()
-                .is_some_and(session_recovery::EditorView::can_defer_rich)
-            && self.initial_markdown_rich(Some(&path), source.disk_len(), Some(true));
-        self.remember(&path);
-        let doc = self.add_with_mode(
-            source,
-            Some(path),
-            restored_view.as_ref().map(|view| view.rich && !defer_rich),
-        );
-        if let Some(view) = restored_view {
-            if defer_rich {
-                view.restore_in_mode(&doc, true);
-                doc.restoring_rich.set(true);
-                doc.pending_mode.set(Some(true));
-            } else {
-                view.restore_view(&doc);
-            }
-        }
-        Ok(doc)
     }
+
+    /// The tab that shows exactly this directory entry, under any spelling.
+    fn document_of(&self, pin: &file_location::FileLocation) -> Option<Rc<Document>> {
+        let tracked = self.tracked_file_locations.borrow();
+        self.docs.with(|docs| {
+            docs.iter()
+                .find(|doc| {
+                    tracked
+                        .get(&doc.id)
+                        .is_some_and(|entry| entry.pinned.same_directory_entry(pin))
+                })
+                .cloned()
+        })
+    }
+
     fn open_folder(self: &Rc<Self>, path: &Path) {
         match resolve_workspace_root(path) {
             Ok(path) => self.show_folder(path),
@@ -3017,7 +3115,7 @@ impl Shell {
     }
     fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
         bookmarks::saved(self, doc, path);
-        self.pin_file_location(doc.id, path);
+        self.track_file_location(doc.id, path, self.pin_of(&doc.source, path));
         save_status::show_clock(self, doc.id);
         self.last_save_receipt.set(Some(save_status::SaveReceipt {
             doc_id: doc.id,
@@ -3051,6 +3149,7 @@ impl Shell {
                 .set(crate::i18n::text("shell.waitForAutoSaveToTheWindow").into());
             return;
         }
+        self.files.expire();
         if self.updates.handle_close(self) {
             return;
         }
@@ -3062,12 +3161,8 @@ impl Shell {
             self.confirm_paged_close(doc, true);
             return;
         }
-        let dirty = self.docs.with(|ds| {
-            ds.iter()
-                .filter(|d| d.needs_close_confirmation())
-                .map(|d| d.name())
-                .collect::<Vec<_>>()
-        });
+        let unsaved = self.unsaved_tabs();
+        let dirty: Vec<_> = unsaved.iter().map(|(_, _, name)| name.clone()).collect();
         if dirty.is_empty() {
             self.finish_close(false);
             return;
@@ -3104,6 +3199,9 @@ impl Shell {
                 move |result| {
                     use nsh_platform_windows::RecoveredDraftChoice::{Discard, KeepDrafts};
                     match result {
+                        Ok(Some(KeepDrafts | Discard)) if !s.only_unsaved(&unsaved) => {
+                            s.close_window()
+                        }
                         Ok(Some(KeepDrafts)) => s.close_with_drafts(),
                         Ok(Some(Discard)) => s.finish_close(true),
                         Ok(_) => s.restore_editor_focus(),
@@ -3137,11 +3235,39 @@ impl Shell {
                     .show()
             },
             move |result| match result.ok().and_then(|r| r.action).as_deref() {
+                Some("discard") if !s.only_unsaved(&unsaved) => s.close_window(),
                 Some("discard") => s.finish_close(true),
                 _ => s.restore_editor_focus(),
             },
         );
     }
+
+    fn unsaved_tabs(&self) -> Vec<(u64, Option<u64>, String)> {
+        self.docs.with(|docs| {
+            docs.iter()
+                .filter(|doc| doc.needs_close_confirmation())
+                .map(|doc| (doc.id, doc.source.dirty_revision(), doc.name()))
+                .collect()
+        })
+    }
+
+    /// An answer covers the tabs and revisions its question named. Anything
+    /// unsaved beyond those needs a question of its own.
+    fn only_unsaved(&self, asked: &[(u64, Option<u64>, String)]) -> bool {
+        self.unsaved_tabs().iter().all(|(id, revision, _)| {
+            asked
+                .iter()
+                .any(|(known, at, _)| known == id && at == revision)
+        })
+    }
+
+    /// Nothing still under way, such as a tab being reopened, may change the
+    /// tabs or the recovery record after this.
+    fn close_for_good(&self) {
+        self.leaving.set(true);
+        self.window.close();
+    }
+
     fn close_with_drafts(self: &Rc<Self>) {
         let shell = self.clone();
         self.modal.set(true);
@@ -3152,7 +3278,7 @@ impl Shell {
                 let result = session_recovery::finish_retaining_drafts(&shell).await;
                 shell.modal.set(false);
                 match result {
-                    Ok(()) => shell.window.close(),
+                    Ok(()) => shell.close_for_good(),
                     Err(error) => {
                         shell.notice.set(crate::i18n::format(
                             "shell.draftFailed",
@@ -3166,14 +3292,14 @@ impl Shell {
     }
     fn finish_close(self: &Rc<Self>, discard_dirty: bool) {
         match session_recovery::finish(self, discard_dirty) {
-            Ok(()) => self.window.close(),
+            Ok(()) => self.close_for_good(),
             Err(error) if discard_dirty => self.explain(
                 crate::i18n::text("shell.cannotUpdateRecoveryRecord"),
                 &error.to_string(),
             ),
             Err(error) => {
                 log::warn!("关闭时未能写入会话记录：{error}");
-                self.window.close();
+                self.close_for_good();
             }
         }
     }
@@ -3262,80 +3388,10 @@ impl Shell {
         }
     }
 
-    fn reopen_closed_tab(self: &Rc<Self>) {
-        let closed = self.closed.borrow_mut().pop();
-        let named_path = match &closed {
-            Some(ClosedTab::Document(doc)) => doc.path.get(),
-            Some(ClosedTab::File(path)) => Some(path.clone()),
-            None => None,
-        };
-        if let Some(path) = &named_path
-            && (self.folder_replace.reserves(path, None)
-                || texzi_document::files::paged::FileSource::open(path)
-                    .is_ok_and(|file| self.folder_replace.reserves(path, Some(&file))))
-        {
-            if let Some(closed) = closed {
-                self.closed.borrow_mut().push(closed);
-            }
-            self.notice
-                .set(crate::i18n::text("shell.waitForCrossFileReplacementThisFileLabel").into());
-            return;
-        }
-        match closed {
-            Some(ClosedTab::Document(doc)) => {
-                if let Some(path) = named_path
-                    && !doc.needs_close_confirmation()
-                    && self.folder_replace.was_written(&path)
-                {
-                    let view = session_recovery::EditorView::capture(&doc);
-                    let opened = path
-                        .canonicalize()
-                        .map_err(|error| error.to_string())
-                        .and_then(|path| self.open_canonical_with_view(path, Some(view)));
-                    if let Err(error) = opened {
-                        self.closed.borrow_mut().push(ClosedTab::Document(doc));
-                        self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
-                    }
-                    return;
-                }
-                // Save As can bind a plain-text path just before the tab closes.
-                // The retained editor can reconcile its selection before mounting.
-                doc.language_mode
-                    .set(source_highlight::LanguageMode::Automatic);
-                if !doc.is_markdown() && doc.displayed_rich() {
-                    doc.gate.to_source();
-                }
-                let id = doc.id;
-                if let Some(path) = doc.path.get()
-                    && !self.tracked_file_locations.borrow().contains_key(&id)
-                {
-                    self.pin_file_location(id, &path);
-                }
-                self.docs.update(|docs| docs.push(doc));
-                self.activate_primary(id);
-                self.restore_editor_focus();
-            }
-            Some(ClosedTab::File(path)) => {
-                let result = path
-                    .canonicalize()
-                    .map_err(|error| error.to_string())
-                    .and_then(|path| self.open_canonical_file(path));
-                if let Err(error) = result {
-                    self.closed.borrow_mut().push(ClosedTab::File(path));
-                    self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
-                }
-            }
-            None => self
-                .notice
-                .set(crate::i18n::text("shell.noClosedTabs").into()),
-        }
-    }
-
     fn remove(&self, id: u64) {
         self.remove_tab(id, CloseHistory::Remember);
     }
     fn remove_tab(&self, id: u64, history: CloseHistory) {
-        let remember_location = matches!(history, CloseHistory::Remember);
         if self
             .recovery_split
             .borrow()
@@ -3355,7 +3411,7 @@ impl Shell {
             if let Some(at) = ds.iter().position(|d| d.id == id) {
                 let doc = ds.remove(at);
                 if let Some(large) = &doc.large {
-                    large.close();
+                    large.close(&self.releases);
                 }
                 let reopen = match history {
                     CloseHistory::Remember => {
@@ -3375,9 +3431,7 @@ impl Shell {
                 }
             }
         });
-        if !remember_location {
-            self.tracked_file_locations.borrow_mut().remove(&id);
-        }
+        self.release_closed_files();
         if self.active.get() == id {
             self.active
                 .set(self.docs.with(|ds| ds.last().map_or(0, |d| d.id)));
@@ -5550,6 +5604,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .child(document_path_row(
                         breadcrumb_shell.clone(),
                         breadcrumb_doc.clone(),
+                        Some(reveal),
                     ))
             },
         ))
@@ -5594,7 +5649,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                 move || shelf.get(),
                                 |v| {
                                     v.left(move || {
-                                        px((paper_size.get().width.0 - 72.0).max(0.0)
+                                        px((paper_size.get().width.0 - 16.0 - mode_switch::SLOT)
+                                            .max(0.0)
                                             * (1.0 - shelf_progress.get()))
                                     })
                                     .overflow_hidden()
@@ -5622,10 +5678,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, reveal)
                     .absolute()
                     .right(move || {
+                        let edge = 8. + mode_switch::WING;
                         px(if shelf.get() {
-                            8.
+                            edge
                         } else {
-                            8. + 30. * in_path.get()
+                            edge + 30. * in_path.get()
                         })
                     })
                     .top(move || {
@@ -5642,8 +5699,21 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         ))
 }
 
-fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+/// `reveal` is the mode switch that lies over this row's slot, if there is one.
+fn document_path_row(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    reveal: Option<mode_switch::Reveal>,
+) -> impl IntoElement {
     let mode = doc.clone();
+    let slot = computed(move || can_show_mode_button(&mode) && !mode.displayed_rich());
+    // The switch opens over the end of the path. The path gives way by as much,
+    // inside its own slot: the slot keeps its width, so the breadcrumbs do not
+    // fold for it, and nothing to the right moves.
+    let wing = move || match reveal {
+        Some(reveal) if slot.get() => reveal.offset.get(),
+        _ => 0.0,
+    };
     view()
         .test_id(workbench_chrome::OMNIBAR_ID)
         .h(px(workbench_chrome::OMNIBAR_HEIGHT))
@@ -5661,14 +5731,14 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .child(breadcrumbs::render_document(shell.clone(), doc)),
+                .child(breadcrumbs::render_document(shell.clone(), doc).pr(move || px(wing()))),
         )
         .child(when(
-            move || can_show_mode_button(&mode) && !mode.displayed_rich(),
+            move || slot.get(),
             || {
                 view()
                     .test_id("texzi.path.mode-slot")
-                    .w(px(mode_switch::WIDTH))
+                    .w(px(mode_switch::SLOT))
                     .flex_shrink_0()
             },
         ))
@@ -5888,7 +5958,7 @@ fn groups(s: Rc<Shell>) -> AnyElement {
                                 let shell = path_shell.clone();
                                 move || !zen.get() && !shell.is_bookshelf()
                             },
-                            move || document_path_row(path_shell.clone(), path_doc.clone()),
+                            move || document_path_row(path_shell.clone(), path_doc.clone(), None),
                         ))
                         .child(large_file::viewer(
                             primary.clone(),
@@ -6678,12 +6748,13 @@ fn file_sidebar_with_top(
                     let shell = s.clone();
                     move || {
                         let shell = shell.clone();
+                        let selection = folder_motion::Selection::new();
                         view()
                             .flex_1()
                             .min_h(px(0.0))
                             .px(px(8.0))
                             .pb(px(8.0))
-                            .child(dynamic(move || folder(shell.clone(), false)))
+                            .child(dynamic(move || folder(shell.clone(), false, selection)))
                     }
                 })
                 .into_element()
@@ -6783,21 +6854,6 @@ fn tab_close_button(
         .on_press(move |_: &()| close())
 }
 
-fn tab_ribbon(selected: impl Fn() -> bool + Clone + 'static) -> impl IntoElement {
-    workbench_switch_motion::tab_accent(
-        view()
-            .absolute()
-            .bottom(px(0.0))
-            .left(px(10.0))
-            .right(px(10.0))
-            .h(px(metric("tabMark")))
-            .rounded_full()
-            .pointer_events(PointerEvents::None),
-        selected,
-        false,
-    )
-}
-
 fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
     let settings_tab = shell.settings_tab;
     let open = shell.clone();
@@ -6875,12 +6931,6 @@ fn settings_tab_button(shell: Rc<Shell>, shelf: bool) -> View {
                 )
             },
         ))
-        .child(if shelf {
-            bookshelf::selection_accent(move || settings_tab.get() == SettingsTab::Active)
-                .into_element()
-        } else {
-            tab_ribbon(move || settings_tab.get() == SettingsTab::Active).into_element()
-        })
 }
 
 fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
@@ -7015,12 +7065,6 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 )
             },
         ))
-        .child(tab_ribbon(move || {
-            active.get() == id
-                && settings_tab.get() != SettingsTab::Active
-                && !viewing.get()
-                && result_active.get().is_none()
-        }))
 }
 
 // A pointer scrim alone leaves underlying controls reachable by retained UIA
@@ -7066,10 +7110,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .h(px(metric("title")))
             },
         )
-        .child(tab_actions::modern_tab_strip(
-            s.clone(),
-            workbench_tabs(s, false),
-        ))
+        .child(tab_actions::modern_tab_strip(s))
         .child(
             icon_button(
                 ADD_ICON,
@@ -7132,9 +7173,11 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
                 }
             });
             let shell = shell.clone();
-            let slot = shelf
-                .then(|| bookshelf::row_slot(shell.clone(), row.get_untracked()))
-                .flatten();
+            let slot = if shelf {
+                bookshelf::row_slot(shell.clone(), row.get_untracked())
+            } else {
+                tab_actions::strip_slot(selection_motion::Tab::Row(row.get_untracked()))
+            };
             let content = dynamic(move || {
                 if let Row::Results(id) = row.get() {
                     return Some(
@@ -8260,11 +8303,13 @@ fn failed_workspace(shell: Rc<Shell>, failure: WorkspaceIssue) -> AnyElement {
     .into_element()
 }
 
-fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
+fn folder(s: Rc<Shell>, bookshelf: bool, selection: folder_motion::Selection) -> AnyElement {
     if let Some(failure) = s.failed_root.get() {
+        selection.clear();
         return failed_workspace(s, failure);
     }
     let Some(root) = s.root.get() else {
+        selection.clear();
         let open = s.clone();
         let empty = view()
             .rounded(px(9.0))
@@ -8327,13 +8372,14 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
         reads,
         rows.len()
     );
-    scroll()
+    selection
+        .viewport(scroll())
         .flex_1()
         .child(
             view()
                 .child(file_actions::root_row(s.clone(), root.clone(), bookshelf))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
-                .children(folder_motion::rows(&s, &rows, bookshelf, &|row| {
+                .child(selection.list(&s, &rows, bookshelf, &|row| {
                     let TreeEntry {
                         path,
                         depth,

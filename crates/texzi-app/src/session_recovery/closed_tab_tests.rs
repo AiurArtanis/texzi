@@ -335,6 +335,12 @@ impl Workbench {
             EventKind::KeyCommand,
             &EventPayload::Value(PayloadValue::Number(binding as f64))
         ));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while self.shell.reopening.get().is_some() {
+            assert!(Instant::now() < deadline, "reopening did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = self.pump();
+        }
         self.await_settled();
     }
 
@@ -1192,6 +1198,118 @@ fn discard_excludes_the_draft_from_the_record_and_the_real_reopen_shortcut() {
     workbench.reopen_shortcut();
     assert_eq!(workbench.in_shell(|shell| tabs(shell)), original[1..]);
     workbench.assert_original_files();
+}
+
+#[test]
+fn an_answer_about_closing_covers_only_the_changes_it_named() {
+    let title = "关闭前保留未保存内容";
+    let mut workbench = Workbench::new();
+    let before = workbench.in_shell(|shell| {
+        // Without a recovery record the only choice is to discard.
+        shell.session.replace(None);
+        shell.close_window();
+        tabs(shell)
+    });
+    let first = workbench.await_dialog(title, None);
+    // Meanwhile a clean tab changes, as a tab that came back would.
+    workbench.in_shell(|shell| {
+        let doc = tab(shell, NEIGHBOR);
+        let snap = doc.source.snapshot().unwrap();
+        doc.source
+            .edit(
+                snap.revision,
+                snap.view_epoch,
+                vec![(0..0, "X".into())],
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(1, 1)],
+                },
+                ExternalEditKind::Other,
+            )
+            .unwrap();
+    });
+    workbench.choose(first, "放弃并关闭");
+    let second = workbench.await_dialog(title, None);
+    let (now, leaving) = workbench.in_shell(|shell| (tabs(shell), shell.leaving.get()));
+    assert_eq!(now.len(), before.len());
+    assert!(!leaving, "the new change was never asked about");
+    workbench.choose(second, "放弃并关闭");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !workbench.shell.leaving.get() {
+        assert!(Instant::now() < deadline, "the window never closed");
+        let _ = workbench.pump();
+    }
+    workbench.assert_original_files();
+}
+
+#[test]
+fn a_late_file_command_leaves_the_question_about_closing_alone() {
+    use super::super::{file_actions, tab_actions::Target};
+    let title = "关闭前保留未保存内容";
+    // The command can still succeed or fail, while the question is open or
+    // after the user went back to the text.
+    for (fails, answered) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut workbench = Workbench::new();
+        let (free, blocked) = std::sync::mpsc::channel::<()>();
+        let (opening, begun) = std::sync::mpsc::channel();
+        let ends = std::sync::Mutex::new((blocked, opening));
+        let path = workbench.folder.0.join(A).canonicalize().unwrap();
+        let away = path.with_extension("away");
+        let (from, to) = (path.clone(), away.clone());
+        workbench.in_shell(move |shell| {
+            shell.session.replace(None);
+            shell.files.before_opening(move |_| {
+                let ends = ends.lock().unwrap();
+                let _ = ends.1.send(());
+                let _ = ends.0.recv();
+                if fails && from.exists() {
+                    fs::rename(&from, &to).unwrap();
+                }
+            });
+            let target = Some(Target::Document(tab(shell, A).id));
+            file_actions::spotlight_file(shell, path, target, shell.root.get(), "rename");
+            assert!(shell.files.asking());
+        });
+        let _ = workbench.pump();
+        begun.recv_timeout(Duration::from_secs(10)).unwrap();
+        workbench.in_shell(|shell| shell.close_window());
+        let mut question = Some(workbench.await_dialog(title, None));
+        if answered {
+            workbench.choose(question.take().unwrap(), "继续编辑");
+            let _ = workbench.pump();
+            assert!(!workbench.in_shell(|shell| shell.modal.get()));
+        }
+        drop(free);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut quiet = 0;
+        while quiet < 20 {
+            assert!(Instant::now() < deadline, "the command did not finish");
+            for command in workbench.pump() {
+                assert!(
+                    !matches!(command, CoreCommand::Dialog(_)),
+                    "a second dialog"
+                );
+            }
+            quiet += usize::from(!workbench.in_shell(|shell| shell.files.asking()));
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let (modal, naming) =
+            workbench.in_shell(|shell| (shell.modal.get(), file_actions::cancel(shell)));
+        assert_eq!(modal, !answered, "the mark belongs to the open question");
+        assert!(!naming, "nothing may ask for a name now");
+        if fails {
+            fs::rename(&away, workbench.folder.0.join(A)).unwrap();
+        }
+        if let Some(question) = question {
+            workbench.choose(question, "放弃并关闭");
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !workbench.shell.leaving.get() {
+                assert!(Instant::now() < deadline, "the window never closed");
+                let _ = workbench.pump();
+            }
+        }
+        workbench.assert_original_files();
+    }
 }
 
 #[test]

@@ -651,6 +651,17 @@ fn plain_text_save_as_transition(transition: SaveAsTransition) {
             harness.display_frame(&mut core);
         }
         harness.key(&mut core, "f5");
+        // The file is checked on a worker before its tab comes back.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while harness
+            .samples(&mut core, &probe)
+            .iter()
+            .all(|state| state.path.as_deref() != Some(copy.as_path()))
+        {
+            assert!(Instant::now() < deadline, "the tab never came back");
+            harness.display_frame(&mut core);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     let deadline = Instant::now() + Duration::from_secs(4);

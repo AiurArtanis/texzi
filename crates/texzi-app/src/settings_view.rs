@@ -789,6 +789,39 @@ fn control(
                 .unwrap_or(nsh_base::SliderValue::Range(range.0 as f64, range.1 as f64))
         });
         let enabled = state.clone();
+        let quick = |label: SharedString, value: Option<Value>| {
+            let settings = settings.clone();
+            let state = state.clone();
+            let ready = state.clone();
+            center_action(nsh_base::button())
+                .min_h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .app_class(CONTROL_STATES)
+                .text_color(secondary_foreground)
+                .disabled(move || !ready.can_apply(root) || ready.folder_scope.get())
+                .on_press(move |_: &()| {
+                    if state.can_apply(root) && !state.folder_scope.get_untracked() {
+                        settings.apply(id, None, value.clone());
+                    }
+                })
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .line_height(px(20.0))
+                        .number_of_lines(1),
+                )
+        };
+        let presets = view()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(4.))
+            .mt(px(6.))
+            .child(quick("H1–H6".into(), Some(serde_json::json!([1, 6]))))
+            .child(quick(
+                i18n::text("setting.markdown.outlineRange.reset").into(),
+                None,
+            ));
         return view()
             .w(px(210.))
             .max_w(relative(1.))
@@ -796,7 +829,7 @@ fn control(
             .child(
                 level_slider()
                     .min(1.)
-                    .max(7.)
+                    .max(6.)
                     .step(1.)
                     .value(move || Some(selected.get()))
                     .accessibility_label(Some(SharedString::from(i18n::text("outline.lastLevel"))))
@@ -816,9 +849,10 @@ fn control(
                         }
                     }),
             )
-            .child(level_ticks(1, 7, move || {
+            .child(level_ticks(1, 6, move || {
                 (selected.get().start() as u8, selected.get().end() as u8)
             }))
+            .child(presets)
             .into_element();
     }
     if id == settings::PALETTE {
@@ -2371,7 +2405,7 @@ mod tests {
                 ] {
                     let mut page = origin;
                     if phase != TouchPhase::Start {
-                        page.x = px(page.x.0 + step * width / 6.);
+                        page.x = px(page.x.0 + step * width / 5.);
                     }
                     core.component_event(
                         ROOT_ID,

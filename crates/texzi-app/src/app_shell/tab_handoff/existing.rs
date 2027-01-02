@@ -182,6 +182,11 @@ impl Stage {
                             .borrow()
                             .values()
                             .any(|location| location.pinned.identity() == file.identity)
+                        || shell
+                            .closed_file_locations
+                            .borrow()
+                            .values()
+                            .any(|location| location.identity() == file.identity)
                     {
                         return Err(unavailable().to_string());
                     }
@@ -213,7 +218,7 @@ impl Stage {
             shell
                 .docs
                 .update(|docs| docs.retain(|item| !Rc::ptr_eq(item, &doc)));
-            shell.tracked_file_locations.borrow_mut().remove(&doc.id);
+            shell.release_closed_files();
             let _ = session_recovery::remove_closed_tab(shell, doc.id);
         }
         if let Some((old, scope)) = self.old_settings {

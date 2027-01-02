@@ -2,8 +2,11 @@ use super::*;
 use nsh_core::element::{Easing, reduce_motion};
 
 pub(super) const WIDTH: f32 = 56.0;
-// Each radio owns its caption and icon. Only the outer right edge is fixed.
+// The seam between the two icons is fixed. Each caption opens one wing away
+// from it, whatever the length of the label.
 pub(super) const WING: f32 = 48.0;
+/// The room a row keeps for the closed switch and its trailing wing.
+pub(super) const SLOT: f32 = WIDTH + WING;
 const HEIGHT: f32 = 24.0;
 
 // Layout widths are not compositor properties. Keep each transition local
@@ -45,7 +48,8 @@ pub(super) fn progress(open: Memo<bool>, millis: u64) -> Signal<f32> {
     amount
 }
 
-// Only the neighbouring More button travels with the leading edge.
+// `offset` is the open width of one wing. Only the neighbouring More button
+// travels with the leading edge.
 // Keep the reveal alive when crossing the gap to that button, but don't
 // expand on a direct approach to More in the closed state.
 #[derive(Clone, Copy)]
@@ -80,12 +84,12 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool, reveal: 
         computed(move || hovered.get() || focused.get() || reveal.over_more.get()),
         160,
     );
-    effect(move || reveal.offset.set(2. * WING * expand.get()));
+    effect(move || reveal.offset.set(WING * expand.get()));
     cleanup(move || {
         reveal.offset.set(0.);
         reveal.over_more.set(false);
     });
-    let wing = move || reveal.offset.get() * 0.5;
+    let wing = move || reveal.offset.get();
     let material = shell.clone();
     let options = [true, false].into_iter().map(|rich| {
         let owner = doc.clone();
@@ -159,7 +163,7 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool, reveal: 
             .overflow_hidden()
             .rounded(px(7.0))
             .app_class("hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring")
-            .child(label())
+            .child(rich.then(label))
             .child(
                 crate::origami_icons::state_glyph(
                     if rich { "rich-mode" } else { "source-mode" },
@@ -175,24 +179,25 @@ pub(super) fn toggle(shell: Rc<Shell>, doc: Rc<Document>, second: bool, reveal: 
                     }
                 }),
             )
+            .child((!rich).then(label))
     });
     view()
         .element_ref(&control)
         .test_id("texzi.editor.mode-toggle")
-        .w(move || px(WIDTH + reveal.offset.get()))
+        .w(px(WIDTH))
         .h(px(HEIGHT))
         .flex_shrink_0()
         .relative()
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .child(
             view()
                 .element_ref(&focus)
                 .test_id("texzi.editor.mode-pill")
                 .absolute()
                 .top(px(0.))
-                .right(px(0.))
-                .w_full()
+                .right(move || px(-wing()))
+                .w(move || px(WIDTH + 2. * wing()))
+                .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .overflow_hidden()
                 .rounded(px(8.))
                 .style_when(move || expand.get() > 0., |v| v.bg(|| color("paper")))

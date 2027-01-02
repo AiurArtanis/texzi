@@ -841,7 +841,7 @@ impl Controller {
             match result {
                 Ok(()) => {
                     controller.on_exit.set(None);
-                    owner.window.close();
+                    owner.close_for_good();
                 }
                 Err(error) => {
                     if reserved {

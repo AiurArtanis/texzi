@@ -1,9 +1,139 @@
 //! Commands are scoped to the concrete tab or folder for the whole operation.
+//!
+//! The UI thread never opens a file here, since a device can take any time to
+//! reply. A worker answers questions about the disk, the UI thread then checks
+//! that the tabs are still the ones it asked about, and acts on the answer.
 use super::*;
 use crate::i18n::text as tr;
+use file_location::{FileIdentity, FileLocation, Refused, approach};
+use reopen_tab::Wanted;
+use std::{collections::HashSet, sync::Weak, time::Duration};
 use tab_actions::Target;
 mod disk;
 use disk::Entry;
+
+/// How long a command waits for the disk before it says so. This covers only
+/// questions. A move or a copy that has begun always runs to its end.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+/// What a worker that answers a question knows about its caller. It asks before
+/// each step, so that an answer nobody waits for any more opens nothing, and it
+/// has its ticket cover each place before it opens something there.
+struct Look {
+    stop: Arc<AtomicBool>,
+    // None for work that is waited for to its end.
+    held: Option<file_release::Held>,
+    // Folders with no link on the way. One question looks at each only once.
+    plain: RefCell<HashSet<PathBuf>>,
+    // A place was closed to it, so its answer is not about the disk.
+    refused: Cell<bool>,
+    #[cfg(test)]
+    probe: Option<Probe>,
+}
+/// Lets a test act on the worker, right before it opens the path.
+#[cfg(test)]
+type Probe = Arc<dyn Fn(&Path) + Send + Sync>;
+
+impl Look {
+    fn new(stop: Arc<AtomicBool>, held: Option<file_release::Held>) -> Self {
+        Self {
+            stop,
+            held,
+            plain: RefCell::default(),
+            refused: Cell::new(false),
+            #[cfg(test)]
+            probe: None,
+        }
+    }
+    fn unlimited() -> Self {
+        Self::new(Arc::default(), None)
+    }
+    fn go(&self) -> std::io::Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+    /// Call this before `path` is opened, and hold nothing from elsewhere then:
+    /// the ticket covers one place at a time.
+    fn enter(&self, path: &Path) -> std::io::Result<()> {
+        self.go()?;
+        let Some(held) = &self.held else {
+            return Ok(());
+        };
+        let known = path
+            .parent()
+            .is_some_and(|folder| self.plain.borrow().contains(folder))
+            && held.settle(path)
+            && std::fs::symlink_metadata(path).is_ok_and(|entry| !entry.is_symlink());
+        if !known {
+            let go = || self.go().is_ok();
+            let at = approach(path, held, &go).map_err(|refused| match refused {
+                Refused::Occupied => {
+                    self.refused.set(true);
+                    std::io::ErrorKind::ResourceBusy.into()
+                }
+                Refused::Stopped => std::io::ErrorKind::TimedOut.into(),
+                Refused::Unresolved(error) => error,
+            })?;
+            if at == path
+                && let Some(folder) = path.parent()
+            {
+                self.plain.borrow_mut().insert(folder.to_owned());
+            }
+        }
+        self.go()?;
+        #[cfg(test)]
+        if let Some(probe) = &self.probe {
+            probe(path);
+        }
+        Ok(())
+    }
+}
+
+/// Ask the disk about `path`. The ticket starts before the worker does and ends
+/// after its last handle, however late that is. So a folder that a stuck answer
+/// still uses is known to be in use. `claim` is the caller's own on that folder.
+async fn ask<R: Send + 'static>(
+    s: &Shell,
+    path: &Path,
+    claim: Option<&file_release::Moving>,
+    question: impl FnOnce(&Look) -> R + Send + 'static,
+) -> Result<R, String> {
+    let late = || tr("shell.reopenTimedOut").to_owned();
+    // Every try adds a thread, and a dead device gives none of them back.
+    if s.releases.stuck(path, ANSWER_LIMIT) {
+        return Err(late());
+    }
+    let held = match claim {
+        Some(claim) => claim.check(path),
+        None => s.releases.check(path),
+    };
+    let wanted = Wanted(Arc::default());
+    let look = Look::new(wanted.0.clone(), Some(held.ok_or_else(late)?));
+    #[cfg(test)]
+    let look = Look {
+        probe: s.files.probe.borrow().clone(),
+        ..look
+    };
+    let answer = file_release::bounded(ANSWER_LIMIT, wanted.0.clone(), move || {
+        let answer = question(&look);
+        // Dropped in this order: what the answer holds open, then the ticket.
+        (answer, look)
+    });
+    let (answer, look) = answer.await.ok_or_else(late)?;
+    if look.refused.get() {
+        return Err(late());
+    }
+    Ok(answer)
+}
+
+/// Work that changes the disk. It is waited for however long it takes.
+async fn perform<R: Send + 'static>(
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, String> {
+    blocking(work).await.map_err(|error| error.to_string())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -69,21 +199,18 @@ impl Hit {
             path.to_owned()
         })
     }
-    fn capture(&self) -> Result<Entry, String> {
-        let e = Entry::capture(
-            self.path.as_deref().ok_or_else(changed)?,
-            self.tab.is_none(),
-        )
-        .map_err(error)?;
-        if self.tab.is_none()
-            && !e.path.starts_with(
-                self.root
-                    .as_ref()
-                    .ok_or_else(changed)?
-                    .canonicalize()
-                    .map_err(error)?,
-            )
-        {
+    fn capture(&self, look: &Look) -> Result<Entry, String> {
+        // The root comes first, since the entry stays open.
+        let root = if self.tab.is_none() {
+            let root = self.root.as_deref().ok_or_else(changed)?;
+            look.enter(root).map_err(error)?;
+            Some(root.canonicalize().map_err(error)?)
+        } else {
+            None
+        };
+        let path = self.path.as_deref().ok_or_else(changed)?;
+        let e = Entry::capture_in(look, path, self.tab.is_none()).map_err(error)?;
+        if root.is_some_and(|root| !e.path.starts_with(root)) {
             return Err(changed());
         }
         Ok(e)
@@ -98,13 +225,39 @@ struct Request {
 pub(super) struct State {
     naming: Signal<Option<Request>>,
     clipboard: Signal<Option<(Entry, bool)>>,
+    // A command is still asking the disk what it was called on.
+    capturing: Cell<bool>,
+    // Goes up when the user turns to closing the window. A command that began
+    // before has no claim on the user's attention after that.
+    turn: Cell<u64>,
+    #[cfg(test)]
+    probe: RefCell<Option<Probe>>,
 }
 impl State {
     pub(super) fn new() -> Self {
         Self {
             naming: signal(None),
             clipboard: signal(None),
+            capturing: Cell::new(false),
+            turn: Cell::new(0),
+            #[cfg(test)]
+            probe: RefCell::default(),
         }
+    }
+    /// The commands that still ask the disk are not wanted any more.
+    pub(super) fn expire(&self) {
+        self.turn.set(self.turn.get() + 1);
+    }
+    #[cfg(test)]
+    pub(in crate::app_shell) fn before_opening(
+        &self,
+        probe: impl Fn(&Path) + Send + Sync + 'static,
+    ) {
+        self.probe.replace(Some(Arc::new(probe)));
+    }
+    #[cfg(test)]
+    pub(in crate::app_shell) fn asking(&self) -> bool {
+        self.capturing.get()
     }
 }
 fn error(e: std::io::Error) -> String {
@@ -421,52 +574,127 @@ pub(super) fn spotlight_file(
     }
 }
 
+/// A question is open or the window is closing. A command that ends now must
+/// not open a dialog of its own: closing that one would also clear the mark of
+/// the first, and let commands through while the tabs are being recorded.
+fn engaged(s: &Shell) -> bool {
+    s.modal.get() || s.leaving.get() || s.handoff_pending.get() || session_recovery::recording(s)
+}
+
 fn report(s: &Rc<Shell>, action: Action, title: &str, message: &str) {
-    if matches!(action, Reveal | Full | Relative) {
+    if matches!(action, Reveal | Full | Relative) || engaged(s) {
         s.notifications.file_error(title, message);
     } else {
         s.explain(title, message);
     }
 }
 
-fn explorer_path(s: &Shell, hit: &Hit, entry: &Entry) -> Result<PathBuf, String> {
-    // The disk entry is captured on command dispatch. If the original was
-    // moved and its name reused, that entry alone would authorize the wrong
-    // file. Check the tab's own live handle before asking Explorer.
-    if let Some(Target::Document(id) | Target::Secondary(id)) = hit.tab {
-        let locations = s.tracked_file_locations.borrow();
-        let location = locations.get(&id).ok_or_else(changed)?;
-        if !save_status::same_path(&location.path, &entry.path)
-            || !location.pinned.still_identifies(&entry.path)
-        {
-            return Err(changed());
-        }
-    }
-    // The shell parses DOS/UNC names. Verify that stripping the verbatim
-    // prefix did not normalize a special name to a different file.
-    let shell_path = PathBuf::from(display_path(&entry.path));
-    if entry.path.to_str().is_none() || !entry.matches(&shell_path) {
+/// The file that the tab of `hit` really has open, or None for a folder.
+fn pinned_file(s: &Shell, hit: &Hit, entry: &Entry) -> Result<Option<FileIdentity>, String> {
+    let Some(Target::Document(id) | Target::Secondary(id)) = hit.tab else {
+        return Ok(None);
+    };
+    let locations = s.tracked_file_locations.borrow();
+    let location = locations.get(&id).ok_or_else(changed)?;
+    if !save_status::same_path(&location.path, &entry.path) || location.pinned.is_displaced() {
         return Err(changed());
     }
-    Ok(shell_path)
+    Ok(Some(location.pinned.identity()))
+}
+
+/// The disk entry is captured on command dispatch. If the original was moved
+/// and its name reused, that entry alone would authorize the wrong file. Check
+/// the tab's own live file before asking Explorer. The answer may wait for the
+/// disk, so ask it on a worker. It takes no handle along.
+fn explorer_path(
+    s: &Shell,
+    hit: &Hit,
+    entry: &Entry,
+) -> Result<impl FnOnce(&Look) -> Result<PathBuf, String> + Send + use<>, String> {
+    let pinned = pinned_file(s, hit, entry)?;
+    let entry = entry.clone().unpinned();
+    Ok(move |look: &Look| {
+        if pinned.is_some_and(|pinned| !leads_to(look, &entry.path, pinned)) {
+            return Err(changed());
+        }
+        // The shell parses DOS/UNC names. Verify that stripping the verbatim
+        // prefix did not normalize a special name to a different file.
+        let shell_path = PathBuf::from(display_path(&entry.path));
+        if entry.path.to_str().is_none() || !entry.matches_in(look, &shell_path) {
+            return Err(changed());
+        }
+        Ok(shell_path)
+    })
+}
+fn leads_to(look: &Look, path: &Path, file: FileIdentity) -> bool {
+    look.enter(path).is_ok() && FileIdentity::read(path).ok() == Some(file)
+}
+/// Whether the entry is still where it was.
+async fn unmoved(
+    s: &Shell,
+    entry: &Entry,
+    claim: Option<&file_release::Moving>,
+) -> Result<bool, String> {
+    let check = entry.clone().unpinned();
+    ask(s, &entry.path, claim, move |look| {
+        check.matches_in(look, &check.path)
+    })
+    .await
 }
 
 fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
-    if !allowed(s, h, action) {
+    if !allowed(s, h, action) || s.files.capturing.replace(true) {
         return;
     }
-    let entry = match h.capture() {
-        Ok(e) => e,
-        Err(e) => {
-            report(s, action, tr("files.error"), &e);
-            return;
-        }
-    };
-    let request = Request {
-        hit: h.clone(),
-        action,
-        entry,
-    };
+    let (shell, hit) = (s.clone(), h.clone());
+    let turn = s.files.turn.get();
+    s.owner.run(move || {
+        spawn(async move {
+            let (target, path) = (hit.clone(), hit.path.clone().unwrap_or_default());
+            let entry = ask(&shell, &path, None, move |look| {
+                let entry = target.capture(look)?;
+                // A clipboard entry must not keep its folder open.
+                Ok(if matches!(action, Copy | Cut) {
+                    entry.unpinned()
+                } else {
+                    entry
+                })
+            })
+            .await
+            .and_then(|entry| entry);
+            shell.files.capturing.set(false);
+            // Tabs, the folder and running work may have changed meanwhile.
+            let expired = shell.files.turn.get() != turn || engaged(&shell) || !hit.current(&shell);
+            let message = match entry {
+                Ok(entry) if !expired && allowed(&shell, &hit, action) => {
+                    captured(&shell, Request { hit, action, entry });
+                    return;
+                }
+                Ok(entry) => {
+                    // It holds the entry open, and closing can take its time.
+                    shell.releases.close(&path, move || drop(entry));
+                    changed()
+                }
+                Err(error) => error,
+            };
+            if expired {
+                expire_quietly(&shell, &message);
+            } else {
+                report(&shell, action, tr("files.error"), &message);
+            }
+        });
+    });
+}
+
+/// Tell what came of a command that the user has moved on from.
+fn expire_quietly(s: &Shell, message: &str) {
+    if !s.leaving.get() {
+        s.notifications.file_error(tr("files.error"), message);
+    }
+}
+
+fn captured(s: &Rc<Shell>, request: Request) {
+    let action = request.action;
     match action {
         NewFile | NewFolder | Rename => s.files.naming.set(Some(request)),
         Copy | Cut => {
@@ -486,7 +714,7 @@ fn start(s: &Rc<Shell>, h: &Hit, action: Action) {
 
 fn run(s: &Rc<Shell>, r: Request, name: String) {
     let action = r.action;
-    if !allowed(s, &r.hit, r.action) || !r.entry.matches(&r.entry.path) {
+    if !allowed(s, &r.hit, r.action) {
         report(s, action, tr("files.error"), &changed());
         return;
     }
@@ -500,13 +728,13 @@ fn run(s: &Rc<Shell>, r: Request, name: String) {
             shell.saving_explicitly.set(false);
             if let Err(e) = result {
                 report(&shell, action, tr(title), &e)
-            } else {
+            } else if !engaged(&shell) {
                 shell.restore_editor_focus()
             }
         });
     });
 }
-fn within(path: &Path, entry: &Entry) -> Option<PathBuf> {
+fn within(look: &Look, path: &Path, entry: &Entry) -> Option<PathBuf> {
     let old = PathBuf::from(display_path(&entry.path));
     let path = PathBuf::from(display_path(path));
     if let Ok(suffix) = path.strip_prefix(&old) {
@@ -517,36 +745,203 @@ fn within(path: &Path, entry: &Entry) -> Option<PathBuf> {
     let ancestor = path
         .ancestors()
         .find(|p| p.components().count() == old.components().count())?;
-    if !ancestor.as_os_str().eq_ignore_ascii_case(old.as_os_str()) || !entry.matches(ancestor) {
+    if !ancestor.as_os_str().eq_ignore_ascii_case(old.as_os_str())
+        || !entry.matches_in(look, ancestor)
+    {
         return None;
     }
     path.strip_prefix(ancestor).ok().map(Path::to_owned)
 }
-fn affected(s: &Shell, entry: &Entry) -> Vec<(Rc<Document>, PathBuf)> {
-    let mut docs = s.docs.get();
-    if let Some(d) = s.split.get() {
-        docs.push(d)
+/// Which known paths are at or below an entry. Built on a worker, because two
+/// spellings of a name can need the disk. Asking it afterwards does not.
+#[derive(Default)]
+struct Inside {
+    old: PathBuf,
+    // Paths that only a comparison on disk could place.
+    respelled: HashMap<PathBuf, PathBuf>,
+}
+impl Inside {
+    fn find(look: &Look, entry: &Entry, paths: &[PathBuf]) -> Self {
+        let mut found = Self {
+            old: PathBuf::from(display_path(&entry.path)),
+            respelled: HashMap::new(),
+        };
+        for path in paths {
+            if found.suffix(path).is_none()
+                && let Some(suffix) = within(look, path, entry)
+            {
+                found.respelled.insert(path.clone(), suffix);
+            }
+        }
+        found
     }
-    docs.into_iter()
-        .filter_map(|d| {
-            let suffix = within(&d.path.get()?, entry)?;
-            Some((d, suffix))
-        })
+    fn suffix(&self, path: &Path) -> Option<PathBuf> {
+        PathBuf::from(display_path(path))
+            .strip_prefix(&self.old)
+            .ok()
+            .map(Path::to_owned)
+            .or_else(|| self.respelled.get(path).cloned())
+    }
+}
+/// `target` for the moved entry itself, or the same place below it.
+fn beneath(target: &Path, suffix: &Path) -> PathBuf {
+    if suffix.as_os_str().is_empty() {
+        target.to_owned()
+    } else {
+        target.join(suffix)
+    }
+}
+
+/// What the tabs show and hold, as the UI thread knows it.
+struct Seen {
+    views: Vec<(Rc<Document>, PathBuf)>,
+    // Weak: a pin that is about to close must have no other owner.
+    pins: Vec<(u64, PathBuf, Weak<FileLocation>)>,
+}
+impl Seen {
+    fn now(s: &Shell) -> Self {
+        let mut docs = s.docs.get();
+        if let Some(d) = s.split.get() {
+            docs.push(d)
+        }
+        Self {
+            views: docs
+                .into_iter()
+                .filter_map(|d| d.path.get().map(|path| (d, path)))
+                .collect(),
+            pins: s
+                .tracked_file_locations
+                .borrow()
+                .iter()
+                .map(|(&id, at)| (id, at.path.clone(), Arc::downgrade(&at.pinned)))
+                .collect(),
+        }
+    }
+    fn still(&self, s: &Shell) -> bool {
+        let now = Self::now(s);
+        let same_view = |(doc, path): &(Rc<Document>, PathBuf)| {
+            now.views
+                .iter()
+                .any(|(other, at)| Rc::ptr_eq(doc, other) && path == at)
+        };
+        let same_pin = |(id, path, pin): &(u64, PathBuf, Weak<FileLocation>)| {
+            now.pins
+                .iter()
+                .any(|(other, at, held)| id == other && path == at && pin.ptr_eq(held))
+        };
+        now.views.len() == self.views.len()
+            && now.pins.len() == self.pins.len()
+            && self.views.iter().all(same_view)
+            && self.pins.iter().all(same_pin)
+    }
+    fn question(&self, s: &Shell, entry: &Entry) -> Question {
+        let mut paths: Vec<_> = self.views.iter().map(|(_, path)| path.clone()).collect();
+        paths.extend(self.pins.iter().map(|(_, path, _)| path.clone()));
+        let closed = s.closed_file_locations.borrow();
+        paths.extend(closed.values().map(|location| location.path.clone()));
+        paths.extend(s.root.get());
+        paths.extend(s.recent.get());
+        paths.extend(s.expanded.get());
+        paths.extend(super::bookmarks::marked_paths(s));
+        paths.sort();
+        paths.dedup();
+        Question {
+            entry: entry.clone().unpinned(),
+            paths,
+            pins: self
+                .pins
+                .iter()
+                .filter_map(|(id, path, pin)| Some((*id, path.clone(), pin.upgrade()?.identity())))
+                .collect(),
+        }
+    }
+}
+
+/// Everything about `entry` that only the disk can answer. It owns no handle: a
+/// worker that got stuck with a pin would keep the folder of that tab in use.
+struct Question {
+    entry: Entry,
+    paths: Vec<PathBuf>,
+    pins: Vec<(u64, PathBuf, FileIdentity)>,
+}
+impl Question {
+    fn answer(self, look: &Look) -> Answer {
+        let inside = Inside::find(look, &self.entry, &self.paths);
+        let pins = self
+            .pins
+            .into_iter()
+            .filter_map(|(id, path, identity)| {
+                let suffix = inside.suffix(&path)?;
+                Some(Pinned {
+                    id,
+                    suffix,
+                    identity,
+                    live: leads_to(look, &path, identity),
+                    path,
+                })
+            })
+            .collect();
+        Answer { inside, pins }
+    }
+}
+struct Answer {
+    inside: Inside,
+    pins: Vec<Pinned>,
+}
+/// The file of one tab below the entry.
+#[derive(Clone)]
+struct Pinned {
+    id: u64,
+    path: PathBuf,
+    suffix: PathBuf,
+    identity: FileIdentity,
+    // The path still led to that file.
+    live: bool,
+}
+
+/// An answer, given while the tabs were the ones it is about.
+async fn survey(
+    s: &Shell,
+    entry: &Entry,
+    claim: Option<&file_release::Moving>,
+) -> Result<Answer, String> {
+    // Another tab may open while the disk is asked. Then ask once more.
+    for _ in 0..3 {
+        let seen = Seen::now(s);
+        let question = seen.question(s, entry);
+        let mut answer = ask(s, &entry.path, claim, move |look| question.answer(look)).await?;
+        if seen.still(s) {
+            let locations = s.tracked_file_locations.borrow();
+            for pin in &mut answer.pins {
+                pin.live &= locations
+                    .get(&pin.id)
+                    .is_some_and(|at| !at.pinned.is_displaced());
+            }
+            return Ok(answer);
+        }
+    }
+    Err(changed())
+}
+
+fn affected(s: &Shell, inside: &Inside) -> Views {
+    let seen = Seen::now(s);
+    seen.views
+        .into_iter()
+        .filter_map(|(doc, path)| Some((doc, inside.suffix(&path)?)))
         .collect()
 }
-// Recheck on the UI thread just before dispatch. A name reused by a
-// replacement must not inherit the original document's permission to move.
-fn can_mutate(s: &Shell, entry: &Entry) -> bool {
+// Decided on the UI thread just before dispatch, from a fresh survey. A name
+// reused by a replacement must not inherit the original document's permission
+// to move.
+fn can_mutate(s: &Shell, entry: &Entry, answer: &Answer) -> bool {
     if s.folder_replace.reserves_inside(&entry.path) {
         return false;
     }
-    let tracked = s.tracked_file_locations.borrow();
-    affected(s, entry).iter().all(|(doc, _)| {
+    affected(s, &answer.inside).iter().all(|(doc, _)| {
         !doc.gate.busy()
-            && doc.path.get().is_some_and(|p| {
-                tracked.get(&doc.id).is_some_and(|location| {
-                    save_status::same_path(&location.path, &p)
-                        && location.pinned.still_identifies(&p)
+            && doc.path.get().is_some_and(|path| {
+                answer.pins.iter().any(|pin| {
+                    pin.id == doc.id && pin.live && save_status::same_path(&pin.path, &path)
                 })
             })
     })
@@ -569,91 +964,128 @@ fn recycle_blocked(s: &Shell, doc: &Document) -> bool {
 // with FILE_SHARE_DELETE. Release only this window's redundant observers,
 // retaining the directory witness and an identity for each child. Editors,
 // their stores and the ordinary save baselines do not participate.
-struct FolderPins(Vec<(u64, PathBuf, PathBuf, file_location::FileIdentity)>);
+struct FolderPins {
+    pins: Vec<Pinned>,
+    // The entry is a folder, so its tabs hold nothing until `restore`.
+    released: bool,
+}
+/// The handles themselves. Drop them on a worker, before the folder moves.
+type Handles = (Vec<Arc<FileLocation>>, Vec<external_change::Check>);
+/// A file of a tab, opened and recognized again on a worker.
+struct Again {
+    id: u64,
+    path: PathBuf,
+    pin: Option<FileLocation>,
+}
 impl FolderPins {
-    fn release(s: &Shell, entry: &Entry) -> Result<Self, String> {
-        if !entry.folder {
-            return Ok(Self(vec![]));
-        }
-        let mut locations = s.tracked_file_locations.borrow_mut();
-        let mut pins = vec![];
-        for (&id, location) in locations.iter() {
-            let Some(suffix) = within(&location.path, entry) else {
-                continue;
-            };
-            if !location.pinned.still_identifies(&location.path)
-                || Arc::strong_count(&location.pinned) != 1
-            {
+    fn release(s: &Shell, entry: &Entry, answer: &Answer) -> Result<(Self, Handles), String> {
+        let pins = answer.pins.clone();
+        let mut handles = (vec![], vec![]);
+        if entry.folder {
+            let mut locations = s.tracked_file_locations.borrow_mut();
+            let ready = pins.iter().all(|pin| {
+                pin.live
+                    && locations
+                        .get(&pin.id)
+                        .is_some_and(|at| Arc::strong_count(&at.pinned) == 1)
+            });
+            if !ready {
                 return Err(changed());
             }
-            pins.push((
-                id,
-                location.path.clone(),
-                suffix,
-                location.pinned.identity(),
-            ));
+            let mut checks = s.disk_checks.borrow_mut();
+            for pin in &pins {
+                handles
+                    .0
+                    .extend(locations.remove(&pin.id).map(|at| at.pinned));
+                handles.1.extend(checks.remove(&pin.id));
+            }
         }
-        let mut checks = s.disk_checks.borrow_mut();
-        for (id, _, _, _) in &pins {
-            checks.remove(id);
-            locations.remove(id);
-        }
-        Ok(Self(pins))
+        let released = entry.folder;
+        Ok((Self { pins, released }, handles))
     }
-    fn restore(self, s: &Shell, moved: Option<&Path>) -> bool {
+    /// Open each file where it is now, on a worker. A file that is not the same
+    /// one is let go of again right here.
+    fn find(pins: &[Pinned], moved: Option<&Path>) -> Vec<Again> {
+        pins.iter()
+            .map(|pinned| {
+                let path = moved.map_or_else(
+                    || pinned.path.clone(),
+                    |target| beneath(target, &pinned.suffix),
+                );
+                let pin = FileLocation::pin(&path)
+                    .ok()
+                    .filter(|pin| pin.identity() == pinned.identity);
+                let id = pinned.id;
+                Again { id, path, pin }
+            })
+            .collect()
+    }
+    /// Hand the files back to their tabs. This only compares what is known.
+    fn restore(self, s: &Shell, found: Vec<Again>) -> bool {
+        let mut locations = s.tracked_file_locations.borrow_mut();
         let mut complete = true;
-        for (id, old, suffix, identity) in self.0 {
-            let path = moved.map_or_else(|| old.clone(), |base| base.join(suffix));
-            let Ok(pin) = file_location::FileLocation::pin(&path) else {
-                complete = false;
+        for Again { id, path, pin } in found {
+            // A single file keeps its pin while it moves. Replace that one, and
+            // none that a tab has got since.
+            let expected = if self.released {
+                !locations.contains_key(&id)
+            } else {
+                let before = self.pins.iter().find(|pin| pin.id == id);
+                locations
+                    .get(&id)
+                    .zip(before)
+                    .is_some_and(|(at, pin)| at.path == pin.path)
+            };
+            let Some(pin) = pin.filter(|_| expected) else {
+                complete &= !self.released;
                 continue;
             };
-            if pin.identity() != identity || s.tracked_file_locations.borrow().contains_key(&id) {
-                complete = false;
-                continue;
-            }
-            s.tracked_file_locations.borrow_mut().insert(
-                id,
-                TrackedFileLocation {
-                    path: path.clone(),
-                    pinned: Arc::new(pin),
-                },
-            );
-            if moved.is_some() {
-                for closed in s.closed.borrow().iter() {
-                    if let ClosedTab::Document(doc) = closed
-                        && doc.id == id
-                        && doc.path.get().as_ref() == Some(&old)
-                    {
-                        doc.path.set(Some(path.clone()));
-                    }
-                }
-            }
+            let pinned = Arc::new(pin);
+            locations.insert(id, TrackedFileLocation { path, pinned });
         }
         complete
     }
 }
 
-fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
-    super::bookmarks::moved(s, &old.path, target);
+/// What a worker has found after a move, for everything that is not a tab.
+type Identities = HashMap<PathBuf, FileIdentity>;
+
+fn update_paths(
+    s: &Rc<Shell>,
+    old: &Entry,
+    target: &Path,
+    before: Views,
+    inside: &Inside,
+    marks: &Identities,
+) {
+    super::bookmarks::moved(s, &old.path, target, |path| marks.get(path).copied());
+    // Closed tabs hold no handle, so nothing else reports this move to them.
+    for entry in s.closed.borrow().iter() {
+        if let ClosedTab::Document(doc) = entry
+            && let Some(location) = s.closed_file_locations.borrow_mut().get_mut(&doc.id)
+            && doc.path.get().as_ref() == Some(&location.path)
+            && let Some(suffix) = inside.suffix(&location.path)
+        {
+            location.path = beneath(target, &suffix);
+            location.place = location.path.clone();
+            doc.path.set(Some(location.path.clone()));
+        }
+    }
     // A newly opened tab has its own binding, even if it is a hard link
     // to the moved document. Only the original view set follows this move.
     s.recent
-        .update(|paths| paths.retain(|path| within(path, old).is_none()));
+        .update(|paths| paths.retain(|path| inside.suffix(path).is_none()));
     for (doc, suffix) in before {
-        let path = if suffix.as_os_str().is_empty() {
-            target.to_owned()
-        } else {
-            target.join(suffix)
-        };
+        let path = beneath(target, &suffix);
         // A file opened under a reused source name while the worker was
-        // running must never be rebound to someone else's moved bytes.
+        // running must never be rebound to someone else's moved bytes. Only
+        // `restore` puts a pin at the new path, after recognizing the file.
         if !s.contains_view(&doc)
             || !s
                 .tracked_file_locations
                 .borrow()
                 .get(&doc.id)
-                .is_some_and(|location| location.pinned.still_identifies(&path))
+                .is_some_and(|location| location.path == path)
         {
             continue;
         }
@@ -661,17 +1093,12 @@ fn update_paths(s: &Rc<Shell>, old: &Entry, target: &Path, before: Views) {
             large.moved_to(path.clone());
         }
         s.bind_saved_path(&doc, &path);
-        s.pin_file_location(doc.id, &path);
         s.remember(&path);
     }
     s.expanded.update(|paths| {
         for path in paths {
-            if let Some(suffix) = within(path, old) {
-                *path = if suffix.as_os_str().is_empty() {
-                    target.to_owned()
-                } else {
-                    target.join(suffix)
-                }
+            if let Some(suffix) = inside.suffix(path) {
+                *path = beneath(target, &suffix);
             }
         }
     });
@@ -703,16 +1130,19 @@ async fn execute(
     title: &mut &'static str,
 ) -> Result<(), String> {
     let Request { entry, hit, action } = r;
+    if !unmoved(s, &entry, None).await? || !hit.current(s) {
+        return Err(changed());
+    }
     match action {
         NewFile => {
             let root = hit.root.ok_or_else(changed)?;
-            if !entry.matches(&entry.path) {
-                return Err(changed());
-            }
             bookshelf_new_file::inline(s, root, entry.path, name).await?;
         }
         NewFolder => {
-            entry.create_directory(&name).map_err(error)?;
+            let parent = entry.clone();
+            perform(move || parent.create_directory(&name))
+                .await?
+                .map_err(error)?;
             s.expanded.update(|paths| {
                 if !paths.contains(&entry.path) {
                     paths.push(entry.path)
@@ -736,13 +1166,24 @@ async fn execute(
             if entry.folder {
                 nsh_core::element::open_path(entry.path).await?
             } else {
-                nsh_core::element::reveal_path(explorer_path(s, &hit, &entry)?).await?
+                let pinned = pinned_file(s, &hit, &entry)?;
+                let question = explorer_path(s, &hit, &entry)?;
+                let path = ask(s, &entry.path, None, question).await??;
+                // Another file may have taken the name in the meantime.
+                if pinned_file(s, &hit, &entry)? != pinned {
+                    return Err(changed());
+                }
+                nsh_core::element::reveal_path(path).await?
             }
         }
         Rename | Paste => {
             let (src, parent, name, moving) = if action == Rename {
-                let parent = Entry::capture(entry.path.parent().ok_or_else(changed)?, true)
-                    .map_err(error)?;
+                let folder = entry.path.parent().ok_or_else(changed)?.to_owned();
+                let parent = ask(s, &folder.clone(), None, move |look| {
+                    Entry::capture_in(look, &folder, true)
+                })
+                .await?
+                .map_err(error)?;
                 (entry, parent, name, true)
             } else {
                 let (src, moving) = s.files.clipboard.get().ok_or_else(changed)?;
@@ -755,43 +1196,91 @@ async fn execute(
                 (src, entry, name, moving)
             };
             let dest = parent.path.join(&name);
-            if s.folder_replace.reserves_inside(&dest)
-                || (moving && !can_mutate(s, &src))
+            // A tab closed a moment ago may still hold a file in here. The
+            // claim lasts until the closed tabs know the new path as well.
+            let claim = if moving && src.folder {
+                let claim = s.await_release(&src.path, src.volume()).await?;
+                if !unmoved(s, &src, Some(&claim)).await? {
+                    return Err(changed());
+                }
+                Some(claim)
+            } else {
+                None
+            };
+            let answer = if moving {
+                Some(survey(s, &src, claim.as_ref()).await?)
+            } else {
+                None
+            };
+            // Nothing is awaited between this decision and the dispatch.
+            if engaged(s)
+                || s.folder_replace.reserves_inside(&dest)
                 || save_status::opened_document(s, &dest).is_some()
-                || moving
-                    && (s
-                        .root
-                        .get()
-                        .is_some_and(|root| within(&root, &src).is_some())
-                        || affected(s, &src).iter().any(|(d, _)| d.gate.busy()))
+                || answer.as_ref().is_some_and(|answer| {
+                    !can_mutate(s, &src, answer)
+                        || s.root
+                            .get()
+                            .is_some_and(|root| answer.inside.suffix(&root).is_some())
+                })
             {
                 return Err(changed());
             }
             let original = src.clone();
-            let before = affected(s, &src);
-            let pins = if moving {
-                FolderPins::release(s, &src)?
-            } else {
-                FolderPins(vec![])
+            let (before, pins, handles) = match &answer {
+                Some(answer) => {
+                    let before = affected(s, &answer.inside);
+                    let (pins, handles) = FolderPins::release(s, &src, answer)?;
+                    (before, Some(pins), handles)
+                }
+                None => (vec![], None, (vec![], vec![])),
             };
             s.modal.set(true);
-            let result = blocking(move || src.transfer(&parent, &name, moving)).await;
+            let result = {
+                let (dest, pinned) = (dest.clone(), pins.as_ref().map(|pins| pins.pins.clone()));
+                let marked = if moving {
+                    super::bookmarks::marked_paths(s)
+                } else {
+                    vec![]
+                };
+                blocking(move || {
+                    drop(handles);
+                    let moved = src.transfer(&parent, &name, moving);
+                    let target = moved.as_deref().ok();
+                    let again = FolderPins::find(&pinned.unwrap_or_default(), target);
+                    let marks: Identities = marked
+                        .iter()
+                        .filter_map(|path| {
+                            let path = beneath(target?, path.strip_prefix(&src.path).ok()?);
+                            let identity = FileIdentity::read(&path).ok()?;
+                            Some((path, identity))
+                        })
+                        .collect();
+                    let partial = moved.is_err() && dest.exists();
+                    (moved, again, marks, partial)
+                })
+                .await
+            };
+            let (result, again, marks, partial) = match result {
+                Ok(done) => done,
+                Err(error) => {
+                    // The worker ended without an answer. Look where things are.
+                    let pinned = pins.as_ref().map(|pins| pins.pins.clone());
+                    let again =
+                        blocking(move || FolderPins::find(&pinned.unwrap_or_default(), None));
+                    let again = again.await.unwrap_or_default();
+                    let error = std::io::Error::other(error);
+                    (Err(error), again, Identities::new(), false)
+                }
+            };
             s.modal.set(false);
-            let restored = pins.restore(
-                s,
-                result
-                    .as_ref()
-                    .ok()
-                    .and_then(|r| r.as_ref().ok())
-                    .map(PathBuf::as_path),
-            );
-            let target = result.map_err(|e| e.to_string())?.map_err(|e| {
+            let restored = pins.is_none_or(|pins| pins.restore(s, again));
+            let target = result.map_err(|e| {
                 if action == Paste
                     && original.folder
                     && let Some((key, mut message)) = paste_problem(e.kind(), &dest)
                 {
                     *title = key;
-                    if !moving && e.kind() != std::io::ErrorKind::AlreadyExists && dest.exists() {
+                    if !moving && e.kind() != std::io::ErrorKind::AlreadyExists && partial {
                         s.expanded.update(|_| {});
                         message = crate::i18n::format(
                             "files.partial",
@@ -809,8 +1298,8 @@ async fn execute(
                     &[("path", &display_path(&dest)), ("error", &e)],
                 )
             })?;
-            if moving {
-                update_paths(s, &original, &target, before);
+            if let Some(answer) = &answer {
+                update_paths(s, &original, &target, before, &answer.inside, &marks);
                 if action == Paste {
                     s.files.clipboard.set(None);
                 }
@@ -822,14 +1311,15 @@ async fn execute(
         }
         Trash => {
             let protected = |doc: &Document| recycle_blocked(s, doc);
-            if affected(s, &entry).iter().any(|(d, _)| protected(d)) {
+            let answer = survey(s, &entry, None).await?;
+            let approved = affected(s, &answer.inside);
+            if approved.iter().any(|(d, _)| protected(d)) {
                 return Err(tr("files.busy").into());
             }
-            if !can_mutate(s, &entry) {
+            if !can_mutate(s, &entry, &answer) {
                 return Err(changed());
             }
-            let approved = affected(s, &entry);
-            let answer = s
+            let reply = s
                 .save_dialog(|| {
                     nsh_base::alert_dialog()
                         .title(tr("files.trash"))
@@ -841,44 +1331,61 @@ async fn execute(
                         .show()
                 })
                 .await?;
-            if answer.action.as_deref() != Some("recycle") {
+            if reply.action.as_deref() != Some("recycle") {
                 return Ok(());
             }
             if !hit.current(s)
                 || hit.is_root()
-                || affected(s, &entry).iter().any(|(d, _)| protected(d))
+                || affected(s, &answer.inside)
+                    .iter()
+                    .any(|(d, _)| protected(d))
             {
                 return Err(changed());
             }
+            let claim = if entry.folder {
+                Some(s.await_release(&entry.path, entry.volume()).await?)
+            } else {
+                None
+            };
             let check = entry.clone();
             blocking(move || check.check_tree())
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(error)?;
-            if !hit.current(s)
-                || !can_mutate(s, &entry)
-                || affected(s, &entry).iter().any(|(d, _)| protected(d))
+            // The question may have been open for long. Ask the disk again.
+            let answer = survey(s, &entry, claim.as_ref()).await?;
+            let inside = &answer.inside;
+            let live = affected(s, inside);
+            if engaged(s)
+                || !hit.current(s)
+                || !can_mutate(s, &entry, &answer)
+                || live.iter().any(|(d, _)| protected(d))
+                || !unchanged_views(&live, &approved)
             {
-                return Err(changed());
-            }
-            let live = affected(s, &entry);
-            if !unchanged_views(&live, &approved) {
                 return Err(changed());
             }
             let pin = entry.clone();
             let path = PathBuf::from(display_path(&entry.path));
-            let pins = FolderPins::release(s, &entry)?;
+            let (pins, handles) = FolderPins::release(s, &entry, &answer)?;
             s.modal.set(true);
-            let recycled =
-                nsh_platform_windows::recycle_workspace_folder(path, move |p| pin.matches(p)).await;
-            s.modal.set(false);
+            let recycled = match blocking(move || drop(handles)).await {
+                Ok(()) => {
+                    nsh_platform_windows::recycle_workspace_folder(path, move |p| pin.matches(p))
+                        .await
+                }
+                Err(error) => Err(error.to_string()),
+            };
             if let Err(message) = recycled {
-                pins.restore(s, None);
+                let pinned = pins.pins.clone();
+                let again = blocking(move || FolderPins::find(&pinned, None)).await;
+                s.modal.set(false);
+                pins.restore(s, again.unwrap_or_default());
                 return Err(message);
             }
+            s.modal.set(false);
             s.recent
-                .update(|paths| paths.retain(|p| within(p, &entry).is_none()));
-            let docs = affected(s, &entry);
+                .update(|paths| paths.retain(|p| inside.suffix(p).is_none()));
+            let docs = affected(s, inside);
             if docs.iter().any(|(d, _)| protected(d)) || !unchanged_views(&docs, &approved) {
                 // Shell already completed. Preserve every buffer if membership changed.
                 s.expanded.update(|_| {});
@@ -894,7 +1401,7 @@ async fn execute(
                 }
             }
             s.expanded
-                .update(|paths| paths.retain(|p| within(p, &entry).is_none()));
+                .update(|paths| paths.retain(|p| inside.suffix(p).is_none()));
             session_recovery::checkpoint(s, true);
         }
         Copy | Cut => return Err(changed()),

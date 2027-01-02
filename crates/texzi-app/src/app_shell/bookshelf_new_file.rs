@@ -119,7 +119,11 @@ pub(super) async fn inline(
     name: String,
 ) -> Result<bool, String> {
     let chosen = folder.join(name);
-    let destination = Destination::capture(&root, &folder).map_err(|e| e.to_string())?;
+    let workspace = root.clone();
+    let destination = blocking(move || Destination::capture(&workspace, &folder))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     save_new(shell, root, destination, chosen).await
 }
 

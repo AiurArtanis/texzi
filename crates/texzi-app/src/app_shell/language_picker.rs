@@ -569,7 +569,12 @@ mod tests {
             "closing one pane keeps the shared mode"
         );
         shell.remove(doc.id);
-        shell.reopen_closed_tab();
+        // The disk check in between has its own tests with real files.
+        let Some(super::super::ClosedTab::Document(closed)) = shell.closed.borrow_mut().pop()
+        else {
+            panic!("the closed tab keeps its document");
+        };
+        shell.publish_reopened(&closed);
         let reopened = shell.current().unwrap();
         assert_eq!(reopened.language_mode.get(), LanguageMode::Automatic);
         assert!(!reopened.is_markdown());

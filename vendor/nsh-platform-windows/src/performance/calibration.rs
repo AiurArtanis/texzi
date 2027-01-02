@@ -172,11 +172,28 @@ static LOAD: OnceLock<FirstPage> = OnceLock::new();
 
 fn eligible(root: &Path, mode: &OsStr, wheel: bool) -> bool {
     let absent = |key: &str| std::env::var_os(key).is_none();
-    matches_launch(root, mode, wheel, std::env::args_os().skip(1))
+    matches_launch(root, mode, wheel, arguments())
         && absent("TEXZI_SYNTHETIC_CJK")
         && absent("TEXZI_SYNTHETIC_DIAGNOSTICS")
         && absent("TEXZI_SYNTHETIC_EDITS")
         && (wheel || absent("TEXZI_SYNTHETIC_WHEEL"))
+}
+
+#[cfg(not(test))]
+fn arguments() -> impl Iterator<Item = std::ffi::OsString> {
+    std::env::args_os().skip(1)
+}
+
+/// The arguments of a test process are those of its harness. It names the
+/// document of the launch it stands for here.
+#[cfg(test)]
+pub(super) const TEST_DOCUMENT: &str = "TEXZI_TEST_PROBE_DOCUMENT";
+#[cfg(test)]
+fn arguments() -> impl Iterator<Item = std::ffi::OsString> {
+    let document = std::env::var_os(TEST_DOCUMENT);
+    document
+        .into_iter()
+        .flat_map(|file| ["--texzi-new-window".into(), file])
 }
 
 fn matches_launch(

@@ -81,6 +81,50 @@ impl Prepared {
         })
     }
 }
+/// Indexing opens a second handle on a worker. It is recorded here before the
+/// UI can receive it, so closing the tab in between still finds it.
+#[derive(Default)]
+pub(super) struct Opening {
+    stopped: AtomicBool,
+    file: Mutex<Option<Arc<FileSource>>>,
+}
+impl Opening {
+    fn run(&self, open: impl FnOnce() -> io::Result<Book>) -> io::Result<Book> {
+        // Held while opening: the release waits here on its own worker.
+        let mut slot = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let book = open()?;
+        *slot = Some(book.file());
+        Ok(book)
+    }
+    /// The mounted session owns the file from here on. A later save replaces
+    /// it, and the handle of the displaced version must not linger.
+    fn received(&self) {
+        // Busy means that another indexing run is recording its own file.
+        if let Ok(mut slot) = self.file.try_lock() {
+            slot.take();
+        }
+    }
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+    pub(super) fn close(&self) {
+        let file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(file) = file {
+            file.close();
+        }
+    }
+}
+
 pub(super) struct Session {
     book: Book,
     n: usize,
@@ -99,6 +143,9 @@ impl Session {
             endings: page.endings,
             staged: page.staged,
         }))
+    }
+    pub(super) fn file(&self) -> Arc<FileSource> {
+        self.book.file()
     }
     fn dirty(&self) -> bool {
         self.source.track();
@@ -245,6 +292,7 @@ impl LargeFile {
         let file = self.clone();
         let generation = self.generation.get();
         let cancel = Arc::new(AtomicBool::new(false));
+        let opening = self.opening.clone();
         *self.page_cancel.borrow_mut() = Some(cancel.clone());
         self.indexing.set(true);
         self.message
@@ -254,7 +302,8 @@ impl LargeFile {
                 let result = blocking(move || {
                     let dir =
                         pages::directory().ok_or_else(|| io::Error::other("未找到本地恢复目录"))?;
-                    let book = Book::open(path, &source, choice, rows, &dir, &cancel)?;
+                    let book =
+                        opening.run(|| Book::open(path, &source, choice, rows, &dir, &cancel))?;
                     let n = book.first_dirty().unwrap_or(0);
                     let page = Prepared::read(&book, n)?;
                     Ok::<_, io::Error>((book, n, page))
@@ -263,6 +312,7 @@ impl LargeFile {
                 if generation != file.generation.get() {
                     return;
                 }
+                file.opening.received();
                 file.page_cancel.borrow_mut().take();
                 file.indexing.set(false);
                 let state = result

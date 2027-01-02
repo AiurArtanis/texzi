@@ -865,7 +865,7 @@ pub(super) fn receiver_confirmed(shell: &Shell, result: Result<Received, String>
             if let Some(doc) = shell.current() {
                 let _ = session_recovery::remove_closed_tab(shell, doc.id);
             }
-            shell.window.close();
+            shell.close_for_good();
             false
         }
     }

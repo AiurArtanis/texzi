@@ -507,7 +507,7 @@ pub(super) fn render_title(shell: Rc<Shell>) -> impl IntoElement {
         .accessibility_elements_hidden(super::spotlight_covers_controls(panel))
 }
 
-pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> View {
     render_for(shell, Some(doc), PointerEvents::Auto)
 }
 
@@ -661,6 +661,7 @@ mod tests {
     thread_local! {
         static SLOT_FIXTURE: RefCell<Option<(PathBuf, PathBuf, bool)>> = const { RefCell::new(None) };
         static OMNIBAR_FIXTURE: RefCell<Option<(Option<PathBuf>, Option<PathBuf>)>> = const { RefCell::new(None) };
+        static WING: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
         static DRAFT_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
     }
 
@@ -700,7 +701,11 @@ mod tests {
                 .primary()
                 .expect("the normal startup scratch document"),
         };
-        view().size_full().child(document_path_row(shell, doc))
+        let reveal = mode_switch::Reveal::new();
+        WING.set(Some(reveal.offset));
+        view()
+            .size_full()
+            .child(document_path_row(shell, doc, Some(reveal)))
     }
 
     #[component]
@@ -1097,7 +1102,7 @@ mod tests {
                     }
                     let right = if let Some(mode) = mode {
                         assert!(
-                            (mode.frame.size.width.0 - mode_switch::WIDTH).abs() * pixel_ratio
+                            (mode.frame.size.width.0 - mode_switch::SLOT).abs() * pixel_ratio
                                 < 0.01
                         );
                         let gap = (mode.page.x.0 - path_right) * pixel_ratio;
@@ -1119,6 +1124,35 @@ mod tests {
                         "{case} gap={physical_gap} px path={slot:?} split={split:?}"
                     );
                 }
+                // The switch opens a wing of up to 48 DIP over the path's end.
+                // Only the path makes room, down to its last segment.
+                let width = |id| core.measure(id).unwrap();
+                let (slot, split) = (
+                    mounted.anchors[SLOT_ID],
+                    mounted.anchors[workbench_chrome::OMNIBAR_SPLIT_ID],
+                );
+                let before = (width(slot), width(split));
+                let wing = WING.get().unwrap();
+                use super::super::reading_column_tests::inspect;
+                inspect(&mut core, move || wing.set(mode_switch::WING));
+                mounted.settle(&mut core);
+                if let Some(document) = path {
+                    let leaf = format!("浏览：{}", document.file_name().unwrap().to_string_lossy());
+                    let leaf = core.measure(mounted.find(&leaf).unwrap()).unwrap();
+                    let slot = core.measure(slot).unwrap();
+                    let free = slot.page.x.0 + slot.frame.size.width.0 - mode_switch::WING;
+                    assert!(leaf.frame.size.width.0 > 0.0);
+                    assert!(
+                        leaf.page.x.0 + leaf.frame.size.width.0 <= free + 1.0,
+                        "{slot:?} {leaf:?}"
+                    );
+                }
+                assert_eq!(
+                    before,
+                    (core.measure(slot).unwrap(), core.measure(split).unwrap())
+                );
+                inspect(&mut core, move || wing.set(0.0));
+                mounted.settle(&mut core);
                 if path.as_ref() == Some(&outside) {
                     mounted.press(&mut core, "浏览：同级目录的外部文件.md");
                     mounted.settle(&mut core);

@@ -92,7 +92,8 @@ pub(super) fn install(shell: &Rc<Shell>) {
                     continue;
                 }
                 let changed = *strokes != defaults()[id];
-                let rich = RICH.iter().any(|&(_, owner)| owner == id);
+                let rich = RICH.iter().any(|&(_, owner)| owner == id)
+                    || crate::rich_commands::HEADINGS.contains(&id);
                 let source = SOURCE.iter().any(|&(_, owner)| owner == id);
                 let transfer = id == "texzi.selection.line"
                     && target.current().is_some_and(|doc| doc.displayed_rich());

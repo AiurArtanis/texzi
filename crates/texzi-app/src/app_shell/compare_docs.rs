@@ -4,7 +4,7 @@ use crate::{
     editor_owner::{MAX_EDIT_BYTES, PreparedFile},
     i18n::text as tr,
 };
-use texzi_document::files::paged::FileSource;
+use texzi_document::files::paged::{FileSource, FileVersion};
 mod controls;
 mod model;
 pub(super) const PANEL: &str = "compare";
@@ -28,7 +28,8 @@ struct Snapshot {
 enum Origin {
     Clipboard,
     Buffer(Weak<Document>, u64, Option<PathBuf>),
-    Disk(PathBuf, Arc<FileSource>, bool),
+    // The version alone: an open file would block renames of its folders.
+    Disk(PathBuf, FileVersion, bool),
 }
 struct ResultView {
     pair: [Snapshot; 2],
@@ -126,7 +127,7 @@ pub(super) fn install(shell: &Rc<Shell>) {
     });
 }
 
-fn poll(s: &Rc<Shell>, epoch: u64, files: Vec<(PathBuf, Arc<FileSource>)>) {
+fn poll(s: &Rc<Shell>, epoch: u64, files: Vec<(PathBuf, FileVersion)>) {
     if files.is_empty() {
         return;
     }
@@ -145,7 +146,11 @@ fn poll(s: &Rc<Shell>, epoch: u64, files: Vec<(PathBuf, Arc<FileSource>)>) {
                     let checked = blocking(move || {
                         files
                             .iter()
-                            .all(|(p, f)| f.verify_path(p).is_ok())
+                            .all(|(path, version)| {
+                                FileSource::open(path)
+                                    .and_then(|file| file.version())
+                                    .is_ok_and(|now| now == *version)
+                            })
                             .then_some(files)
                     })
                     .await;
@@ -251,12 +256,12 @@ async fn disk(s: &Shell, path: PathBuf, prefer_open: bool) -> Option<Snapshot> {
         return buffer(s, &doc, false);
     }
     let p = path.clone();
-    let (file, prepared) = blocking(move || {
+    let (version, prepared) = blocking(move || {
         let file = Arc::new(FileSource::open(&p).ok()?);
         let prepared =
             PreparedFile::from_source(&file, MAX_EDIT_BYTES, &AtomicBool::new(false), None).ok()?;
         file.verify_path(&p).ok()?;
-        Some((file, prepared))
+        Some((file.version().ok()?, prepared))
     })
     .await
     .ok()??;
@@ -271,7 +276,7 @@ async fn disk(s: &Shell, path: PathBuf, prefer_open: bool) -> Option<Snapshot> {
     Some(Snapshot {
         label,
         raw: raw.into(),
-        origin: Origin::Disk(path, file, prefer_open),
+        origin: Origin::Disk(path, version, prefer_open),
     })
 }
 
@@ -402,7 +407,7 @@ fn compute(s: &Rc<Shell>, epoch: u64, request: Request, pair: [Snapshot; 2], vis
             let files = pair
                 .iter()
                 .filter_map(|p| match &p.origin {
-                    Origin::Disk(path, f, _) => Some((path.clone(), f.clone())),
+                    Origin::Disk(path, version, _) => Some((path.clone(), version.clone())),
                     _ => None,
                 })
                 .collect();

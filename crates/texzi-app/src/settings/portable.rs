@@ -221,10 +221,10 @@ fn plan(
                 definition(id)["default"].clone()
             }
             Some(value) => {
-                if !safe(id, value) {
+                let mut value = legacy_outline_range(id, value).unwrap_or_else(|| value.clone());
+                if !safe(id, &value) {
                     return Err(INVALID);
                 }
-                let mut value = value.clone();
                 if font(id) {
                     let stack = value.as_str().ok_or(INVALID)?;
                     let missing = |name: &str| name != "system" && !available(name);

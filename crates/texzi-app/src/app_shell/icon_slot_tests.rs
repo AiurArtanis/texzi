@@ -805,16 +805,20 @@ fn mounted_bookshelf_settings_use_left_accent_and_group_names_without_headings()
     let setting = app.named(AccessibilityRole::Button, "设置标签");
     assert!(app.under(setting, desk));
     let parent = app.parents[&setting];
-    let (&accent, _) = app
+    let accents: Vec<_> = app
         .props
         .iter()
-        .find(|(id, p)| {
-            p.test_id.as_deref() == Some("texzi.tab.selection") && app.under(**id, parent)
+        .filter(|(id, p)| {
+            p.test_id.as_deref() == Some("texzi.tab.selection") && app.under(**id, desk)
         })
-        .unwrap();
-    let mark = app.core.measure(accent).unwrap();
-    assert_eq!(mark.frame.size.width, px(3.0));
-    assert!(mark.frame.size.height > mark.frame.size.width);
+        .map(|(&id, _)| id)
+        .collect();
+    assert_eq!(accents.len(), 1, "the open tabs share one accent");
+    let mark = app.core.measure(accents[0]).unwrap();
+    assert_eq!(
+        mark.frame.size,
+        Size::new(px(3.0), px(bookshelf::ROW_HEIGHT - 8.0))
+    );
     assert_eq!(mark.page.x, app.core.measure(parent).unwrap().page.x);
 }
 

@@ -395,6 +395,18 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
     let scanning = s.quick_scanning;
     let scan_details = signal(false);
     let result_count = signal(None);
+    let selection = selection_motion::Carried::new();
+    // A new query or scope makes a new list: the bar is simply there.
+    let listed = stored(None::<(String, QuickScope)>);
+    let list = computed(move || (query.get(), scope.get()));
+    effect(move || {
+        let list = list.get();
+        // A trip still being measured belongs to the rows of the last list.
+        selection.relist();
+        nsh_core::element::after_render(move || {
+            listed.try_with(|listed| *listed = Some(list));
+        });
+    });
     let query_focused = signal(false);
     let window_shell = s.clone();
     let height = computed(move || window_shell.content_height());
@@ -432,7 +444,17 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                 })))
                 .child_active(move||nested.active())
                 .on_navigate(move |id:&SharedString| if spotlight { nested.row.set(Some(id.clone())) })
-                .on_highlight_change(move|id:&Option<SharedString>| if nested.row.get_untracked().is_some(){nested.row.set(id.clone())})
+                .on_highlight_change(move|id:&Option<SharedString>| {
+                    if nested.row.get_untracked().is_some(){nested.row.set(id.clone())}
+                    if spotlight {
+                        let known = listed.with(|listed| list.with_untracked(|list| listed.as_ref() == Some(list)));
+                        let (at, size) = selection_motion::inset(0.0, RESULT_ROW_HEIGHT, 6.0);
+                        selection.select(id.clone(), !known, selection_motion::Target {
+                            range: (f32::NEG_INFINITY, f32::INFINITY),
+                            ..selection_motion::Target::new(at, size, RESULT_ROW_HEIGHT)
+                        });
+                    }
+                })
                 .on_expand(move |id:&SharedString|{
                     if !spotlight||composing.get_untracked()||nested.row.get_untracked().as_ref()!=Some(id){return;}
                     let page=if let Some(control) = branch::control(id) {
@@ -608,7 +630,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                     } else {
                         crate::origami_icons::command_icon(command).unwrap_or("command")
                     };
-                    let icon = if command == "texzi.sidebar.toggle" {
+                    let icon = if let Some(level) = crate::rich_commands::heading_level(command) {
+                        crate::origami_icons::heading_glyph(level, 16.0)
+                    } else if command == "texzi.sidebar.toggle" {
                         let shell = icon_shell.clone();
                         crate::origami_icons::state_glyph(glyph, 16.0, move || !shell.sidebar_actually_visible())
                     } else if let Some(mode) = writing_modes::Mode::ALL
@@ -656,7 +680,19 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str, compact: bool) -> impl IntoE
                             };
                             (visible, absolute)
                         });
-                    view()
+                    let content = view();
+                    let content = if spotlight {
+                        selection.row(entry.id.clone(), content, || {
+                            // Out to the edge of the list's row, past its
+                            // padding and this border.
+                            selection_motion::edge_bar()
+                                .test_id("texzi.spotlight.selection")
+                                .left(px(-9.0))
+                        })
+                    } else {
+                        content
+                    };
+                    content
                         .flex_row()
                         .items_center()
                         .when(spotlight,|v|v.border(px(1.)).rounded(px(7.)).border_color(move||if nested.row.get().as_ref()==Some(&row_id){color("iris-border")}else{AdaptiveColor::TRANSPARENT}))

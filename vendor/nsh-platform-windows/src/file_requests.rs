@@ -43,8 +43,8 @@ use windows::{
             Shell::{
                 Common::{COMDLG_FILTERSPEC, ITEMIDLIST},
                 FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_RECYCLEONDELETE,
-                FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
-                FOS_PICKFOLDERS, FileOpenDialog, FileOperation, FileSaveDialog, IFileDialog,
+                FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+                FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileOperation, FileSaveDialog, IFileDialog,
                 IFileOpenDialog, IFileOperation, IFileSaveDialog, IShellItem,
                 SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName,
                 SIGDN_FILESYSPATH, ShellExecuteW,
@@ -381,7 +381,7 @@ fn pick_paths_using(
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
         let folders = !request.picks_files();
         options |= if folders {
             FOS_PICKFOLDERS
@@ -431,7 +431,7 @@ fn pick_save_path_using(
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
         if !confirm_in_picker {
             options &= !FOS_OVERWRITEPROMPT;
         }

@@ -9,20 +9,31 @@ use nsh_base::editor::{
 use std::sync::OnceLock;
 use texzi_markdown::outline::Entry;
 
-type Files = Arc<OnceLock<Vec<Candidate>>>;
+/// One folder listing. A cancelled scan may be partial and is never reused.
+#[derive(Default)]
+pub(super) struct Scan {
+    files: OnceLock<Vec<Candidate>>,
+    cancel: AtomicBool,
+}
+impl Scan {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
 #[derive(Default)]
 struct Index {
     key: Option<(PathBuf, FolderRules, u64)>,
-    files: Files,
+    scan: Arc<Scan>,
 }
 impl Index {
-    fn for_root(&mut self, root: PathBuf, rules: FolderRules, generation: u64) -> Files {
+    fn for_root(&mut self, root: PathBuf, rules: FolderRules, generation: u64) -> Arc<Scan> {
         let key = (root, rules, generation);
-        if self.key.as_ref() != Some(&key) {
+        if self.key.as_ref() != Some(&key) || self.scan.cancel.load(Ordering::Acquire) {
             self.key = Some(key);
-            self.files = Arc::default();
+            self.scan.cancel();
+            self.scan = Arc::default();
         }
-        self.files.clone()
+        self.scan.clone()
     }
 }
 
@@ -95,6 +106,12 @@ impl Provider {
             .clone()
             .zip(rules.clone())
             .map(|(r, p)| self.files.borrow_mut().for_root(r, p, generation));
+        if let Some(scan) = &files {
+            shell
+                .link_scans
+                .borrow_mut()
+                .insert(doc.id, Arc::downgrade(scan));
+        }
         let address = EditorRange::new(
             EditorPosition::new(line as u32, before[..at].encode_utf16().count() as u32),
             req.position,
@@ -149,18 +166,18 @@ impl Provider {
                             .ok()
                             .map(|(entries, _)| headings(&entries))
                             .unwrap_or_default()
-                    } else if let Some(((root, rules), cache)) = scan
+                    } else if let Some(((root, rules), scan)) = scan
                         && let Some(from) = from
                         && let Some(base) = from.parent()
                     {
                         let Some(policy) = rules.compile() else {
                             return vec![];
                         };
-                        let files = cache.get_or_init(|| {
+                        let files = scan.files.get_or_init(|| {
                             crate::quick_open::discover(
                                 &root,
                                 &policy,
-                                &AtomicBool::new(false),
+                                &scan.cancel,
                                 "link-completion",
                             )
                             .files

@@ -370,6 +370,20 @@ impl DraftCapture {
     }
 }
 
+/// The text of a document as an unsaved draft of its own. It keeps the encoding
+/// and line endings but no path, saved bytes or file identity.
+pub(super) fn detached_copy(doc: &Document) -> Result<Rc<NativeView>, String> {
+    let draft = DraftCapture {
+        body: doc.source.current_body().ok_or("文档内容尚未载入")?,
+        format: doc.source.recovery_format().0,
+        baseline: None,
+        shared_save_identity: None,
+    }
+    .materialize();
+    let (format, eol) = draft.metadata.format.restore();
+    NativeView::recover_file(draft.text, format, eol, None, None)
+}
+
 /// The state handed to a new editor process. Path and disk identity are checked
 /// separately before the receiver mounts the text from the offer frame.
 #[derive(Clone, Serialize, Deserialize)]
@@ -857,6 +871,15 @@ pub(super) fn restoring_archived_original(shell: &Shell, preview: u64, path: &Pa
     archive_location(shell, preview).is_some_and(|entry| {
         entry.state == ArchiveState::Written && entry.matches_original(Some(path))
     })
+}
+
+/// A close or a retained draft is being written from the present tabs.
+pub(super) fn recording(shell: &Shell) -> bool {
+    shell
+        .session
+        .borrow()
+        .as_ref()
+        .is_some_and(|session| session.closing_with_drafts.get())
 }
 
 pub(super) fn retain_limited_draft(shell: &Rc<Shell>, doc: &Document, reason: &str) {

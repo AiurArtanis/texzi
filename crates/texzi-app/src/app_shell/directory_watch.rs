@@ -5,14 +5,21 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs::{File, OpenOptions},
-    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::Component,
     sync::Mutex,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, WAIT_TIMEOUT},
+    Foundation::{ERROR_IO_PENDING, GetLastError, WAIT_OBJECT_0},
     Storage::FileSystem::*,
-    System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED},
+    System::{
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
+    },
 };
 
 #[derive(Default)]
@@ -64,32 +71,57 @@ impl Batch {
 pub(super) struct Watch {
     patching: Cell<bool>,
     retry: RefCell<BTreeSet<PathBuf>>,
-    registered: tokio::sync::watch::Receiver<bool>,
+    pub(super) registered: tokio::sync::watch::Receiver<bool>,
     stop: Arc<AtomicBool>,
+    wake: Arc<OwnedHandle>,
+    // The watched root blocks a rename of the folders above it. The worker
+    // reports to the shell's releases once it has closed this root.
+    closer: file_release::Closer,
     batch: Arc<Mutex<Batch>>,
 }
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.closer.begin();
+        // SAFETY: wake owns a live event handle.
+        unsafe { SetEvent(self.wake.as_raw_handle()) };
+        // Do not wait here: replacing several roots in a row would add up.
+        // The worker alone owns the buffer and the OVERLAPPED, and frees them
+        // only after the kernel has finished with both.
+    }
+}
+
+fn event() -> Option<OwnedHandle> {
+    // SAFETY: an unnamed manual-reset event with default security. A non-null
+    // result is a new handle owned here.
+    unsafe {
+        let handle = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))
     }
 }
 
 impl Watch {
-    pub(super) fn new(root: &Path) -> Option<Self> {
+    pub(super) fn new(root: &Path, releases: &file_release::Releases) -> Option<Self> {
         let root = root.to_owned();
         let (ready, registered) = tokio::sync::watch::channel(false);
         let stop = Arc::new(AtomicBool::new(false));
         let batch = Arc::new(Mutex::new(Batch::default()));
+        let wake = Arc::new(event()?);
+        let (held, closer) = releases.hold(&root);
         let watch = Self {
             patching: Cell::new(false),
             retry: RefCell::default(),
             registered,
             stop: stop.clone(),
+            wake: wake.clone(),
+            closer,
             batch: batch.clone(),
         };
         std::thread::Builder::new()
             .name("texzi-workspace-watch".into())
             .spawn(move || {
+                // Dropped last, after the root and any pending request.
+                let _held = held;
                 let ok = OpenOptions::new()
                     .access_mode(FILE_LIST_DIRECTORY)
                     .custom_flags(
@@ -101,7 +133,7 @@ impl Watch {
                     .is_ok_and(|file| {
                         file.metadata()
                             .is_ok_and(|meta| meta.is_dir() && !crate::quick_open::linked(&meta))
-                            && monitor(file, &stop, &batch, &ready)
+                            && monitor(file, &stop, &wake, &batch, &ready)
                     });
                 if !ok && let Ok(mut changes) = batch.lock() {
                     changes.failed = true;
@@ -142,16 +174,21 @@ impl Shell {
 fn monitor(
     file: File,
     stop: &AtomicBool,
+    wake: &OwnedHandle,
     batch: &Mutex<Batch>,
     ready: &tokio::sync::watch::Sender<bool>,
 ) -> bool {
     let handle = file.as_raw_handle();
+    let Some(done) = event() else { return false };
     // Exactly one outstanding operation per handle. The buffer and OVERLAPPED
     // stay on this worker until completion (including cancellation on shutdown).
     let mut storage = [0u32; 16384];
     let mut first = true;
     while !stop.load(Ordering::Acquire) {
-        let mut operation = OVERLAPPED::default();
+        let mut operation = OVERLAPPED {
+            hEvent: done.as_raw_handle(),
+            ..Default::default()
+        };
         let mut count = 0;
         // SAFETY: file is owned here. Storage is DWORD aligned and remains live
         // until the matching wait below finishes, with no other handle users.
@@ -169,6 +206,7 @@ fn monitor(
                 &mut operation,
                 None,
             ) == 0
+                && GetLastError() != ERROR_IO_PENDING
             {
                 return false;
             }
@@ -176,18 +214,15 @@ fn monitor(
                 first = false;
                 ready.send_replace(true);
             }
-            loop {
-                if GetOverlappedResultEx(handle, &operation, &mut count, 100, 0) != 0 {
-                    break;
-                }
-                if GetLastError() != WAIT_TIMEOUT {
-                    return false;
-                }
-                if stop.load(Ordering::Acquire) {
-                    CancelIoEx(handle, &operation);
-                    GetOverlappedResult(handle, &operation, &mut count, 1);
-                    return true;
-                }
+            // A change that is already complete wins over a simultaneous stop.
+            let waits = [done.as_raw_handle(), wake.as_raw_handle()];
+            if WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE) != WAIT_OBJECT_0 {
+                CancelIoEx(handle, &operation);
+                GetOverlappedResult(handle, &operation, &mut count, 1);
+                return stop.load(Ordering::Acquire);
+            }
+            if GetOverlappedResult(handle, &operation, &mut count, 0) == 0 {
+                return false;
             }
         }
         let Ok(mut changes) = batch.lock() else {
@@ -482,7 +517,8 @@ mod tests {
             }
         }
         let _cleanup = Fixture(root.clone());
-        let watch = Watch::new(&root).expect("watch worker");
+        let releases = file_release::Releases::default();
+        let watch = Watch::new(&root, &releases).expect("watch worker");
         let mut receiver = watch.registered.clone();
         let (tx, rx) = mpsc::channel();
         let collector = std::thread::spawn(move || {
@@ -531,7 +567,7 @@ mod tests {
             collector.is_finished() || matches!(event(), Err(mpsc::RecvTimeoutError::Disconnected))
         );
         collector.join().unwrap();
-        let missing = Watch::new(&root.join("missing")).unwrap();
+        let missing = Watch::new(&root.join("missing"), &releases).unwrap();
         let mut gate = missing.registered.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -543,6 +579,38 @@ mod tests {
         );
         assert!(!missing.active());
         assert!(missing.batch.lock().unwrap().rebuild.is_none());
+    }
+
+    #[test]
+    fn dropping_a_watch_reports_when_the_folders_above_it_are_free() {
+        use std::{fs, time::SystemTime};
+        let base = std::env::temp_dir().join(format!(
+            "texzi-watch-close-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let parent = base.join("上级");
+        let moved = base.join("改名");
+        fs::create_dir_all(parent.join("工作区")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let releases = file_release::Releases::default();
+        // Repeat to show that neither the handle nor the worker accumulates.
+        for _ in 0..8 {
+            let watch = Watch::new(&parent.join("工作区"), &releases).unwrap();
+            let mut gate = watch.registered.clone();
+            assert!(runtime.block_on(gate.wait_for(|ready| *ready)).is_ok());
+            assert!(fs::rename(&parent, &moved).is_err());
+            drop(watch);
+            assert!(releases.wait(&base, std::time::Duration::from_secs(10)));
+            fs::rename(&parent, &moved).unwrap();
+            fs::rename(&moved, &parent).unwrap();
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

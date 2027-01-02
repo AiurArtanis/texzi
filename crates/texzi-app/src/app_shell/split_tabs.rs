@@ -141,7 +141,6 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 .pointer_events(PointerEvents::None),
         )
         .child(side(shell, second, true, shelf, primary))
-        .child((!shelf).then(|| tab_ribbon(move || settings_tab.get() != SettingsTab::Active)))
 }
 
 fn side(
