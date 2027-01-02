@@ -188,11 +188,15 @@ def run(args):
             for metric, values in group.get("summary", {}).items():
                 table.writerow([group["sample"], group["place"], group["view"], group["rounds"],
                                 metric, *(values[q] for q in ("p50", "p95", "p99", "max"))])
+    if not result["groups"]:
+        print("nothing was measured: no sample has the chosen views", file=sys.stderr)
+        return 1
     return 0 if all(group["complete"] for group in result["groups"]) else 1
 
 
 def load(folder):
-    """A run whose raw rounds are still the ones that were measured."""
+    """A run whose raw rounds are still the ones that were measured. A group that
+    ended early is kept, with the rounds counted here under `measured`."""
     result = json.loads((folder / "run.json").read_text(encoding="utf-8"))
     if result.get("schema") != SCHEMA:
         raise Invalid(f"{folder}: other schema")
@@ -201,7 +205,10 @@ def load(folder):
         key = tuple(group[name] for name in ("sample", "place", "view"))
         if key in groups:
             raise Invalid(f"{folder}: {key} twice")
+        group["measured"] = 0
         if "failure" not in group:
+            if "raw" not in group:
+                raise Invalid(f"{folder}: {key} has neither rounds nor a failure")
             raw = folder / "raw" / group["raw"]
             if file_hash(raw) != group["raw_sha256"]:
                 raise Invalid(f"{raw}: not the measured rounds")
@@ -209,25 +216,42 @@ def load(folder):
             _, rounds = read_rounds(raw.read_text(encoding="utf-8"), group["keys"], outline)
             if summarize(rounds, group["view"]) != group["summary"] or len(rounds) != group["rounds"]:
                 raise Invalid(f"{raw}: other summary")
+            group["measured"] = len(rounds)
         groups[key] = group
     return result, groups
 
 
+def shortfall(group):
+    """Why a group from `load` is not a whole measurement. None if it is one."""
+    if "failure" in group:
+        return f"failed: {group['failure']}"
+    keys, measured = group["keys"], group["measured"]
+    if type(keys) is not int or keys <= 0 or measured != keys:
+        return f"{measured} of {keys} keys"
+    if group.get("complete") is not True:
+        return f"{measured} of {keys} keys, but not marked complete"
+    return None
+
+
 def compare(before, after, limit):
-    """Rows for both runs, and the groups that became slower than the limit."""
+    """Rows for both runs, the groups that became slower than the limit, and the
+    groups that either run did not finish. Those have no numbers in the rows."""
     (a, old), (b, new) = load(before), load(after)
     if a["samples"] != b["samples"]:
         raise Invalid("the samples differ")
     if set(old) != set(new):
         raise Invalid("the groups differ")
-    rows, slower = [], []
+    if not old:
+        raise Invalid("neither run has a group")
+    rows, slower, unfinished = [], [], []
     for key, x in old.items():
         y = new[key]
         if x["at"] != y["at"] or x["keys"] != y["keys"]:
             raise Invalid(f"{key}: other keys or place")
-        if "failure" in x or "failure" in y:
-            rows.append((*key, "failed", x.get("failure", "ok"), y.get("failure", "ok"), "", ""))
-            slower.append(key)
+        short = shortfall(x), shortfall(y)
+        if any(short):
+            rows.append((*key, "unfinished", *(reason or "ok" for reason in short), "", ""))
+            unfinished.append(key)
             continue
         for metric in metrics(x["view"]):
             p, q = x["summary"][metric], y["summary"][metric]
@@ -236,7 +260,7 @@ def compare(before, after, limit):
             rows.append((*key, metric, x[metric], y[metric], "", ""))
         if y["summary"]["settled_us"]["p95"] > limit * x["summary"]["settled_us"]["p95"]:
             slower.append(key)
-    return rows, slower
+    return rows, slower, unfinished
 
 
 def main():
@@ -261,13 +285,19 @@ def main():
     args = parser.parse_args()
     if args.command == "run":
         return run(args)
-    rows, slower = compare(args.before, args.after, args.limit)
+    try:
+        rows, slower, unfinished = compare(args.before, args.after, args.limit)
+    except Invalid as error:
+        print("cannot compare:", error, file=sys.stderr)
+        return 1
     table = csv.writer(sys.stdout, lineterminator="\n")
     table.writerow(["sample", "place", "view", "metric", "before p50", "after p50", "before p95", "after p95"])
     table.writerows(rows)
+    for key in unfinished:
+        print("unfinished:", *key, file=sys.stderr)
     for key in slower:
-        print("slower or failed:", *key, file=sys.stderr)
-    return 1 if slower else 0
+        print("slower:", *key, file=sys.stderr)
+    return 1 if slower or unfinished else 0
 
 
 if __name__ == "__main__":

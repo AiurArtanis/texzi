@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 import contextlib
+import csv
 import io
 import json
 import sys
@@ -47,6 +48,27 @@ class Contract(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             return out, work.main()
 
+    def compare(self, before, after):
+        """The exit code of the command, and what it prints."""
+        table, errors = io.StringIO(), io.StringIO()
+        with (mock.patch.object(sys, "argv", ["work", "compare", str(before), str(after)]),
+              contextlib.redirect_stdout(table), contextlib.redirect_stderr(errors)):
+            return work.main(), table.getvalue(), errors.getvalue()
+
+    def assert_unfinished(self, before, after, *reasons):
+        code, table, errors = self.compare(before, after)
+        self.assertEqual(code, 1)
+        self.assertIn("unfinished: short.md middle rich", errors)
+        rows = list(csv.reader(io.StringIO(table)))[1:]
+        # No number of such a group stands among the results.
+        self.assertEqual(rows, [["short.md", "middle", "rich", "unfinished", *reasons, "", ""]])
+
+    def edit(self, folder, change):
+        path = folder / "run.json"
+        result = json.loads(path.read_text(encoding="utf-8"))
+        change(result["groups"])
+        path.write_text(json.dumps(result), encoding="utf-8")
+
     def test_places_are_between_letters_of_every_sample(self):
         samples = {name: data for name, data in corpus() if name.endswith(".md")}
         samples["headings.md"] = work.headings()
@@ -73,8 +95,8 @@ class Contract(unittest.TestCase):
         self.assertEqual(result["samples"]["short.md"]["bytes"], 1_180_000)
         self.assertEqual(group["summary"]["settled_us"]["p95"], 1002)
         after, _ = self.run_fake("after", FAKE_US=1100)
-        rows, slower = work.compare(before, after, 1.25)
-        self.assertEqual(slower, [])
+        rows, slower, unfinished = work.compare(before, after, 1.25)
+        self.assertEqual((slower, unfinished), ([], []))
         self.assertIn(("short.md", "middle", "rich", "settled_us", 1002, 1102, 1002, 1102), rows)
 
     def test_the_outline_is_waited_for_in_headings_only(self):
@@ -90,7 +112,9 @@ class Contract(unittest.TestCase):
         with self.assertRaises(work.Invalid):
             work.read_rounds(raw, 40)
         # No other sample has an entry to wait for.
-        folder, _ = self.run_fake("none", view="outline")
+        with contextlib.redirect_stderr(io.StringIO()):
+            folder, code = self.run_fake("none", view="outline")
+        self.assertEqual(code, 1)
         self.assertEqual(work.load(folder)[1], {})
 
     def test_one_slow_key_and_a_slower_build_are_found(self):
@@ -100,8 +124,8 @@ class Contract(unittest.TestCase):
         values = groups["short.md", "middle", "rich"]["summary"]["settled_us"]
         self.assertEqual((values["p50"], values["max"]), (1002, 91_002))
         worse, _ = self.run_fake("worse", FAKE_US=2000)
-        _, slower = work.compare(before, worse, 1.25)
-        self.assertEqual(slower, [("short.md", "middle", "rich")])
+        _, slower, unfinished = work.compare(before, worse, 1.25)
+        self.assertEqual((slower, unfinished), ([("short.md", "middle", "rich")], []))
 
     def test_missing_rounds_and_failures_are_kept_but_never_pass(self):
         before, _ = self.run_fake("before")
@@ -111,8 +135,60 @@ class Contract(unittest.TestCase):
         self.assertFalse(groups["short.md", "middle", "rich"]["complete"])
         failed, code = self.run_fake("failed", FAKE_EXIT=3)
         self.assertEqual(code, 1)
-        _, slower = work.compare(before, failed, 1.25)
-        self.assertEqual(slower, [("short.md", "middle", "rich")])
+        self.assert_unfinished(before, failed, "ok", "failed: exit code 3")
+        self.assert_unfinished(failed, before, "failed: exit code 3", "ok")
+
+    def test_only_whole_runs_of_the_same_keys_are_compared(self):
+        whole, _ = self.run_fake("whole")
+        again, _ = self.run_fake("again")
+        short, _ = self.run_fake("short", FAKE_MISSING=1)
+        shorter, _ = self.run_fake("shorter", FAKE_MISSING=1)
+        self.assert_unfinished(whole, short, "ok", "39 of 40 keys")
+        self.assert_unfinished(short, whole, "39 of 40 keys", "ok")
+        self.assert_unfinished(short, shorter, "39 of 40 keys", "39 of 40 keys")
+        # The rounds of a short run stay, for a diagnosis.
+        raw = (short / "raw" / "short-middle-rich.ndjson").read_text(encoding="utf-8")
+        self.assertEqual(len(work.read_rounds(raw, 40)[1]), 39)
+        code, table, errors = self.compare(whole, again)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn("short.md,middle,rich,settled_us,1002,1002,1002,1002", table)
+        worse, _ = self.run_fake("worse", FAKE_US=2000)
+        code, _, errors = self.compare(whole, worse)
+        self.assertEqual((code, errors), (1, "slower: short.md middle rich\n"))
+        # The other way round it is faster.
+        self.assertEqual(self.compare(worse, whole)[0], 0)
+
+    def test_a_comparison_without_groups_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            before, _ = self.run_fake("before", view="outline")
+            after, _ = self.run_fake("after", view="outline")
+        code, table, errors = self.compare(before, after)
+        self.assertEqual((code, table), (1, ""))
+        self.assertIn("neither run has a group", errors)
+        whole, _ = self.run_fake("whole")
+        self.assertIn("the groups differ", self.compare(whole, after)[2])
+
+    def test_a_changed_mark_does_not_make_a_run_whole(self):
+        whole, _ = self.run_fake("whole")
+        short, _ = self.run_fake("short", FAKE_MISSING=1)
+        self.edit(short, lambda groups: groups[0].update(complete=True, measured=40))
+        self.assert_unfinished(whole, short, "ok", "39 of 40 keys")
+        # Nor does a changed count of the rounds, or a failure that was taken out.
+        self.edit(short, lambda groups: groups[0].update(rounds=40))
+        code, table, errors = self.compare(whole, short)
+        self.assertEqual((code, table), (1, ""))
+        self.assertIn("other summary", errors)
+        failed, _ = self.run_fake("failed", FAKE_EXIT=3)
+        self.edit(failed, lambda groups: groups[0].pop("failure"))
+        code, table, errors = self.compare(whole, failed)
+        self.assertEqual((code, table), (1, ""))
+        self.assertIn("neither rounds nor a failure", errors)
+        for name, mark in enumerate([False, None, "true", 1]):
+            marked, _ = self.run_fake(f"marked-{name}")
+            self.edit(marked, lambda groups: groups[0].update(complete=mark))
+            self.assert_unfinished(whole, marked, "ok", "40 of 40 keys, but not marked complete")
+            self.edit(marked, lambda groups: groups[0].pop("complete"))
+            self.assert_unfinished(marked, whole, "40 of 40 keys, but not marked complete", "ok")
 
     def test_changed_rounds_and_other_samples_are_refused(self):
         before, _ = self.run_fake("before")

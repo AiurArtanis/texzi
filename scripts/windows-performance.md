@@ -198,6 +198,6 @@ python scripts/markdown_editing_work.py compare $old $new
 | items | 会送往窗口的改动数 |
 | idle_items、idle_prepared | 200 ms 内没有任何输入时的改动数和整形数。光标闪烁约半秒一次，算 1 项 |
 
-`run.json` 记录程序与样本的 SHA-256、系统、处理器、每组峰值工作集和处理器时间，`raw` 保留每一次按键。少一轮、乱序、超时或进程失败的组照样保留，但整次命令返回非零。`compare` 重算原始轮次，样本、位置或次数不同就拒绝比较。任一组 settled_us 的 p95 超过改动前的 1.25 倍时返回 1，可用 `--limit` 调整。
+`run.json` 记录程序与样本的 SHA-256、系统、处理器、每组峰值工作集和处理器时间，`raw` 保留每一次按键。少一轮、乱序、超时或进程失败的组照样保留，但整次命令返回非零。`compare` 重算原始轮次，样本、位置或次数不同就拒绝比较，一组都没有时也拒绝。两边每一组都必须没有失败、标为完整，并且重算出的轮数等于请求的次数。否则该组只列 `unfinished` 和原因，不列数值，命令返回 1。完整的组里，任一组 settled_us 的 p95 超过改动前的 1.25 倍时返回 1，可用 `--limit` 调整。
 
 时间只能在同一台空闲机器上比较。次数和字节数与机器无关，`a_key_in_a_long_text_reads_and_shapes_only_its_neighbourhood` 随普通测试守住它们的上限。小于 60,000 字节的稿件在测试程序里会额外核对每次局部重读，时间偏大，不要用来计时。采集格式和回退检出由 `python scripts/test_markdown_editing_work.py -v` 自检，其中人为放慢一次按键和一整版程序，两者都必须能看出来。
