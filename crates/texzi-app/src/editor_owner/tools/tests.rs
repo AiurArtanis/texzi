@@ -74,6 +74,47 @@ fn selection_tools_find_paragraphs_pairs_and_columns() {
 }
 
 #[test]
+fn enclosing_pairs_count_the_brackets_inside_the_selection() {
+    assert_eq!(enclosed("(a) (b)", 2, 5), None);
+    assert_eq!(enclosed("((a) (b))", 3, 6), Some(1..8));
+    // Half of a pair, and brackets that close nothing.
+    assert_eq!(enclosed("[(a) b]", 2, 5), Some(1..6));
+    assert_eq!(enclosed("(a (b)", 1, 2), None);
+    assert_eq!(enclosed("(a) b)", 4, 5), None);
+    assert_eq!(enclosed("()", 1, 1), None);
+    within_runtime(|| {
+        // Backward selections over siblings, next to multi-byte characters.
+        let raw = "（🙂甲）\r\n（乙👩🏽‍💻）";
+        let body = raw.replace('\r', "");
+        let at = |mark: &str| body.find(mark).unwrap();
+        let view = fixture(raw, &[(at("👩"), at("甲"))]);
+        let before = ranges(&view);
+        assert!(view.select_enclosed().is_err());
+        assert_eq!(ranges(&view), before);
+        assert_eq!(bytes(&view), raw);
+
+        let text = "【（🙂（甲）（乙）👩🏽‍💻）】";
+        let at = |mark: &str| text.find(mark).unwrap();
+        let view = fixture(text, &[(at("乙"), at("甲"))]);
+        for expected in ["🙂（甲）（乙）👩🏽‍💻", "（🙂（甲）（乙）👩🏽‍💻）"]
+        {
+            view.select_enclosed().unwrap();
+            let (a, b) = ranges(&view)[0];
+            assert_eq!(&text[a..b], expected);
+        }
+        let before = ranges(&view);
+        assert!(view.select_enclosed().is_err());
+        assert_eq!(ranges(&view), before);
+        assert_eq!(bytes(&view), text);
+
+        // One selection without a pair leaves all of them alone.
+        let view = fixture("(a) (b) c", &[(1, 1), (8, 9)]);
+        assert!(view.select_enclosed().is_err());
+        assert_eq!(ranges(&view), [(1, 1), (8, 9)]);
+    });
+}
+
+#[test]
 fn newest_caret_leaves_first_and_edits_reset_the_order() {
     within_runtime(|| {
         let view = fixture("a a a a", &[(2, 3)]);

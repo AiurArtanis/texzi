@@ -177,40 +177,21 @@ pub(crate) fn enclosed(text: &str, start: usize, end: usize) -> Option<Range<usi
         ('‘', '’'),
         ('〔', '〕'),
     ];
-    let around = |open: char, close: char, start: usize, end: usize| {
-        let mut depth = 0;
-        let (at, _) = text[..start].char_indices().rev().find(|&(_, ch)| {
-            if ch == close {
-                depth += 1;
-            } else if ch == open {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
-            false
-        })?;
-        let mut depth = 0;
-        let (to, _) = text[end..].char_indices().find(|&(_, ch)| {
-            if ch == open {
-                depth += 1;
-            } else if ch == close {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
-            false
-        })?;
-        Some((at, end + to))
+    let covers = |inside: &Range<usize>| {
+        inside.start <= start && end <= inside.end && *inside != (start..end)
     };
-    let brackets = PAIRS.iter().filter_map(|&(open, close)| {
-        let (mut at, mut to) = around(open, close, start, end)?;
-        // The selection already fills this pair, so take the next one out.
-        if (at + open.len_utf8(), to) == (start, end) {
-            (at, to) = around(open, close, at, to + close.len_utf8())?;
+    // Match marks across the whole text, so brackets inside the selection
+    // count and both ends always belong to one pair.
+    let mut open = [const { Vec::new() }; PAIRS.len()];
+    let brackets = text.char_indices().filter_map(|(at, ch)| {
+        let kind = PAIRS
+            .iter()
+            .position(|&(left, right)| ch == left || ch == right)?;
+        if ch == PAIRS[kind].0 {
+            open[kind].push(at + ch.len_utf8());
+            return None;
         }
-        Some(at + open.len_utf8()..to)
+        open[kind].pop().map(|from| from..at)
     });
     // The same mark opens and closes, so pair marks up from the line start.
     let line = text[..start].rfind('\n').map_or(0, |at| at + 1);
@@ -226,9 +207,10 @@ pub(crate) fn enclosed(text: &str, start: usize, end: usize) -> Option<Range<usi
         marks
             .chunks_exact(2)
             .map(|pair| pair[0] + 1..pair[1])
-            .find(|inside| inside.start <= start && end <= inside.end && *inside != (start..end))
+            .find(covers)
     });
     brackets
+        .filter(covers)
         .chain(quotes)
         .min_by_key(|inside| inside.end - inside.start)
 }

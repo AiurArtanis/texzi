@@ -91,6 +91,67 @@ fn line_operations_keep_each_separator_where_it_was() {
     assert_eq!(edited("**b**\n*c", trim("*", true, false)), "b**\nc");
 }
 
+fn numbered(start: i64, digits: usize, separator: &str) -> Compose {
+    Compose::Number(Number {
+        start,
+        step: 1,
+        digits,
+        separator: text(separator),
+        skip_blank: true,
+        strip: true,
+    })
+}
+
+#[test]
+fn numbering_again_replaces_every_label_it_can_write() {
+    for (start, digits, separator, raw, expected) in [
+        (-1, 2, ". ", "item", "-01. item"),
+        (1, 2, ": ", "item", "01: item"),
+        (1, 2, " 号：", "甲\r\n\n乙\n", "01 号：甲\r\n\n02 号：乙\n"),
+        (-1, 1, ". ", "a\r\nb\nc", "-1. a\r\n0. b\n1. c"),
+        (9, 2, "-", "a\r\n  b", "09-a\r\n10-  b"),
+        // Separators that no number can be told apart from.
+        (1, 2, "", "a\r\n7\nc", "01a\r\n027\n03c"),
+        (1, 1, "00", "a\r\n42", "100a\r\n20042"),
+        (1, 1, "0: ", "a\n12: b", "10: a\n20: 12: b"),
+    ] {
+        let number = |start| numbered(start, digits, separator);
+        assert_eq!(edited(raw, number(start)), expected, "{separator:?}");
+        assert_eq!(edited(expected, number(start)), expected, "{separator:?}");
+        let own = !separator.is_empty() && !separator.starts_with('0');
+        if own {
+            // Another start still finds the old labels, and `edited` checks
+            // that one undo brings their bytes back.
+            let moved = edited(expected, number(start + 5));
+            assert_eq!(moved, edited(raw, number(start + 5)), "{separator:?}");
+        }
+    }
+    assert_eq!(
+        edited("  -01. a\r\n2) b\n3、c", numbered(5, 1, ": ")),
+        "5: a\r\n6: b\n7: c"
+    );
+    let mut kept = numbered(1, 2, ": ");
+    let Compose::Number(options) = &mut kept else {
+        unreachable!()
+    };
+    options.strip = false;
+    assert_eq!(edited("01: a\r\n1. b", kept), "01: 01: a\r\n02: 1. b");
+}
+
+#[test]
+fn numbering_keeps_digits_that_belong_to_the_text() {
+    for (separator, raw, expected) in [
+        (". ", "2024\r\n3.14 x\n-5", "7. 2024\r\n8. 3.14 x\n9. -5"),
+        (":", "12:30 x\r\n42", "7:12:30 x\r\n8:42"),
+        ("-", "2024-01-01\n-", "7-2024-01-01\n8--"),
+        ("", "2024\r\n100", "72024\r\n8100"),
+        ("0", "2024\r\n100", "702024\r\n80100"),
+    ] {
+        assert_eq!(edited(raw, numbered(7, 1, separator)), expected);
+        assert_eq!(edited(expected, numbered(7, 1, separator)), expected);
+    }
+}
+
 #[test]
 fn tabs_columns_and_selection_scope_use_display_and_grapheme_columns() {
     let tabs = |to_spaces| Compose::Tabs {

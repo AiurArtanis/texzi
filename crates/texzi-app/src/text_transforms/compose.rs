@@ -226,7 +226,11 @@ impl Plan {
                         options.digits,
                         options.separator
                     );
-                    let old = if options.strip { numbering(&text) } else { 0 };
+                    let old = if options.strip {
+                        numbering(&text, &label, &options.separator)
+                    } else {
+                        0
+                    };
                     let kept = BulkPart::Original(line.start + old..line.end);
                     plan.plan_replacement(line, [BulkPart::Literal(&label), kept])
                 })?,
@@ -765,16 +769,39 @@ fn regex_error(error: VisitError<Error>) -> Error {
     }
 }
 
-/// Length of a leading `1. `, `2)` or `3、`, including its indentation.
-fn numbering(text: &str) -> usize {
-    let number = text.trim_start_matches(horizontal_space);
-    let mark = number.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    match mark.strip_prefix(['.', ')', '、']) {
-        Some(rest) if mark.len() < number.len() => {
-            text.len() - rest.trim_start_matches(horizontal_space).len()
-        }
-        _ => 0,
+/// Length of the number that already starts the line, including its
+/// indentation: the label about to be written, any number before the current
+/// separator, or a common `1. `, `2)` or `3、`.
+fn numbering(text: &str, label: &str, separator: &str) -> usize {
+    // Replacing a label with itself can never lose text, so this also covers
+    // separators that cannot be told apart from the number.
+    if text.starts_with(label) {
+        return label.len();
     }
+    let number = text.trim_start_matches(horizontal_space);
+    let digits = number.strip_prefix('-').unwrap_or(number);
+    let mark = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if mark.len() == digits.len() {
+        return 0;
+    }
+    let after = |separator: &str| {
+        let rest = mark.strip_prefix(separator)?;
+        // One mark between digits, as in `3.14`, `12:30` or `2024-01-01`,
+        // belongs to the text.
+        let joined = separator.chars().count() == 1
+            && !matches!(separator, ")" | "、")
+            && rest.starts_with(|ch: char| ch.is_ascii_digit());
+        (!joined).then_some(rest)
+    };
+    // Digits of the separator would be taken from the number in front of it.
+    let own = !separator.is_empty() && !separator.starts_with(|ch: char| ch.is_ascii_digit());
+    let rest = own.then(|| after(separator)).flatten().or_else(|| {
+        [".", ")", "、"]
+            .into_iter()
+            .find_map(after)
+            .map(|rest| rest.trim_start_matches(horizontal_space))
+    });
+    rest.map_or(0, |rest| text.len() - rest.len())
 }
 
 /// Changes the letters of one selection without touching its line breaks.

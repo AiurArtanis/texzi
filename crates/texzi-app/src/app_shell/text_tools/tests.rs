@@ -259,6 +259,58 @@ fn rich_selection_tools_stay_in_the_block() {
 }
 
 #[test]
+fn rich_enclosing_pairs_count_the_brackets_inside_the_selection() {
+    // Selects from one mark to the other, in that direction.
+    fn select(fixture: &mut Fixture, anchor: &'static str, head: &'static str) {
+        fixture.with(move |_, doc| {
+            let state = doc.gate.session().state();
+            let text = state.doc().child(0).text_content();
+            let at = |mark: &str| 1 + text[..text.find(mark).unwrap()].encode_utf16().count();
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::create(
+                state.doc(),
+                at(anchor),
+                Some(at(head)),
+            ));
+            doc.gate.session().dispatch(tr).unwrap();
+        });
+    }
+    fn selected(fixture: &mut Fixture) -> (usize, usize, String) {
+        fixture.with(|_, doc| {
+            let state = doc.gate.session().state();
+            let (anchor, head) = (state.selection().anchor(), state.selection().head());
+            let units: Vec<u16> = state.doc().child(0).text_content().encode_utf16().collect();
+            let range = anchor.min(head) - 1..anchor.max(head) - 1;
+            (anchor, head, String::from_utf16(&units[range]).unwrap())
+        })
+    }
+    for (raw, anchor, head) in [
+        ("(a) (b)\n", ")", "b"),
+        ("(a) (b)\n", "b", ")"),
+        ("（🙂甲）（乙👩🏽‍💻）\n", "👩", "甲"),
+    ] {
+        let mut fixture = Fixture::new(raw, "notes.md", true);
+        select(&mut fixture, anchor, head);
+        let before = selected(&mut fixture);
+        assert!(!fixture.run("texzi.selection.brackets").is_empty());
+        assert_eq!(selected(&mut fixture), before);
+        assert_eq!(fixture.text(), raw);
+    }
+    let raw = "【（🙂（甲）（**乙**）👩🏽‍💻）】\n";
+    let mut fixture = Fixture::new(raw, "notes.md", true);
+    select(&mut fixture, "乙", "甲");
+    for expected in ["🙂（甲）（乙）👩🏽‍💻", "（🙂（甲）（乙）👩🏽‍💻）"]
+    {
+        assert_eq!(fixture.run("texzi.selection.brackets"), "");
+        assert_eq!(selected(&mut fixture).2, expected);
+    }
+    let before = selected(&mut fixture);
+    assert!(!fixture.run("texzi.selection.brackets").is_empty());
+    assert_eq!(selected(&mut fixture), before);
+    assert_eq!(fixture.text(), raw);
+}
+
+#[test]
 fn rich_block_styles_change_one_block_and_undo_together() {
     let mut fixture = Fixture::new(RICH, "notes.md", true);
     for (id, block) in [
