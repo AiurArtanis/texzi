@@ -65,6 +65,7 @@ mod table_header_fill_tests;
 mod table_hud;
 pub(crate) mod taskbar;
 mod templates;
+mod text_tools;
 mod text_transform_panel;
 mod title_menu;
 mod toolbox;
@@ -1697,7 +1698,7 @@ impl Shell {
         let preferred = if window_metrics::sidebar_is_drawer(width) {
             window_metrics::DEFAULT_SIDEBAR_WIDTH
         } else {
-            let effective = window_metrics::sidebar_width(width, self.sidebar_preference(), false);
+            let effective = self.effective_sidebar_width(width, false);
             if self.inline_sidebar_open() {
                 effective.max(TITLE_MIN_INLINE_WORKSPACE)
             } else {
@@ -1751,13 +1752,12 @@ impl Shell {
         self.toolbox_visible() && self.panel.get() != "folder"
     }
 
-    fn sidebar_preference(&self) -> f32 {
+    /// The visible width of Explorer or the toolbox, each by its own choice.
+    fn effective_sidebar_width(&self, client: f32, drawer: bool) -> f32 {
         if self.toolbox_sidebar_active() {
-            self.toolbox_width
-                .get()
-                .unwrap_or_else(|| self.sidebar_width.get())
+            window_metrics::toolbox_width(client, self.toolbox_width.get(), drawer)
         } else {
-            self.sidebar_width.get()
+            window_metrics::sidebar_width(client, self.sidebar_width.get(), drawer)
         }
     }
 
@@ -2104,6 +2104,11 @@ impl Shell {
         }
         if id == text_transform_panel::COMMAND {
             return text_transform_panel::command_block_reason(self);
+        }
+        if text_tools::handles(id) {
+            let tool = crate::toolbox_catalog::tool_by_id(id)?;
+            let context = text_tools::Context::read_for(self, std::slice::from_ref(tool));
+            return text_tools::block(tool, &context).map(|block| block.reason);
         }
         if id == crate::native_menu::OUTLINE_COMMAND && !outline_panel::command_available(self) {
             return Some(crate::i18n::text("shell.openRichMarkdownOrADocumentFirst").into());
@@ -4180,6 +4185,16 @@ impl Shell {
             self.markdown_command(id);
             return;
         }
+        if text_tools::handles(id) {
+            text_tools::run(self, id);
+            return;
+        }
+        if id == text_tools::PASTE_PLAIN
+            && let Some(doc) = self.current().filter(|doc| doc.displayed_rich())
+        {
+            text_tools::paste_plain(self, doc);
+            return;
+        }
         match id {
             "texzi.find.inFolder" => {
                 self.toolbox_open.set(false);
@@ -4687,6 +4702,7 @@ pub(crate) fn supported(id: &str) -> bool {
     find_panel::Toggle::command(id).is_some()
         || crate::rich_commands::handles(id)
         || source_command(id).is_some()
+        || text_tools::handles(id)
         || matches!(
             id,
             "texzi.compare.open" | "texzi.find.openResultsAsDocument"
@@ -4751,6 +4767,7 @@ fn document_action(id: &str) -> bool {
     find_panel::Toggle::command(id).is_some()
         || source_command(id).is_some()
         || crate::rich_commands::handles(id)
+        || text_tools::handles(id)
         || matches!(
             id,
             "texzi.file.save"
@@ -5017,7 +5034,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         }
         window_metrics::responsive_client_width().and_then(|client| {
             let client = client / window_metrics::ui_scale(&s.settings);
-            let side = window_metrics::sidebar_width(client, s.sidebar_preference(), false);
+            let side = s.effective_sidebar_width(client, false);
             // Both group margins, the paper border and a rounding allowance.
             let width = client - metric("rail") - side - 2.0 * (4.0 + shell_border().0);
             (width - 4.0 >= 600.0).then_some(width)
@@ -6567,18 +6584,15 @@ fn file_sidebar_with_top(
         let shell = s.clone();
         move || shell.toolbox_sidebar_active()
     });
-    let layout = s.clone();
-    let max_width = move || {
-        let width = layout.content_width() - if compact { metric("rail") } else { 0.0 };
-        window_metrics::sidebar_width(width, f32::INFINITY, compact)
-    };
-    let layout_max = max_width.clone();
-    let preference = computed({
+    let client = computed({
         let shell = s.clone();
-        move || shell.sidebar_preference()
+        move || shell.content_width() - if compact { metric("rail") } else { 0.0 }
     });
-    let visible_width = move || preference.get().min(layout_max());
-    let drag_start_width = visible_width.clone();
+    let visible = computed({
+        let shell = s.clone();
+        move || shell.effective_sidebar_width(client.get(), compact)
+    });
+    let visible_width = move || visible.get();
     let open = fullscreen_zen::visible_fraction(&s, fullscreen_zen::Chrome::Sidebar);
     let sidebar = fullscreen_zen::animate_chrome(view(), &s, fullscreen_zen::Chrome::Sidebar)
         .element_ref(&s.sidebar_host)
@@ -6703,18 +6717,24 @@ fn file_sidebar_with_top(
                 crate::i18n::text("shell.resizeExplorer")
             };
             let start = stored(0.0_f32);
-            let visible = drag_start_width.clone();
-            let limit = max_width.clone();
+            let limit = move || {
+                let client = client.get_untracked();
+                if toolbox {
+                    window_metrics::toolbox_width(client, Some(f32::INFINITY), compact)
+                } else {
+                    window_metrics::sidebar_width(client, f32::INFINITY, compact)
+                }
+            };
             nsh_base::resize_handle()
                 .edge(nsh_base::HandleEdge::Trailing)
                 .accessibility_label(label)
                 .on_drag_start(move || {
-                    start.replace(visible());
+                    start.replace(visible.get_untracked());
                 })
                 .on_drag_move(move |offset: &Points| {
                     let limit = limit();
                     let next = (start.get() + offset.0).clamp(minimum.min(limit), limit);
-                    if next != preference.get_untracked().min(limit) {
+                    if next != visible.get_untracked() {
                         if toolbox {
                             toolbox_width.set(Some(next));
                         } else {
@@ -8515,18 +8535,15 @@ fn palette_commands(
     registry: &[crate::native_menu::Command],
     query: &str,
     spotlight: bool,
+    tools: Memo<text_tools::Context>,
 ) -> Vec<nsh_base::CommandItem> {
     let matched: Vec<_> = registry
         .iter()
         .filter(|command| supported(&command.id))
         .filter_map(|command| {
-            let keys = command.keys.join(" / ");
-            (query.is_empty()
-                || [&command.name, &command.id, &command.group, &keys]
-                    .into_iter()
-                    .chain(&command.keywords)
-                    .any(|text| text.to_lowercase().contains(query)))
-            .then_some((command, keys))
+            command
+                .matches(query)
+                .then(|| (command, command.keys.join(" / ")))
         })
         .collect();
     let rich_ids: Vec<_> = matched
@@ -8552,7 +8569,12 @@ fn palette_commands(
                 .as_ref()
                 .and_then(|results| results.get(command.id.as_str()))
                 .map_or_else(
-                    || shell.blocked(&command.id),
+                    || match crate::toolbox_catalog::tool_by_id(&command.id) {
+                        Some(tool) if text_tools::handles(tool.id) => tools
+                            .with(|context| text_tools::block(tool, context))
+                            .map(|block| block.reason),
+                        _ => shell.blocked(&command.id),
+                    },
                     |result| result.as_ref().err().cloned(),
                 );
             let label = reason.as_ref().map_or_else(

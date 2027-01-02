@@ -20,6 +20,11 @@ pub(crate) fn command_icon(id: &str) -> Option<&'static str> {
         .map(|i| items[i].1)
 }
 
+#[cfg(test)]
+pub(crate) fn exists(icon: &str) -> bool {
+    catalog::ASSETS.iter().any(|(name, _, _)| *name == icon)
+}
+
 pub(super) fn configure(
     tokens: &mut nsh_core::element::Tokens,
     palette: crate::origami::PaletteId,
@@ -102,6 +107,17 @@ enum Ink {
 /// Use the selected edition's tracks, keeping strokes on the button's own ink.
 pub(crate) fn control_glyph(id: &str, size: f32) -> Svg {
     icon(id, size, Ink::Control, || false)
+}
+
+/// The icon all heading levels share, in the ink of `level`. That is the label
+/// ink, which stays readable at this size on plain, tinted and selected rows.
+/// High contrast keeps the ink of the row.
+pub(crate) fn heading_glyph(level: u8, size: f32) -> Svg {
+    let (_, ink) = crate::origami::heading_tokens(level);
+    control_glyph("heading", size).style_when(
+        || tokens().number("workbench-high-contrast") != Some(1.0),
+        move |style| style.text_color(move || current_color(ink)),
+    )
 }
 
 pub(crate) fn glyph(id: &str, size: f32) -> Svg {
@@ -469,7 +485,7 @@ mod tests {
 
     #[test]
     fn palette_commands_resolve_native_art() {
-        assert_eq!(commands::COMMANDS.len(), 95);
+        assert_eq!(commands::COMMANDS.len(), 112);
         assert_eq!(command_icon("texzi.blitz.collect"), None);
         for &(command, icon) in commands::COMMANDS {
             assert_eq!(command_icon(command), Some(icon));
@@ -485,7 +501,7 @@ mod tests {
 
     #[test]
     fn all_origami_assets_draw_with_the_native_svg_renderer() {
-        assert_eq!(catalog::ASSETS.len(), 148);
+        assert_eq!(catalog::ASSETS.len(), 160);
         assert!(catalog::ASSETS.windows(2).all(|ids| ids[0].0 < ids[1].0));
         for (name, outline, duotone) in catalog::ASSETS {
             for asset in [outline, duotone] {

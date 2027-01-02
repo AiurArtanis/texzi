@@ -1878,7 +1878,7 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
             .map(|width| {
                 width.clamp(
                     super::window_metrics::MIN_TOOLBOX_WIDTH,
-                    super::window_metrics::MAX_SIDEBAR_WIDTH,
+                    super::window_metrics::MAX_TOOLBOX_WIDTH,
                 )
             }),
     );

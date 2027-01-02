@@ -1,18 +1,31 @@
 //! Bind per-window effects so a settings commit retires the previous keymap
 //! together with its callbacks. Native F11 is handled by the application menu.
 use super::*;
-use crate::shortcuts::{FIND, GROUPS, MODE, RICH, SOURCE, Shortcuts, defaults};
+use crate::shortcuts::{FIND, GROUPS, MODE, RICH, SOURCE, Shortcuts, body_tool, defaults};
+use crate::toolbox_catalog::View;
+
+/// The view that owns the key also decides whether the rich editor must give
+/// up its own binding for the same command.
+fn works_in(id: &str, rich: bool) -> bool {
+    body_tool(id).is_none_or(|tool| match tool.view {
+        View::Plain => !rich,
+        View::Rich => rich,
+        View::Leaf | View::Semantic | View::Any => true,
+    })
+}
 
 pub(super) fn rich_keys(table: &Shortcuts) -> Vec<SharedString> {
     let mut keys = crate::native_menu::application_shortcuts();
     keys.push("mod+e".into());
     for (&id, strokes) in &table.0 {
-        if id != "texzi.selection.line"
-            && FIND.iter().chain(SOURCE).any(|&(_, command)| id == command)
-        {
+        let source = SOURCE.iter().any(|&(_, command)| id == command);
+        if FIND.iter().any(|&(_, command)| id == command) || (source && !works_in(id, true)) {
             continue;
         }
-        if RICH.iter().any(|&(_, command)| id == command) && defaults()[id] == *strokes {
+        if id != "texzi.selection.line"
+            && (source || RICH.iter().any(|&(_, command)| id == command))
+            && defaults()[id] == *strokes
+        {
             continue;
         }
         keys.extend(strokes.iter().cloned().map(Into::into));
@@ -30,11 +43,14 @@ pub(super) fn retired_editor_keys(table: &Shortcuts) -> Vec<SharedString> {
         .collect()
 }
 
-fn accepts_source_key(shell: &Shell, id: &str) -> bool {
-    if id == "texzi.selection.line" && shell.current().is_some_and(|d| d.displayed_rich()) {
-        return !shell.settings_active() && shell.markdown_body_accepts_mode_key();
+fn accepts_body_key(shell: &Shell, id: &str) -> bool {
+    if shell.current().is_some_and(|d| d.displayed_rich()) {
+        return works_in(id, true)
+            && !shell.settings_active()
+            && shell.markdown_body_accepts_mode_key();
     }
-    !shell.settings_active()
+    works_in(id, false)
+        && !shell.settings_active()
         && !shell.modal.get()
         && shell.panel.with(String::is_empty)
         && shell.open_title_menu.with(Option::is_none)
@@ -96,12 +112,14 @@ pub(super) fn install(shell: &Rc<Shell>) {
                 let source = SOURCE.iter().any(|&(_, owner)| owner == id);
                 let transfer = id == "texzi.selection.line"
                     && target.current().is_some_and(|doc| doc.displayed_rich());
+                // A command with a rich owner keeps that owner's checks.
+                let source = source || (!rich && body_tool(id).is_some());
                 if (rich || source || id == MODE) != body_only
                     || ((rich || source) && !changed && !transfer)
                 {
                     continue;
                 }
-                if source && !accepts_source_key(&target, id) {
+                if source && !accepts_body_key(&target, id) {
                     continue;
                 }
                 if (rich || id == MODE)
@@ -127,7 +145,7 @@ pub(super) fn install(shell: &Rc<Shell>) {
                         } else if (id != "texzi.navigation.spotlight"
                             || run.open_title_menu.with(Option::is_none))
                             && (!(rich || id == MODE) || run.markdown_body_accepts_mode_key())
-                            && (!source || accepts_source_key(&run, id))
+                            && (!source || accepts_body_key(&run, id))
                         {
                             run.run(id);
                         }

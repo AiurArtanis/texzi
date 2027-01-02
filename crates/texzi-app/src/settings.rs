@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(crate) mod portable;
+pub(crate) mod toolbox;
 
 pub const ICON_EDITION: &str = "appearance.iconEdition";
 pub const UI_LANGUAGE: &str = "appearance.uiLanguage";
@@ -1792,18 +1793,23 @@ impl Settings {
         before: &crate::shortcuts::Shortcuts,
         next: &crate::shortcuts::Shortcuts,
     ) -> bool {
-        match self.write_settings(|data| {
+        self.commit(|data| {
             if crate::shortcuts::Shortcuts::read(data) != *before {
                 return Err(io::Error::other(crate::i18n::text("shortcuts.stale")));
             }
-            data["appShortcuts"] = next.overrides();
+            next.write(data);
             if crate::shortcuts::Shortcuts::read(data) != *next {
                 return Err(io::Error::other(crate::i18n::text(
                     "shortcuts.invalidBinding",
                 )));
             }
             Ok(())
-        }) {
+        })
+    }
+
+    /// Publishes the saved value or the reason it could not be saved.
+    fn commit(&self, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> bool {
+        match self.write_settings(edit) {
             Ok(data) => {
                 self.data.set(data);
                 self.error.set(None);

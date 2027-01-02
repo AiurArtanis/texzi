@@ -66,6 +66,18 @@ pub(crate) enum Operation {
     Deduplicate(DedupOptions),
     Whitespace(WhitespaceOperation),
     Regex(RegexOptions),
+    Compose(Compose),
+}
+
+impl Operation {
+    /// These rewrite the selected characters. The others cover whole lines.
+    pub(crate) fn exact(&self) -> bool {
+        match self {
+            Self::Regex(_) => true,
+            Self::Compose(compose) => compose.exact(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,9 +111,12 @@ pub(crate) struct Preview {
 pub(crate) enum Error {
     Format(&'static str, usize, usize),
     FormatLimit,
+    /// The matches touch more separate places than one plan may hold.
+    PlanLimit,
     EmptySelection,
     InvalidSelection,
     EmptyPattern,
+    EmptySeparator,
     Regex(RegexError),
     Document(texzi_document::Error),
 }
@@ -114,9 +129,11 @@ impl fmt::Display for Error {
                 &[("format", name), ("line", line), ("column", column)],
             )),
             Self::FormatLimit => f.write_str(crate::i18n::text("transform.formatLimit")),
+            Self::PlanLimit => f.write_str(crate::i18n::text("transform.planLimit")),
             Self::EmptySelection => f.write_str(crate::i18n::text("transform.empty")),
             Self::InvalidSelection => f.write_str(crate::i18n::text("transform.invalidSelection")),
             Self::EmptyPattern => f.write_str(crate::i18n::text("transform.emptyPattern")),
+            Self::EmptySeparator => f.write_str(crate::i18n::text("transform.emptySeparator")),
             Self::Regex(error) => error.fmt(f),
             Self::Document(texzi_document::Error::Cancelled) => {
                 f.write_str(crate::i18n::text("transform.cancel"))
@@ -155,10 +172,24 @@ pub(crate) fn resolved_ranges(
     }) {
         return Err(Error::InvalidSelection);
     }
+    if matches!(operation, Operation::Compose(Compose::Insert(_))) {
+        // Carets are targets too, so keep the empty ranges the scope drops.
+        return Ok(selections.clone());
+    }
     if spans.is_empty() {
         return Err(Error::EmptySelection);
     }
-    if matches!(operation, Operation::Regex(_)) {
+    if matches!(operation, Operation::Compose(Compose::Wrap { .. })) {
+        // Touching selections are wrapped one by one, so they must not merge.
+        let mut ranges: Vec<_> = selections
+            .iter()
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .collect();
+        ranges.sort_by_key(|range| range.start);
+        return Ok(ranges);
+    }
+    if operation.exact() {
         return Ok(spans.to_vec());
     }
     let mut result: Vec<Range<usize>> = Vec::with_capacity(spans.len());
@@ -193,13 +224,17 @@ pub(crate) fn preview(
         plan.format_document(format)?;
     } else if let Operation::Regex(options) = operation {
         plan.regex(&scope, &ranges, &options)?;
+    } else if let Operation::Compose(compose) = operation {
+        plan.compose(&ranges, &compose)?;
     } else {
         for range in ranges.iter().filter(|range| !range.is_empty()) {
             match operation {
                 Operation::Sort(options) => plan.sort(range, options)?,
                 Operation::Deduplicate(options) => plan.deduplicate(range, options)?,
                 Operation::Whitespace(options) => plan.whitespace(range, options)?,
-                Operation::Regex(_) | Operation::Format(_) => unreachable!(),
+                Operation::Regex(_) | Operation::Format(_) | Operation::Compose(_) => {
+                    unreachable!()
+                }
             }
         }
     }
@@ -451,7 +486,7 @@ impl Plan {
         let body = self.body.clone();
         let mut previous = None;
         let mut seen = HashSet::new();
-        self.delete_lines(range, |line| {
+        self.delete_lines(range, |_, line| {
             let text = contents(&body, line);
             let key = if options.ignore_surrounding_whitespace {
                 match text {
@@ -494,7 +529,7 @@ impl Plan {
             return Ok(());
         }
         let mut previous_blank = false;
-        self.delete_lines(range, |line| {
+        self.delete_lines(range, |_, line| {
             let blank = body.source().byte_slice(line).chars().all(horizontal_space);
             let in_run = std::mem::replace(&mut previous_blank, blank);
             blank && (operation == WhitespaceOperation::RemoveBlankLines || in_run)
@@ -504,7 +539,7 @@ impl Plan {
     fn delete_lines(
         &mut self,
         scope: &Range<usize>,
-        mut delete: impl FnMut(Range<usize>) -> bool,
+        mut delete: impl FnMut(usize, Range<usize>) -> bool,
     ) -> Result<(), Error> {
         let body = self.body.clone();
         let mut pending: Option<Range<usize>> = None;
@@ -513,7 +548,7 @@ impl Plan {
             check(&self.cancel)?;
             let full = line_bytes(&body, index);
             let content = line_text(&body, index);
-            if delete(content.clone()) {
+            if delete(index, content.clone()) {
                 self.row(index, content.clone(), None, index);
                 self.stats.deleted_lines += 1;
                 last_terminated = content.end < full.end;
@@ -777,4 +812,6 @@ fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {
 #[cfg(test)]
 mod tests;
 
+mod compose;
 pub(crate) mod formatter;
+pub(crate) use compose::{Case, Compose, Extract, Filter, Normal, Number, SortItems, convert_case};

@@ -14,6 +14,7 @@
 | toml_edit 0.22.27、roxmltree 0.21.2 | `text_transforms/formatter.rs` 的格式化，XML 还用于 SVG、图标及 MSIX 元数据 | 注释、编码、命名空间和外部资源拒绝 |
 | serde_json 1.0.154、serde 1.0.229（Windows，derive、rc） | 设置、会话及消息序列化 | 旧记录缺字段、读取失败、恢复草稿 |
 | unicode-segmentation 1.13.3 | 光标与选区的字素边界 | 组合字、ZWJ、非 BMP 和 CRLF |
+| icu_normalizer 2.4.0（compiled_data） | `text_transforms/compose.rs` 的 Unicode 规范化 | 组合字、兼容字符及内置数据的 Unicode 版本 |
 | globset 0.4.21（Windows） | `quick_open/discovery.rs` 的路径过滤 | 目录、大小写、排除规则 |
 | unicode-properties 0.1.5、unicode-script 0.5.9（Windows） | 字符分类、标签与字数统计 | 混合脚本、标点及空白 |
 | proc-macro2 1.0.107、syn 2.0.119（Windows） | 应用普通声明启用 span-locations、full、parsing、visit。未找到应用直接调用，保留待核 | 单独验证移除及特性合并。构建图另有 syn 3.0.10 |
@@ -75,7 +76,7 @@
 
 | 名称与来源 | 使用与分发 | 身份及复核 |
 |---|---|---|
-| [Origami Icon](../crates/texzi-app/assets/origami-icons/README.md) | Windows 内建图标，MIT | 保留原批次 `50e3bf0` 和后续 `ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe` 的适用范围。按[导入脚本](../scripts/import-origami-icons.mjs)检查 Git、许可、线型、动效及映射 |
+| [Origami Icon](../crates/texzi-app/assets/origami-icons/README.md) | Windows 内建图标，MIT | 保留原批次 `50e3bf0` 和后续 `4327162e94d995c12ae09b992193f1c7a65dc408` 的适用范围。按[导入脚本](../scripts/import-origami-icons.mjs)检查 Git、许可、线型、动效及映射 |
 | [Satin Z 1.0](../crates/texzi-app/assets/README.md)、主题与徽标 | 应用 ICO、origami-tokens.json、v050-palettes.json、主题 RGBA 内建 | 交付图源及 ICO 摘要见资源说明。项目设计素材，独立再分发授权待核。图标和主题数据摘要见 `inputs` |
 | [Emoji Mart v5](../vendor/quiet-core/LICENSE-Emoji-Mart) | Quiet 输入、HTML 粘贴与表情检索共用 `vendor/quiet-core/src/emoji.tsv` | MIT，许可 blob `a82512e9801fc52264be325de678c6cf692a6abc` 见 NOTICE。[只读数据声明](../vendor/quiet-core/TEXZI-PATCH.md)与表内容分开跟踪，核名字、标识符和顺序 |
 | [KaTeX 字体](../vendor/nsh-base/fonts/katex.LICENSE.txt) | 仓内 zstd 字体包，许可随分发材料携带 | SIL OFL 1.1，包摘要见 `inputs`。实际嵌入另查字体加载路径 |

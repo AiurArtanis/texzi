@@ -2,6 +2,13 @@
 
 按 Texzi 版本倒序。每条记录保留日期、变更前后身份、选择原因、影响面、核验和回退。每次筹备版本先按[复核流程](README.md)检查上游，再决定是否改锁。
 
+## 0.8.0 开发 · 2026-12-30
+
+- [#270](https://github.com/AiurArtanis/texzi/issues/270) 的 Unicode 规范化命令由应用直接使用 icu_normalizer 2.4.0，只开 `compiled_data`。该包原经 URL 解析的 idna 链传递进入，版本、来源和锁包数不变，生产依赖图仅多一条直接边。
+- 用 `cargo test --locked -p texzi-app --bin texzi-app text_transforms::compose` 核组合字、兼容字符和混合行尾，再执行 `python dependencies/generate.py --check`。回退时一并撤回命令、声明和本条登记，重新生成清单。
+
+- 同一事项在 [nsh-base 补丁](../vendor/nsh-base/TEXZI-PATCH.md)的命令面板增加 `QueryCaret` 事件，用户点击搜索框或移动其光标时，应用收回结果行对右方向键的占用。只改源码树摘要，锁文件和生产依赖图不变。用 `cargo test --locked -p texzi-app --bin texzi-app toolbox_commands` 核验，回退时一并撤回事件、监听和用例。
+
 ## 0.7.5 开发 · 2026-12-29
 
 - [#316](https://github.com/AiurArtanis/texzi/issues/316) 沿用 0.7.4 的 limu、limu-scene 0.2.2，修订 `62dec0109df66aa43c5c6ff23c31d83bb3fa8166`。可选 `mermaid-offline` 为六类图增加解析、布局预算与静态 SVG 校验，正式预览仍限流程、时序和思维导图。锁文件和生产依赖图不变。

@@ -78,6 +78,7 @@ impl NativeView {
         if !receipt.changed {
             return;
         }
+        self.owner.edit_trail.borrow_mut().record(receipt);
         self.owner.search_scopes.borrow_mut().retain(|weak| {
             if let Some(scope) = weak.upgrade() {
                 scope.borrow_mut().advance(receipt);

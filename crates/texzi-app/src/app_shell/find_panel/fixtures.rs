@@ -152,6 +152,23 @@ pub(crate) fn replace_source(view: &NativeView, query: &str, to: &str) -> Result
 }
 
 #[test]
+fn copying_matches_keeps_their_spelling_and_takes_each_matching_line_once() {
+    let runtime = nsh_core::element::Runtime::default();
+    let _enter = runtime.enter();
+    let view = NativeView::fixture("ab ab\r\nx\nlast ab");
+    let (snapshot, _) = view.search_snapshot().unwrap();
+    let copy = |query, lines| {
+        scan(&view, None, query, None)
+            .unwrap()
+            .copy(&snapshot, lines, &AtomicBool::new(false))
+    };
+    assert_eq!(copy("ab", false), Ok(("ab\r\nab\r\nab".into(), 3)));
+    assert_eq!(copy("ab", true), Ok(("ab ab\r\nlast ab".into(), 2)));
+    assert_eq!(copy("b\nx", false), Ok(("b\r\nx".into(), 1)));
+    assert!(copy("missing", true).is_err());
+}
+
+#[test]
 fn frozen_selections_move_across_bulk_and_sibling_undo() {
     let runtime = nsh_core::element::Runtime::default();
     let _enter = runtime.enter();

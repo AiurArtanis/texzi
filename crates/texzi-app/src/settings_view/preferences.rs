@@ -141,19 +141,24 @@ fn preview(settings: Rc<settings::Settings>, state: Rc<SettingsView>, data: Rc<P
     } else {
         "prefs.preview"
     })));
-    if data.changes.is_empty() {
+    let waits = !data.cleared.is_empty() || !data.waiting.is_empty();
+    if !data.changes_anything() {
         panel = panel.child(text(i18n::text("prefs.noChanges")))
+    } else if data.changes.is_empty() && !waits {
+        panel = panel.child(text(i18n::text("prefs.recordOnly")))
     }
     let commands = native_menu::commands();
+    let name = |id: &str| {
+        commands
+            .iter()
+            .find(|item| item.id == id)
+            .map_or_else(|| id.to_owned(), |item| item.name.clone())
+    };
     for &(id, ref old, ref new) in &data.changes {
         let name = if settings::ENABLED.contains(&id) {
             setting_name(id).to_owned()
         } else {
-            commands
-                .iter()
-                .find(|item| item.id == id)
-                .map(|item| item.name.clone())
-                .unwrap_or_else(|| id.to_owned())
+            name(id)
         };
         panel = panel.child(
             text(format!(
@@ -163,6 +168,29 @@ fn preview(settings: Rc<settings::Settings>, state: Rc<SettingsView>, data: Rc<P
             ))
             .text_size(px(font_size("meta"))),
         );
+    }
+    for (label, items) in [
+        ("prefs.waitingCleared", &data.cleared),
+        ("prefs.waitingAdded", &data.waiting),
+    ] {
+        if !items.is_empty() {
+            panel = panel.child(text(i18n::text(label)));
+            for (id, key, saved) in items {
+                let key = native_menu::shortcut_label(key);
+                let item = if *saved {
+                    format!("{} · {key}", name(id))
+                } else {
+                    i18n::format(
+                        "prefs.waitingDefault",
+                        &[("name", &name(id)), ("key", &key)],
+                    )
+                };
+                panel = panel.child(
+                    text(item.escape_debug().take(120).collect::<String>())
+                        .text_size(px(font_size("meta"))),
+                );
+            }
+        }
     }
     for (label, items) in [
         ("prefs.skipped", &data.skipped),
@@ -179,7 +207,7 @@ fn preview(settings: Rc<settings::Settings>, state: Rc<SettingsView>, data: Rc<P
             }
         }
     }
-    if data.conflict.is_empty() && !data.changes.is_empty() {
+    if data.can_apply() {
         panel = panel.child(button("prefs.apply", move || {
             let current = status.get_untracked();
             if !matches!(current, State::Preview(active) if Rc::ptr_eq(&active, &data)) {
@@ -238,4 +266,84 @@ pub(super) fn panel(shell: &Rc<Shell>, state: Rc<SettingsView>) -> impl IntoElem
             }
             buttons.into_element()
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_shell::reading_column_tests::settle_layout;
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Size,
+        element::{Environment, Root},
+    };
+    use serde_json::json;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct RestoreProps {
+        path: String,
+    }
+
+    #[component]
+    fn RestorePreview(props: RestoreProps) -> impl IntoElement {
+        let settings = Rc::new(settings::Settings::update_fixture(props.path.into()));
+        let state = Rc::new(SettingsView::new());
+        let data = Rc::new(settings.preview_preferences(None).unwrap());
+        state.preferences.set(State::Preview(data.clone()));
+        preview(settings, state, data)
+    }
+
+    #[test]
+    fn a_backup_that_only_differs_in_a_waiting_key_can_be_restored() {
+        const OPEN: &str = "texzi.file.open";
+        const WAITING: &str = "appShortcutsUnresolved";
+        let root = std::env::temp_dir().join(format!("texzi-pref-view-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let keys = json!({"texzi.file.saveAll": ["ctrl+alt+s"]});
+        let waiting = json!({OPEN: ["ctrl+alt+s"]});
+        let data = json!({
+            "schemaVersion": 1,
+            "user": {},
+            "workspaces": {},
+            "appShortcuts": keys,
+            "previousPreferences": {
+                "format": "texzi.preferences",
+                "version": 1,
+                "settings": {},
+                "appShortcuts": {},
+                "storedShortcuts": {"appShortcuts": keys, WAITING: waiting},
+            },
+        });
+        std::fs::write(&path, data.to_string()).unwrap();
+        let window = Size::new(px(600.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_environment(Environment {
+            window,
+            ..Default::default()
+        });
+        let props = RestoreProps {
+            path: path.to_string_lossy().into_owned(),
+        };
+        core.mount_root(&Root::new::<RestorePreview>(move || props.clone()));
+        let (mut shown, mut apply) = (Vec::new(), None);
+        settle_layout(&mut core, |item| match item {
+            MountItem::Text { text, .. } => shown.push(text.visible_text().to_string()),
+            MountItem::ViewProps { id, props }
+                if props.accessibility.label.as_deref() == Some(i18n::text("prefs.apply")) =>
+            {
+                apply = Some(id)
+            }
+            _ => {}
+        });
+        let shows = |text: &str| shown.iter().any(|line| line == text);
+        assert!(shows(i18n::text("prefs.waitingAdded")), "{shown:?}");
+        assert!(shown.iter().any(|line| line.ends_with(" · Ctrl+Alt+S")));
+        assert!(!shows(i18n::text("prefs.noChanges")));
+        let apply = apply.expect("the apply button");
+        assert!(core.component_event(apply, EventKind::Press, &EventPayload::None));
+        settle_layout(&mut core, |_| {});
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved[WAITING], waiting);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

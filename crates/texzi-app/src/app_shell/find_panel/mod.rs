@@ -694,6 +694,7 @@ enum Event {
         Option<texzi_document::SourceByte>,
         bool,
     ),
+    Copied(String, usize),
     Failed(String),
 }
 fn launch(
@@ -878,6 +879,20 @@ fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
                 }
                 Err(error) => st.status.set(error),
             }
+        }
+        Event::Copied(text, count) => {
+            let write = nsh_core::element::set_clipboard(text);
+            let status = st.status;
+            s.owner.run(|| {
+                spawn(async move {
+                    let written = write.await == nsh_core::element::ClipboardWrite::Written;
+                    status.try_set(if written {
+                        crate::i18n::format("find.copied", &[("count", &count)])
+                    } else {
+                        crate::i18n::text("large.clipboardDidNotConfirmTheCopy").into()
+                    });
+                })
+            });
         }
         Event::First(_) => unreachable!(),
     }
@@ -1074,6 +1089,26 @@ pub(super) fn select_all(s: &Rc<Shell>) {
     if source_mode(s, &doc) {
         refresh(s, Intent::SelectAll, false);
     }
+}
+/// Copies every match, or every line that has one, in the view searched.
+pub(super) fn copy(s: &Rc<Shell>, lines: bool) {
+    let Some(doc) = target(s) else { return };
+    let st = &s.find_panel;
+    if st.editing() || doc.gate.busy() || st.busy.get() {
+        return;
+    }
+    let Some(index) = st.index.borrow().clone() else {
+        st.status.set(crate::i18n::text("find.pendingCopy").into());
+        return;
+    };
+    let Ok((snapshot, _)) = doc.source.search_snapshot() else {
+        return;
+    };
+    let generation = st.supersede();
+    launch(s, doc, generation, move |cancel, _| {
+        let (text, count) = index.copy(&snapshot, lines, &cancel)?;
+        Ok(Event::Copied(text, count))
+    });
 }
 pub(super) fn replace(s: &Rc<Shell>, all: bool) {
     if s.find_panel.filtered.get() {

@@ -5,7 +5,7 @@ use crate::{i18n::text as tr, tab_transfer::Token};
 use nsh_base::editor::ExternalSelections;
 use serde::{Deserialize, Serialize};
 mod model;
-use model::{Form, name_ok, today};
+use model::{Form, name_ok};
 pub(super) const PANEL: &str = "writing-templates";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -238,12 +238,12 @@ fn prepare(shell: &Shell, key: &str) -> Option<Session> {
                 return None;
             }
             let body = snap.rope.get_byte_slice(target.range.clone())?.to_string();
-            Form::parse(&body, &target.title, today())?;
+            Form::parse(&body, &target.title, crate::local_time::today())?;
             Task::Save { root, body }
         }
         _ => {
             let entry = catalog(shell).into_iter().find(|e| e.key == key)?;
-            let mut form = Form::parse(&entry.body, &target.title, today())?;
+            let mut form = Form::parse(&entry.body, &target.title, crate::local_time::today())?;
             if entry.saved.is_none() {
                 for field in &mut form.fields {
                     *field = tr(&format!("templates.{field}")).into();

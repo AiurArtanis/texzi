@@ -4,13 +4,13 @@
   "workspace": ["texzi-app@0.7.5", "texzi-document@0.0.1", "texzi-markdown@0.0.1", "texzi-search@0.0.1", "texzi-word@0.0.1"],
   "inputs": {
     ".cargo/config.toml": "ba7afbaaabc58a1f5b279c203143b869cb7fa7bb6ee91ea4cd3cbb7c6396cde9",
-    "Cargo.lock": "0ffd0aed003dde4c45497592dd490e9d2094b92ec5f75932a115aa1c1472676e",
+    "Cargo.lock": "b393453053fa1ef0e6acffb8920f1c3032dd181fbafa60531c0dcecf4a2ae58f",
     "Cargo.toml": "052cd37e93fc56e2d1f76d2b722d3ef3d002fb160edb4cb977cbdc24269e1466",
-    "crates/texzi-app/Cargo.toml": "64dd1c9e140722a3827376ebc76f2f837f8375ae5c5dd43a3bb77a3ff40fc496",
+    "crates/texzi-app/Cargo.toml": "9cfa9c9d29a69ccb1069e69a11993efdc345c387a99242194cfdb02240cfbf1c",
     "crates/texzi-app/assets/README.md": "30afbcd43d3b44f7698ccfaad214c2a112a48d57258ac8c7e55ce3de02da6dc0",
     "crates/texzi-app/assets/app.ico": "394057449ea52533a08d48040289b9c63ab2756b9e6a191e0cc91145edb5dd0f",
     "crates/texzi-app/assets/origami-icons/LICENSE": "5e34abe5381c1fa264ae2a1c5931ecd9d4d8d0e6ac163e9fd6ea7cb8d45a306b",
-    "crates/texzi-app/assets/origami-icons/README.md": "8bce29b2dd17cc66a4f0150a89e1b3d33fcddd1d8bd231691a43b03313c7f703",
+    "crates/texzi-app/assets/origami-icons/README.md": "94e34cbaeca04859b17132d39686a98211023b3109190227dfb2bcf3affb6fb0",
     "crates/texzi-app/assets/origami-tokens.json": "2d8a321e729cff4cf0e184f724fa00a644b88aa5e9dcbc8fb22f716f902bd672",
     "crates/texzi-app/assets/theme-badges/autumn-glow.rgba": "f0606a412704d8d69a5cf3833b5fffcc01233eaadce9d52390162c952a7728e9",
     "crates/texzi-app/assets/theme-badges/burgundy-amber.rgba": "459c861ecd57ca9122f27a4259d8940efa1bc5fdc0de7fd033e43f1dc289588c",
@@ -36,7 +36,7 @@
     "vendor/nsh-base/Cargo.toml": "c55f2e86308eae31ec3146e5a7497ade2ebcbe872272c14abf95aa7dae90b4bf",
     "vendor/nsh-base/LICENSE-APACHE": "ec75427ad955e3c740f22e7dc3f6db6fc5b2cc1d9135c2af91cece8dd47a2d38",
     "vendor/nsh-base/NOTICE-two-face-syntaxes.md": "afcfb536e62c5f78af45aad96498f658e8494f151ae0835440f3be5a91c2b00b",
-    "vendor/nsh-base/TEXZI-PATCH.md": "ca33cf919fc0637e123e4193ae7650e57d7594f08d27dcf7ce149209feb42070",
+    "vendor/nsh-base/TEXZI-PATCH.md": "22b2a4fa2d4d6263504e82bf79a51246354468a25ff1b66ac4d4a53b15992a28",
     "vendor/nsh-base/UPSTREAM-MANIFEST.json": "a3d2cd344e041f6a03a5ed66af1b5ac7758f4a82ea2ac1d1ca04176d0beecb98",
     "vendor/nsh-base/fonts/katex.LICENSE.txt": "9e327347eb2b3604ccc0ddc40d93be2702b9d0e22075ee43036a75f84af5a343",
     "vendor/nsh-base/fonts/katex.pack.zst": "cc869361cac9709b15db9874c1183f3b04675f8b43cbf9978a04c5b76fc2cc99",
@@ -480,8 +480,9 @@
         {"from": "icu_properties@2.4.0", "kind": "normal", "req": "^2.4.0", "default_features": false, "features": ["zerovec"]},
         {"from": "icu_provider@2.4.0", "kind": "normal", "req": "^2.4.0", "default_features": false}
     ]},
-    "icu_normalizer@2.4.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/unicode-org/icu4x", "license": "Unicode-3.0", "windows": "normal", "features": ["compiled_data"], "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599", "windows_parents": ["idna_adapter@1.2.2"], "used_by": [
-        {"from": "idna_adapter@1.2.2", "kind": "normal", "req": "^2.2", "default_features": false}
+    "icu_normalizer@2.4.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/unicode-org/icu4x", "license": "Unicode-3.0", "windows": "normal", "features": ["compiled_data"], "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599", "windows_parents": ["idna_adapter@1.2.2", "texzi-app@0.7.5"], "used_by": [
+        {"from": "idna_adapter@1.2.2", "kind": "normal", "req": "^2.2", "default_features": false},
+        {"from": "texzi-app@0.7.5", "kind": "normal", "req": "=2.4.0", "default_features": false, "features": ["compiled_data"]}
     ]},
     "icu_normalizer_data@2.4.0": {"source": "registry+https://github.com/rust-lang/crates.io-index", "repository": "https://github.com/unicode-org/icu4x", "license": "Unicode-3.0", "windows": "normal", "features": [], "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc", "windows_parents": ["icu_normalizer@2.4.0"], "used_by": [
         {"from": "icu_normalizer@2.4.0", "kind": "normal", "req": "~2.4.0", "optional": true, "default_features": false}

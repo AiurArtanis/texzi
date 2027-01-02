@@ -2529,6 +2529,7 @@ version = "0.7.5"
 dependencies = [
  "fdl_core",
  "globset",
+ "icu_normalizer",
  "image",
  "imara-diff",
  "log",

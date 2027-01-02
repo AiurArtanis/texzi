@@ -29,8 +29,13 @@ pub(super) fn matching(settings: &settings::Settings, term: &str) -> Vec<Row> {
         } else if let Some(command) = commands.iter().find(|command| command.id == id) {
             let scope = if shortcuts::RICH.iter().any(|&(_, command)| command == id) {
                 crate::i18n::text("shortcuts.rich")
-            } else if shortcuts::SOURCE.iter().any(|&(_, command)| command == id) {
-                crate::i18n::text("shortcuts.plain")
+            } else if let Some(tool) = shortcuts::body_tool(id) {
+                use crate::toolbox_catalog::View;
+                crate::i18n::text(match tool.view {
+                    View::Plain => "shortcuts.plain",
+                    View::Rich => "shortcuts.rich",
+                    _ => "shortcuts.body",
+                })
             } else if id == shortcuts::MODE {
                 crate::i18n::text("shortcuts.markdown")
             } else if shortcuts::FIND.iter().any(|&(_, command)| command == id) {
@@ -77,13 +82,95 @@ impl SettingsView {
             _ => None,
         }
     }
+    /// Starts recording beside a toolbox row instead of in the settings page.
+    /// A command that nothing registered cannot be bound.
+    pub(in crate::app_shell) fn record_at(&self, id: &'static str, slot: (u8, u16)) {
+        if defaults().contains_key(id)
+            && !self.composing()
+            && !self.transfer_pending.get_untracked()
+        {
+            self.recorder_slot.set(Some(slot));
+            self.recorder.set(Recorder::Listening(id, false));
+        }
+    }
+    pub(in crate::app_shell) fn recording_at(&self) -> Option<(&'static str, (u8, u16))> {
+        let id = match self.recorder.get() {
+            Recorder::Listening(id, _) | Recorder::Conflict(id, ..) => id,
+            Recorder::Idle => return None,
+        };
+        Some((id, self.recorder_slot.get()?))
+    }
     pub(in crate::app_shell) fn cancel_recording(&self) -> bool {
         if self.recorder.get_untracked() == Recorder::Idle {
             return false;
         }
+        self.recorder_slot.set(None);
         self.recorder.set(Recorder::Idle);
         true
     }
+    /// What to press, then the refused key or the command that owns it.
+    pub(in crate::app_shell) fn recorder_prompt(
+        self: Rc<Self>,
+        settings: &Rc<settings::Settings>,
+        id: &str,
+    ) -> View {
+        let name = crate::toolbox_catalog::tool_by_id(id).map_or("", |tool| tool.title());
+        let listening = self.recording().is_some();
+        view()
+            .gap(px(4.0))
+            .child(
+                text(crate::i18n::format("toolbox.recording", &[("name", &name)]))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(font_size("label"))),
+            )
+            .child(listening.then(|| {
+                text(crate::i18n::text("shortcuts.record"))
+                    .text_size(px(font_size("meta")))
+                    .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
+            }))
+            .child(listening.then(|| {
+                text(crate::i18n::text("shortcuts.clear"))
+                    .text_size(px(font_size("meta")))
+                    .text_color(secondary_foreground)
+            }))
+            .child(self.answer(settings))
+    }
+
+    fn answer(self: Rc<Self>, settings: &Rc<settings::Settings>) -> View {
+        let row = view().gap(px(5.0));
+        match self.recorder.get() {
+            Recorder::Conflict(_, before, after, details) => {
+                let (confirm, cancel) = (self.clone(), self);
+                let target = settings.clone();
+                row.child(text(details).text_color(|| color("warning-fg")))
+                    .child(
+                        view()
+                            .flex_row()
+                            .child(
+                                button(crate::i18n::text("shortcuts.replace").into(), move || {
+                                    if !confirm.transfer_pending.get_untracked()
+                                        && confirm.cancel_recording()
+                                    {
+                                        target.save_shortcuts(&before, &after);
+                                    }
+                                })
+                                .test_id("texzi.shortcuts.replace"),
+                            )
+                            .child(
+                                button(crate::i18n::text("shortcuts.cancel").into(), move || {
+                                    cancel.cancel_recording();
+                                })
+                                .test_id("texzi.shortcuts.cancel"),
+                            ),
+                    )
+            }
+            Recorder::Listening(_, true) => row.child(
+                text(crate::i18n::text("shortcuts.invalid")).text_color(|| color("warning-fg")),
+            ),
+            _ => row,
+        }
+    }
+
     fn propose(&self, settings: &settings::Settings, id: &'static str, keys: Vec<String>) {
         if self.transfer_pending.get_untracked() {
             return;
@@ -128,6 +215,39 @@ impl SettingsView {
         }
     }
 }
+/// Names each binding that waits for a decision and the command in its way.
+fn conflict_notes(settings: &settings::Settings) -> Vec<String> {
+    let conflicts = settings.app_shortcuts().conflicts();
+    if conflicts.is_empty() {
+        return Vec::new();
+    }
+    let rows = matching(settings, "");
+    let name = |id: &str| {
+        rows.iter()
+            .find(|row| row.id == id)
+            .map_or(id, |row| row.name.as_str())
+            .to_owned()
+    };
+    conflicts
+        .into_iter()
+        .map(|conflict| {
+            let owner = conflict.owner.map(name).unwrap_or_default();
+            crate::i18n::format(
+                match (conflict.owner, conflict.saved) {
+                    (None, _) => "shortcuts.savedInvalid",
+                    (_, true) => "shortcuts.savedTaken",
+                    (_, false) => "shortcuts.defaultTaken",
+                },
+                &[
+                    ("name", &name(conflict.id)),
+                    ("key", &native_menu::shortcut_label(&conflict.key)),
+                    ("owner", &owner),
+                ],
+            )
+        })
+        .collect()
+}
+
 pub(super) fn keycap(bound: bool) -> nsh_base::ButtonElement {
     center_action(nsh_base::button())
         .h(px(26.0))
@@ -192,6 +312,19 @@ pub(super) fn rows(
                 .test_id("texzi.shortcuts.resetAll"),
             ),
     );
+    let notes = conflict_notes(&settings);
+    if !notes.is_empty() {
+        list = list.child(
+            view()
+                .gap(px(3.0))
+                .children(notes.into_iter().map(|note| {
+                    text(note)
+                        .text_size(px(font_size("meta")))
+                        .text_color(|| color("warning-fg"))
+                }))
+                .test_id("texzi.shortcuts.conflicts"),
+        );
+    }
     let status = state.recorder.get();
     for Row {
         id,
@@ -261,6 +394,7 @@ pub(super) fn rows(
                                         if !listen.composing()
                                             && !listen.transfer_pending.get_untracked()
                                         {
+                                            listen.recorder_slot.set(None);
                                             listen.recorder.set(Recorder::Listening(id, false));
                                         }
                                     })
@@ -279,41 +413,9 @@ pub(super) fn rows(
                             ),
                     ),
             );
-        match &status {
-            Recorder::Conflict(owner, before, after, details) if *owner == id => {
-                let confirm = state.clone();
-                let cancel = state.clone();
-                let target = settings.clone();
-                let (before, after) = (before.clone(), after.clone());
-                row = row
-                    .child(text(details.clone()).text_color(|| color("warning-fg")))
-                    .child(
-                        view()
-                            .flex_row()
-                            .child(
-                                button(crate::i18n::text("shortcuts.replace").into(), move || {
-                                    if !confirm.transfer_pending.get_untracked()
-                                        && confirm.cancel_recording()
-                                    {
-                                        target.save_shortcuts(&before, &after);
-                                    }
-                                })
-                                .test_id("texzi.shortcuts.replace"),
-                            )
-                            .child(
-                                button(crate::i18n::text("shortcuts.cancel").into(), move || {
-                                    cancel.cancel_recording();
-                                })
-                                .test_id("texzi.shortcuts.cancel"),
-                            ),
-                    );
-            }
-            Recorder::Listening(owner, true) if *owner == id => {
-                row = row.child(
-                    text(crate::i18n::text("shortcuts.invalid")).text_color(|| color("warning-fg")),
-                )
-            }
-            _ => {}
+        if matches!(&status, Recorder::Listening(owner, true) | Recorder::Conflict(owner, ..) if *owner == id)
+        {
+            row = row.child(state.clone().answer(&settings));
         }
         list = list.child(row);
     }

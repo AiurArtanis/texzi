@@ -67,6 +67,8 @@ mod heading_input_regression_tests;
 #[cfg(all(test, windows))]
 mod list_structural_tests;
 #[cfg(windows)]
+mod local_time;
+#[cfg(windows)]
 mod markdown_adapter;
 #[cfg(all(test, windows))]
 mod quiet_input_tests;
@@ -97,6 +99,8 @@ mod table_navigation;
 #[cfg(all(test, windows))]
 mod table_navigation_tests;
 mod text_transforms;
+#[cfg(windows)]
+mod toolbox_catalog;
 
 #[cfg(windows)]
 mod app {

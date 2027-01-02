@@ -86,6 +86,8 @@ struct Labels {
     buttons: BTreeMap<NodeId, ButtonState>,
     visible_text: BTreeMap<NodeId, String>,
     parents: BTreeMap<NodeId, NodeId>,
+    icons: BTreeMap<NodeId, Arc<nsh_core::canvas::Drawing>>,
+    menu: Arc<[nsh_core::desktop::MenuItem]>,
 }
 
 impl Labels {
@@ -105,6 +107,24 @@ impl Labels {
 
     fn button_state(&self, id: NodeId) -> &ButtonState {
         self.buttons.get(&id).expect("mounted button ViewProps")
+    }
+
+    /// The ink of the icon inside `button`.
+    fn ink(&self, button: NodeId) -> nsh_core::Color {
+        use nsh_core::canvas::{CanvasOp, Paint};
+        let inside = |id: NodeId| {
+            std::iter::successors(Some(id), |id| self.parents.get(id).copied())
+                .any(|id| id == button)
+        };
+        let icons: Vec<_> = self.icons.iter().filter(|(id, _)| inside(**id)).collect();
+        assert_eq!(icons.len(), 1, "one icon");
+        let mut strokes = icons[0].1.ops.iter().filter_map(|op| match op {
+            CanvasOp::StrokeStyle(Paint::Color(ink)) => Some(*ink),
+            _ => None,
+        });
+        let ink = strokes.next().unwrap();
+        assert!(strokes.all(|other| other == ink), "one ink");
+        ink
     }
 
     fn renders(&self, value: &str) -> bool {
@@ -139,6 +159,18 @@ fn settle_events(
                         }
                     }
                     MountItem::Keymap(keys) => labels.keys = Some(keys),
+                    MountItem::Canvas { id, drawing } => {
+                        labels.icons.insert(id, drawing);
+                    }
+                    MountItem::Command {
+                        command: nsh_core::Command::Desktop(command),
+                        ..
+                    } => {
+                        if let nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } = *command
+                        {
+                            labels.menu = items;
+                        }
+                    }
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = props
                             .accessibility
@@ -173,6 +205,7 @@ fn settle_events(
                         labels.buttons.remove(&id);
                         labels.visible_text.remove(&id);
                         labels.parents.remove(&id);
+                        labels.icons.remove(&id);
                     }
                     MountItem::Insert { parent, child, .. } => {
                         labels.parents.insert(child, parent);
@@ -324,9 +357,13 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
     let width = TOOLBOX_WIDTH.take().unwrap();
     let cut = labels.one("剪切");
     let copy = labels.one("复制");
-    let format = labels.one("格式化文档");
-    assert!(labels.button_state(format).disabled);
-    for id in [cut, copy, format] {
+    // Catalog commands stay pressable, so a press can explain the reason.
+    let header = labels.one("选区和光标 · 17");
+    assert!(core.component_event(header, EventKind::Press, &EventPayload::None));
+    settle(&mut core, &mut labels);
+    let plain_only = labels.button_state(labels.one("选择上一个相同内容"));
+    assert!(!plain_only.disabled && plain_only.hint.is_some());
+    for id in [cut, copy] {
         let widths = &labels.styles[&id].borders.widths;
         assert_eq!(
             [widths.top, widths.right, widths.bottom, widths.left],
@@ -342,10 +379,13 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
 
     for (sidebar, shortcut, name) in [
         (226.0, true, true),
-        (219.0, false, true),
+        (219.0, true, true),
+        (216.0, true, true),
+        (215.0, false, true),
         (223.0, false, true),
         (224.0, true, true),
-        (163.0, false, false),
+        (160.0, false, true),
+        (159.0, false, false),
         (167.0, false, false),
         (168.0, false, true),
     ] {
@@ -365,10 +405,10 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
         if !name {
             let a = core.measure(cut).unwrap();
             let b = core.measure(copy).unwrap();
-            assert_eq!(a.frame.size, Size::new(px(32.0), px(32.0)));
+            assert_eq!(a.frame.size, Size::new(px(34.0), px(34.0)));
             assert_eq!(b.frame.size, a.frame.size);
             assert_eq!(a.page.y, b.page.y);
-            assert_eq!(b.page.x - a.page.x, px(38.0));
+            assert_eq!(b.page.x - a.page.x, px(40.0));
             assert!(labels.renders("剪贴"));
         }
     }
@@ -376,6 +416,9 @@ fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
     run(&mut core, move || width.set(164.0));
     set_cell(&mut core, &left, 1, 1, 1);
     settle(&mut core, &mut labels);
+    let row_source = labels.button_state(labels.one("编辑整行源码"));
+    assert!(row_source.disabled);
+    assert!(row_source.hint.as_deref().unwrap().contains("#330"));
     let before = core.measure(labels.one("前插一行")).unwrap();
     let after = core.measure(labels.one("后插一行")).unwrap();
     let delete = core.measure(labels.one("删除当前行")).unwrap();
@@ -529,6 +572,243 @@ fn mounted_toolbox_and_ring_follow_active_cell_and_keep_the_other_group_unchange
     });
     assert_eq!(bytes(&left), LEFT.as_bytes());
     assert_eq!(bytes(&right), RIGHT.as_bytes());
+}
+
+#[test]
+fn tiers_hold_four_dips_on_both_sides_of_each_limit() {
+    use ToolboxTier::{Full, Labels as Names, Tiles};
+    for (width, previous, expected) in [
+        (220.0, None, Full),
+        (219.9, None, Names),
+        (164.0, None, Names),
+        (163.9, None, Tiles),
+        (216.0, Some(Full), Full),
+        (215.9, Some(Full), Names),
+        (223.9, Some(Names), Names),
+        (224.0, Some(Names), Full),
+        (160.0, Some(Names), Names),
+        (159.9, Some(Names), Tiles),
+        (167.9, Some(Tiles), Tiles),
+        (168.0, Some(Tiles), Names),
+        (223.9, Some(Tiles), Names),
+        (224.0, Some(Tiles), Full),
+        (160.0, Some(Full), Names),
+        (159.9, Some(Full), Tiles),
+    ] {
+        let tier = ToolboxTier::measure(width, previous);
+        assert_eq!(tier, expected, "{width} from {previous:?}");
+    }
+}
+
+#[test]
+fn every_group_folds_from_its_header_and_remembers_it() {
+    let size = Size::new(px(1280.0), px(2400.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<ToolWorkbench>(|| ()));
+    let mut labels = Labels::default();
+    settle(&mut core, &mut labels);
+    let (shell, ..) = PANES.take().unwrap();
+    for group in crate::toolbox_catalog::Group::ALL {
+        let tools: Vec<_> = crate::toolbox_catalog::TOOLS
+            .iter()
+            .filter(|tool| tool.group == group)
+            .collect();
+        let pinned = |id| crate::toolbox_catalog::DEFAULT_PINS.contains(&id);
+        let first = tools.iter().find(|tool| !pinned(tool.id)).unwrap().title();
+        let header = labels.one(&format!("{} · {}", group.title(), tools.len()));
+        let open = !labels.lacks(first);
+        let starts_open = matches!(group.key(), "lines" | "clean");
+        assert_eq!(open, starts_open, "{first}");
+        assert_eq!(core.measure(header).unwrap().frame.size.height, px(28.0));
+        for shown in [!open, open] {
+            assert!(core.component_event(header, EventKind::Press, &EventPayload::None));
+            settle(&mut core, &mut labels);
+            assert_eq!(!labels.lacks(first), shown, "{first}");
+            let saved = shell.settings.clone();
+            let saved = inspect(&mut core, move || saved.toolbox_expanded());
+            let section = crate::settings::toolbox::Section::Group(group);
+            assert_eq!(saved.contains(&section), shown, "{first}");
+        }
+    }
+}
+
+/// Mounts the toolbox with every command of the group of `id` in view.
+fn opened(
+    id: &str,
+) -> (
+    Core<ApproxTextEngine>,
+    Labels,
+    Rc<Shell>,
+    tokio::runtime::Runtime,
+) {
+    use crate::toolbox_catalog::{TOOLS, Tier, tool_by_id};
+    let size = Size::new(px(1280.0), px(2400.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    core.set_task_runtime(runtime.handle().clone());
+    let mut labels = Labels::default();
+    {
+        let _entered = runtime.enter();
+        core.mount_root(&Root::new::<ToolWorkbench>(|| ()));
+        settle(&mut core, &mut labels);
+        let group = tool_by_id(id).unwrap().group;
+        let tools = || TOOLS.iter().filter(|tool| tool.group == group);
+        let more = tools().filter(|tool| tool.tier == Tier::More).count();
+        let more = crate::i18n::format("toolbox.more", &[("count", &more)]);
+        for label in [
+            format!("{} · {}", group.title(), tools().count()),
+            format!("{more} · {}", group.title()),
+        ] {
+            let button = labels.one(&label);
+            assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+            settle(&mut core, &mut labels);
+        }
+    }
+    let (shell, ..) = PANES.take().unwrap();
+    (core, labels, shell, runtime)
+}
+
+#[test]
+fn heading_rows_show_their_level_in_the_ink_of_the_icon() {
+    let (mut core, labels, _shell, runtime) = opened("texzi.markdown.heading1");
+    let _entered = runtime.enter();
+    let mut seen = Vec::new();
+    for level in 1..=6 {
+        let id = format!("texzi.markdown.heading{level}");
+        let tool = crate::toolbox_catalog::tool_by_id(&id).unwrap();
+        let ink = labels.ink(labels.one(tool.title()));
+        let (_, token) = crate::origami::heading_tokens(level);
+        let expected = inspect(&mut core, move || crate::origami::current_color(token));
+        assert_eq!(ink, expected.into(), "{id}");
+        assert!(!seen.contains(&ink), "{id}");
+        seen.push(ink);
+    }
+}
+
+#[test]
+fn only_registered_rows_offer_to_record_a_shortcut() {
+    use nsh_core::{ContextMenuEvent, desktop::MenuItem};
+    let item = crate::i18n::text("toolbox.setShortcut");
+    // The last command is registered, but rich text cannot run it now.
+    for (prefix, count) in [
+        ("texzi.markdown.heading", 6),
+        ("texzi.multicursor.above", 1),
+    ] {
+        let tools: Vec<_> = crate::toolbox_catalog::TOOLS
+            .iter()
+            .filter(|tool| tool.id.starts_with(prefix))
+            .collect();
+        assert_eq!(tools.len(), count);
+        let (mut core, mut labels, shell, runtime) = opened(tools[0].id);
+        let _entered = runtime.enter();
+        for tool in tools {
+            let row = labels.one(tool.title());
+            let at = point(px(4.0), px(4.0));
+            let page = core.measure(row).unwrap().page + at;
+            labels.menu = Arc::default();
+            assert!(core.component_event(
+                row,
+                EventKind::ContextMenu,
+                &EventPayload::ContextMenu(ContextMenuEvent::new(
+                    at,
+                    page,
+                    Default::default(),
+                    None
+                )),
+            ));
+            settle(&mut core, &mut labels);
+            let offered = labels.menu.iter().find_map(|entry| match entry {
+                MenuItem::Action(action) if action.label == item => Some(action.enabled),
+                _ => None,
+            });
+            assert_eq!(offered, Some(tool.registered()), "{}", tool.id);
+            // The same rule holds for every other way to start recording.
+            let shell = shell.clone();
+            let recording = inspect(&mut core, move || {
+                shell.settings_view.record_at(tool.id, (0, 0));
+                let recording = shell.settings_view.recording();
+                shell.settings_view.cancel_recording();
+                recording
+            });
+            assert_eq!(recording, tool.registered().then_some(tool.id));
+        }
+    }
+}
+
+#[test]
+fn unavailable_rows_explain_themselves_and_search_finds_commands_by_pinyin() {
+    let size = Size::new(px(1280.0), px(720.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<ToolWorkbench>(|| ()));
+    let mut labels = Labels::default();
+    settle(&mut core, &mut labels);
+    let (_, left, _) = PANES.take().unwrap();
+    let press = |core: &mut Core<ApproxTextEngine>, labels: &mut Labels, id| {
+        assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+        settle(core, labels);
+    };
+
+    // Physical lines do not exist in rich text, so the row offers plain text.
+    let reason = crate::i18n::text("tool.physicalLines");
+    let header = labels.one("选区和光标 · 17");
+    press(&mut core, &mut labels, header);
+    let row = labels.one("在上方添加光标");
+    press(&mut core, &mut labels, row);
+    assert!(labels.renders(reason));
+    press(&mut core, &mut labels, row);
+    assert!(!labels.renders(reason));
+    assert_eq!(bytes(&left), LEFT.as_bytes());
+    press(&mut core, &mut labels, header);
+
+    let field = labels.one(crate::i18n::text("toolbox.filter"));
+    let mut search = |text: &str| {
+        core.component_event(
+            field,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: text.into(),
+                count: 1,
+            },
+        );
+        settle(&mut core, &mut labels);
+        let found = |label| !labels.lacks(label);
+        (
+            found("去除行尾空白"),
+            found("剪切"),
+            labels.renders(crate::i18n::text("toolbox.noResults")),
+        )
+    };
+    assert_eq!(search("quchu"), (true, false, false));
+    assert_eq!(search("texzi.edit.cut"), (false, true, false));
+    assert_eq!(search("没有这个命令"), (false, false, true));
+    assert_eq!(search(" "), (true, true, false));
 }
 
 #[test]

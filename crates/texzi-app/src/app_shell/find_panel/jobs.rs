@@ -15,6 +15,8 @@ use texzi_search::{
     pcre::{Budget, Piece, RegexQuery, RegexSubject, SearchWindow, VisitError},
 };
 
+const MAX_COPY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Positions supplied by a view are canonical source bytes or rendered document
 /// positions. Only this immutable projection crosses into search byte space.
 #[derive(Clone)]
@@ -167,6 +169,93 @@ impl Index {
                 Ok(replay.finish())
             }
         }
+    }
+    /// Joins every match, or each line that has one, with its own spelling.
+    pub(super) fn copy(
+        &self,
+        snapshot: &Snapshot,
+        lines: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(String, usize), String> {
+        let rope = self.subject.text.rope();
+        let mut copied = String::new();
+        let mut count = 0;
+        let mut next_line = 0;
+        let mut add = |range: Range<usize>| -> Result<(), String> {
+            let text = match &self.subject.text {
+                Text::Source(_) => snapshot
+                    .body
+                    .source_spelling(range)
+                    .ok_or_else(|| crate::i18n::text("find.editChanged").to_owned())?,
+                _ => rope.byte_slice(range).to_string(),
+            };
+            if copied.len() + text.len() > MAX_COPY_BYTES {
+                return Err(crate::i18n::text("find.copyLimit").into());
+            }
+            if count > 0 {
+                copied.push_str("\r\n");
+            }
+            copied.push_str(&text);
+            count += 1;
+            Ok(())
+        };
+        let mut visit = |range: Range<usize>| {
+            if !lines {
+                return add(range);
+            }
+            // A matched line break belongs to the line that it ends.
+            let last = range.end.saturating_sub(1).max(range.start);
+            let first = rope.byte_to_line(range.start).max(next_line);
+            for line in first..=rope.byte_to_line(last) {
+                let start = rope.line_to_byte(line);
+                let text = rope.line(line);
+                let breaks =
+                    usize::from(text.len_bytes() > 0 && text.byte(text.len_bytes() - 1) == b'\n');
+                add(start..start + text.len_bytes() - breaks)?;
+                next_line = line + 1;
+            }
+            Ok(())
+        };
+        match &self.matcher {
+            Matcher::Regex => {
+                self.subject
+                    .regex
+                    .as_ref()
+                    .unwrap()
+                    .replacements(
+                        self.regex_query(),
+                        "",
+                        None,
+                        &Budget::new(cancel),
+                        |range, _| visit(range),
+                    )
+                    .map_err(|error| match error {
+                        VisitError::Search(error) => error.to_string(),
+                        VisitError::Visitor(error) => error,
+                    })?;
+            }
+            Matcher::Literal(literal) => {
+                let result = literal
+                    .scan(
+                        rope,
+                        0,
+                        &self.scope,
+                        || cancel.load(Ordering::Relaxed),
+                        |range| match visit(range) {
+                            Ok(()) => ControlFlow::Continue(()),
+                            Err(error) => ControlFlow::Break(error),
+                        },
+                    )
+                    .map_err(message)?;
+                if let ControlFlow::Break(error) = result {
+                    return Err(error);
+                }
+            }
+        }
+        if count == 0 {
+            return Err(crate::i18n::text("find.none").into());
+        }
+        Ok((copied, count))
     }
     pub(super) fn replace(
         &self,

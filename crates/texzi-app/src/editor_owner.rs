@@ -16,12 +16,14 @@ mod markdown_analysis_tests;
 mod reorder;
 mod search;
 mod terminal_break;
+mod tools;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
     MAX_EDIT_BYTES, MAX_RECOVERY_TEXT_BYTES, PrepareError, PreparedFile, RecoveryText,
     SourcePreparation, check_recovery_text_size, line_limit_message,
 };
 pub(crate) use search::SearchScope;
+pub(crate) use tools::{enclosed, paragraph_at};
 
 // Only the latest notification on this Store can describe an insertion.
 // The receiving view reads the byte from its own committed snapshot.
@@ -37,6 +39,7 @@ pub struct Owner {
     loading_history: std::cell::Cell<bool>,
     analysis: RefCell<Option<(doc::DocId, Arc<AnalysisSnapshot>)>>,
     search_scopes: search::ScopeRegistry,
+    edit_trail: RefCell<tools::EditTrail>,
     heading_spaces: heading_spaces::History,
     pending_breaks: terminal_break::History,
     store: RefCell<doc::Store>,
@@ -48,6 +51,7 @@ pub struct NativeView {
     history_target: RefCell<Option<Rc<cold_history::Target>>>,
     owner: Rc<Owner>,
     view: doc::ViewId,
+    added: RefCell<tools::AddedCarets>,
     composing: Signal<bool>,
     selection_changed: Signal<u64>,
     // Scrolling can advance a Store view epoch without changing the selection.
@@ -334,6 +338,7 @@ impl NativeView {
                 loading_history: std::cell::Cell::new(false),
                 analysis: RefCell::default(),
                 search_scopes: RefCell::default(),
+                edit_trail: RefCell::default(),
                 heading_spaces: RefCell::default(),
                 pending_breaks: RefCell::default(),
                 store: RefCell::new(store),
@@ -342,6 +347,7 @@ impl NativeView {
                 files: RefCell::new(file_state),
             }),
             view: v.id,
+            added: RefCell::default(),
             history_target: RefCell::default(),
             composing: signal(false),
             selection_changed: signal(0),
@@ -531,6 +537,7 @@ impl NativeView {
         Ok(Rc::new(Self {
             owner: self.owner.clone(),
             view: v.id,
+            added: RefCell::default(),
             history_target: RefCell::default(),
             composing: signal(false),
             selection_changed: signal(0),
@@ -776,6 +783,7 @@ impl NativeView {
         let set = normalize_ranges(&s, selections, wrap_ends)?;
         let changed = set != v.selection;
         if changed {
+            self.note_added_carets(revision, &v.selection, &set);
             store.set_selection(v.id, v.epoch, set).map_err(err)?;
         }
         let snapshot = self.read(&store)?;
