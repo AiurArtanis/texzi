@@ -91,9 +91,20 @@ fn paste_paragraphs_in_the_same_item_without_changing_its_marker_or_neighbours()
                     &json!({
                         "id":"QL-PP", "source":format!("{prefix}{left}|{right}{tail}"),
                         "requiresEdit":true, "exactKeySequence":true, "bom":eol=="\r\n",
-                        "steps":[{"matrixPaste":{"text":"甲\n乙"}, "ownUndo":true,
+                        "steps":[{"matrixPaste":{"text":"甲\n\n乙"}, "ownUndo":true,
                             "textContent":format!("乙{right}"), "path":path,"offset":1,"save":true}],
                         "final":format!("{prefix}{left}甲\n\n{indent}乙{right}{tail}")
+                    }),
+                    eol,
+                );
+                // #328: one line end stays one line end, inside the item.
+                run_case(
+                    &json!({
+                        "id":"QL-PP-soft", "source":format!("{prefix}{left}|{right}{tail}"),
+                        "requiresEdit":true, "exactKeySequence":true, "bom":eol=="\r\n",
+                        "steps":[{"matrixPaste":{"text":"甲\n乙"}, "ownUndo":true,
+                            "textContent":format!("{left}甲\n乙{right}"), "path":path,"save":true}],
+                        "final":format!("{prefix}{left}甲\n{indent}乙{right}{tail}")
                     }),
                     eol,
                 );
@@ -103,11 +114,12 @@ fn paste_paragraphs_in_the_same_item_without_changing_its_marker_or_neighbours()
 }
 
 #[test]
-fn paste_retains_query_parameters_and_visible_paragraph_end_spaces() {
+fn paste_retains_query_parameters_and_authored_hard_breaks() {
     let url = "https://example.org/foo?a=x&b=y";
     for (id, input, value, expected, visible) in [
         ("UR007", "|", url, "<https://example.org/foo?a=x&b=y>", url),
-        ("HBR07", "A|B", "前  \n后", "A前&#32;&#32;\n\n后B", "后B"),
+        // #328: two spaces at a line end are the text's own hard break.
+        ("HBR07", "A|B", "前  \n后", "A前  \n后B", "A前\n后B"),
     ] {
         for eol in ["\n", "\r\n"] {
             run_case(

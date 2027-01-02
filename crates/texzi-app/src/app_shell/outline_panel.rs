@@ -1554,18 +1554,7 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
         .flatten();
     let result = doc
         .gate
-        .with_visible_projection(revision, |projection| {
-            projection.nearest_rich_position(entry.content)
-        })
-        .flatten()
-        .ok_or_else(|| crate::i18n::text("outline.noEditableTargetForThisHeading").to_owned())
-        .and_then(|pos| {
-            if motion.is_some() {
-                doc.gate.select_outline_heading(revision, pos)
-            } else {
-                doc.gate.find_rich_select(revision, pos..pos)
-            }
-        });
+        .go_to_source(revision, entry.content, motion.is_none());
     if result.is_err() {
         scope
             .shell

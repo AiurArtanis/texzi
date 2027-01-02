@@ -196,6 +196,45 @@ fn markdown_source_double_ticks_around_word() {
     double_tick_input("``abc``");
 }
 
+/// #330. The source view has the same steps as the rich text: a word together
+/// with the blank in front of it.
+#[test]
+fn undo_takes_back_word_by_word_in_the_source_view() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let file = FixtureFile::new("");
+    let (mut mounted, _shell, doc) = mount(&file.0, &runtime);
+    focus_input(&mut mounted);
+    let input = *mounted.inputs.first().unwrap();
+    let text = "ab cd  ef";
+    for n in 1..=text.len() {
+        let text = text[..n].to_owned();
+        let typed = EventPayload::Text {
+            text,
+            count: n as u32,
+        };
+        mounted.event(input, EventKind::ChangeText, typed);
+    }
+    let steps = ["ab cd  ef", "ab cd ", "ab cd", "ab", ""];
+    let body = |expected: &str| {
+        let now = doc.source.snapshot().unwrap();
+        assert_eq!(now.rope.to_string(), expected);
+        assert_eq!(now.selections.ranges, [(expected.len(), expected.len())]);
+    };
+    body(steps[0]);
+    for step in &steps[1..] {
+        mounted.key_in("ctrl+z", true);
+        body(step);
+    }
+    assert_eq!(history(&doc).0, 0);
+    for step in steps[..4].iter().rev() {
+        mounted.key_in("ctrl+y", true);
+        body(step);
+    }
+}
+
 fn double_tick_input(text: &str) {
     for isolate in [false, true] {
         typed_delimiter(text, isolate);
@@ -220,9 +259,9 @@ fn typed_delimiter(text: &str, isolate: bool) {
     for n in 1..=text.len() {
         let depth = history(&doc).0;
         // Isolate the last delimiter in history. Ordinary consecutive typing
-        // within the 750 ms merge window is intentionally one transaction.
+        // within the 900 ms merge window is intentionally one transaction.
         if isolate && n == text.len() {
-            std::thread::sleep(std::time::Duration::from_millis(800));
+            std::thread::sleep(std::time::Duration::from_millis(950));
         }
         mounted.event(
             input,

@@ -150,10 +150,9 @@ fn a_coalesced_replacement_never_saves_part_of_the_first_grapheme_on_undo() {
 
 #[test]
 fn one_coalesced_sink_change_and_individual_character_changes_share_the_q_boundary() {
-    for (range, (selected, replacement), intermediate) in [
-        ("word", WORD, "Q开始。"),
-        ("cross", CROSS, "第一段 bold Q开始。"),
-    ] {
+    for (range, (selected, replacement), front) in
+        [("word", WORD, ""), ("cross", CROSS, "第一段 bold ")]
+    {
         for coalesced in [true, false] {
             let delivery = if coalesced { "coalesced" } else { "sequential" };
             let mut steps = if coalesced {
@@ -169,9 +168,13 @@ fn one_coalesced_sink_change_and_individual_character_changes_share_the_q_bounda
                 events
             };
             // Both transport shapes leave the first replacement as its own
-            // history entry under the current ordinary typing contract.
+            // history entry under the current ordinary typing contract, and
+            // the last word with the blank in front of it (#330).
+            let word = replacement.split(' ').next().unwrap();
             steps.extend([
-                json!({"undo":true, "textContent":intermediate, "save":true}),
+                json!({"undo":true, "textContent":format!("{front}{word}开始。"), "save":true}),
+                json!({"undo":true, "textContent":format!("{front}Q开始。"), "save":true}),
+                json!({"undo":false}),
                 json!({"undo":false}),
             ]);
             replay(
@@ -519,12 +522,6 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
     });
     for (label, through, start, status) in [
         (
-            "nested-endpoint",
-            "- Outer\n  - child\n\nY",
-            "- Outer\n  - ch",
-            "原文未变",
-        ),
-        (
             "raw-html",
             "A X\n\n- <span>KEEP</span>\n\nY",
             "A ",
@@ -535,12 +532,6 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
             "A X\n\n- Outer\n  - <span>KEEP</span>\n\nY",
             "A ",
             "原样块",
-        ),
-        (
-            "task-endpoint",
-            "- [ ] Task\n- [x] Done\n\nY",
-            "- [ ] Ta",
-            "原文未变",
         ),
         (
             "task-raw-html",

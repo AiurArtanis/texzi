@@ -84,72 +84,21 @@ fn tail_deletion_keeps_empty_neighbors_and_partial_bodies() {
             );
         }
     }
-    // The old multi-item partial replacement cannot be treated as a
-    // whole-item deletion. It must keep the unselected F and the selection.
+    // The rendered list has no way for these, the source does. A partial
+    // selection is no whole-item deletion: it must keep the unselected F.
     run_case(
         &json!({
-            "id":"288-partial","source":"- C\n- ‹D\n- E›F","bom":true,
-            "steps":[{"key":"delete","preserveEditorState":true,"statusContains":"暂不能保真映射"}],
-            "final":"- C\n- D\n- EF"
+            "id":"288-partial","source":"- C\n- ‹D\n- E›F","bom":true,"requiresEdit":true,
+            "steps":[{"key":"delete","ownUndo":true}],"final":"- C\n- F"
         }),
         "\r\n",
     );
     run_case(
         &json!({
             "id":"288-multiline","source":"- C\n- ‹D\n- E\n  lazy›\n\nTail\n","bom":true,
-            "steps":[{"key":"backspace","preserveEditorState":true,"statusContains":"无法完整映射"}],
-            "final":"- C\n- D\n- E\n  lazy\n\nTail\n"
+            "steps":[{"key":"backspace","ownUndo":true}],"requiresEdit":true,
+            "final":"- C\n\nTail\n"
         }),
         "\n",
     );
-}
-
-#[test]
-fn quiet_reference_records_the_same_tail_selection() {
-    use quiet_core::{
-        editor::core::{Core, Pos, Selection},
-        markdown::{self, Options},
-    };
-    let source = "- A\n- B\n- C\n- D\n- E\n\nTail __keep__  \n";
-    for backspace in [true, false] {
-        let mut editor = Core::new(markdown::parse_file(source, "", None));
-        let d = &editor.doc.blocks[3];
-        let e = &editor.doc.blocks[4];
-        assert_eq!((d.text.text.as_str(), e.text.text.as_str()), ("D", "E"));
-        let selection = Selection {
-            anchor: Pos::new(d.id, 0),
-            head: Pos::new(e.id, 1),
-        };
-        editor.sel = selection;
-        if backspace {
-            editor.backspace()
-        } else {
-            editor.delete_forward()
-        }
-        let disk = markdown::write_file_with(
-            &editor.doc,
-            "",
-            &Options {
-                original: Some(source),
-                ..Default::default()
-            },
-        )
-        .text;
-        eprintln!("QUIET_REFERENCE tail backspace={backspace} {disk:?}");
-        assert!(editor.undo());
-        assert_eq!(editor.sel, selection);
-        assert!(editor.redo());
-        assert_eq!(
-            markdown::write_file_with(
-                &editor.doc,
-                "",
-                &Options {
-                    original: Some(source),
-                    ..Default::default()
-                }
-            )
-            .text,
-            disk
-        );
-    }
 }

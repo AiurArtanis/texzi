@@ -1,6 +1,8 @@
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
 pub(crate) mod clipboard;
 mod feedback;
+mod issues_080;
+mod live_blocks;
 mod parity;
 mod reference_syntax;
 mod replace_paste;
@@ -32,6 +34,8 @@ static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static INITIAL_RANGE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIAGRAMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FILE: RefCell<PathBuf> = RefCell::default();
     static ACTION: RefCell<Option<Box<dyn FnOnce(&NativeView, &ModeGate)>>> = RefCell::default();
 }
@@ -48,6 +52,8 @@ impl Drop for FixtureFile {
 fn QuietWorkbench() -> impl IntoElement {
     let source = FILE.with(|p| NativeView::open_file(&p.borrow()).unwrap());
     let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.set_live_source(LIVE.get());
+    gate.set_diagrams(DIAGRAMS.get());
     if let Some(range) = INITIAL_RANGE.take() {
         let snap = source.snapshot().unwrap();
         source
@@ -83,6 +89,45 @@ fn record_historical_disk(stage: &str, path: &Path) {
             serde_json::json!({"stage": stage, "state": {"disk": disk}})
         );
     }
+}
+
+thread_local! {
+    static COPIED: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// Text and HTML that Ctrl+C puts on the clipboard for a marked selection.
+pub(crate) fn copied(source: &str, eol: &str) -> (String, String) {
+    run_case(
+        &serde_json::json!({"id":"copied","source":source,"key":"copied"}),
+        eol,
+    );
+    COPIED.take().unwrap()
+}
+
+/// A source with `|` at the caret, or `‹` and `›` around the selection.
+pub(crate) fn marked(text: &str) -> (String, (usize, usize)) {
+    match text.find('‹') {
+        Some(start) => {
+            let raw = text.replace('‹', "");
+            let end = raw.find('›').unwrap();
+            (raw.replace('›', ""), (start, end))
+        }
+        None => {
+            // Tables have bars of their own.
+            let mark = if text.contains('¦') { '¦' } else { '|' };
+            let at = text.find(mark).unwrap();
+            (text.replacen(mark, "", 1), (at, at))
+        }
+    }
+}
+
+/// The same for "copy as Markdown" of a whole document.
+pub(crate) fn copied_as_markdown(source: &str, eol: &str) -> (String, String) {
+    run_case(
+        &serde_json::json!({"id":"copied","source":source,"caretByte":0,"switchFromSource":true,"key":"copied","markdown":true}),
+        eol,
+    );
+    COPIED.take().unwrap()
 }
 
 fn run(id: &str, eol: &str) {
@@ -161,6 +206,8 @@ pub(crate) fn run_observed_case(
     );
     let _runtime = rt.enter();
     let switch = case["switchFromSource"] == true;
+    LIVE.set(case["live"] == true);
+    DIAGRAMS.set(case["diagrams"] == true);
     let reverse_selection = case["reverseSelection"] == true;
     INITIAL_RANGE.set(switch.then_some(if reverse_selection {
         (end, byte)
@@ -170,6 +217,7 @@ pub(crate) fn run_observed_case(
     let mut core = Core::new(ApproxTextEngine, Size::new(px(800.), px(600.)));
     let mut env = Environment::default();
     env.os = os;
+    env.clipboard_write_result = os == Os::Windows;
     core.set_environment(env);
     core.set_task_runtime(rt.handle().clone());
     core.mount_root(&Root::new::<QuietWorkbench>(|| ()));
@@ -230,6 +278,7 @@ pub(crate) fn run_observed_case(
         .cloned();
     let copy_node = case.get("copyNode").cloned();
     let spacing = case["autoCjkSpacing"].as_bool();
+    let tab_width = case["tabWidth"].as_u64();
     let trigger = case["slashTrigger"]
         .as_str()
         .map(crate::rich_owner::SlashTrigger::from_setting);
@@ -239,6 +288,9 @@ pub(crate) fn run_observed_case(
         }
         if let Some(trigger) = trigger {
             gate.set_slash_trigger(trigger);
+        }
+        if let Some(width) = tab_width {
+            gate.set_tab_width(width as usize);
         }
         let session = gate.session();
         let state = session.state();
@@ -276,6 +328,9 @@ pub(crate) fn run_observed_case(
     let mut elapsed = std::time::Duration::ZERO;
     let mut timings = Vec::new();
     let mut through_commit = Vec::new();
+    // What the platform's input holds. A key that the editor has no use for
+    // leaves it alone, and the next text is added to it.
+    let mut held = None;
     macro_rules! event {
         ($node:expr,$kind:expr,$p:expr) => {{
             let payload = $p;
@@ -286,8 +341,17 @@ pub(crate) fn run_observed_case(
             timings.push(duration.as_micros());
             assert!(handled);
             core.run_component_tasks();
-            let _ = core.commit();
+            let batch = core.commit();
             through_commit.push(start.elapsed().as_micros());
+            for item in batch.into_iter().flat_map(|batch| batch.items) {
+                match item {
+                    MountItem::InputValue { id, text, .. } if id == sink => held = Some(text),
+                    MountItem::Command { command, .. } if clipboard::is_write(&command) => {
+                        clipboard::answer(&mut core);
+                    }
+                    _ => {}
+                }
+            }
         }};
     }
     macro_rules! change {
@@ -296,11 +360,19 @@ pub(crate) fn run_observed_case(
         };
     }
     if case.get("steps").is_some() {
-        let exact_keys = case["exactKeySequence"] == true;
+        let exact_keys = case["exactKeySequence"] == true
+            || case["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|step| step.get("source").is_some()));
         let mut sink_value = String::new();
         let mut step = 0;
         parity::replay(case, &file, eol, &original, |command| {
-            let before = observer.map(|_| crate::rich_projection::FULL_PARSE_COUNT.get());
+            // Changed blocks that are read again count like a complete import.
+            let reads = || {
+                use crate::rich_projection::{FULL_PARSE_COUNT, local_parse::FOLLOWED};
+                FULL_PARSE_COUNT.get() + FOLLOWED.get().0
+            };
+            let before = observer.map(|_| reads());
             use parity::Command;
             match command {
                 Command::Equation(args) => {
@@ -311,6 +383,14 @@ pub(crate) fn run_observed_case(
                 Command::Slash(args) => {
                     owner!(move |_: &NativeView, g: &ModeGate| {
                         crate::rich_owner::test_slash_action(g, &args)
+                    });
+                }
+                Command::Run(id) => {
+                    let id = id.to_owned();
+                    owner!(move |source: &NativeView, g: &ModeGate| {
+                        if let Err(error) = crate::rich_commands::run(g, source, &id, true) {
+                            g.status.set(error);
+                        }
                     });
                 }
                 Command::Note(id) => {
@@ -352,6 +432,20 @@ pub(crate) fn run_observed_case(
                     clipboard::cut_cells(&mut core, &keys, tsv);
                     sink_value.clear();
                 }
+                Command::Clip(key, text) => {
+                    assert_eq!(clipboard::text(&mut core, &keys, key), text, "{key}");
+                    sink_value.clear();
+                }
+                Command::PlainPaste(text) => {
+                    let id = clipboard::read_plain(&mut core, &keys);
+                    let answer = vec![
+                        ("id", PayloadValue::Number(id as f64)),
+                        ("has", PayloadValue::Bool(true)),
+                        ("text", PayloadValue::Str(text.to_owned())),
+                    ];
+                    event!(ROOT_ID, EventKind::Clipboard, EventPayload::Map(answer));
+                    sink_value.clear();
+                }
                 Command::MatrixPaste(payload) => {
                     let mut paste = PasteEvent::new(payload["text"].as_str().unwrap_or_default());
                     paste.html = payload["html"].as_str().unwrap_or_default().to_owned();
@@ -390,7 +484,9 @@ pub(crate) fn run_observed_case(
                         EventKind::KeyCommand,
                         EventPayload::Value(PayloadValue::Number(binding as f64))
                     );
-                    sink_value.clear();
+                    if let Some(value) = held.take() {
+                        sink_value = value;
+                    }
                 }
                 Command::History(undo) => {
                     owner!(move |_: &NativeView, g: &ModeGate| g.shell_history(undo).unwrap());
@@ -414,7 +510,7 @@ pub(crate) fn run_observed_case(
             }
             if let (Some(observe), Some(before)) = (observer, before) {
                 eprintln!("PARITY_CHECK seed={id} eol={eol:?} step={step}");
-                let count = crate::rich_projection::FULL_PARSE_COUNT.get() - before;
+                let count = reads() - before;
                 owner!(move |s: &NativeView, g: &ModeGate| observe(s, g, step, count));
                 step += 1;
             }
@@ -501,6 +597,13 @@ pub(crate) fn run_observed_case(
             case["clipboard"].as_str().unwrap()
         );
         assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+        return;
+    } else if case["key"] == "copied" {
+        COPIED.set(Some(if case["markdown"] == true {
+            (clipboard::markdown(&mut core, &keys), String::new())
+        } else {
+            clipboard::selection(&mut core, &keys)
+        }));
         return;
     } else if case["key"] == "copy-markdown" {
         let before = owner!(|s: &NativeView, g: &ModeGate| parity::observe(s, g));
@@ -715,8 +818,16 @@ pub(crate) fn run_observed_case(
         let depth = source.inspect(|s, v| s.history_depth(s.view(v).unwrap().doc).unwrap().0);
         assert!(depth > 0);
         if converts && first_undo.is_none() {
+            // #330: each blank begins a step of the typing. Behind `#` and `-`
+            // it is an entity until the conversion, and goes on with them.
+            let typing = match typed.as_deref() {
+                Some("> ") => 2,
+                Some("[ ] ") => 3,
+                _ => 1,
+            };
             assert_eq!(
-                depth, 2,
+                depth,
+                typing + 1,
                 "typing and conversion are independent history entries"
             );
         }

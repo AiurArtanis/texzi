@@ -1,16 +1,15 @@
-//! Quiet decides the edit on a block-local UTF-8 model. The host applies it
-//! through its existing checked source patch and Store history dispatcher.
+//! Input in the ordinary display. What a key or a sign means is decided on the
+//! text of one block. The host applies it through its checked source patch and
+//! the Store's history.
 use nsh_base::rich_editor::{
     commands::{lift_list_item, set_block_type, wrap_range_in_list},
     model::Attrs,
     state::{EditorState, KeyEvent, Plugin, PluginSpec, Transaction, TransactionOrigin},
     transform::{can_join, find_wrapping},
 };
-use quiet_core::{
-    editor::core::{Core, Pos, Selection},
-    model::{Block, BlockKind, Document, RichText},
-};
 use std::sync::Arc;
+use texzi_markdown::typing::{self, Leader};
+use unicode_segmentation::UnicodeSegmentation;
 mod caret;
 mod inline;
 mod list;
@@ -54,8 +53,8 @@ pub(super) fn unrepresentable_trigger(
     }
     let key = meta["text"].as_str()?;
     match key {
-        // Neither the Markdown importer nor Quiet's vocabulary has the
-        // starter kit's ==highlight== mark.
+        // The Markdown importer has no mark for the starter kit's
+        // ==highlight==.
         "=" if tr.steps.iter().any(|step| {
             step.as_any()
                 .downcast_ref::<AddMarkStep>()
@@ -86,17 +85,6 @@ pub(super) fn unrepresentable_trigger(
     Some(literal)
 }
 
-fn session(kind: BlockKind, text: &str, caret: usize) -> Core {
-    let block = Block::new(kind, RichText::plain(text));
-    let pos = Pos::new(block.id, caret);
-    let mut core = Core::new(Document {
-        blocks: vec![block],
-        ..Default::default()
-    });
-    core.sel = Selection::caret(pos);
-    core
-}
-
 impl QuietInput {
     fn composing(&self) -> bool {
         super::owner(self.0).is_some_and(|o| o.session.composing() || o.native.is_composing())
@@ -105,18 +93,10 @@ impl QuietInput {
 
 impl PluginSpec for QuietInput {
     fn is_outline_callout_emoji(&self, marker: &str) -> bool {
-        // Match Quiet’s Markdown reader exactly. The same immutable column
-        // serves every pane; ordinary text and ASCII quotes skip the lookup.
-        static EMOJI: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-        let table = EMOJI.get_or_init(|| {
-            let mut column: Vec<_> = quiet_core::emoji::TSV
-                .lines()
-                .filter_map(|line| line.split('\t').nth(2))
-                .collect();
-            column.sort_unstable();
-            column
-        });
-        table.binary_search(&marker).is_ok()
+        // One sign with its modifiers. Text and typographic signs are not.
+        let mut signs = marker.graphemes(true);
+        let one = signs.next().is_some() && signs.next().is_none();
+        one && marker.chars().any(is_pictograph)
     }
 
     fn handle_text_input(
@@ -244,6 +224,14 @@ impl PluginSpec for QuietInput {
         if caret::command(state, event, dispatch) {
             return true;
         }
+        // The source engine owns list and paragraph structure. Leaders such as
+        // ``` still open their own block, and other nodes keep their handlers.
+        if !(event.key == "Enter"
+            && block_shortcut(state, state.selection().head(), true).is_some())
+            && super::owner(self.0).is_some_and(|owner| owner.structural_key(state, event))
+        {
+            return true;
+        }
         if list::command(state, event, dispatch) {
             return true;
         }
@@ -255,8 +243,8 @@ impl PluginSpec for QuietInput {
         };
         if event.key == "Enter" {
             if at.parent().ty().name() == "codeBlock" {
-                // Quiet 0.2.1 Editor::on_enter retains the current code line's
-                // indentation. The Store sees a separate structural command.
+                // A new code line keeps the indentation of this one. The Store
+                // sees a separate structural command.
                 let text = at.parent().text_content();
                 let Some(byte) = inline::byte_offset(&text, at.parent_offset) else {
                     return false;
@@ -286,29 +274,18 @@ impl PluginSpec for QuietInput {
         }
         let parent = at.parent().ty().name();
         let item = at.depth.checked_sub(1).map(|d| at.node(d).ty().name());
-        let kind = match (parent, item) {
-            ("codeBlock", _) => BlockKind::Code {
-                lang: String::new(),
-                caption: None,
-                wrap: false,
-                show_code: false,
-            },
+        // An empty code block or item turns into a paragraph.
+        let leaves = match (parent, item) {
+            ("codeBlock", _) => true,
             ("paragraph", Some("listItem" | "taskItem")) if at.index(at.depth - 1) == 0 => {
-                match at.node(at.depth - 2).ty().name() {
-                    "bulletList" => BlockKind::Bullet,
-                    "orderedList" => BlockKind::Ordered { seq: None },
-                    "taskList" => BlockKind::Todo { done: false },
-                    _ => return false,
-                }
+                matches!(
+                    at.node(at.depth - 2).ty().name(),
+                    "bulletList" | "orderedList" | "taskList"
+                )
             }
-            _ => return false,
+            _ => false,
         };
-        let mut core = session(kind, "", 0);
-        core.backspace();
-        if !matches!(
-            core.doc.blocks.first().map(|b| &b.kind),
-            Some(BlockKind::Text)
-        ) {
+        if !leaves {
             return false;
         }
         let command = if parent == "codeBlock" {
@@ -332,6 +309,17 @@ impl PluginSpec for QuietInput {
     }
 }
 
+/// Emoji and pictographs, and the modifier that makes one of a digit or a sign.
+fn is_pictograph(ch: char) -> bool {
+    matches!(u32::from(ch), 0x231a..=0x23ff | 0x25aa..=0x27bf | 0x2934..=0x2b55 | 0x3030
+        | 0x303d | 0x3297 | 0x3299 | 0xfe0f | 0x1f000..=0x1faff)
+}
+
+enum Shortcut<'a> {
+    Leader(Leader),
+    Code(&'a str),
+}
+
 fn block_shortcut(state: &EditorState, from: usize, enter: bool) -> Option<Transaction> {
     let at = state.doc().resolve(from).ok()?;
     // Paragraph leaders are short. Ordinary Space in a long paragraph must
@@ -353,24 +341,23 @@ fn block_shortcut(state: &EditorState, from: usize, enter: bool) -> Option<Trans
     if prefix.starts_with(char::is_alphabetic) || prefix.starts_with(char::is_whitespace) {
         return None;
     }
-    let mut core = session(BlockKind::Text, &prefix, prefix.len());
-    let recognized = if enter {
-        core.markdown_enter_shortcut()
-    } else {
-        core.insert_text(" ");
-        core.markdown_block_shortcut()
+    // Keep the author's exact language identifier.
+    let shortcut = match typing::leader(&prefix).filter(|_| !enter) {
+        Some(leader) => Shortcut::Leader(leader),
+        None => Shortcut::Code(
+            prefix
+                .strip_prefix("```")
+                .filter(|language| !language.contains(char::is_whitespace))?,
+        ),
     };
-    if !recognized {
-        return None;
-    }
     let start = at.start(at.depth);
     let mut tr = state.tr();
     tr.delete(start, from).ok()?;
     let schema = state.schema();
     let mut attrs = Attrs::new();
-    match &core.doc.blocks.first()?.kind {
-        BlockKind::Ordered { seq } => {
-            attrs.insert("start".into(), seq.unwrap_or(1).into());
+    match shortcut {
+        Shortcut::Leader(Leader::Ordered(number)) => {
+            attrs.insert("start".into(), number.into());
             let list = schema.node_type("orderedList")?;
             let at = tr.doc().resolve(start).ok()?;
             let range = at.block_range(&at, None)?;
@@ -385,14 +372,14 @@ fn block_shortcut(state: &EditorState, from: usize, enter: bool) -> Option<Trans
                     .get("start")?
                     .as_u64()?
                     .checked_add(previous.child_count() as u64)
-                    == Some(u64::from(seq.unwrap_or(1)))
+                    == Some(u64::from(number))
                 && can_join(tr.doc(), seam)
             {
                 tr.join(seam, 1).ok()?;
             }
         }
-        BlockKind::Bullet | BlockKind::Todo { .. } => {
-            let name = if matches!(core.doc.blocks[0].kind, BlockKind::Bullet) {
+        Shortcut::Leader(kind @ (Leader::Bullet | Leader::Task)) => {
+            let name = if kind == Leader::Bullet {
                 "bulletList"
             } else {
                 "taskList"
@@ -404,31 +391,24 @@ fn block_shortcut(state: &EditorState, from: usize, enter: bool) -> Option<Trans
                 return None;
             }
         }
-        BlockKind::Heading { level: 1..=6, .. } => {
-            let BlockKind::Heading { level, .. } = core.doc.blocks[0].kind else {
-                return None;
-            };
+        Shortcut::Leader(Leader::Heading(level)) => {
             attrs.insert("level".into(), level.into());
             tr.set_block_type(start, start, &schema.node_type("heading")?, Some(attrs))
                 .ok()?;
         }
-        BlockKind::Code { .. } => {
-            // Keep the author's exact Markdown language identifier even when
-            // Quiet maps aliases for highlighting in its view.
-            let lang = prefix.strip_prefix("```")?;
+        Shortcut::Code(lang) => {
             if !lang.is_empty() {
                 attrs.insert("language".into(), lang.into());
             }
             tr.set_block_type(start, start, &schema.node_type("codeBlock")?, Some(attrs))
                 .ok()?;
         }
-        BlockKind::Quote => {
+        Shortcut::Leader(Leader::Quote) => {
             let at = tr.doc().resolve(start).ok()?;
             let range = at.block_range(&at, None)?;
             let wrapping = find_wrapping(&range, &schema.node_type("blockquote")?, None, None)?;
             tr.wrap(&range, &wrapping).ok()?;
         }
-        _ => return None,
     }
     tr.set_meta("inputRule$", serde_json::json!({
         "key": "inputRules", "from": from, "to": from, "text": if enter { "" } else { " " }, "alreadyInserted": false

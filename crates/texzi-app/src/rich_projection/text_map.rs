@@ -35,7 +35,13 @@ fn prose(text: &mdast::Text, source: &str) -> Option<DecodedLeaf> {
     {
         start -= 1;
     }
-    DecodedLeaf::prose(source.get(start..at.end.offset)?, &text.value, start)
+    let raw = source.get(start..at.end.offset)?;
+    // An address keeps its escapes and entities as they are written. Where the
+    // text is the source itself, nothing was decoded.
+    if raw == text.value {
+        return DecodedLeaf::literal(raw, start);
+    }
+    DecodedLeaf::prose(raw, &text.value, start)
 }
 
 /// Source and rendered byte boundaries for unescaped syntax within one text leaf.
@@ -101,6 +107,18 @@ fn atoms(
     Some(())
 }
 
+/// Whether a node has a place of its own, but no text.
+fn is_object(node: &Node) -> bool {
+    matches!(
+        node.ty().name(),
+        "image"
+            | "hardBreak"
+            | super::table_inline::NODE
+            | super::equations::NODE
+            | super::footnotes::NODE
+    )
+}
+
 fn verbatim_paragraph(
     node: &Node,
     ast: &mdast::Node,
@@ -134,6 +152,22 @@ fn verbatim_paragraph(
 }
 
 impl TextMap {
+    /// The units of the texts, and those of the objects.
+    pub(super) fn parts(&self) -> (&[Unit], &[Unit]) {
+        self.units.split_at(self.inline_start)
+    }
+
+    /// Whether all objects of a block have their place. One that has none in
+    /// the source leaves all of them without.
+    pub(super) fn has_objects_of(&self, node: &Node) -> bool {
+        let mut count = usize::from(is_object(node));
+        node.descendants(&mut |node, _, _, _| {
+            count += usize::from(is_object(node));
+            true
+        });
+        count == self.parts().1.len()
+    }
+
     pub(super) fn shift_source(&mut self, bytes: usize) {
         self.shift_source_between(0, bytes)
             .expect("source spans fit in the containing document");
@@ -271,14 +305,7 @@ impl TextMap {
             inline_atoms(ast, source, false, has_underline, &mut ast_atoms);
             let mut rich_atoms = Vec::new();
             node.descendants(&mut |n, at, _, _| {
-                if matches!(
-                    n.ty().name(),
-                    "image"
-                        | "hardBreak"
-                        | super::table_inline::NODE
-                        | super::equations::NODE
-                        | super::footnotes::NODE
-                ) {
+                if is_object(n) {
                     rich_atoms.push((n.ty().name().to_owned(), at + 1..at + 1 + n.node_size()));
                 }
                 true
@@ -360,6 +387,28 @@ mod tests {
             let before = super::VERBATIM_UNITS.get();
             Projection::parse(&schema, other.to_owned()).unwrap();
             assert_eq!(super::VERBATIM_UNITS.get(), before, "{other:?}");
+        }
+    }
+
+    /// N01. Opening such a draft ended the program: each of its lines took a
+    /// part of the stack.
+    #[test]
+    fn a_quote_of_many_wrapped_lines_has_a_place_for_each_of_them() {
+        const LINES: usize = 20_000;
+        let schema = manager().schema().clone();
+        for (line, shown) in [("> \\-B\n", "-B"), ("> &lt;B\n", "<B"), ("> B\n", "B")] {
+            let raw = format!("> A\n{}> 末", line.repeat(LINES));
+            let p = Projection::parse(&schema, raw.clone()).unwrap();
+            let text = p.doc.text_content();
+            assert_eq!(text, format!("A\n{}末", format!("{shown}\n").repeat(LINES)));
+            let units = p.blocks[0].text_map.parts().0;
+            assert_eq!(units.len(), text.chars().count(), "{line:?}");
+            // The end of the text, and the start of a line in the middle.
+            let at = p.rich_position(raw.len()).unwrap();
+            assert_eq!(p.source_position(at), Some(raw.len()));
+            let middle = "> A\n".len() + line.len() * (LINES / 2) + "> ".len();
+            let at = p.rich_position(middle).unwrap();
+            assert_eq!(p.source_position(at), Some(middle), "{line:?}");
         }
     }
 

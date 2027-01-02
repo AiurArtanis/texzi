@@ -1,17 +1,15 @@
 //! Translate only the incoming clipboard fragment. The surrounding source,
 //! transaction, resource drops and undo remain owned by the mounted editor.
-use nsh_base::editor::ExternalDocument;
+use super::RichOwner;
+use nsh_base::editor::{ExternalDocument, ExternalSelections};
 use nsh_base::rich_editor::{
     formats::{MarkdownFormat, slice_from_text},
-    model::{Node, Slice},
+    model::{Fragment, Node, Slice},
     state::{EditorState, KeyEvent, Plugin, PluginKey, PluginSpec, Transaction},
 };
 use nsh_core::prelude::{clipboard_string, spawn};
-use quiet_core::{
-    editor::core::{Core, Pos, Selection},
-    model::{Block, BlockKind, Document, Marks},
-};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
+use texzi_markdown::{edit::Command, formula, html::Clip};
 
 #[cfg(test)]
 #[path = "quiet_clipboard/tests.rs"]
@@ -45,7 +43,7 @@ impl PluginSpec for QuietClipboard {
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
         let modified = key.mod_key && key.shift && !key.alt;
-        // Quiet's PC bindings reserve Ctrl+Shift+C for inline code.
+        // Ctrl+Shift+C is inline code on a PC keyboard.
         let copy = if key.meta { "c" } else { "m" };
         if modified && key.key.eq_ignore_ascii_case(copy) {
             if let Some(owner) = super::owner(self.owner)
@@ -90,7 +88,16 @@ impl PluginSpec for QuietClipboard {
             .as_custom::<nsh_base::rich_editor::tables::CellSelection>()
             .is_none()
         {
-            return false;
+            // Text of several blocks and a list that is selected as one object go
+            // the way that the Delete key takes, and so does the source at the caret.
+            return super::owner(self.owner).is_some_and(|owner| {
+                let across = super::structure::across_blocks(state);
+                owner.erase_blocks()
+                    || match across {
+                        true => owner.run_structural(state, Command::Delete),
+                        false => owner.erase_shown_source(),
+                    }
+            });
         }
         if let Some(owner) = super::owner(self.owner)
             && !owner.session.composing()
@@ -113,20 +120,10 @@ impl PluginSpec for QuietClipboard {
         if html.is_empty() {
             return false;
         }
-        use quiet_core::paste::{ClipboardHtmlContent, clipboard_html_content};
-        match clipboard_html_content(html, 256) {
-            Some(ClipboardHtmlContent::NativeSlice) => true,
-            Some(ClipboardHtmlContent::External(blocks)) => {
-                let blocks = quiet_core::markdown::keepable(blocks);
-                !quiet_core::paste::has_math(text)
-                    && !blocks.is_empty()
-                    && !html_restates_text(&blocks, text)
-                    && !blocks
-                        .iter()
-                        .all(|b| matches!(b.kind, BlockKind::Image { .. }))
-            }
-            None => false,
-        }
+        let Some(clip) = Clip::read(html) else {
+            return html.contains("data-pm-slice");
+        };
+        !formula::is_in(text) && !clip.is_empty() && !clip.restates(text) && !clip.is_pictures()
     }
 
     fn clipboard_text_parser(
@@ -158,6 +155,13 @@ impl PluginSpec for QuietClipboard {
             let (_, link) = projection.wiki_at(state.doc(), at)?;
             Some(link)
         })
+    }
+
+    fn transform_copied_html(&self, state: &EditorState, slice: &Slice, html: String) -> String {
+        match super::owner(self.owner) {
+            Some(owner) if state.selection().content() == *slice => owner.stamped_copy(state, html),
+            _ => html,
+        }
     }
 
     fn handle_paste(
@@ -208,31 +212,13 @@ impl PluginSpec for QuietClipboard {
         let from = selection.resolved_from();
         let parent = from.parent();
         let text_target = selection.as_text().is_some() && parent.is_textblock();
+        let literal = |text: &str| slice_from_text(state.schema(), &lines(text), from);
         if plain || parent.ty().spec().code {
-            if !text_target || text.is_empty() {
-                return None;
-            }
-            let literal = Block::new(
-                BlockKind::Code {
-                    lang: String::new(),
-                    caption: None,
-                    wrap: false,
-                    show_code: true,
-                },
-                Default::default(),
-            );
-            let mut core = clipboard_core(vec![literal]);
-            core.paste_text(text);
-            return Some(slice_from_text(
-                state.schema(),
-                &core.doc.blocks[0].text.text,
-                from,
-            ));
+            return (text_target && !text.is_empty()).then(|| literal(text));
         }
 
         // Parse table destinations with the native schema so external and
         // internal HTML retain their cell structure for handle_paste.
-        let last = selection.resolved_to();
         let table_cell = |pos: &nsh_base::rich_editor::model::ResolvedPos| {
             (1..=pos.depth).any(|depth| {
                 matches!(
@@ -241,21 +227,19 @@ impl PluginSpec for QuietClipboard {
                 )
             })
         };
-        let native_target = !text_target || table_cell(from) || table_cell(last);
-        let compare_text = !html.is_empty() && !text.is_empty();
-        if native_target && !compare_text {
-            if html.is_empty() && text_target && selection.empty() && table_cell(from) {
-                return cell_link_slice(state, text);
-            }
-            return None;
+        let native_target = !text_target || table_cell(from) || table_cell(selection.resolved_to());
+        if native_target && html.is_empty() {
+            return (text_target && selection.empty() && table_cell(from))
+                .then(|| cell_link_slice(state, text))
+                .flatten();
         }
-        let blocks = if html.is_empty() {
-            Vec::new()
+        let clip = if html.is_empty() {
+            None
         } else {
             // None delegates native slices (including their private metadata).
-            quiet_core::paste::external_html_to_blocks(html, 256)?
+            Some(Clip::read(html)?)
         };
-        if compare_text && missing_plain_tail(&blocks, text) {
+        if clip.as_ref().is_some_and(|clip| clip.is_cut_short(text)) {
             // None would let the native parser insert the same short fragment.
             // Consume the paste without dispatching even a selection deletion.
             if let Some(owner) = super::owner(self.owner) {
@@ -271,10 +255,11 @@ impl PluginSpec for QuietClipboard {
         if native_target {
             return None;
         }
+        let clip = clip.filter(|clip| !clip.is_empty() && !clip.restates(text));
         // Pasting one URL onto selected text is the existing link command.
         // Its options and URI checks remain authoritative.
         if !selection.empty()
-            && (html.is_empty() || html_restates_text(&blocks, text))
+            && clip.is_none()
             && !text.chars().any(char::is_whitespace)
             && nsh_base::rich_editor::extensions::link::find_links(text, "https", &[])
                 .iter()
@@ -282,193 +267,142 @@ impl PluginSpec for QuietClipboard {
         {
             return None;
         }
-        // Quiet's inline reader discards a final ')' even when it
-        // belongs to the URL. Bind one full token to one native link;
-        // never pass a changed label or destination through its writer.
-        if selection.empty()
-            && html.is_empty()
-            && from.depth == 1
-            && parent.ty().name() == "paragraph"
-            && text.contains(['(', ')'])
-            && text.split_once("://").is_some_and(|(scheme, _)| {
-                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
-            })
-            && !text.chars().any(char::is_whitespace)
-        {
-            use nsh_base::rich_editor::{extensions::link, model::Attrs};
-            if link::find_links(text, "https", &[])
-                .iter()
-                .any(|link| link.value == text && link.href == text)
-                && link::is_allowed_uri(text, &[])
-                && link::link_options(state)
-                    .is_none_or(|options| options.allows(text) && options.auto_links(text))
-                && let Some(ty) = state.schema().mark_type("link")
-            {
-                let mut attrs = Attrs::new();
-                attrs.insert("href".into(), text.into());
-                if let Ok(mark) = ty.create(Some(attrs)) {
-                    let node = state.schema().text(text, vec![mark]);
-                    return Some(Slice::new(vec![node].into(), 0, 0));
-                }
-            }
-            return Some(slice_from_text(state.schema(), text, from));
-        }
-        let mut core = clipboard_core(vec![Block::text("")]);
-        let use_html = !blocks.is_empty() && !html_restates_text(&blocks, text);
-        if use_html {
-            if !blocks.iter().all(supported) {
-                return None;
-            }
-            core.paste_blocks(blocks);
-        } else if text.is_empty() {
-            return Some(Slice::empty());
-        } else if parent.ty().name() == "paragraph"
-            && parent.content().size() == 0
-            && selection.empty()
-        {
-            // An empty list item or quote skips its own type's Markdown rule,
-            // matching Quiet's paste_markdown destination policy.
-            if from.depth == 1 {
-                core.paste_markdown(text);
-            } else {
-                let mut off = quiet_core::paste::Off::default();
-                for depth in (1..from.depth).rev() {
-                    match from.node(depth).ty().name() {
-                        "bulletList" if !off.ordered && !off.todo => off.bullet = true,
-                        "orderedList" if !off.bullet && !off.todo => off.ordered = true,
-                        "taskList" if !off.bullet && !off.ordered => off.todo = true,
-                        "blockquote" => off.quote = true,
-                        _ => {}
-                    }
-                }
-                let parsed = quiet_core::paste::markdown_to_blocks(text, off);
-                if parsed.is_empty() {
-                    core.paste_text(text);
-                } else {
-                    core.paste_blocks(parsed);
-                }
-            }
-        } else {
-            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            core.paste_blocks(quiet_core::paste::markdown_inline_lines(&normalized));
-        }
-
-        if !core.doc.blocks.iter().all(supported) {
-            return None;
-        }
-        if core.doc.blocks.iter().all(|b| {
-            matches!(b.kind, BlockKind::Text)
-                && b.children.is_empty()
-                && b.text.spans().all(|(_, m)| *m == Marks::default())
-        }) {
-            let lines: Vec<_> = core
-                .doc
-                .blocks
-                .iter()
-                .map(|b| b.text.text.as_str())
-                .collect();
-            let parsed = lines.join("\n");
-            // The native text contract preserves literal tabs. Quiet expands
-            // them while looking for Markdown; restore them only if that was
-            // the sole change and the result contains no marks or structure.
-            if !use_html && text.contains('\t') {
-                let literal = text.replace("\r\n", "\n").replace('\r', "\n");
-                let mut previous_tab = false;
-                let expanded: String = literal
-                    .chars()
-                    .filter_map(|ch| {
-                        let repeated = previous_tab && ch == '\t';
-                        previous_tab = ch == '\t';
-                        (!repeated).then_some(if previous_tab { ' ' } else { ch })
-                    })
-                    .collect();
-                if expanded == parsed {
-                    return Some(slice_from_text(state.schema(), &literal, from));
-                }
-            }
-            return Some(slice_from_text(state.schema(), &parsed, from));
-        }
-        // Serialize the new fragment alone. Full source never enters Quiet's writer.
-        let markdown = quiet_core::markdown::write_file(&core.doc, "", None);
+        let markdown = match &clip {
+            Some(clip) => clip.markdown(self.indent())?,
+            None if text.is_empty() => return Some(Slice::empty()),
+            None => lines(text),
+        };
         let fragment = MarkdownFormat::default()
             .keep_bare_web_urls_as_text()
             .parse_fragment(state.schema(), &markdown)
             .ok()?;
-        let paragraph =
-            |node: Option<&Node>| usize::from(node.is_some_and(|n| n.ty().name() == "paragraph"));
-        let open_start = paragraph(fragment.first_child());
-        let open_end = paragraph(fragment.last_child());
-        if fragment.child_count() == 1 && open_start == 1 {
-            return Some(Slice::new(fragment.first_child()?.content().clone(), 0, 0));
+        let is_paragraph = |node: &Node| node.ty().name() == "paragraph";
+        let only = match fragment.children() {
+            [node] if is_paragraph(node) => Some(node),
+            _ => None,
+        };
+        if clip.is_none() {
+            // Plain words keep the blanks at their ends, which are no content
+            // in Markdown. Blocks need a line of their own to start on.
+            let words = only.is_some_and(|node| {
+                node.text_content() == text.trim()
+                    && node.content().iter().all(|text| text.marks().is_empty())
+            });
+            let in_line = parent.content().size() > 0 || !selection.empty();
+            if words || in_line && !fragment.iter().all(is_paragraph) {
+                return Some(literal(text));
+            }
         }
-        Some(Slice::new(fragment, open_start, open_end))
+        if let Some(node) = only {
+            return Some(Slice::new(node.content().clone(), 0, 0));
+        }
+        let open = |node: Option<&Node>| usize::from(node.is_some_and(is_paragraph));
+        let (start, end) = (open(fragment.first_child()), open(fragment.last_child()));
+        Some(Slice::new(fragment, start, end))
     }
 
+    /// Words as they read, a line for each block. Slices with other content
+    /// (tables, attachments, hard breaks) keep their native serializers.
     fn clipboard_text_serializer(&self, _: &EditorState, slice: &Slice) -> Option<String> {
-        // Build a scratch Quiet selection only for ordinary text. Other slices
-        // (tables, attachments, hard breaks) keep their native serializers.
-        if slice.content.size() == 0 {
-            return None;
-        }
-        let blocks = if slice.content.iter().all(Node::is_text) {
-            vec![Block::text(
-                &slice
-                    .content
-                    .iter()
-                    .map(Node::text_content)
-                    .collect::<String>(),
-            )]
-        } else {
-            slice
-                .content
+        let words = |nodes: &Fragment| {
+            nodes
                 .iter()
-                .map(|n| {
-                    (n.is_textblock() && n.content().iter().all(Node::is_text))
-                        .then(|| Block::text(&n.text_content()))
-                })
-                .collect::<Option<Vec<_>>>()?
+                .all(Node::is_text)
+                .then(|| nodes.iter().map(Node::text_content).collect::<String>())
         };
-        let last = blocks.last()?;
-        let end = Pos::new(last.id, last.text.len());
-        let mut core = clipboard_core(blocks);
-        core.sel.head = end;
-        core.copied().map(|(text, _)| text)
+        if slice.content.first_child()?.is_text() {
+            return words(&slice.content);
+        }
+        let blocks = slice.content.iter();
+        let blocks = blocks.map(|node| words(node.content()).filter(|_| node.is_textblock()));
+        let text = blocks.collect::<Option<Vec<_>>>()?.join("\n");
+        Some(text.trim_start_matches('\n').to_owned())
     }
 }
 
-/// A clipboard read is asynchronous. Bind it to the source view and actual
-/// selection that requested it, including when two views share a document.
-#[derive(PartialEq, Eq)]
-struct PasteDestination {
+impl QuietClipboard {
+    /// How far a nested list goes in.
+    fn indent(&self) -> usize {
+        super::owner(self.owner).map_or(2, |owner| owner.settings(&[]).tab_width)
+    }
+}
+
+fn lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// What the HTML of another program is worth beside its plain text.
+pub(super) enum External {
+    /// It only repeats the text.
+    Restated,
+    /// One line of text with styles, as Markdown.
+    Line(String),
+    /// Whole blocks, as Markdown.
+    Blocks(String),
+}
+
+/// `None` leaves the paste to the native parser and its own refusals. Nested
+/// lists go in by `indent` blanks.
+pub(super) fn external(text: &str, html: &str, indent: usize) -> Option<External> {
+    let clip = Clip::read(html)?;
+    if clip.is_cut_short(text) {
+        return None;
+    }
+    if clip.is_empty() || clip.restates(text) {
+        return (!text.is_empty()).then_some(External::Restated);
+    }
+    let markdown = clip.markdown(indent)?;
+    Some(if clip.is_line() && !markdown.contains('\n') {
+        External::Line(markdown)
+    } else {
+        External::Blocks(markdown)
+    })
+}
+
+/// The clipboard answers later. Bind that to the source view and actual
+/// selection that asked, including when two views share a document. The
+/// selection is the one of the Store: until the answer comes this view can show
+/// the caret's block in another way, where the same place has another number.
+#[derive(PartialEq)]
+pub(super) struct Selected {
     owner: u64,
     revision: u64,
     epoch: u64,
-    anchor: usize,
-    head: usize,
+    selections: ExternalSelections,
 }
+
+impl Selected {
+    /// `None` while an input method composes.
+    pub(super) fn of(owner: &RichOwner) -> Option<Self> {
+        if owner.composing() {
+            return None;
+        }
+        let source = owner.native.snapshot().ok()?;
+        Some(Self {
+            owner: owner.id,
+            revision: source.revision,
+            epoch: source.view_epoch,
+            selections: source.selections,
+        })
+    }
+}
+
+/// Where a pasted text goes, if the view still has the focus by then.
+#[derive(PartialEq)]
+struct PasteDestination(Selected);
 
 impl PasteDestination {
     fn capture(id: u64) -> Option<Self> {
         let owner = super::owner(id)?;
-        if !owner.session.is_focused() || owner.session.composing() || owner.native.is_composing() {
-            return None;
-        }
-        let source = owner.native.snapshot().ok()?;
-        let state = owner.session.state();
-        Some(Self {
-            owner: id,
-            revision: source.revision,
-            epoch: source.view_epoch,
-            anchor: state.selection().anchor(),
-            head: state.selection().head(),
-        })
+        let selected = Selected::of(&owner)?;
+        owner.session.is_focused().then_some(Self(selected))
     }
 
     fn apply(&self, text: &str) -> bool {
-        if text.is_empty() || Self::capture(self.owner).as_ref() != Some(self) {
+        if text.is_empty() || Self::capture(self.0.owner).as_ref() != Some(self) {
             return false;
         }
-        super::owner(self.owner).is_some_and(|owner| owner.session.paste_text(text))
+        super::owner(self.0.owner).is_some_and(|owner| owner.paste_plain(text))
     }
 }
 
@@ -494,7 +428,7 @@ fn cell_link_slice(state: &EditorState, text: &str) -> Option<Slice> {
     for mark in paragraph.content().iter().flat_map(Node::marks) {
         if mark.ty.name() == "link" {
             let href = mark.attrs.get("href")?.as_str()?;
-            if !quiet_core::paste::relative_link(href)
+            if !is_relative(href)
                 || !link::is_allowed_uri(href, &[])
                 || link::link_options(state).is_some_and(|options| !options.allows(href))
             {
@@ -507,137 +441,13 @@ fn cell_link_slice(state: &EditorState, text: &str) -> Option<Slice> {
         .then(|| Slice::new(paragraph.content().clone(), 0, 0))
 }
 
-fn clipboard_core(blocks: Vec<Block>) -> Core {
-    let first = blocks[0].id;
-    let mut core = Core::new(Document {
-        blocks,
-        ..Default::default()
-    });
-    core.sel = Selection::caret(Pos::new(first, 0));
-    core
-}
-
-/// Compare only a nonempty prefix of visible characters. The formats may
-/// differ, but a shorter external fragment must not silently drop a suffix.
-/// Private slices, media labels and inline objects are not comparable text.
-fn missing_plain_tail(blocks: &[Block], text: &str) -> bool {
-    // A divider has no text in Quiet. Its plain flavor may omit it or
-    // spell it as a Markdown thematic break on a line of its own.
-    fn divider(plain: &mut std::str::Chars<'_>, original_len: usize) {
-        let raw = plain.as_str();
-        let rest = raw.trim_start();
-        if raw.len() != original_len && !raw[..raw.len() - rest.len()].contains(['\r', '\n']) {
-            return;
-        }
-        let Some(marker @ ('-' | '_' | '*')) = rest.chars().next() else {
-            return;
-        };
-        let line = rest.split(['\r', '\n']).next().unwrap_or_default();
-        let mut count = 0usize;
-        for ch in line.chars() {
-            if ch == marker {
-                count += 1;
-            } else if !matches!(ch, ' ' | '\t') {
-                return;
-            }
-        }
-        if count >= 3 {
-            *plain = rest[line.len()..].chars();
-        }
-    }
-
-    fn consume<'a>(
-        blocks: &'a [Block],
-        plain: &mut std::str::Chars<'_>,
-        original_len: usize,
-        last_link: &mut Option<&'a str>,
-    ) -> bool {
-        for block in blocks {
-            if matches!(block.kind, BlockKind::Image { .. }) || block.text.text.contains('\u{fffc}')
-            {
-                return false;
-            }
-            if matches!(block.kind, BlockKind::Divider) {
-                divider(plain, original_len);
-                *last_link = None;
-            }
-            if !block.text.text.trim().is_empty() {
-                *last_link = block
-                    .text
-                    .spans()
-                    .last()
-                    .and_then(|(_, marks)| marks.link.as_deref());
-            }
-            for ch in block.text.text.chars().filter(|c| !c.is_whitespace()) {
-                if plain.find(|c| !c.is_whitespace()) != Some(ch) {
-                    return false;
-                }
-            }
-            if !consume(&block.children, plain, original_len, last_link) {
-                return false;
-            }
-            if let BlockKind::Table(table) = &block.kind {
-                for cell in table.rows.iter().flatten() {
-                    if !consume(&cell.blocks, plain, original_len, last_link) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    let mut plain = text.chars();
-    let mut last_link = None;
-    if !consume(blocks, &mut plain, text.len(), &mut last_link)
-        || plain.as_str().len() == text.len()
-    {
-        return false;
-    }
-    let rest = plain.as_str();
-    let tail = rest.trim();
-    if tail.is_empty() {
-        return false;
-    }
-    // A plain representation can repeat the final link's destination.
-    // Only that exact address can account for the *entire* remaining text.
-    if let Some(url) = last_link.filter(|url| !url.is_empty()) {
-        if (rest.starts_with(char::is_whitespace) && tail == url)
-            || tail.strip_prefix('(').and_then(|s| s.strip_suffix(')')) == Some(url)
-            || tail.strip_prefix('<').and_then(|s| s.strip_suffix('>')) == Some(url)
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn html_restates_text(blocks: &[Block], text: &str) -> bool {
-    let [b] = blocks else { return false };
-    matches!(b.kind, BlockKind::Text)
-        && b.children.is_empty()
-        && b.text.text == text.trim()
-        && b.text.spans().all(|(_, m)| {
-            m.link.as_deref().is_none_or(|link| link == text.trim())
-                && Marks {
-                    link: None,
-                    ..m.clone()
-                } == Marks::default()
-        })
-}
-
-fn supported(block: &Block) -> bool {
-    matches!(
-        block.kind,
-        BlockKind::Text
-            | BlockKind::Heading { level: 1..=6, .. }
-            | BlockKind::Bullet
-            | BlockKind::Ordered { .. }
-            | BlockKind::Todo { .. }
-            | BlockKind::Code { .. }
-            | BlockKind::Quote
-            | BlockKind::Divider
-    ) && block.text.spans().all(|(_, m)| {
-        m.inline.is_none() && !m.underline && m.text_color.is_none() && m.bg_color.is_none()
-    }) && block.children.iter().all(supported)
+/// A file beside the document, or a place in a file.
+fn is_relative(target: &str) -> bool {
+    let file = target.split('#').next().unwrap_or_default();
+    let names_one = target.starts_with(['.', '#'])
+        || target.contains('/')
+        || Path::new(file).extension().is_some();
+    names_one
+        && !target.starts_with('/')
+        && !target.contains(|ch: char| ch.is_control() || ":\\".contains(ch))
 }

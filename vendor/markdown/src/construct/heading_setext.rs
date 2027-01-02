@@ -76,7 +76,10 @@ use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::Tokenizer;
-use crate::util::{constant::TAB_SIZE, skip};
+use crate::util::{
+    constant::{TAB_SIZE, THEMATIC_BREAK_MARKER_COUNT_MIN},
+    skip,
+};
 use alloc::vec;
 
 /// At start of heading (setext) underline.
@@ -219,6 +222,12 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             let mut heading_exit = tokenizer.events[exit].clone();
             heading_exit.name = Name::HeadingSetext;
             tokenizer.map.add(exit + 1, 0, vec![heading_exit]);
+        } else if let Some(sequence) = thematic_break(tokenizer, enter) {
+            // Dashes that underline nothing are a thematic break.
+            tokenizer.events[enter].name = Name::ThematicBreak;
+            tokenizer.events[exit].name = Name::ThematicBreak;
+            tokenizer.events[sequence].name = Name::ThematicBreakSequence;
+            tokenizer.events[sequence + 1].name = Name::ThematicBreakSequence;
         } else {
             // There’s a following paragraph, move this underline inside it.
             if exit + 3 < tokenizer.events.len()
@@ -241,7 +250,9 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 tokenizer.events[exit + 4].link.as_mut().unwrap().previous = Some(exit + 1);
                 // Remove *including* HeadingSetextUnderline:Exit, until the line ending.
                 tokenizer.map.add(enter + 1, exit - enter, vec![]);
-                // Remove old Paragraph:Enter.
+                // Remove old Paragraph:Enter. Another underline can follow, which
+                // must not find it.
+                tokenizer.events[exit + 3].name = Name::Data;
                 tokenizer.map.add(exit + 3, 1, vec![]);
             } else {
                 // Swap type.
@@ -278,4 +289,25 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
     tokenizer.map.consume(&mut tokenizer.events);
     None
+}
+
+/// Find the sequence of the underline that is entered at `enter`, if it would
+/// be a thematic break without a paragraph before.
+fn thematic_break(tokenizer: &Tokenizer, enter: usize) -> Option<usize> {
+    let sequence = skip::to(
+        &tokenizer.events,
+        enter,
+        &[Name::HeadingSetextUnderlineSequence],
+    );
+    let start = tokenizer.events[sequence].point.index;
+    let end = tokenizer.events[sequence + 1].point.index;
+
+    if tokenizer.parse_state.options.constructs.thematic_break
+        && tokenizer.parse_state.bytes[start] == b'-'
+        && end - start >= THEMATIC_BREAK_MARKER_COUNT_MIN
+    {
+        Some(sequence)
+    } else {
+        None
+    }
 }

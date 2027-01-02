@@ -27,8 +27,10 @@ pub(crate) mod markdown_headings;
 #[cfg_attr(not(feature = "highlight"), allow(dead_code))]
 pub(crate) enum Token {
     Comment,
-    /// Keywords, the words of operators (`as`, `typeof`), headings.
+    /// Keywords, the words of operators (`as`, `typeof`).
     Keyword,
+    /// A Markdown heading of this level, 1 to 6.
+    Heading(u8),
     /// Strings, regular expressions, escapes, a diff's added lines.
     String,
     /// Numbers, constants and literals (`true`, `null`).
@@ -63,7 +65,7 @@ impl Token {
         let color = AdaptiveColor::rgb;
         match self {
             Self::Comment => s.text_color(color(0x6e7781, 0x7d7a72)).italic(),
-            Self::Keyword => s.text_color(color(0x8250df, 0xc4a7ff)),
+            Self::Keyword | Self::Heading(_) => s.text_color(color(0x8250df, 0xc4a7ff)),
             Self::String => s.text_color(color(0x116329, 0x9fd68a)),
             Self::Number => s.text_color(color(0x953800, 0xf5b27a)),
             Self::Title => s.text_color(color(0x0550ae, 0x82b8ff)),
@@ -79,6 +81,11 @@ impl Token {
     /// An optional source-editor override, kept separate from prose code blocks.
     pub(crate) fn editor_color(self, palette: &nsh_core::element::Tokens) -> Option<AdaptiveColor> {
         let name = match self {
+            Self::Heading(level) => {
+                return palette
+                    .color(&format!("editor-syntax-heading-{level}"))
+                    .or_else(|| Self::Keyword.editor_color(palette));
+            }
             Self::Comment => "editor-syntax-comment",
             Self::Keyword => "editor-syntax-keyword",
             Self::Operator => "editor-syntax-operator",
@@ -94,6 +101,13 @@ impl Token {
             _ => return None,
         };
         palette.color(name)
+    }
+
+    /// Whether `editor-syntax-selected-keyword` replaces the color in a
+    /// selection, where the token's own may lack contrast.
+    #[cfg(feature = "editor")]
+    pub(crate) fn has_selected_ink(self) -> bool {
+        matches!(self, Self::Keyword | Self::Heading(_))
     }
 
     /// The token of `text` for the tokens its scope leaves open.
@@ -373,6 +387,10 @@ mod syntect_syntaxes {
                 }
                 _ => Token::Built,
             }
+        } else if is("markup.heading.1") {
+            Token::Heading(1)
+        } else if is("markup.heading.2") {
+            Token::Heading(2)
         } else if is("keyword")
             || is("storage")
             || is("entity.name.section")

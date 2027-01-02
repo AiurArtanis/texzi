@@ -17,6 +17,11 @@ in the locked crates.io package (root LICENSE):
 - wuff 0.2.10: nicoburns/wuff,
   0bb77cb3448100b8f560abf796014c8b85d75e23.
 
+- Quiet.md 0.2.1: s1dashu/quiet-md,
+  a3a866c4aa0c1e43437369b64827ec8c6ae1c52e. The search terms of the slash
+  menu (crates/texzi-app/src/rich_owner/slash/catalog.rs) come from its
+  src/editor/menus.rs. No other part of it is built or shipped.
+
 mac 0.1.1 ships no license file or VCS identity. Its shipped README identifies
 Jonathan Reem as author and explicitly licenses MIT/Apache-2.0. Package that
 README together with Apache-2.0 text; select Apache-2.0. No current branch is

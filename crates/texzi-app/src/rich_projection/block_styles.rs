@@ -209,30 +209,6 @@ mod tests {
     }
     #[test]
     fn mixed_selection_first_sets_all_then_next_press_toggles_all_off() {
-        use quiet_core::{
-            editor::core::Core,
-            model::{Block as QuietBlock, BlockKind, Document, RichText},
-        };
-        let heading = BlockKind::Heading {
-            level: 2,
-            seq_auto: false,
-        };
-        let blocks = vec![
-            QuietBlock::new(heading.clone(), RichText::plain("A")),
-            QuietBlock::new(BlockKind::Text, RichText::plain("B")),
-        ];
-        let ids: Vec<_> = blocks.iter().map(|b| b.id).collect();
-        let mut quiet = Core::new(Document {
-            blocks,
-            ..Default::default()
-        });
-        quiet.toggle_turn_into(&ids, heading.clone());
-        assert!(ids.iter().all(|id| quiet.kind_of(*id) == Some(&heading)));
-        quiet.toggle_turn_into(&ids, heading);
-        assert!(
-            ids.iter()
-                .all(|id| quiet.kind_of(*id) == Some(&BlockKind::Text))
-        );
         let case = json!({"id":"turn-repeat","source":"## ‹A\n\nB›\n\nEND",
             "steps":[{"key":"ctrl+alt+2","ownUndo":true,"save":true,"selection":[1,5]},
                      {"key":"ctrl+alt+2","ownUndo":true,"selection":[1,5]}],

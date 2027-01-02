@@ -47,7 +47,10 @@ impl CodeControls {
             return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
         let snapshot = self.source.snapshot()?;
-        let state = self.gate.session().state();
+        let state = self
+            .gate
+            .plain_context(snapshot.revision, |state, _| state.clone())
+            .unwrap_or_else(|| self.gate.session().state());
         let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
         projection.current_code_target(&state)?;
         Ok((snapshot.revision, projection))
@@ -66,6 +69,7 @@ impl CodeControls {
         }
     }
     pub fn begin(&self) -> Result<(), String> {
+        self.gate.show_plain()?;
         let (revision, projection) = self.ready()?;
         let state = self.gate.session().state();
         let target = projection.current_code_target(&state)?;
@@ -113,6 +117,9 @@ impl CodeControls {
         Ok(())
     }
     pub fn exit(&self) -> Result<(), String> {
+        self.gate.command(|| self.exit_plain())
+    }
+    fn exit_plain(&self) -> Result<(), String> {
         let (_, projection) = self.ready()?;
         let state = self.gate.session().state();
         let tr = projection.code_exit_transaction(&state)?;
@@ -124,6 +131,9 @@ impl CodeControls {
 
     pub fn indent(&self, outdent: bool) -> Result<(), String> {
         self.ready()?;
+        if self.gate.move_items(outdent)?.is_some() {
+            return Ok(());
+        }
         let state = self.gate.session().state();
         let mut key = KeyEvent::new("Tab");
         key.shift = outdent;

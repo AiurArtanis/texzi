@@ -1,6 +1,6 @@
 # Replaying Markdown input in Texzi
 
-The current port uses Quiet’s Markdown editing code from [v0.2.1, `a3a866c4`](https://github.com/s1dashu/quiet-md/tree/a3a866c4aa0c1e43437369b64827ec8c6ae1c52e). The normal rich editor calls the vendored core for supported editing operations. Texzi maps the resulting edit to its document Store, which owns file writes and undo. Upstream copyright, MIT terms and selected dependencies are recorded in [vendor/quiet-core/NOTICE](../../vendor/quiet-core/NOTICE).
+The rich editor writes every edit to the author’s source through Texzi’s own rules in [`texzi-markdown`](../../docs/markdown-core/README.md). Versions 0.5.1 to 0.7.5 used the editing core of [Quiet.md v0.2.1, `a3a866c4`](https://github.com/s1dashu/quiet-md/tree/a3a866c4aa0c1e43437369b64827ec8c6ae1c52e). Many cases here were recorded against that core, and the comparison at the end of this page can still run it from an external checkout. Its copyright and MIT terms are kept in the [supplemental licenses](../../docs/tx00/licenses/SOURCES.md).
 
 ## Reproduce on Windows x64
 
@@ -78,4 +78,4 @@ For repeated timing, pass the optimized test executable printed by Cargo to `sam
 python experiments/quiet-input/run_quiet_oracle.py <quiet-checkout> <new-external-directory> --offline
 ```
 
-The runner extracts the pinned core, verifies its dependencies against the upstream lockfile and writes `oracle.ndjson`. Each row records the initial block kind, the edited file, its first Undo file and whether undoing all steps restored the original. Those observations belong to that historical core. The new port uses the official v0.2.1 tag and preserves separate receipts for mounted Texzi, the upstream core and installed-app observations.
+The runner extracts the pinned core, verifies its dependencies against the upstream lockfile and writes `oracle.ndjson`. Each row records the initial block kind, the edited file, its first Undo file and whether undoing all steps restored the original. Those observations belong to that historical core. The product build does not contain it.

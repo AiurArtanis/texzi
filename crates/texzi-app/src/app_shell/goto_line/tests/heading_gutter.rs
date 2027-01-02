@@ -28,7 +28,8 @@ fn wrapped_paragraphs_draw_only_their_first_source_line_across_edits_and_reopen(
     let _entered = runtime.enter();
     let long = "wrap ".repeat(45);
     let raw = format!("AB\ncontinued\n\n{long}last\nline 5\nline 6\n\nTail");
-    let edited = raw.replacen("AB", "A\\\nB", 1);
+    // #330: Shift+Enter writes one line feed and nothing else.
+    let edited = raw.replacen("AB", "A\nB", 1);
     let file = FixtureFile::new(&raw);
     let before = [(1, 1), (2, 4), (3, 8)];
     let after = [(1, 1), (2, 5), (3, 9)];
@@ -67,10 +68,11 @@ fn heading_enter_draws_source_numbers_and_keeps_the_next_fold_number() {
     assert_painted_marks(&mounted, &[(1, 1), (2, 3), (3, 5), (4, 7)]);
     mounted.key_in("enter", true);
     mounted.key_in("enter", true);
-    let expanded = [(1, 1), (2, 3), (3, 5), (4, 7), (5, 9), (6, 11)];
+    // #256: the second Enter adds a single line below the first new row.
+    let expanded = [(1, 1), (2, 3), (3, 4), (4, 6), (5, 8), (6, 10)];
     assert_painted_marks(&mounted, &expanded);
     mounted.click("折叠正文 · A");
-    assert_painted_marks(&mounted, &[(1, 1), (5, 9), (6, 11)]);
+    assert_painted_marks(&mounted, &[(1, 1), (5, 8), (6, 10)]);
     mounted.click("展开正文 · A");
     assert_painted_marks(&mounted, &expanded);
     assert_eq!(history(&doc), (2, 0));
@@ -96,8 +98,21 @@ fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
     // Same author bytes as authored_gap_tests::mixed_eol_keeps_every_physical_checkpoint_through_enter_undo_and_redo.
     const PREFIX: &str = "\u{feff}标题\r\n====\r\n  \r\n";
     const TAIL: &str = "   # 邻标题 ###\n\n邻文 __guard__ &amp;\r[keep]: ./guard.md";
-    const ROWS: &[(u32, u32)] = &[(1, 1), (2, 4), (3, 6), (4, 8), (5, 10), (6, 12)];
-    let disk = |depth| format!("{PREFIX}{}{TAIL}", "\r\n\r\n".repeat(depth));
+    // #256: the first Enter makes a row and its separator, each further one a
+    // single line. The rows stay as they are while the caret is among them.
+    let rows = |depth: u32| {
+        let next = if depth == 0 { 4 } else { 5 + depth };
+        let mut rows = vec![(1, 1)];
+        rows.extend((0..depth).map(|i| (2 + i, 4 + i)));
+        rows.extend([(2 + depth, next), (3 + depth, next + 2)]);
+        rows
+    };
+    // Without a caret there, four blank lines show two rows.
+    const ROWS: &[(u32, u32)] = &[(1, 1), (2, 4), (3, 6), (4, 8), (5, 10)];
+    let disk = |depth: usize| {
+        let lines = if depth == 0 { 0 } else { depth + 1 };
+        format!("{PREFIX}{}{TAIL}", "\r\n".repeat(lines))
+    };
     let heading_end = "标题".len();
     let first_blank = "标题\n====\n  \n".len();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -110,7 +125,7 @@ fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
         let (mut mounted, shell, doc) = mount(&file.0, &runtime);
         jump(&mut mounted, &doc, "1:3", heading_end);
         assert_caret(&mut mounted, &doc, heading_end, &["doc", "heading"]);
-        assert_painted_marks(&mounted, &ROWS[..3]);
+        assert_painted_marks(&mounted, &rows(0));
         for (key, depth, depths) in [
             ("enter", 1, (1, 0)),
             ("backspace", 0, (2, 0)),
@@ -136,20 +151,20 @@ fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
                 assert_caret(
                     &mut mounted,
                     &doc,
-                    first_blank + 2 * (depth - 1),
+                    first_blank + depth - 1,
                     &["doc", "paragraph"],
                 );
             }
-            assert_painted_marks(&mounted, &ROWS[..3 + depth]);
+            let painted = rows(depth as u32);
+            assert_painted_marks(&mounted, &painted);
             save(&mut mounted, &shell, &doc, &file.0, &disk(depth));
             println!(
-                "{key}: painted {:?}, history {depths:?}, {} disk bytes",
-                &ROWS[..3 + depth],
+                "{key}: painted {painted:?}, history {depths:?}, {} disk bytes",
                 disk(depth).len()
             );
         }
         mounted.click("折叠正文 · 标题");
-        assert_painted_marks(&mounted, &[ROWS[0], ROWS[4], ROWS[5]]);
+        assert_painted_marks(&mounted, &[ROWS[0], ROWS[3], ROWS[4]]);
         assert_caret(&mut mounted, &doc, heading_end, &["doc", "heading"]);
         mounted.click("展开正文 · 标题");
         assert_painted_marks(&mounted, ROWS);
@@ -159,8 +174,8 @@ fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
     }
 
     let (mut mounted, shell, left) = mount(&file.0, &runtime);
-    jump(&mut mounted, &left, "8:1", first_blank + 4);
-    assert_caret(&mut mounted, &left, first_blank + 4, &["doc", "paragraph"]);
+    jump(&mut mounted, &left, "6:1", first_blank + 2);
+    assert_caret(&mut mounted, &left, first_blank + 2, &["doc", "paragraph"]);
     assert_painted_marks(&mounted, ROWS);
     let active = shell.clone();
     let first = left.clone();
@@ -172,14 +187,14 @@ fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
     mounted.pump();
     mounted.key_in("ctrl+g", true);
     assert!(mounted.node(INPUT).is_some());
-    mounted.input_event(EventKind::SubmitEditing, "10:6");
+    mounted.input_event(EventKind::SubmitEditing, "8:6");
     assert!(mounted.node(INPUT).is_none());
-    let neighbor = first_blank + 6 + "   # ".len();
+    let neighbor = first_blank + 4 + "   # ".len();
     assert_eq!(
         right.source.snapshot().unwrap().selections.ranges,
         [(neighbor, neighbor)]
     );
-    assert_caret(&mut mounted, &left, first_blank + 4, &["doc", "paragraph"]);
+    assert_caret(&mut mounted, &left, first_blank + 2, &["doc", "paragraph"]);
     assert_painted_marks(&mounted, ROWS);
     assert_eq!(history(&left), (0, 0));
     assert_eq!(fs::read(&file.0).unwrap(), disk(3).as_bytes());
@@ -204,10 +219,13 @@ fn heading_enter_has_one_rich_row_per_key_and_keeps_physical_goto_in_the_other_g
         [(225, 225), (226, 227)]
     );
 
-    let changed = format!("{heading}{}{tail}", "\n".repeat(8));
+    // #256: two lines for the first Enter, one for each further Enter.
+    let changed = format!("{heading}{}{tail}", "\n".repeat(6));
     for n in 1..=3 {
         mounted.key_in("enter", true);
-        let pairs: Vec<_> = (0..=n + 1).map(|i| (225 + i, 225 + 2 * i)).collect();
+        let mut pairs = vec![(225, 225)];
+        pairs.extend((0..n).map(|i| (226 + i, 227 + i)));
+        pairs.push((226 + n, 228 + n));
         assert_eq!(last_marks(&mut mounted, &doc, 224), pairs);
         assert_eq!(history(&doc), (n as usize, 0));
     }
@@ -240,7 +258,8 @@ fn heading_enter_has_one_rich_row_per_key_and_keeps_physical_goto_in_the_other_g
 
     let (mut mounted, shell, left) = mount(&file.0, &runtime);
     jump(&mut mounted, &left, "225:12", heading.len());
-    let expected = [(225, 225), (226, 227), (227, 229), (228, 231), (229, 233)];
+    // Five blank lines show two rows where the caret is not among them.
+    let expected = [(225, 225), (226, 227), (227, 229), (228, 231)];
     assert_eq!(last_marks(&mut mounted, &left, 224), expected);
 
     let active = shell.clone();
@@ -252,7 +271,7 @@ fn heading_enter_has_one_rich_row_per_key_and_keeps_physical_goto_in_the_other_g
     });
     mounted.pump();
     mounted.key_in("ctrl+g", true);
-    mounted.input_event(EventKind::SubmitEditing, "233:1");
+    mounted.input_event(EventKind::SubmitEditing, "231:1");
     assert_eq!(
         right.source.snapshot().unwrap().selections.ranges,
         [(changed.find(tail).unwrap(), changed.find(tail).unwrap())]
@@ -347,8 +366,9 @@ fn h2_bullet_space_switches_to_physical_source_before_any_item_text() {
         .unwrap();
     let _entered = runtime.enter();
     const ORIGINAL: &str = "\u{feff}## 示例标题\r\n\r\n- Next\r\n- More\r\n";
-    const EDITED: &str = "\u{feff}## 示例标题\r\n\r\n\r\n\r\n- \r\n\r\n- Next\r\n- More\r\n";
-    const ROWS: &[(u32, u32)] = &[(1, 1), (2, 3), (3, 5), (4, 7), (5, 8)];
+    // #256: the second Enter adds one line.
+    const EDITED: &str = "\u{feff}## 示例标题\r\n\r\n\r\n- \r\n\r\n- Next\r\n- More\r\n";
+    const ROWS: &[(u32, u32)] = &[(1, 1), (2, 2), (3, 4), (4, 6), (5, 7)];
     let file = FixtureFile::new(ORIGINAL);
     for persist in [false, true] {
         let (mut mounted, shell, doc) = mount(&file.0, &runtime);
@@ -356,8 +376,8 @@ fn h2_bullet_space_switches_to_physical_source_before_any_item_text() {
         mounted.key_in("enter", true);
         mounted.key_in("enter", true);
         for (value, raw) in [
-            ("-", "## 示例标题\n\n\n\n\\-\n\n- Next\n- More\n"),
-            ("- ", "## 示例标题\n\n\n\n- \n\n- Next\n- More\n"),
+            ("-", "## 示例标题\n\n\n-\n\n- Next\n- More\n"),
+            ("- ", "## 示例标题\n\n\n- \n\n- Next\n- More\n"),
         ] {
             let sink = *mounted.inputs.first().unwrap();
             mounted.event(
@@ -377,7 +397,7 @@ fn h2_bullet_space_switches_to_physical_source_before_any_item_text() {
                 history(&doc)
             );
         }
-        let byte = "## 示例标题\n\n\n\n- ".len();
+        let byte = "## 示例标题\n\n\n- ".len();
         assert_caret(
             &mut mounted,
             &doc,
@@ -390,13 +410,13 @@ fn h2_bullet_space_switches_to_physical_source_before_any_item_text() {
         observe(&mut mounted, move || assert!(!active.displayed_rich()));
         let source = doc.source.snapshot().unwrap();
         assert_eq!(source.selections.ranges, [(byte, byte)]);
-        assert_eq!(source.rope.to_string().matches('\n').count(), 8);
+        assert_eq!(source.rope.to_string().matches('\n').count(), 7);
         assert_eq!(history(&doc), h);
         assert_eq!(fs::read(&file.0).unwrap(), ORIGINAL.as_bytes());
         focus_input(&mut mounted);
         mounted.key_in("ctrl+g", true);
-        mounted.input_event(EventKind::SubmitEditing, "7:3");
-        let target = "## 示例标题\n\n\n\n- \n\n- ".len();
+        mounted.input_event(EventKind::SubmitEditing, "6:3");
+        let target = "## 示例标题\n\n\n- \n\n- ".len();
         assert_eq!(
             doc.source.snapshot().unwrap().selections.ranges,
             [(target, target)]
@@ -427,8 +447,8 @@ fn h2_bullet_space_switches_to_physical_source_before_any_item_text() {
     jump(
         &mut mounted,
         &reopened,
-        "7:3",
-        "## 示例标题\n\n\n\n- \n\n- ".len(),
+        "6:3",
+        "## 示例标题\n\n\n- \n\n- ".len(),
     );
     assert_painted_marks(&mounted, ROWS);
     assert_eq!(history(&reopened), (0, 0));

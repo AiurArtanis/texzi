@@ -36,6 +36,11 @@ use crate::tokenizer::Tokenizer;
 ///     ^
 /// ```
 pub fn start(tokenizer: &mut Tokenizer) -> State {
+    // A container that starts in this line has interrupted what was above.
+    if tokenizer.pierce {
+        tokenizer.interrupt = false;
+    }
+
     match tokenizer.current {
         Some(b'#') => {
             tokenizer.attempt(

@@ -815,3 +815,218 @@ fn split_at_heading(down: bool, origin: SplitOrigin) {
     assert_eq!(sample(&mut core, &left), l);
     assert_eq!(sample(&mut core, &right).0, 0);
 }
+
+/// Gives each pane the view it was asked for. A core without a window keeps
+/// such a request queued, because it waits for a native presentation.
+fn settle_views(core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, shell: &Rc<Shell>) {
+    mounted.settle(core);
+    let shell = shell.clone();
+    inspect(core, move || {
+        let panes = [shell.primary(), shell.visible_split()];
+        for doc in panes.into_iter().flatten() {
+            let Some(rich) = doc.pending_mode.get() else {
+                continue;
+            };
+            if rich {
+                doc.gate.to_rich();
+            } else {
+                doc.gate.to_source();
+            }
+            assert_eq!(doc.displayed_rich(), rich, "{}", doc.gate.status.get());
+            doc.pending_mode.set(None);
+        }
+    });
+    mounted.settle(core);
+}
+
+#[test]
+fn side_by_side_adds_the_other_view_and_closes_into_the_active_one() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut text = String::from("# Chapter 01\n\n");
+    for n in 1..=150 {
+        text.push_str(&match n {
+            75 => "## Target\n\n".to_owned(),
+            _ => format!("Paragraph {n:03}\n\n"),
+        });
+    }
+    let target = text.find("Target").unwrap();
+    for (rich, in_second) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("rich={rich} second={in_second}");
+        SPLIT_TEXT.set(Some(text.clone()));
+        let (mut core, mut mounted, shell, left) = mount(true, false);
+        let d = left.clone();
+        inspect(&mut core, move || {
+            if !rich {
+                d.gate.to_source();
+            }
+            assert_eq!(d.displayed_rich(), rich);
+        });
+        mounted.settle(&mut core);
+        let run = |core: &mut Core<ApproxTextEngine>| {
+            let shell = shell.clone();
+            inspect(core, move || {
+                assert_eq!(shell.blocked(side_by_side::COMMAND), None);
+                shell.run(side_by_side::COMMAND);
+            });
+        };
+        run(&mut core);
+        settle_views(&mut core, &mut mounted, &shell);
+
+        // The pane at hand keeps its view and the caret, the new one has the
+        // other view. Nothing is written.
+        let s = shell.clone();
+        let right = inspect(&mut core, move || {
+            let right = s.visible_split().unwrap();
+            assert!(s.side_by_side() && !s.second_active.get() && !s.split_down.get());
+            assert_eq!(s.primary().unwrap().displayed_rich(), rich);
+            assert_eq!(right.displayed_rich(), !rich);
+            assert!(!right.source.is_dirty().unwrap());
+            assert_eq!(right.source.snapshot().unwrap().revision, 0);
+            right
+        });
+
+        // An edit in one view is one undo step for both.
+        let (from, other) = if in_second {
+            (right.clone(), left.clone())
+        } else {
+            (left.clone(), right.clone())
+        };
+        let s = shell.clone();
+        let edited = text.replacen("Target", "TargetX", 1);
+        let expected = edited.clone();
+        inspect(&mut core, move || {
+            s.focus_group(if in_second { 2 } else { 1 });
+            let view = from.gate.selection_view();
+            let snap = view.snapshot().unwrap();
+            let at = target + "Target".len();
+            let caret = ExternalSelections {
+                primary: 0,
+                ranges: vec![(at + 1, at + 1)],
+            };
+            view.edit_scoped(
+                snap.revision,
+                snap.view_epoch,
+                vec![(at..at, "X".into())],
+                caret,
+                texzi_document::InputKind::Typing,
+            )
+            .unwrap();
+            assert_eq!(other.source.text().unwrap(), expected);
+        });
+        settle_views(&mut core, &mut mounted, &shell);
+
+        // Closing keeps the view that has the caret, at its place.
+        run(&mut core);
+        settle_views(&mut core, &mut mounted, &shell);
+        let (s, d) = (shell.clone(), left.clone());
+        let before = text.clone();
+        inspect(&mut core, move || {
+            assert!(
+                s.visible_split().is_none() && !s.second_active.get(),
+                "{case}"
+            );
+            assert_eq!(d.displayed_rich(), rich != in_second, "{case}");
+            let snap = d.gate.selection_view().snapshot().unwrap();
+            assert_eq!(snap.rope.to_string(), edited, "{case}");
+            let at = target + "TargetX".len();
+            assert_eq!(snap.selections.ranges, [(at, at)], "{case}");
+            assert_eq!(d.gate.status.get(), "", "{case}");
+            let snap = d.source.snapshot().unwrap();
+            d.source
+                .history(snap.revision, snap.view_epoch, true)
+                .unwrap();
+            assert_eq!(d.source.text().unwrap(), before, "{case}");
+            assert!(!d.source.is_dirty().unwrap(), "{case}");
+        });
+    }
+}
+
+#[test]
+fn side_by_side_stacks_below_600_dip_and_leaves_other_splits_alone() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let (mut core, mut mounted, shell, left) = mount(true, false);
+    let resize = |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, width: f32| {
+        let window = size(px(width), px(420.0));
+        core.set_viewport(window);
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        mounted.settle(core);
+    };
+    let toggle = |core: &mut Core<ApproxTextEngine>| {
+        let shell = shell.clone();
+        inspect(core, move || shell.run(side_by_side::COMMAND));
+    };
+    let stacked = |core: &mut Core<ApproxTextEngine>| {
+        let (shell, left) = (shell.clone(), left.clone());
+        let (first, second, down) = inspect(core, move || {
+            let right = shell.visible_split().unwrap();
+            assert!(left.displayed_rich() != right.displayed_rich());
+            (
+                left.body.node().unwrap(),
+                right.body.node().unwrap(),
+                shell.split_down.get(),
+            )
+        });
+        let (a, b) = (core.measure(first).unwrap(), core.measure(second).unwrap());
+        if down {
+            assert!(b.page.y >= a.page.y + a.frame.size.height);
+        } else {
+            assert!(b.page.x >= a.page.x + a.frame.size.width);
+        }
+        down
+    };
+    toggle(&mut core);
+    settle_views(&mut core, &mut mounted, &shell);
+    for (width, down) in [
+        (1100.0, false),
+        (599.0, true),
+        (600.0, false),
+        (335.0, true),
+    ] {
+        resize(&mut core, &mut mounted, width);
+        settle_views(&mut core, &mut mounted, &shell);
+        assert_eq!(stacked(&mut core), down, "{width} DIP");
+    }
+    toggle(&mut core);
+    settle_views(&mut core, &mut mounted, &shell);
+    // Opened in the narrow window it is stacked at once.
+    toggle(&mut core);
+    settle_views(&mut core, &mut mounted, &shell);
+    assert!(stacked(&mut core));
+    toggle(&mut core);
+    settle_views(&mut core, &mut mounted, &shell);
+
+    // A split to the right stays one, whatever the width.
+    let s = shell.clone();
+    inspect(&mut core, move || s.run("texzi.group.splitRight"));
+    mounted.settle(&mut core);
+    let s = shell.clone();
+    inspect(&mut core, move || {
+        assert!(!s.split_down.get() && !s.side_by_side());
+        assert_eq!(s.blocked(side_by_side::COMMAND), None);
+    });
+    // The command gives such a split the view it lacks, and closes it next.
+    toggle(&mut core);
+    settle_views(&mut core, &mut mounted, &shell);
+    let s = shell.clone();
+    assert!(inspect(&mut core, move || s.side_by_side() && !s.split_down.get()));
+    toggle(&mut core);
+    settle_views(&mut core, &mut mounted, &shell);
+    let s = shell.clone();
+    inspect(&mut core, move || {
+        assert!(s.visible_split().is_none());
+        assert_eq!(left.source.snapshot().unwrap().revision, 0);
+    });
+}

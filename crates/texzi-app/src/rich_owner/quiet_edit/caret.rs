@@ -1,15 +1,55 @@
-//! The host owns physical line layout and wrap affinity. Quiet supplies the
-//! semantic word/grapheme boundaries for edits within a text block.
+//! The host owns physical line layout and wrap affinity. Words and graphemes
+//! within a text block follow the Unicode boundaries.
 use super::inline::byte_offset;
 use nsh_base::rich_editor::state::{EditorState, KeyEvent, TextSelection, Transaction};
-use quiet_core::editor::core::{next_grapheme, next_word, prev_grapheme, prev_word};
+use unicode_script::{Script, UnicodeScript};
+use unicode_segmentation::UnicodeSegmentation;
 
-// Quiet 0.2.1 src/editor/bidi.rs::rtl_line (MIT, see vendor/quiet-core/LICENSE).
+/// The first letter of a line gives its direction.
 fn rtl_line(text: &str) -> bool {
-    text.chars().find(|c| c.is_alphabetic()).is_some_and(|c| {
-        matches!(c as u32, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff |
-            0x10800..=0x10fff | 0x1e800..=0x1efff)
-    })
+    text.chars()
+        .find(|ch| ch.is_alphabetic())
+        .is_some_and(|letter| {
+            matches!(
+                letter.script(),
+                Script::Hebrew
+                    | Script::Arabic
+                    | Script::Syriac
+                    | Script::Thaana
+                    | Script::Nko
+                    | Script::Samaritan
+                    | Script::Mandaic
+                    | Script::Adlam
+            )
+        })
+}
+
+/// The boundary that a key goes to: the next grapheme, or the far side of the
+/// next word with the blanks in front of it.
+fn boundary(text: &str, at: usize, forward: bool, by_word: bool) -> usize {
+    let (behind, ahead) = text.split_at(at);
+    let blank = |word: &str| word.trim().is_empty();
+    match (forward, by_word) {
+        (true, false) => ahead
+            .graphemes(true)
+            .next()
+            .map_or(at, |next| at + next.len()),
+        (false, false) => behind
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(start, _)| start),
+        (true, true) => text
+            .split_word_bound_indices()
+            .map(|(start, word)| (start + word.len(), word))
+            .find(|&(end, word)| end > at && !blank(word))
+            .map_or(text.len(), |(end, _)| end),
+        (false, true) => text
+            .split_word_bound_indices()
+            .take_while(|&(start, _)| start < at)
+            .filter(|&(_, word)| !blank(word))
+            .last()
+            .map_or(0, |(start, _)| start),
+    }
 }
 
 pub(super) fn command(
@@ -54,12 +94,7 @@ pub(super) fn command(
     if (forward && byte == text.len()) || (!forward && byte == 0) {
         return false;
     }
-    let target = match (forward, by_word) {
-        (false, false) => prev_grapheme(&text, byte),
-        (true, false) => next_grapheme(&text, byte),
-        (false, true) => prev_word(&text, byte),
-        (true, true) => next_word(&text, byte),
-    };
+    let target = boundary(&text, byte, forward, by_word);
     let host = at.start(at.depth) + text[..target].encode_utf16().count();
     let mut tr = state.tr();
     if delete {

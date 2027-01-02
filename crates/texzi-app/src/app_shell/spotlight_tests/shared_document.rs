@@ -135,11 +135,7 @@ fn shared_source_and_rich_edits_save_reopen_and_restore_one_history() {
             let source = left.reference.api::<EditorApi>().unwrap().value();
             assert_eq!(source, normalized, "{step} source pane");
 
-            let model = right
-                .rich_reference
-                .api::<RichEditorApi>()
-                .unwrap()
-                .doc_json();
+            let model = right.gate.plain_model().to_json();
             let state = right.gate.session().state();
             let parsed = Projection::parse(state.schema(), normalized.clone()).unwrap();
             assert_eq!(model, parsed.doc.to_json(), "{step} rich pane");

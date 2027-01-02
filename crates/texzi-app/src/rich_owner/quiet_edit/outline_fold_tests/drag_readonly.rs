@@ -43,24 +43,6 @@ pub(super) fn drag(w: &mut Mounted, from: usize, onto: usize, editable: bool) {
 fn paragraph_drag_between_measured_blocks_saves_and_undoes_exact_source() {
     let raw = "ALPHA\n\nBRAVO\n\nCHARLIE\n";
     let expected = "ALPHA\n\nCHARLIE\n\nBRAVO\n";
-    let mut oracle =
-        quiet_core::editor::core::Core::new(quiet_core::markdown::parse_file(raw, "fixture", None));
-    let id = |name: &str| {
-        quiet_core::editor::core::units(&oracle.doc)
-            .into_iter()
-            .find(|u| oracle.text_of(u.id).is_some_and(|t| t.text == name))
-            .unwrap()
-            .id
-    };
-    let (b, c) = (id("BRAVO"), id("CHARLIE"));
-    oracle.move_block(b, c, true);
-    let words: Vec<_> = oracle
-        .doc
-        .blocks
-        .iter()
-        .map(|b| b.text.text.as_str())
-        .collect();
-    assert_eq!(words, ["ALPHA", "CHARLIE", "BRAVO"]);
     with_doc(raw, |w| {
         let from = w.position("BRAVO") - 1;
         let onto = w.position("CHARLIE") - 1;

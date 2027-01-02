@@ -9,9 +9,26 @@ use texzi_markdown::mermaid::{Diagnostic, DiagramTheme, Request};
 // remount can bind the same ImageSrc in its first commit. No cross-note keys.
 #[derive(Default)]
 struct Completed {
+    /// Every picture that is kept, once. They all count for the budget.
     entries: std::collections::VecDeque<(DiagramTheme, Rc<str>, Picture)>,
+    /// The text that was drawn last for a block. It names an entry, and is no
+    /// picture of its own.
+    last: std::collections::VecDeque<(u64, Rc<str>)>,
 }
 impl Completed {
+    /// The last picture of this very block, as long as it has these colours and
+    /// shows the same kind of diagram. In doubt there is none.
+    fn recall(&self, block: u64, theme: DiagramTheme, fence: &str) -> Option<Picture> {
+        let (_, drawn) = self.last.iter().find(|(id, _)| *id == block)?;
+        let same = kind(drawn).is_some() && kind(drawn) == kind(fence);
+        same.then(|| self.find(theme, drawn)).flatten()
+    }
+    /// The block shows the picture of this text now.
+    fn shows(&mut self, block: u64, fence: Rc<str>) {
+        self.last.retain(|(id, _)| *id != block);
+        self.last.push_front((block, fence));
+        self.last.truncate(24);
+    }
     fn find(&self, theme: DiagramTheme, fence: &str) -> Option<Picture> {
         self.entries
             .iter()
@@ -28,6 +45,13 @@ impl Completed {
             self.entries.pop_back();
         }
     }
+}
+
+/// The word that says what a fence draws, such as `flowchart`.
+fn kind(fence: &str) -> Option<&str> {
+    let mut lines = fence.lines().skip(1).map(str::trim);
+    let first = lines.find(|line| !line.is_empty() && !line.starts_with("%%"))?;
+    first.split([' ', '\t', ';', ':']).next()
 }
 
 #[derive(Clone)]
@@ -52,6 +76,8 @@ pub(in crate::app_shell) fn provide(shell: &Rc<Shell>, doc: &Rc<Document>, secon
 struct Key {
     revision: u64,
     range: Range<usize>,
+    /// The same number for the block through all edits around and inside of it.
+    block: u64,
     theme: DiagramTheme,
 }
 impl Context {
@@ -85,6 +111,7 @@ impl Context {
                 Some(Key {
                     revision,
                     range: b.source.clone(),
+                    block: p.identity(&b.source),
                     theme,
                 })
             })?
@@ -94,14 +121,36 @@ impl Context {
         doc.gate
             .with_visible_projection(key.revision, |p| p.source.get(key.range.clone()).map(read))?
     }
+    /// The first press on the picture, and the first step to the source.
+    fn select(&self, key: &Key) {
+        self.act(|gate| gate.select_diagram(key.revision, key.range.clone()));
+    }
+    /// The second press on the picture, or its button.
     fn source(&self, key: &Key) {
+        self.act(|gate| gate.edit_mermaid_block(key.revision, key.range.clone()));
+    }
+    fn act(&self, run: impl FnOnce(&crate::rich_owner::ModeGate) -> Result<(), String>) {
         if let (Some(s), Some(d)) = (self.shell.upgrade(), self.doc.upgrade()) {
-            if let Err(error) = d.gate.edit_mermaid_block(key.revision, key.range.clone()) {
-                d.gate.status.set(error)
-            } else {
-                s.focus_group(if self.second { 2 } else { 1 })
+            match run(&d.gate) {
+                Err(error) => d.gate.status.set(error),
+                Ok(()) => s.focus_group(if self.second { 2 } else { 1 }),
             }
         }
+    }
+    /// The picture in the text, for whatever block `key` stands for by then.
+    fn object(&self, key: Signal<Option<Key>>) -> super::surface::Canvas {
+        let on = |act: fn(&Self, &Key)| {
+            let context = self.clone();
+            Box::new(move || {
+                if let Some(key) = key.get_untracked() {
+                    act(&context, &key);
+                }
+            })
+        };
+        super::surface::Canvas::Embedded(super::surface::Object {
+            select: on(Self::select),
+            open: on(Self::source),
+        })
     }
 }
 fn diagnostic(err: Diagnostic) -> &'static str {
@@ -169,17 +218,27 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                 c.with_source(&k, |bytes| {
                     let fence = (bytes.len() <= texzi_markdown::mermaid::MAX_FENCE_BYTES)
                         .then(|| Rc::<str>::from(bytes));
-                    (k.theme, fence)
+                    (k.block, k.theme, fence)
                 })
             })
         }
     });
     Some(
         dynamic(move || {
-            let (theme, bytes) = appearance.get()?;
-            let existing = bytes
-                .as_deref()
-                .and_then(|fence| context.completed.borrow().find(theme, fence));
+            let (block, theme, bytes) = appearance.get()?;
+            // The picture of the last text that could be drawn. It stays while
+            // the author is still writing, and beside the reason when the text
+            // is wrong. A new card for the same block finds it as well.
+            let (existing, last) = {
+                let mut completed = context.completed.borrow_mut();
+                let fence = bytes.as_ref();
+                let existing = fence.and_then(|fence| completed.find(theme, fence));
+                if let (Some(_), Some(fence)) = (&existing, fence) {
+                    completed.shows(block, fence.clone());
+                }
+                let last = fence.and_then(|fence| completed.recall(block, theme, fence));
+                (existing, last)
+            };
             let data = signal_with(existing.map(Ok), SignalEquals::Never);
             let name = signal(None::<&'static str>);
             let task = context.clone();
@@ -239,9 +298,9 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                             name.set(req.diagram_name());
                         }
                         if let (Some(fence), Ok(pic)) = (bytes, &result) {
-                            task.completed
-                                .borrow_mut()
-                                .keep(current.theme, fence, pic.clone());
+                            let mut completed = task.completed.borrow_mut();
+                            completed.keep(current.theme, fence.clone(), pic.clone());
+                            completed.shows(current.block, fence);
                         }
                         data.set(Some(result));
                     }
@@ -252,6 +311,7 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
             let fullscreen = Rc::new(Cell::new(None));
             let opened = fullscreen.clone();
             let closing = shell.clone();
+            let picture = context.clone();
             cleanup(move || {
                 if let Some(s) = closing.upgrade()
                     && let Some(id) = opened.get()
@@ -290,11 +350,26 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                                         id.set(Some(expand(&s, snap.clone())));
                                     }
                                 },
-                                super::surface::Canvas::Embedded,
+                                picture.object(key),
                             )
                         }
                         state => {
                             let code = state.and_then(Result::err).unwrap_or("viewer.loading");
+                            // A diagram of another kind has nothing in common
+                            // with the picture.
+                            let last = last.clone().filter(|_| code != "viewer.unsupported");
+                            let last = last.map(|pic| {
+                                view()
+                                    .test_id("texzi.mermaid.kept")
+                                    .pointer_events(PointerEvents::None)
+                                    .opacity(if code == "viewer.loading" { 1.0 } else { 0.55 })
+                                    .child(canvas(pic, || {}, picture.object(key)))
+                            });
+                            if code == "viewer.loading"
+                                && let Some(last) = last
+                            {
+                                return last;
+                            }
                             let (icon, tone) = match code {
                                 "viewer.loading" => ("info-help", "muted-readable"),
                                 "viewer.unsupported" => ("info-help", "iris"),
@@ -312,28 +387,32 @@ pub(crate) fn inline(cx: &NodeViewCx) -> Option<AnyElement> {
                                 ("viewer.limit", _) => tr("viewer.diagramLimit").to_owned(),
                                 _ => tr(code).to_owned(),
                             };
-                            view()
-                                .test_id("texzi.mermaid.status")
-                                .p(px(10.))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    view()
-                                        .text_color(move || color(tone))
-                                        .child(crate::origami_icons::glyph(icon, 15.)),
-                                )
-                                .child(
-                                    text(message)
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_color(|| color("ink-1")),
-                                )
-                                .child(
-                                    (code == "viewer.busy").then(|| {
+                            let message = match &last {
+                                Some(_) => format!("{message} {}", tr("viewer.keptPicture")),
+                                None => message,
+                            };
+                            let status =
+                                view()
+                                    .test_id("texzi.mermaid.status")
+                                    .p(px(10.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        view()
+                                            .text_color(move || color(tone))
+                                            .child(crate::origami_icons::glyph(icon, 15.)),
+                                    )
+                                    .child(
+                                        text(message)
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_color(|| color("ink-1")),
+                                    )
+                                    .child((code == "viewer.busy").then(|| {
                                         button(tr("viewer.retry"), move || data.set(None))
-                                    }),
-                                )
+                                    }));
+                            view().w_full().child(status).child(last)
                         }
                     })),
             )
@@ -372,4 +451,48 @@ fn completed_pictures_are_scoped_to_the_full_theme_and_exact_fence() {
             .is_none()
     );
     assert!(cache.find(normal, fence).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn the_last_picture_belongs_to_one_block_its_colours_and_its_kind() {
+    let (light, dark) = (
+        DiagramTheme::palette("soft-ribbon", false),
+        DiagramTheme::palette("soft-ribbon", true),
+    );
+    let fence = "~~~mermaid\npie\n \"A\" : 2\n~~~";
+    let diagram = Request::new(fence, 0, 1, light).unwrap().render().unwrap();
+    let picture = decode::svg(&diagram.svg, 128).unwrap();
+    let mut cache = Completed::default();
+    cache.keep(light, fence.into(), picture.clone());
+    cache.shows(1, fence.into());
+    let wrong = "~~~mermaid\npie\n \"A\" :\n~~~";
+    assert!(cache.recall(1, light, wrong).is_some());
+    // C11. Another block at the same place, other colours, another kind.
+    assert!(cache.recall(2, light, wrong).is_none());
+    assert!(cache.recall(1, dark, wrong).is_none());
+    let other = "~~~mermaid\nsequenceDiagram\n A->>\n~~~";
+    assert!(cache.recall(1, light, other).is_none());
+    assert!(cache.recall(1, light, "~~~mermaid\n~~~").is_none());
+    assert_eq!(kind("```mermaid\n%% note\n\n graph;x\n```"), Some("graph"));
+    // What a block showed last is only a name. The pictures are in one place,
+    // and none is held beside the ones that count for the budget.
+    let big = Picture {
+        bytes: 15 << 20,
+        ..picture
+    };
+    for i in 0..4 {
+        let fence: Rc<str> = format!("~~~mermaid\npie\n \"{i}\" : 1\n~~~").into();
+        cache.keep(light, fence.clone(), big.clone());
+        cache.shows(10 + i, fence);
+    }
+    let held: usize = cache
+        .entries
+        .iter()
+        .map(|(_, _, picture)| picture.bytes)
+        .sum();
+    assert!(held <= 40 << 20 && cache.entries.len() == 2);
+    assert!(cache.recall(13, light, wrong).is_some());
+    assert!(cache.recall(10, light, wrong).is_none());
+    assert!(cache.recall(1, light, wrong).is_none());
 }

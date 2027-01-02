@@ -4,15 +4,17 @@ mod resize;
 use crate::origami::{border_width, center_action, color, font_size};
 use crate::rich_owner::image_resize;
 use nsh_base::rich_editor::{
-    model::Node,
+    model::{Attrs, Fragment, Node, Schema},
     state::NodeSelection,
     view::{EditorSession, NodeView, NodeViewCx, RichEditorClasses},
 };
 use nsh_core::prelude::*;
-use nsh_core::{AccessibilityRole, EllipsizeMode};
+use nsh_core::{AccessibilityRole, EllipsizeMode, element::ImageSrc};
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +143,119 @@ pub fn select_image(session: &EditorSession, pos: usize) -> Result<(), String> {
     session.dispatch(tr).map_err(|e| e.to_string())
 }
 
+/// The first press selects an image, a second one soon after opens its source.
+struct Opening {
+    owner: Option<u64>,
+    last: Cell<Option<Instant>>,
+}
+
+impl Opening {
+    const PAUSE: Duration = Duration::from_millis(500);
+
+    fn of(owner: Option<u64>) -> Self {
+        Self {
+            owner,
+            last: Cell::new(None),
+        }
+    }
+
+    fn press(&self) {
+        let last = self.last.replace(Some(Instant::now()));
+        if last.is_some_and(|last| last.elapsed() < Self::PAUSE)
+            && let Some(owner) = self.owner
+        {
+            self.last.set(None);
+            crate::rich_owner::open_selected_image(owner);
+        }
+    }
+}
+
+/// The pictures of a paragraph whose source is open, below it. They only show
+/// what the source says; nothing is loaded from a remote address.
+fn previews(pictures: &str, schema: &Schema, document: Option<&Path>) -> AnyElement {
+    let pictures: Vec<Attrs> = serde_json::from_str(pictures).unwrap_or_default();
+    view()
+        .test_id(PREVIEW)
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.0))
+        .pt(px(8.0))
+        .pb(px(4.0))
+        .children(
+            pictures
+                .into_iter()
+                .map(|attrs| preview(attrs, schema, document)),
+        )
+        .into_element()
+}
+
+pub(crate) const PREVIEW: &str = "texzi.image.preview";
+
+fn preview(attrs: Attrs, schema: &Schema, document: Option<&Path>) -> AnyElement {
+    let address = attrs
+        .get("src")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let wiki = attrs.contains_key(crate::rich_projection::wiki_images::SPELLING);
+    let display = plan(&address, "", document);
+    let size = signal((240.0, 160.0));
+    let picture = signal(None::<ImageSrc>);
+    // Why there is no picture, together with what the source refers to.
+    let missing = move |reason: &str| Some(format!("{reason} · {address}"));
+    let notice = signal(None::<String>);
+    if wiki {
+        let node = schema.node("image", Some(attrs), Fragment::empty(), vec![]);
+        let asset = node
+            .ok()
+            .and_then(|node| crate::rich_projection::wiki_images::asset(&node, document));
+        match asset {
+            Some((asset, _)) => {
+                let reason = missing(crate::i18n::text("image.previewMissing"));
+                spawn(async move {
+                    match blocking(move || asset.load()).await {
+                        Ok(Some(src)) => picture.set(Some(ImageSrc::from(src))),
+                        _ => notice.set(reason),
+                    }
+                });
+            }
+            None => notice.set(missing(crate::i18n::text("image.previewMissing"))),
+        }
+    } else {
+        match display.resolved.filter(|_| !display.remote) {
+            Some(src) => picture.set(Some(ImageSrc::from(src))),
+            None => notice.set(missing(&display.notice)),
+        }
+    }
+    dynamic(move || {
+        if let Some(reason) = notice.get() {
+            return text(reason)
+                .text_size(px(font_size("meta")))
+                .text_color(|| color("muted-readable"))
+                .into_element();
+        }
+        let Some(src) = picture.get() else {
+            return view().into_element();
+        };
+        let failed = missing.clone();
+        image(src)
+            .object_fit(ResizeMode::Contain)
+            .w(move || px(size.get().0))
+            .aspect_ratio(move || size.get().0 / size.get().1)
+            .max_w(relative(1.0))
+            .rounded(px(6.0))
+            .on_load(move |actual: &Size<DevicePixels>| {
+                size.set(preview_size(actual.width.0 as f32, actual.height.0 as f32));
+            })
+            .on_error(move |error: &str| {
+                let reason = crate::i18n::format("image.failed", &[("error", &error)]);
+                notice.set(failed(&reason));
+            })
+            .into_element()
+    })
+    .into_element()
+}
+
 struct ImageNodeView {
     owner_id: Option<u64>,
     document: Option<PathBuf>,
@@ -208,6 +323,7 @@ impl NodeView for ImageNodeView {
         let can_load = display.resolved.is_some();
         let get_pos = cx.get_pos();
         let session = cx.session.clone();
+        let opening = Opening::of(self.owner_id);
         let load_label = if display.remote {
             crate::i18n::text("image.loadRemoteImage")
         } else {
@@ -342,8 +458,9 @@ impl NodeView for ImageNodeView {
                                     .to_owned()
                             })
                             .and_then(|pos| select_image(&session, pos));
-                        if let Err(error) = result {
-                            notice.set(error);
+                        match result {
+                            Ok(()) => opening.press(),
+                            Err(error) => notice.set(error),
                         }
                     }),
             )
@@ -454,6 +571,7 @@ fn wiki_picture(
     let loaded = signal(false);
     let get_pos = cx.get_pos();
     let session = cx.session.clone();
+    let opening = Opening::of(owner_id);
     let select_label = crate::i18n::format("image.select", &[("name", &name)]);
     let missing_label = crate::i18n::format("image.missingEmbed", &[("name", &spelling)]);
     let notice = missing_label.clone();
@@ -477,8 +595,10 @@ fn wiki_picture(
             }
         })
         .on_press(move |_: &()| {
-            if let Some(pos) = get_pos() {
-                let _ = select_image(&session, pos);
+            if let Some(pos) = get_pos()
+                && select_image(&session, pos).is_ok()
+            {
+                opening.press();
             }
         })
         .child(resize::frame(
@@ -524,9 +644,13 @@ pub fn install(session: &EditorSession, document_path: Option<PathBuf>) {
         "image",
         Arc::new(ImageNodeView {
             owner_id: image_resize::session_owner(session),
-            document: document_path,
+            document: document_path.clone(),
         }),
     );
+    let schema = session.state().schema().clone();
+    session.set_block_footer(Some(Arc::new(move |pictures| {
+        previews(pictures, &schema, document_path.as_deref())
+    })));
     session.set_node_views(views);
 }
 

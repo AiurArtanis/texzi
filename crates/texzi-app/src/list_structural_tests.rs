@@ -551,25 +551,26 @@ fn task_empty_import_is_mapped_but_escaped_checkbox_and_real_placeholder_text_st
             gate.source_mounted();
             assert_eq!(identity(&source), original);
         }
-        for (raw, opaque, needle) in [
-            ("- [ ] \n- normal\n", false, "normal"),
-            ("- outer\n  > - [ ] \n", true, "outer"),
+        for (raw, literal, needle) in [
+            ("- [ ] \n- normal\n", true, "normal"),
+            // A box alone in a quote inside an item is an empty task there too.
+            ("- outer\n  > - [ ] \n", false, "outer"),
         ] {
             let (source, gate) = fixture(raw);
             let original = identity(&source);
             let state = gate.session().state();
             let canonical = source.snapshot().unwrap().rope.to_string();
             let p = Projection::parse(state.schema(), canonical.clone()).unwrap();
-            assert_eq!(p.blocks[0].opaque, opaque);
+            assert!(!p.blocks[0].opaque);
             assert!(state.doc().text_content().contains(needle));
-            assert!(state.doc().text_content().contains("[ ]"));
+            assert_eq!(state.doc().text_content().contains("[ ]"), literal);
             assert!(!state.doc().text_content().contains('\u{e000}'));
             let byte = canonical.find(needle).unwrap();
             let pos = p
                 .rich_position(byte)
                 .expect("existing ordinary/raw leaf keeps its map");
             assert_eq!(p.source_position(pos), Some(byte));
-            assert_eq!(gate.raw_blocks().len(), usize::from(opaque));
+            assert!(gate.raw_blocks().is_empty());
             assert_eq!(identity(&source), original);
             assert_eq!(history(&source), (0, 0));
         }

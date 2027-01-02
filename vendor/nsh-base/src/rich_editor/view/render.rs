@@ -20,7 +20,7 @@ use nsh_core::{
 use serde_json::Value;
 
 use super::{
-    controller::{BlockItem, Rv},
+    controller::{BlockItem, BlockMarks, Rv},
     geometry::{DOC, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorClasses},
@@ -31,7 +31,7 @@ use crate::{
     input,
     link_hint::{HintAt, link_hint},
     rich_editor::{
-        model::{DomOutputSpec, Mark, Node, utf16_len, utf16_slice},
+        model::{DomOutputSpec, Mark, Node, utf16_len, utf16_to_byte},
         state::{Decoration, DecorationKind},
         tables::{TableRole, table_role},
     },
@@ -919,6 +919,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     }
     let (class_rv, layout_rv) = (rv.clone(), rv.clone());
     let active = rv.watch_block(id);
+    let marks = rv.watch_marks(id);
     // A node view's slot is framed in its block (`slot`): the block's ref
     // measures it there, and its size, which changes when the view's own
     // parts around the slot do, has it measured again.
@@ -988,13 +989,9 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         .app_class(move || {
             let it = item.get();
             let (selected, focused) = active.get();
-            class_rv.deco_rev.get();
-            let decorations = if class_rv.decorations.borrow().is_empty() {
-                Vec::new()
-            } else {
-                class_rv.doc_rev.get();
-                node_decoration_classes(&class_rv, &it)
-            };
+            let decorations = marks.get().map_or_else(Vec::new, |marks| {
+                marks.node.iter().filter_map(class_of).collect()
+            });
             props.classes.with(|c| {
                 let mut list = parts::node_classes(c, &it.node);
                 if it.parent == DOC
@@ -1565,10 +1562,19 @@ fn roman(mut n: u64) -> String {
 /// would round the indent below a number's width. The view draws it; the
 /// document has no marker.
 fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoElement {
+    let marks = rv.watch_marks(item.get_untracked().id);
     dynamic(move || {
         rv.doc_rev.get();
         let it = item.get();
-        let label = marker_text(&rv, &it, terminal)?;
+        // A node decoration can spell the marker out.
+        let marks = marks.get();
+        let attr = |key| marks.as_ref().and_then(|marks| marks.attr(key));
+        let spelled = attr("data-marker");
+        let ink = spelled.as_ref().and(attr("data-marker-class"));
+        let label = match spelled {
+            Some(label) => label,
+            None => marker_text(&rv, &it, terminal)?,
+        };
         // The first line's typography (and the space above it), so the
         // marker sits on that line's baseline as a browser's does; the
         // marker's part comes after it.
@@ -1586,6 +1592,7 @@ fn marker(rv: Rv, item: ReadSignal<BlockItem>, terminal: bool) -> impl IntoEleme
                     .map(str::to_owned)
                     .collect();
                 list.extend(c.part(Part::ListMarker).cloned().map(|s| s.to_string()));
+                list.extend(ink.clone());
                 parts::join(list)
             })
         };
@@ -1642,22 +1649,62 @@ fn first_line_class(class: &str) -> bool {
         || matches!(utility, "italic" | "not-italic")
 }
 
-/// The classes node decorations give the block (`class` of their
-/// attributes).
-fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
-    let Some(pos) = rv.block_pos(it.id) else {
-        return Vec::new();
-    };
-    let end = pos + it.node.node_size();
-    rv.decorations
-        .borrow()
-        .iter()
-        .filter(|d| d.from == pos && d.to == end)
-        .filter_map(|d| match &d.kind {
-            DecorationKind::Node { attrs } => class_of(attrs),
-            _ => None,
-        })
-        .collect()
+/// What a node decoration draws in front of a textblock, outside of its text:
+/// a bar for its whole height (`data-bar`, a class) and a label on the first
+/// line (`data-label`). The text does not move, and pointers pass through.
+fn hanging(marks: ReadSignal<Option<Rc<BlockMarks>>>) -> impl IntoElement {
+    dynamic(move || {
+        let marks = marks.get()?;
+        let bar = marks.attr("data-bar")?;
+        let label = marks.attr("data-label");
+        let class = marks.attr("data-label-class");
+        // How far the bar is from the text, or from the label.
+        let gap = marks
+            .attr("data-bar-gap")
+            .and_then(|gap| gap.parse().ok())
+            .unwrap_or(5.0);
+        Some(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .right(relative(1.0))
+                .flex_row()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .w(px(2.0))
+                        .mr(px(gap))
+                        .flex_none()
+                        .app_class(Some(SharedString::from(bar))),
+                )
+                .when_some(label, |row, label| {
+                    row.child(
+                        text(label)
+                            .flex_none()
+                            .pe(px(6.0))
+                            .app_class(class.map(SharedString::from)),
+                    )
+                }),
+        )
+    })
+}
+
+/// What the app draws below a textblock's text (`data-footer`). It takes room
+/// in the block. Pointers pass through to the text.
+fn footer(rv: Rv, marks: ReadSignal<Option<Rc<BlockMarks>>>) -> impl IntoElement {
+    let session = rv.session.clone();
+    // Views stay as long as the value does, whatever is typed.
+    let value = computed(move || marks.get()?.attr("data-footer"));
+    dynamic(move || {
+        let value = value.get()?;
+        let draw = session.block_footer()?;
+        Some(
+            view()
+                .pointer_events(PointerEvents::None)
+                .child(draw(&value)),
+        )
+    })
 }
 
 fn class_of(attrs: &std::collections::BTreeMap<String, Value>) -> Option<String> {
@@ -1695,6 +1742,8 @@ struct InlineStyle {
     range: Range<usize>,
     class: Option<String>,
     link: Option<DecorationLink>,
+    /// `data-draw`: a character shown in place of each one in the range.
+    draw: Option<String>,
 }
 
 /// A piece of a textblock's text.
@@ -1714,8 +1763,11 @@ enum Piece {
         offset: usize,
         text: Option<String>,
     },
-    /// A widget decoration (its `class`).
-    Widget { class: Option<String> },
+    /// A widget decoration: its `class`, and the `text` it shows.
+    Widget {
+        class: Option<String>,
+        text: Option<String>,
+    },
     /// What an input method is composing at the caret, before the
     /// document holds it: drawn in the line, in its block's typography.
     Composition { text: String },
@@ -1745,8 +1797,9 @@ fn inline_of(
     // Where inline decorations start and end, and widgets sit.
     let mut cuts: Vec<usize> = Vec::new();
     let mut inline = Vec::new();
-    // A widget's class, or the composition's text.
-    let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
+    // A widget's class and text, or the composition's text.
+    type Shown = Result<(Option<String>, Option<String>), String>;
+    let mut widgets: Vec<(usize, i32, Shown)> = Vec::new();
     for d in decorations {
         match &d.kind {
             DecorationKind::Inline { attrs, .. }
@@ -1758,19 +1811,19 @@ fn inline_of(
                     range: a..b,
                     class: class_of(attrs),
                     link: DecorationLink::from_attrs(attrs),
+                    draw: attrs
+                        .get("data-draw")
+                        .and_then(Value::as_str)
+                        .filter(|text| utf16_len(text) == 1)
+                        .map(str::to_owned),
                 });
             }
             DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
                 cuts.push(at);
-                widgets.push((
-                    at,
-                    *side,
-                    Ok(d.spec
-                        .get("class")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)),
-                ));
+                let spec = |key| d.spec.get(key).and_then(Value::as_str).map(str::to_owned);
+                let text = spec("text").filter(|text| !text.is_empty());
+                widgets.push((at, *side, Ok((spec("class"), text))));
             }
             _ => {}
         }
@@ -1795,11 +1848,11 @@ fn inline_of(
         {
             let (at, side, kind) = widgets[emitted].clone();
             let len = match &kind {
-                Ok(_) => 1,
-                Err(text) => utf16_len(text) as u32,
+                Ok((_, None)) => 1,
+                Ok((_, Some(text))) | Err(text) => utf16_len(text) as u32,
             };
             out.pieces.push(match kind {
-                Ok(class) => Piece::Widget { class },
+                Ok((class, text)) => Piece::Widget { class, text },
                 Err(text) => Piece::Composition { text },
             });
             out.map.runs.push(Run {
@@ -1827,13 +1880,15 @@ fn inline_of(
                 points.sort_unstable();
                 points.dedup();
                 let mut from = offset;
+                // The text that is left, and where it begins. To count from the
+                // start for each piece takes the square of a long text.
+                let (mut rest, mut rest_at) = (text, offset);
                 for to in points.into_iter().chain([offset + len]) {
                     emit_widgets(&mut out, &mut text_at, from, true);
-                    let piece = if from == offset && to == offset + len {
-                        text.to_owned()
-                    } else {
-                        utf16_slice(text, from - offset, to - offset).to_owned()
-                    };
+                    let (piece, behind) = rest.split_at(utf16_to_byte(rest, to - rest_at));
+                    rest_at += utf16_len(piece);
+                    rest = behind;
+                    let piece = piece.to_owned();
                     let mut covering = inline
                         .iter()
                         .filter(|style| style.range.start <= from && style.range.end >= to);
@@ -1851,6 +1906,11 @@ fn inline_of(
                         Some(link)
                     });
                     let n = (to - from) as u32;
+                    let drawn = inline
+                        .iter()
+                        .filter(|style| style.range.start <= from && style.range.end >= to)
+                        .find_map(|style| style.draw.as_deref());
+                    let piece = drawn.map_or(piece, |text| text.repeat(to - from));
                     out.map.runs.push(Run {
                         doc: from,
                         doc_len: to - from,
@@ -1932,8 +1992,9 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
         (NEXT.fetch_add(1, Ordering::Relaxed), *observe)
     });
     let inline_rv = rv.clone();
+    let marks = rv.watch_marks(id);
     let content = computed(move || {
-        inline_rv.deco_rev.get();
+        let own = marks.get();
         let it = item.get();
         if let Some((token, observe)) = probe {
             let state = inline_rv.st.borrow();
@@ -1953,17 +2014,16 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
             observe(token, location);
         }
         let composition = inline_rv.composition.get();
-        let has_decos = !inline_rv.decorations.borrow().is_empty();
-        let start = if has_decos || composition.is_some() {
+        // Only a composition is at a place of the document. The decorations
+        // of a block count from its own start.
+        let (start, decorations) = if composition.is_some() {
+            inline_rv.deco_rev.get();
             inline_rv.doc_rev.get();
-            inline_rv.block_pos(id).unwrap_or(0) + 1
+            let start = inline_rv.block_pos(id).unwrap_or(0) + 1;
+            let end = start + it.node.content().size();
+            (start, inline_rv.decorations_in(start, end))
         } else {
-            1
-        };
-        let decorations = if has_decos {
-            inline_rv.decorations_in(start, start + it.node.content().size())
-        } else {
-            Vec::new()
+            (1, own.map_or_else(Vec::new, |own| own.text.clone()))
         };
         let head = composition
             .as_ref()
@@ -2073,10 +2133,13 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
         make_text().into_element()
     };
     let rects = sel_rv.watch_selection_rects(id);
+    let terminal = crate::terminal::is_terminal();
     let body = view()
         .relative()
         .child(selection_rects(sel_rv.clone(), rects))
+        .child((!terminal).then(|| hanging(marks)))
         .child(text)
+        .child((!terminal).then(|| footer(sel_rv.clone(), marks)))
         .child(dynamic(move || {
             let current = sel_rv.external_outline.get();
             let points = sel_rv.external_points.get();
@@ -2279,7 +2342,13 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                 let key = SharedString::from(format!("i{id}.{leaves}"));
                 leaf(rv, node, (id, offset), text, key, image_card && offset == 0)
             }
-            Piece::Widget { class } => view()
+            Piece::Widget { class, text: None } => view()
+                .app_class(class.map(SharedString::from))
+                .into_element(),
+            Piece::Widget {
+                class,
+                text: Some(shown),
+            } => text(shown)
                 .app_class(class.map(SharedString::from))
                 .into_element(),
             Piece::Composition { text: t } => {
@@ -3025,7 +3094,7 @@ impl Rv {
 
     /// Sets the `checked` attribute of the task item at `pos`.
     fn set_checked(&self, pos: usize, checked: bool) {
-        if !self.editable() {
+        if !self.editable() || self.pointer_rests() {
             return;
         }
         let state = self.session.state();
@@ -3139,6 +3208,37 @@ mod tests {
         // Position 4 (offset 3) is after the widget that sticks before it.
         assert_eq!(inline.map.to_text(3), 4);
         assert_eq!(inline.map.len, 6);
+    }
+
+    /// Each piece goes on where the last one ended, also if that was inside of
+    /// a character of two units.
+    #[test]
+    fn many_cuts_give_the_same_pieces_as_one_at_a_time() {
+        use crate::rich_editor::model::utf16_slice;
+        let text = "甲💡a\n💡💡é";
+        let doc = starter::schema()
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+            ]}))
+            .unwrap();
+        let end = utf16_len(text);
+        for cuts in 0..1usize << (end - 1) {
+            let cuts = (1..end).filter(|at| cuts >> (at - 1) & 1 == 1);
+            let cuts: Vec<_> = [0].into_iter().chain(cuts).chain([end]).collect();
+            let class = [("class".into(), json!("x"))];
+            let marks: Vec<_> = cuts
+                .windows(2)
+                .step_by(2)
+                .map(|cut| Decoration::inline(cut[0] + 1, cut[1] + 1, class.clone().into()))
+                .collect();
+            let inline = inline_of(doc.child(0), 1, &marks, None, |_| None);
+            let pieces = inline.pieces.iter().map(|piece| match piece {
+                Piece::Text { text, .. } => text.as_str(),
+                other => panic!("{other:?}"),
+            });
+            let same = cuts.windows(2).map(|cut| utf16_slice(text, cut[0], cut[1]));
+            assert!(pieces.eq(same), "{cuts:?}");
+        }
     }
 
     #[test]

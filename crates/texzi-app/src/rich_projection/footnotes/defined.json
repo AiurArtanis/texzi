@@ -155,7 +155,7 @@
     "source": "QA tail\n\n[^qa]: beta definition\n",
     "caretByte": 3,
     "steps": [
-      {"text": "[^q a]", "ownUndo": true, "selection": [10, 10], "textContent": "QA [^q a]tail"}
+      {"text": "[^q a]", "undos": 2, "selection": [10, 10], "textContent": "QA [^q a]tail"}
     ],
     "requiresEdit": true,
     "final": "QA [^q a\\]tail\n\n[^qa]: beta definition\n",

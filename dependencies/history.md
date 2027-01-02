@@ -2,6 +2,17 @@
 
 按 Texzi 版本倒序。每条记录保留日期、变更前后身份、选择原因、影响面、核验和回退。每次筹备版本先按[复核流程](README.md)检查上游，再决定是否改锁。
 
+## 0.8.0 开发 · 2026-12-30
+
+- [#149](https://github.com/AiurArtanis/texzi/issues/149)、[#330](https://github.com/AiurArtanis/texzi/issues/330) 仍用 NSH 0.7.1 的同一修订，锁文件和包版本不变。本地补丁新增输入守卫、复制 HTML 钩子、直接导入已解析的 Markdown，以及光标处原文标记的绘制，登记在 [NSH 补丁说明](../vendor/nsh-base/TEXZI-PATCH.md)。守卫未注册时，富文本视图的行为与此前相同。升级 NSH 时按补丁说明逐项核对。回退时一并撤回 `rich_owner/live.rs`、`structure.rs`、`paste.rs` 的接线。
+- [#338](https://github.com/AiurArtanis/texzi/issues/338) 同一 NSH 补丁让 Markdown 源码标题带上 1–6 级，颜色取 `editor-syntax-heading-{级}`，主题未给时沿用关键字色。七个井号、缺空格、转义井号和代码不算标题。锁文件不变。回退时撤回 `syntax.rs`、`markdown_headings.rs` 与 `origami.rs` 的对应改动。
+- [#318](https://github.com/AiurArtanis/texzi/issues/318) markdown 1.0.0 的本地补丁修正八处容器状态，其中两处会让解析器直接崩溃（列表项里未闭合的围栏后接另一种列表；连续两个下划线标题）。其余六处让列表和引用里外的段落、表格、分隔线与缩进代码按 CommonMark 归属。版本和锁文件不变，逐条登记在[补丁说明](../vendor/markdown/TEXZI-PATCH.md)，用例在 `crates/texzi-markdown/tests/containers.rs`。回退时撤回这六个文件即可。
+- [#250](https://github.com/AiurArtanis/texzi/issues/250) 移除 `vendor/quiet-core`（fdl_core 0.2.1）及 `quiet_core` 别名。随之离开锁文件的有 anyhow 1.0.104、quick-xml 0.37.5 和 web-time 1.1.0。html5ever 0.27.0 与 markup5ever_rcdom 0.3.0 版本不变，改由 `texzi-markdown` 直接使用。
+  - 键入、标记、列表、块移动、Wiki 目标、中西文间距、脚注名与公式边界的规则在 [`texzi-markdown`](../crates/texzi-markdown/src/lib.rs) 重写，剪贴板 HTML 由 [`html.rs`](../crates/texzi-markdown/src/html.rs) 读取并写成 Markdown。应用层只保留剪贴板、输入法、焦点和视图事件。
+  - 斜杠菜单的检索词仍取自 Quiet.md 0.2.1，MIT 文本移到[补充许可](../docs/tx00/licenses/SOURCES.md)并随包分发。表情表与 Emoji Mart 许可不再需要，提示块的表情改按 Unicode 属性判断。
+  - 核验：`cargo tree --locked -p texzi-app --target x86_64-pc-windows-msvc -e normal` 与 `cargo tree --locked -p texzi-markdown -e normal` 均无 `fdl_core`，再跑应用与核心的全部用例。
+  - 回退：还原本条对应的提交即可取回目录、清单与调用。源码在移除前的[最后一个修订](https://github.com/AiurArtanis/texzi/blob/f86f3c4f4424605f0b4b6c658f1adab6429cbac8/vendor/quiet-core/NOTICE)仍可查阅。
+
 ## 0.7.5 开发 · 2026-12-29
 
 - [#316](https://github.com/AiurArtanis/texzi/issues/316) 沿用 0.7.4 的 limu、limu-scene 0.2.2，修订 `62dec0109df66aa43c5c6ff23c31d83bb3fa8166`。可选 `mermaid-offline` 为六类图增加解析、布局预算与静态 SVG 校验，正式预览仍限流程、时序和思维导图。锁文件和生产依赖图不变。
@@ -14,7 +25,7 @@
 ## 0.7.4 · 2026-12-27
 
 - 从 0.7.3 的 `abc8f8bb` 到 `bba2537a`，仅工作区应用包更新版本。Windows 仍用 windows-sys 0.61.2 和 windows 0.62.2，前者为移签启用 Win32_System_Pipes，后者为跳转列表声明 Shell_Common、Shell_PropertiesSystem 和 Com_StructuredStorage。复核目标窗口身份、旧窗口退出、系统策略和已移除项目。
-- [Quiet 表情数据](../vendor/quiet-core/TEXZI-PATCH.md)改用共享静态引用，TSV、许可与上游修订不变。Windows 平台补丁同步登记跨窗移签入口。回退任一功能时还原相应清单特性及补丁说明，再复查实际依赖图。
+- [Quiet 表情数据](https://github.com/AiurArtanis/texzi/blob/f86f3c4f4424605f0b4b6c658f1adab6429cbac8/vendor/quiet-core/TEXZI-PATCH.md)改用共享静态引用，TSV、许可与上游修订不变。Windows 平台补丁同步登记跨窗移签入口。回退任一功能时还原相应清单特性及补丁说明，再复查实际依赖图。
 - 按锁生成和复查，374 包中普通 255、构建 50、测试 2、其他 67，与上一版相同。打包时仍须另核许可与资源。
 
 ## 0.7.3 · 2026-12-26
@@ -29,7 +40,7 @@
 | [#266](https://github.com/AiurArtanis/texzi/issues/266) 行内代码 | Windows 适配器仍是 NSH 0.7.1。[补丁](../vendor/nsh-platform-windows/TEXZI-PATCH.md)和应用同步维护 | 复核明暗主题、连续及折行背景。回退本地绘制和应用注册时保留既有其他补丁 |
 | 闪写热键与首显 | 同一 Windows 适配器新增焦点与原接收者检查，诊断按需启用 | 在同一版本的两次集成之间，清单只检出该补丁说明摘要变化。核原窗口身份、首次聚焦与拒绝路径。回退同步撤销应用接线和相应平台差异 |
 | [#248](https://github.com/AiurArtanis/texzi/issues/248) 框架 | 保留 [NSH 0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23a9c1c72605c7ee46204f57f3e8e6)。[0.10.1](https://github.com/longbridge/nsh/tree/v0.10.1) 仅为单独评估的候选，跨版本生命周期、输入、渲染和三份本地补丁都需复验 | 对照 `--explain nsh-core` 与 `--explain nsh-updater`。升级须同批迁移 Git 与本地包，确认上游 SVG 能力后再撤 core 补丁。回退保留本版整套修订 |
-| [#250](https://github.com/AiurArtanis/texzi/issues/250) Quiet.md | 保留 [fdl_core 0.2.1](../vendor/quiet-core/NOTICE) 及 quiet_core 别名。GPUI、同步和存储未接入。输入、粘贴、格式与 Wiki 仍依赖此核心，暂未移除 | 先按[真实入口](inventory.md#editing)逐项验收替代方案，复核保真与撤销后再删依赖。回退到相同调用和本地修订，保留数据许可 |
+| [#250](https://github.com/AiurArtanis/texzi/issues/250) Quiet.md | 保留 [fdl_core 0.2.1](https://github.com/AiurArtanis/texzi/blob/f86f3c4f4424605f0b4b6c658f1adab6429cbac8/vendor/quiet-core/NOTICE) 及 quiet_core 别名。GPUI、同步和存储未接入。输入、粘贴、格式与 Wiki 仍依赖此核心，暂未移除 | 先按[真实入口](inventory.md#editing)逐项验收替代方案，复核保真与撤销后再删依赖。回退到相同调用和本地修订，保留数据许可 |
 | [#251](https://github.com/AiurArtanis/texzi/issues/251) 建立基线 | 新增模块索引、按目标的反查图和版本检查 | 清单变动可单独撤销。若依赖本身回退，用回退后的输入重新生成并复核，避免覆盖无关的升级 |
 
 ### 可复核证据

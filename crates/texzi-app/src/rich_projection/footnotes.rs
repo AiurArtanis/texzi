@@ -66,7 +66,7 @@ fn split_unresolved(text: &mdast::Text, source: &str) -> Option<Vec<mdast::Node>
             continue;
         }
         let token_end = start + 3 + end;
-        let Some((id, _)) = quiet_core::paste::footnote_ref(&raw[start..token_end]) else {
+        let Some((id, _)) = texzi_markdown::footnote::reference(&raw[start..token_end]) else {
             continue;
         };
         let absolute = span.start.offset + start;
@@ -149,7 +149,7 @@ pub(super) fn expose_definitions(tree: &mut mdast::Node, source: &str) {
 fn definition_blocks(def: &mdast::FootnoteDefinition, source: &str) -> Option<Vec<mdast::Node>> {
     let start = &def.position.as_ref()?.start;
     let raw = source.get(start.offset..def.position.as_ref()?.end.offset)?;
-    let (_, label_len) = quiet_core::paste::footnote_ref(raw)?;
+    let (_, label_len) = texzi_markdown::footnote::reference(raw)?;
     raw.get(label_len..)?.strip_prefix(':')?;
     let first_line = raw.split(['\r', '\n']).next()?;
     let mut children = def.children.iter();
@@ -211,7 +211,7 @@ pub(crate) fn id_of_reference(node: &Node) -> Option<&str> {
         return None;
     }
     let raw = node.attrs().get("source")?.as_str()?;
-    let (id, len) = quiet_core::paste::footnote_ref(raw)?;
+    let (id, len) = texzi_markdown::footnote::reference(raw)?;
     (len == raw.len()).then_some(id)
 }
 
@@ -231,7 +231,7 @@ pub(super) fn unbound_in_paragraphs(tree: &mdast::Node, source: &str) -> Vec<usi
         .clone()
         .filter_map(|p| {
             let span = p.position.as_ref()?;
-            quiet_core::paste::footnote_def(source.get(span.start.offset..span.end.offset)?)
+            texzi_markdown::footnote::definition(source.get(span.start.offset..span.end.offset)?)
         })
         .collect::<std::collections::HashSet<_>>();
     paragraphs
@@ -242,7 +242,7 @@ pub(super) fn unbound_in_paragraphs(tree: &mdast::Node, source: &str) -> Vec<usi
             };
             let span = note.position.as_ref()?;
             let raw = source.get(span.start.offset..span.end.offset)?;
-            let (id, len) = quiet_core::paste::footnote_ref(raw)?;
+            let (id, len) = texzi_markdown::footnote::reference(raw)?;
             (len == raw.len() && !definitions.contains(id)).then_some(span.start.offset)
         })
         .collect()
@@ -272,7 +272,7 @@ impl super::Projection {
     pub(crate) fn parse_live(next: &Node, raw: String) -> Result<Self, String> {
         #[cfg(test)]
         super::FULL_PARSE_COUNT.set(super::FULL_PARSE_COUNT.get() + 1);
-        let parsed = Self::parse_notes(next.ty().schema(), raw, Vec::new(), true, None)?;
+        let parsed = Self::parse_notes(next.ty().schema(), raw, Vec::new(), true, None, true)?;
         if &parsed.doc == next || !parsed.source.contains("[^") {
             return Ok(parsed);
         }
@@ -306,7 +306,7 @@ impl super::Projection {
         if literal.is_empty() {
             return Ok(parsed);
         }
-        Self::parse_notes(next.ty().schema(), parsed.source, literal, true, None)
+        Self::parse_notes(next.ty().schema(), parsed.source, literal, true, None, true)
     }
 
     /// Source-driven commands (for example a link properties form) construct
@@ -324,7 +324,7 @@ impl super::Projection {
             while let Some((range, replacement)) = edits.next_if(|(range, _)| range.end <= start) {
                 shift += replacement.len() as isize - range.len() as isize;
             }
-            let Some((_, len)) = quiet_core::paste::footnote_ref(&self.source[start..]) else {
+            let Some((_, len)) = texzi_markdown::footnote::reference(&self.source[start..]) else {
                 continue;
             };
             if edits
@@ -356,7 +356,7 @@ impl super::Projection {
                         if block.node.ty().name() != "paragraph" {
                             return None;
                         }
-                        quiet_core::paste::footnote_def(&self.source[block.source.clone()])
+                        texzi_markdown::footnote::definition(&self.source[block.source.clone()])
                             .map(|label| (label, at))
                     }),
                 )
@@ -376,7 +376,7 @@ pub(crate) mod tests {
         spelling: &str,
         count: usize,
     ) -> bool {
-        let Some((id, len)) = quiet_core::paste::footnote_ref(spelling) else {
+        let Some((id, len)) = texzi_markdown::footnote::reference(spelling) else {
             return false;
         };
         let schema = super::super::manager();
@@ -440,9 +440,15 @@ pub(crate) mod tests {
         let m = super::super::manager();
         // The importer still recognizes these two genuine spans (and no
         // escaped or code spelling) before resolving their editability.
-        let recognized =
-            super::super::Projection::parse_notes(m.schema(), raw.clone(), Vec::new(), true, None)
-                .unwrap();
+        let recognized = super::super::Projection::parse_notes(
+            m.schema(),
+            raw.clone(),
+            Vec::new(),
+            true,
+            None,
+            true,
+        )
+        .unwrap();
         let mut ids = Vec::new();
         recognized.doc.descendants(&mut |n, _, _, _| {
             if let Some(id) = id_of_reference(n) {
@@ -514,7 +520,8 @@ pub(crate) mod tests {
             let case = json!({
                 "id":format!("late-note-{id}"), "source":format!("{start}|{suffix}"),
                 "steps":steps, "requiresEdit":true, "pendingNotes":pending, "bom":!start.is_empty(),
-                "final":format!("{start}{typed}\n\n\n\n{token}: CD{suffix}"),
+                // #256: the second Enter adds a single line.
+                "final":format!("{start}{typed}\n\n\n{token}: CD{suffix}"),
             });
             run_case(&case, "\r\n");
             if !start.is_empty() {

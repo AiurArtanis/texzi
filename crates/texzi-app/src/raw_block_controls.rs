@@ -48,6 +48,31 @@ impl NodeView for CodeCard {
         let diagram = crate::app_shell::viewer::inline(cx);
         let get_pos = cx.get_pos();
         let context = use_context::<RawBlockContext>();
+        let live = context
+            .as_ref()
+            .is_some_and(|context| context.gate.live_source());
+        // Two rows as high as the fences. They go when the fences show.
+        let node = cx.node();
+        let gate = context.as_ref().map(|context| context.gate.clone());
+        let reserved = computed(move || {
+            gate.as_ref()
+                .is_some_and(|gate| node.with(|node| gate.reserves_fences(node)))
+        });
+        // Selected as an object, a diagram has a ring around all of it.
+        let selected = cx.selected();
+        let chosen = computed(move || selected.get() && node.with(crate::rich_owner::is_diagram));
+        let title = language.clone().unwrap_or_else(|| " ".into());
+        let row = move |label: String| {
+            dynamic(move || {
+                reserved.get().then(|| {
+                    text(label.clone())
+                        .app_class(Some(SharedString::from("text-(--muted-readable)")))
+                        .number_of_lines(1)
+                        .pointer_events(PointerEvents::None)
+                        .into_element()
+                })
+            })
+        };
         let tools = dynamic(move || {
             if let Some(context) = &context
                 && let Some(action) = get_pos().and_then(|pos| context.gate.raw_block_at(pos))
@@ -116,16 +141,41 @@ impl NodeView for CodeCard {
                         .into_element(),
                 );
             }
-            language.clone().map(|tag| badge(tag).into_element())
+            language
+                .clone()
+                .filter(|_| !live)
+                .map(|tag| badge(tag).into_element())
         });
-        view()
+        let body = view()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .child(view().flex_1().min_w(px(0.0)).children(cx.take_content()))
             .child(tools)
-            .children(diagram)
+            .children(diagram);
+        if !live {
+            return body.into_element();
+        }
+        view()
+            .test_id("texzi.code.card")
+            .accessibility_state(move || nsh_core::AccessibilityState {
+                selected: chosen.get(),
+                ..Default::default()
+            })
+            .rounded(px(8.0))
+            .style_when(
+                move || chosen.get(),
+                |style| {
+                    style
+                        .outline(px(2.0))
+                        .outline_offset(px(2.0))
+                        .outline_color(|| color("ring"))
+                },
+            )
+            .child(row(title))
+            .child(body)
+            .child(row(" ".into()))
             .into_element()
     }
 }

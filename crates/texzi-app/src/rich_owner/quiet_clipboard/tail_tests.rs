@@ -55,8 +55,8 @@ fn incomplete_external_html_cannot_replace_any_part_of_the_selection() {
 fn complete_fragment_plain_only_and_literal_destinations_keep_the_tail_in_one_edit() {
     let rich = format!("{PREFIX}<p>唯一尾段</p>");
     let literal = format!("~~~txt\nA{TEXT}B\n~~~");
-    let ordinary = TEXT.replace('\n', "\n\n");
-    let plain = format!("A{ordinary}B");
+    // #328: plain text keeps its single line ends.
+    let plain = format!("A{TEXT}B");
     for (name, body, text, html, result) in [
         (
             "complete",

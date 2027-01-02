@@ -68,10 +68,12 @@ impl RichOwner {
         selection: &Selection,
     ) -> Option<(StateToken, Witness)> {
         let witness = Witness::capture(selection)?;
-        let token = self
-            .native
-            .inspect(|store, view| Some(store.snapshot(store.view(view).ok()?.doc).ok()?.token))?;
-        Some((token, witness))
+        Some((self.state_token()?, witness))
+    }
+
+    pub(super) fn state_token(&self) -> Option<StateToken> {
+        self.native
+            .inspect(|store, view| Some(store.snapshot(store.view(view).ok()?.doc).ok()?.token))
     }
 
     pub(super) fn record_selection(&self, token: StateToken, witness: Witness) {

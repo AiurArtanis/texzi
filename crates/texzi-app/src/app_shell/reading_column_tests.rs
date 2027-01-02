@@ -6,7 +6,10 @@ use nsh_core::{
 };
 use std::{collections::HashMap, time::Instant};
 
+mod editing_work;
+mod image_preview;
 mod image_rhythm;
+mod mark_reach;
 mod source_scale;
 mod table_500;
 
@@ -71,20 +74,33 @@ fn sql_italic_rows_keep_both_han_clusters_and_the_adjacent_code_line() {
                 assert!(prefs.apply(settings::FONT_SIZE, None, Some(size.into())))
             });
         }
-        settle_layout(&mut core, |item| match item {
-            MountItem::Text {
-                id,
-                text,
-                layout,
-                content,
-            } if text.text.contains("历史") || text.text.contains("SELECT 1;") => {
-                rows.insert(id, (text, layout, content));
+        // Another thread finds the comments.
+        let started = Instant::now();
+        loop {
+            settle_layout(&mut core, |item| match item {
+                MountItem::Text {
+                    id,
+                    text,
+                    layout,
+                    content,
+                } if text.text.contains("历史") || text.text.contains("SELECT 1;") => {
+                    rows.insert(id, (text, layout, content));
+                }
+                MountItem::Delete { id } => {
+                    rows.remove(&id);
+                }
+                _ => {}
+            });
+            let comments = rows
+                .values()
+                .filter(|(text, _, _)| text.text.starts_with("--"))
+                .map(|(text, _, _)| text.span_at(0).unwrap().style.italic);
+            let found = comments.clone().count() == 2 && comments.clone().all(|italic| italic);
+            if found || started.elapsed() > std::time::Duration::from_secs(5) {
+                break;
             }
-            MountItem::Delete { id } => {
-                rows.remove(&id);
-            }
-            _ => {}
-        });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         if state.is_none() {
             state = MOUNTED.with(|m| m.take());
         }
@@ -761,6 +777,15 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
         assert!(prefs.apply(settings::LIST_SPACING, None, Some("compact".into())))
     });
     let compact = measure_layout(&mut core);
+    // One level is as wide as the setting says, at once (#349).
+    for (tab, step) in [(1, 20.), (4, 38.), (2, 26.)] {
+        let prefs = shell.settings.clone();
+        inspect(&mut core, move || {
+            assert!(prefs.apply(settings::TAB_DISPLAY_WIDTH, None, Some(tab.into())))
+        });
+        let indent = measure_layout(&mut core)[5];
+        assert!((indent - step * 1.5).abs() <= 0.5, "{tab}: {indent}");
+    }
     assert!(compact[0] < enlarged[0] && compact[1] < enlarged[1] && compact[2] < enlarged[2]);
     assert_eq!(compact[5], enlarged[5]);
     assert!(
@@ -789,7 +814,7 @@ fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
             "nested list left indent",
         ]
         .into_iter()
-        .zip(actual.into_iter().zip([5.0, 11.0, 6.0, 0.0, 11.0, 20.0]))
+        .zip(actual.into_iter().zip([5.0, 11.0, 6.0, 0.0, 11.0, 26.0]))
         {
             assert!(
                 (actual - expected * scale).abs() <= 0.5,

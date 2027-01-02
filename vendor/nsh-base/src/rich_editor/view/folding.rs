@@ -43,6 +43,10 @@ impl Folds {
         self.closed.is_empty()
     }
 
+    pub(super) fn hidden(&self) -> Vec<Range<usize>> {
+        self.outer.iter().map(|span| span.range.clone()).collect()
+    }
+
     pub(super) fn covering(&self, pos: usize) -> Option<&Span> {
         let i = self
             .outer
@@ -659,6 +663,8 @@ impl Rv {
         self.block_heights_rev.update(|r| *r += 1);
         self.block_layout.update(|v| *v += 1);
         self.sync_tree(state);
+        // Hidden text has no place, so its decorations were held back.
+        self.sync_marks();
         self.doc_rev.update(|v| *v += 1);
         self.layout_rev.update(|v| *v += 1);
     }

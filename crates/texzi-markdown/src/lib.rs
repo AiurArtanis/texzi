@@ -4,15 +4,22 @@
 pub mod analysis;
 pub mod breaks;
 pub mod change;
+pub mod edit;
+pub mod footnote;
+pub mod formula;
+pub mod html;
 pub mod incremental;
+mod inline;
 pub mod list;
 pub mod mapping;
 pub mod mermaid;
 pub mod outline;
 pub mod references;
 pub mod rendered;
+pub mod spacing;
 pub mod spelling;
 pub mod splice;
+pub mod typing;
 pub mod wiki;
 
 use markdown::{ParseOptions, mdast::Node, message::Message};

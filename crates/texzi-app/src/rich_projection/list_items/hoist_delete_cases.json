@@ -189,40 +189,40 @@
     "finalDisk": "- Item 1Item 1.1\n  - Item 1.1.1\n  - Item 1.1.2\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n"
   },
   {
-    "id": "V060-list-hoist-move-fence-protected",
+    "id": "V060-list-join-moves-fence",
     "source": "- Item 1|\n  - Item 1.1\n\n    ```txt\n    author\n    ```\n  - Item 1.2\n- Item 2\n\nTail __keep__\n",
     "steps": [
       {
         "key": "delete",
-        "statusContains": "不能保真",
-        "preserveEditorState": true
+        "ownUndo": true,
+        "save": true
       }
     ],
-    "final": "- Item 1\n  - Item 1.1\n\n    ```txt\n    author\n    ```\n  - Item 1.2\n- Item 2\n\nTail __keep__\n"
+    "final": "- Item 1Item 1.1\n\n  ```txt\n  author\n  ```\n  - Item 1.2\n- Item 2\n\nTail __keep__\n"
   },
   {
-    "id": "V060-list-hoist-move-quote-protected",
+    "id": "V060-list-join-moves-quote",
     "source": "- Item 1|\n  - Item 1.1\n\n    > 原文 &amp;\n  - Item 1.2\n- Item 2\n\nTail __keep__\n",
     "steps": [
       {
         "key": "delete",
-        "statusContains": "不能保真",
-        "preserveEditorState": true
+        "ownUndo": true,
+        "save": true
       }
     ],
-    "final": "- Item 1\n  - Item 1.1\n\n    > 原文 &amp;\n  - Item 1.2\n- Item 2\n\nTail __keep__\n"
+    "final": "- Item 1Item 1.1\n\n  > 原文 &amp;\n  - Item 1.2\n- Item 2\n\nTail __keep__\n"
   },
   {
-    "id": "V060-list-hoist-not-tail-protected",
+    "id": "V060-list-join-not-tail",
     "source": "- Item 1|\n  - Item 1.1\n    - Keep child\n  - Item 1.2\n\n  Later __keep__\n- Item 2\n\nTail __keep__\n",
     "steps": [
       {
         "key": "delete",
-        "statusContains": "不能保真",
-        "preserveEditorState": true
+        "ownUndo": true,
+        "save": true
       }
     ],
-    "final": "- Item 1\n  - Item 1.1\n    - Keep child\n  - Item 1.2\n\n  Later __keep__\n- Item 2\n\nTail __keep__\n"
+    "final": "- Item 1Item 1.1\n  - Keep child\n  - Item 1.2\n\n  Later __keep__\n- Item 2\n\nTail __keep__\n"
   },
   {
     "id": "V060-list-hoist-asymmetric-BOM-LF",

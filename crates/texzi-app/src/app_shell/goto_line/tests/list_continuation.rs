@@ -175,11 +175,19 @@ fn assert_caret(mounted: &mut Mounted, doc: &Rc<Document>, byte: usize, list: &[
     observe(mounted, move || {
         let state = doc.gate.session().state();
         let snapshot = doc.source.snapshot().unwrap();
-        let projection = Projection::parse(state.schema(), snapshot.rope.to_string()).unwrap();
         let head = state.selection().head();
         assert!(state.selection().empty());
-        assert_eq!(projection.rich_position(byte), Some(head));
-        assert_eq!(projection.source_position(head), Some(byte));
+        // The view may show more blank lines around the caret than a fresh
+        // import does, so its own mapping counts.
+        let (rich, source) = doc
+            .gate
+            .with_visible_projection(snapshot.revision, |p| {
+                assert_eq!(p.source, snapshot.rope.to_string());
+                (p.rich_position(byte), p.source_position(head))
+            })
+            .unwrap();
+        assert_eq!(rich, Some(head));
+        assert_eq!(source, Some(byte));
         let caret = state.selection().resolved_head();
         let ancestors = (0..=caret.depth)
             .map(|depth| caret.node(depth).ty().name())
@@ -226,7 +234,7 @@ fn goto_line_rich_list_breaks_preserve_exact_lf_and_crlf_files() {
             before_caret: "- Fi",
             ancestry: &["doc", "bulletList", "listItem", "paragraph"],
             enter: "\n- ",
-            shift_enter: "\\\n  ",
+            shift_enter: "\n  ",
         },
         Case {
             seed: VARIANTS,
@@ -234,7 +242,7 @@ fn goto_line_rich_list_breaks_preserve_exact_lf_and_crlf_files() {
             before_caret: "1. 编号第一项 Al",
             ancestry: &["doc", "orderedList", "listItem", "paragraph"],
             enter: "\n2. ",
-            shift_enter: "\\\n   ",
+            shift_enter: "\n   ",
         },
         Case {
             seed: VARIANTS,
@@ -249,7 +257,7 @@ fn goto_line_rich_list_breaks_preserve_exact_lf_and_crlf_files() {
                 "paragraph",
             ],
             enter: "\n  - ",
-            shift_enter: "\\\n    ",
+            shift_enter: "\n    ",
         },
         Case {
             seed: VARIANTS,
@@ -257,7 +265,7 @@ fn goto_line_rich_list_breaks_preserve_exact_lf_and_crlf_files() {
             before_caret: "- [ ] 任务第一项 Al",
             ancestry: &["doc", "taskList", "taskItem", "paragraph"],
             enter: "\n- [ ] ",
-            shift_enter: "\\\n  ",
+            shift_enter: "\n  ",
         },
     ] {
         let byte = case.seed.find(case.before_caret).unwrap() + case.before_caret.len();
@@ -310,7 +318,7 @@ fn goto_line_rich_list_breaks_preserve_exact_lf_and_crlf_files() {
 }
 
 #[test]
-fn goto_line_nearby_mixed_lists_keep_unsupported_html_protected() {
+fn goto_line_in_raw_html_beside_mixed_lists_edits_its_source_alone() {
     let original = "- Alpha\n- [x] Beta\n\n<div>\nopaque &amp; content\n</div>\n\nOutside guard.\n";
     let byte = original.find("&amp;").unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -322,12 +330,18 @@ fn goto_line_nearby_mixed_lists_keep_unsupported_html_protected() {
     jump(&mut mounted, &doc, "5:8", byte);
     assert_caret(&mut mounted, &doc, byte, &["doc", "codeBlock"]);
     mounted.key_in("enter", true);
+    // #330: a raw block at the caret is its own source.
+    let mut edited = original.to_owned();
+    edited.insert(byte, '\n');
     let target = doc.clone();
     let status = observe(&mut mounted, move || target.gate.status.get());
-    assert!(status.contains("第 4 行的原样块"), "{status}");
-    assert_eq!(history(&doc), (0, 0));
-    assert_eq!(body_bytes(&mut mounted, &doc), original.as_bytes());
+    assert!(status.is_empty(), "{status}");
+    assert_eq!(history(&doc), (1, 0));
+    assert_eq!(body_bytes(&mut mounted, &doc), edited.as_bytes());
     assert_eq!(fs::read(&file.0).unwrap(), original.as_bytes());
+    mounted.key_in("ctrl+z", true);
+    assert_eq!(history(&doc), (0, 1));
+    assert_eq!(body_bytes(&mut mounted, &doc), original.as_bytes());
 }
 
 #[test]
@@ -380,8 +394,9 @@ fn nested_ordered_enter_retains_siblings_caret_and_display_modes() {
                 }
                 assert_caret(&mut view, &doc, at, ancestry);
                 for (mode, labels) in [
-                    ("cycle", ["a.", "b.", "c."]),
-                    ("path", ["1-1.", "1-2.", "1-3."]),
+                    // #330: the item at the caret shows its own marker.
+                    ("cycle", ["a.", "2.", "c."]),
+                    ("path", ["1-1.", "2.", "1-3."]),
                     ("numeric", ["1.", "2.", "3."]),
                 ] {
                     let config = shell.clone();

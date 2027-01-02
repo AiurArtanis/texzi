@@ -272,13 +272,11 @@ pub fn container_new_after(tokenizer: &mut Tokenizer) -> State {
         }
     }
 
-    // We are “piercing” into the flow with a new container.
-    tokenizer
-        .tokenize_state
-        .document_child
-        .as_mut()
-        .unwrap()
-        .pierce = true;
+    // We are “piercing” into the flow with a new container. It interrupted what
+    // was there, so whatever starts in it does not have to.
+    let child = tokenizer.tokenize_state.document_child.as_mut().unwrap();
+    child.pierce = true;
+    child.interrupt = false;
 
     tokenizer
         .tokenize_state
@@ -446,6 +444,13 @@ pub fn flow_end(tokenizer: &mut Tokenizer) -> State {
         // containers.
         // And that never errors.
         debug_assert!(result.is_ok(), "did not expect error when exiting");
+        // The containers are gone, so what follows is not lazy anymore. A next
+        // line sets this again; the end of the document has no line. A last
+        // line without an ending can still be read again as it is.
+        if tokenizer.previous == Some(b'\n') {
+            let child = tokenizer.tokenize_state.document_child.as_mut().unwrap();
+            child.lazy = false;
+        }
     }
 
     if tokenizer.current.is_none() {
@@ -527,7 +532,11 @@ fn exit_containers(tokenizer: &mut Tokenizer, phase: &Phase) -> Result<(), messa
         tokenizer.tokenize_state.document_exits[index] = Some(exits);
     }
 
-    child.interrupt = false;
+    // After a line, the flow has read that line already: whether what it is in
+    // now can be interrupted is its own state.
+    if *phase != Phase::After {
+        child.interrupt = false;
+    }
 
     Ok(())
 }

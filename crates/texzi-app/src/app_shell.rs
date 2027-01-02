@@ -43,10 +43,12 @@ mod rich_form_tests;
 mod rich_slash;
 mod rich_slash_insert;
 mod rich_toolbar;
+mod row_source_offer;
 mod save_overwrite;
 mod save_status;
 #[cfg(test)]
 mod settings_feedback_tests;
+mod side_by_side;
 mod sidebar_search;
 #[path = "source_highlight.rs"]
 mod source_highlight;
@@ -793,6 +795,8 @@ struct Shell {
     disk_checks: RefCell<HashMap<u64, external_change::Check>>,
     writing_modes: writing_modes::State,
     split_down: Signal<bool>,
+    /// The two views of `side_by_side` follow the width of the window.
+    stack_when_narrow: Signal<bool>,
     preferred_split: Signal<bool>,
     split_share: Signal<f32>,
     second_active: Signal<bool>,
@@ -1359,6 +1363,7 @@ impl Shell {
             disk_checks: RefCell::default(),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
+            stack_when_narrow: signal(false),
             preferred_split: signal(false),
             split_share: signal(splitter::EQUAL_SHARE),
             second_active: signal(false),
@@ -1429,6 +1434,7 @@ impl Shell {
         effect(move || set_color_scheme(theme.get()));
         auto_save::install(&s);
         reading::watch_notice(&s);
+        side_by_side::install(&s);
         s.watch_draft_close_focus();
         let split = s.split.clone();
         let notice = s.notice.clone();
@@ -2164,6 +2170,9 @@ impl Shell {
                 || Some(crate::i18n::text("shell.noActiveDocument").into()),
                 |doc| doc.gate.current_link_block_reason(),
             );
+        }
+        if id == side_by_side::COMMAND {
+            return self.side_by_side_blocked().map(Into::into);
         }
         if matches!(id, "texzi.group.splitRight" | "texzi.group.splitDown")
             && self.split.get().is_some()
@@ -3447,7 +3456,7 @@ impl Shell {
             None
         };
         let source = doc.source.snapshot()?;
-        let folded = view.collapsed_block_positions();
+        let folded = doc.gate.plain_blocks(&view.collapsed_block_positions());
         doc.gate.to_source();
         if doc.displayed_rich() {
             return Err(doc.gate.status.get());
@@ -4320,6 +4329,7 @@ impl Shell {
                     self.choose_editor_mode(doc, target);
                 }
             }
+            side_by_side::COMMAND => self.toggle_side_by_side(),
             "texzi.find.open" => find_panel::open(self, false),
             "texzi.find.next" => self.find(false),
             "texzi.find.previous" => self.find(true),
@@ -4438,7 +4448,10 @@ impl Shell {
                             .ok()
                             .zip(doc.rich_reference.api::<RichEditorApi>())
                             .map(|(source, view)| {
-                                (source.revision, view.collapsed_block_positions())
+                                (
+                                    source.revision,
+                                    doc.gate.plain_blocks(&view.collapsed_block_positions()),
+                                )
                             });
                         doc.gate.to_source();
                     }
@@ -4733,6 +4746,7 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.group.joinAll"
                 | "texzi.group.focusIndex"
                 | "texzi.markdown.toggleSource"
+                | side_by_side::COMMAND
                 | "texzi.find.open"
                 | "texzi.find.next"
                 | "texzi.find.previous"
@@ -4768,6 +4782,7 @@ fn document_action(id: &str) -> bool {
                 | text_transform_panel::COMMAND
                 | crate::rich_links::OPEN_COMMAND
                 | "texzi.markdown.toggleSource"
+                | side_by_side::COMMAND
                 | "texzi.view.toggleZen"
                 | "texzi.group.splitRight"
                 | "texzi.group.splitDown"
@@ -4875,7 +4890,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         spacing_gate.set_slash_trigger(crate::rich_owner::SlashTrigger::from_setting(
             trigger.as_str().unwrap_or_default(),
         ));
+        spacing_gate.set_live_source(true);
+        let (preview, _) = spacing.effective(settings::MERMAID_PREVIEW, None);
+        spacing_gate.set_diagrams(preview != false);
     });
+    let widths = s.clone();
+    let tab_gate = doc.gate.clone();
+    effect(move || tab_gate.set_tab_width(widths.tab_display_width() as usize));
     let history_shell = Rc::downgrade(&s);
     let history_doc = Rc::downgrade(&doc);
     doc.gate.bind_history_pane(s.owner, move || {
@@ -5240,6 +5261,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     escape.clone(), focus_doc.clone(), second, slash.clone(),
                 );
                 wiki_navigation::bind(&escape, &focus_doc, second);
+                row_source_offer::bind(&escape, &focus_doc, second);
                 let paste_gate = focus_doc.gate.clone();
                 let image_document_path = focus_doc.path;
                 let rich_escape = table.clone();
@@ -5321,7 +5343,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         fold_doc.folded_blocks.borrow()
                                             .as_ref()
                                             .filter(|(revision, _)| *revision == source.revision)
-                                            .map(|(_, positions)| positions.clone())
+                                            .map(|(_, positions)| fold_doc.gate.shown_blocks(positions))
                                             .unwrap_or_default()
                                     })
                                     .on_block_menu_request(block_menu)
@@ -5644,6 +5666,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
 
 fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
     let mode = doc.clone();
+    let views = (shell.clone(), doc.clone());
     view()
         .test_id(workbench_chrome::OMNIBAR_ID)
         .h(px(workbench_chrome::OMNIBAR_HEIGHT))
@@ -5663,6 +5686,10 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
                 .min_w(px(0.0))
                 .child(breadcrumbs::render_document(shell.clone(), doc)),
         )
+        .child(when(
+            move || views.1.editable_body_ready() && views.1.is_markdown(),
+            move || side_by_side::button(views.0.clone()),
+        ))
         .child(when(
             move || can_show_mode_button(&mode) && !mode.displayed_rich(),
             || {

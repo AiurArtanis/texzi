@@ -34,7 +34,6 @@ def local_inputs():
         "crates/*/Cargo.toml", "vendor/*/Cargo.toml", "vendor/*/UPSTREAM-MANIFEST.json",
         "vendor/*/TEXZI-PATCH.md", "vendor/*/NOTICE*", "vendor/*/LICENSE*",
         "vendor/markdown/license", "vendor/nsh-base/fonts/katex.*", "vendor/*/src/**/emoji.tsv",
-        "vendor/quiet-core/src/emoji.rs",
         "vendor/nsh-base/src/emoji_picker/emoji.LICENSE.txt",
         "docs/t05/LICENSE-SOURCES.json", "docs/tx00/licenses/SOURCES.md",
         "docs/design-v1/tools/vendor/marked*", "scripts/package-licenses.ps1",

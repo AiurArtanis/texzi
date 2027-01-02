@@ -2,6 +2,7 @@
 mod block_actions;
 pub(crate) use block_actions::RichBlockAction;
 mod copy_markdown;
+mod diagrams;
 pub(crate) use copy_markdown::ID as COPY_MARKDOWN;
 mod equations;
 mod find;
@@ -11,27 +12,37 @@ pub(crate) use equations::{EquationEditor, EquationToken};
 mod footnotes;
 #[cfg(all(test, windows))]
 pub(crate) use footnotes::activate_test_reference;
+mod live;
+pub(crate) use diagrams::is_diagram;
+pub(crate) use live::RowOffer;
+mod live_marks;
 mod paragraph_drop;
 mod parallel;
+mod paste;
 #[cfg(windows)]
 mod pasted_images;
 pub(crate) use pasted_images::relative_href;
 mod prepared;
+#[cfg(test)]
+pub(crate) use prepared::LOSE_RECEIPT;
 mod quiet_clipboard;
 mod quiet_edit;
 pub(crate) use quiet_edit::list_indentation;
 pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_quiet_tasks};
 mod quiet_move;
+pub(crate) use quiet_move::blocks_can_move;
 mod wiki;
+pub(crate) use live::open_selected_image;
 pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiLink, open_embed_link};
 pub(crate) mod mark_preview;
 mod reading_marks;
 mod selection_history;
 mod slash;
 mod source_handoff;
+mod structure;
 mod tags;
 use crate::{
-    editor_owner::{CursorFeedback, NativeView},
+    editor_owner::{CursorFeedback, NativeView, Rewrite, Rewritten},
     markdown_adapter::InputBasis,
     rich_links::{self, LinkTarget},
     rich_projection::{FrontmatterField, Projection, manager},
@@ -51,6 +62,7 @@ use nsh_base::{
     },
 };
 use nsh_core::prelude::*;
+use prepared::Unfinished;
 #[cfg(all(test, windows))]
 pub(crate) use slash::tests::test_slash_action;
 pub(crate) use slash::verified_edits as slash_edits;
@@ -65,6 +77,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use texzi_markdown::edit::tree::{line_end, line_start};
 
 thread_local! {static OWNERS:RefCell<HashMap<u64,Weak<RichOwner>>>=RefCell::new(HashMap::new());}
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -80,6 +93,12 @@ pub struct RichOwner {
     pending_tag: Cell<Option<(u64, usize)>>,
     equation_prefix: Cell<Option<(u64, usize)>>,
     auto_cjk_spacing: Cell<bool>,
+    tab_width: Cell<usize>,
+    live: live::Live,
+    /// What the shell has to offer for the table row at the caret, once.
+    row_offer: Signal<Option<RowOffer>>,
+    /// Pictures of diagrams are drawn, and make objects of them.
+    diagrams: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
@@ -90,6 +109,9 @@ pub struct RichOwner {
     slash_serial: Cell<u64>,
     wiki: wiki::WikiState,
     revision: Signal<u64>,
+    /// Counts displays of one revision: the caret's place changes positions
+    /// in the view without a change of the source.
+    display: Signal<u64>,
     epoch: Cell<u64>,
     session: EditorSession,
     pub status: Signal<String>,
@@ -180,7 +202,7 @@ impl RichOwner {
             enter_table(state, dispatch)
         });
         let table_tab: BoxCommand = Arc::new(move |state, dispatch| {
-            let Some(target) = crate::table_navigation::nested_last_cell(state) else {
+            let Some(target) = crate::table_navigation::last_cell(state) else {
                 return false;
             };
             let Some(owner) = owner(id) else {
@@ -228,12 +250,21 @@ impl RichOwner {
         plugins.push(footnotes::plugin(id));
         plugins.push(wiki::plugin(id));
         plugins.push(tags::plugin(id));
+        plugins.push(live_marks::plugin(id));
+        plugins.push(diagrams::plugin(id));
         plugins.push(quiet_edit::plugin(id));
         plugins.push(quiet_clipboard::plugin(id));
         plugins.extend(m.plugins_for_external_history());
         // A literal backtick becomes a command only after Markdown input rules decline it.
         plugins.push(slash::backtick_plugin(id));
-        plugins.push(crate::code_highlight::plugin());
+        plugins.push(crate::code_highlight::plugin(move |state| {
+            let owner = owner(id)?;
+            let p = owner.projection.try_borrow().ok()?;
+            p.doc
+                .ptr_eq(state.doc())
+                .then(|| p.code_in_focus())
+                .flatten()
+        }));
         let mut config = EditorStateConfig::new(m.schema().clone())
             .doc(p.doc.clone())
             .plugins(plugins);
@@ -252,6 +283,10 @@ impl RichOwner {
             pending_tag: Cell::new(None),
             equation_prefix: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
+            tab_width: Cell::new(2),
+            live: live::Live::default(),
+            row_offer: signal(None),
+            diagrams: Cell::new(false),
             slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),
@@ -262,6 +297,7 @@ impl RichOwner {
             slash_serial: Cell::new(0),
             wiki: wiki::WikiState::new(),
             revision: signal(s.revision),
+            display: signal(0),
             epoch: Cell::new(s.view_epoch),
             session: session.clone(),
             status,
@@ -288,6 +324,9 @@ impl RichOwner {
                 log::error!("rich dispatch outside its owning UI thread or after disposal");
             }
         })));
+        session.set_input_guard(Some(Arc::new(move |_, event| {
+            owner(id).is_some_and(|owner| owner.input(event))
+        })));
         let seen = Cell::new(this.native.change_serial());
         let weak = Rc::downgrade(&this);
         effect(move || {
@@ -303,6 +342,7 @@ impl RichOwner {
             if let Err(error) = result {
                 owner.status.set(error);
             }
+            owner.settle();
         });
         Ok(this)
     }
@@ -352,6 +392,7 @@ impl RichOwner {
         };
         let local = if can_follow
             && !changed_image_base
+            && self.projection.borrow().focused().is_none()
             && notes.is_empty()
             && spaces.is_empty()
             && pending.is_none()
@@ -367,11 +408,23 @@ impl RichOwner {
         } else {
             None
         };
-        let (projected, selection) = if let Some(pair) = local {
-            pair
+        // What another view wrote. Without its edits nothing stays open here.
+        let steps = self
+            .native
+            .rewrites(self.revision.get_untracked(), current.revision);
+        let by = steps
+            .as_deref()
+            .map(|steps| Rewritten { steps, own: false });
+        let (projected, selection) = if let Some((mut p, selection)) = local {
+            p.keep_places(&self.projection.borrow(), by);
+            (p, selection)
         } else {
-            let mut p = Projection::parse_session(previous.schema(), source, notes, pending)?;
+            let mut p = self.projection.borrow().follow(source, notes, pending)?;
+            p.keep_places(&self.projection.borrow(), by);
             p.generated_spaces = spaces;
+            if let &[(anchor, head)] = current.selections.ranges.as_slice() {
+                self.place(&mut p, anchor, head, &[]);
+            }
             let selection =
                 mapped(&p).ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
             (p, selection)
@@ -387,7 +440,9 @@ impl RichOwner {
         *self.projection.borrow_mut() = projected;
         self.revision.set(current.revision);
         self.epoch.set(current.view_epoch);
-        self.activate()?;
+        if !self.shows(&self.session.state(), &current.selections) {
+            self.activate()?;
+        }
         self.status.set(String::new());
         Ok(())
     }
@@ -397,12 +452,23 @@ impl RichOwner {
         let projection = self.projection.borrow();
         if current.rope != projection.source.as_str()
             || self.native.pending_break(current.revision) != projection.pending_break
-            || !selection_matches(&projection, &self.session.state(), &current.selections)
+            || !self.shows(&self.session.state(), &current.selections)
         {
             return false;
         }
+        let shown = self.revision.get_untracked();
+        if shown != current.revision {
+            // Edits can also lead back to the same text, with another row or block
+            // where the old one was.
+            let steps = self.native.rewrites(shown, current.revision);
+            let by = steps.as_deref();
+            let by = by.map(|steps| Rewritten { steps, own: false });
+            if !projection.places_stay(by) {
+                return false;
+            }
+        }
         drop(projection);
-        if self.revision.get_untracked() != current.revision {
+        if shown != current.revision {
             self.projection.borrow_mut().generated_spaces =
                 self.native.generated_heading_spaces(current.revision);
         }
@@ -540,12 +606,50 @@ impl RichOwner {
     }
 
     fn dispatch(&self, session: &EditorSession, tr: Transaction) -> Result<(), String> {
+        Ok(self.dispatch_once(session, tr)?)
+    }
+
+    /// One change of the text at most. The other ways to delete are for what
+    /// the Store did not take, and the first that reaches it is the last one.
+    fn dispatch_once(&self, session: &EditorSession, tr: Transaction) -> Result<(), Unfinished> {
+        let erased = self.erased_text(&tr);
+        let across = structure::across_blocks(&session.state()).then(|| tr.clone());
+        let joins = tr.doc_changed().then(|| self.live.joins.take()).flatten();
+        let mut result = self.dispatch_unsettled(session, tr);
+        let ways: [&dyn Fn() -> Option<Result<(), Unfinished>>; 3] = [
+            &|| self.erase_source(erased.clone()?),
+            &|| self.erase_across(&session.state(), across.as_ref()?),
+            &|| self.join_texts(joins?),
+        ];
+        for way in ways {
+            if !matches!(result, Err(Unfinished::NotTaken(_))) {
+                break;
+            }
+            match way() {
+                None | Some(Err(Unfinished::NotTaken(_))) => {}
+                Some(end) => result = end,
+            }
+        }
+        self.settle();
+        result
+    }
+
+    fn dispatch_unsettled(
+        &self,
+        session: &EditorSession,
+        tr: Transaction,
+    ) -> Result<(), Unfinished> {
         // Read ProseMirror's pointer metadata before a selection can trigger a
         // transaction rewrite, such as finalizing an inline equation.
-        if tr
+        let pointer = tr
             .get_meta("pointer")
-            .is_some_and(|value| value.as_bool() == Some(true))
-        {
+            .is_some_and(|value| value.as_bool() == Some(true));
+        let tr = self.select_diagram_first(tr, pointer);
+        if pointer {
+            if session.composing() {
+                // The composed text belongs to the place where it was begun.
+                return Ok(());
+            }
             return batch(|| {
                 self.apply_transaction(session, tr)?;
                 self.native
@@ -560,12 +664,17 @@ impl RichOwner {
         &self,
         session: &EditorSession,
         mut tr: Transaction,
-    ) -> Result<(), String> {
+    ) -> Result<(), Unfinished> {
         let mut current = self.native.snapshot()?;
         if current.revision != self.revision.get_untracked()
             || current.view_epoch != self.epoch.get()
         {
             return Err("富文本视图版本已过期，请切换到纯文本，再重新打开富文本".into());
+        }
+        if tr.doc_changed() {
+            tr = self.carry(tr)?;
+            self.return_lent_caret()?;
+            current = self.native.snapshot()?;
         }
         let old = session.state();
         if let Some(conversion) = equations::typed::on_leave(self, &old, &tr) {
@@ -726,7 +835,15 @@ impl RichOwner {
                 applied.push(conversion);
             }
             projected.carry_generated_spaces(&p, &edits);
-            let input_caret = edited_caret(&projected, &next, &edits);
+            let steps = [Rewrite::new(&p.source, &edits, &current.selections)];
+            projected.keep_places(
+                &p,
+                Some(Rewritten {
+                    steps: &steps,
+                    own: true,
+                }),
+            );
+            let input_caret = edited_caret(&projected, &next, &edits, self.engaged());
             let mut after = source_selection(&projected, next.selection(), |pos| {
                 input_caret.or_else(|| projected.source_position(pos))
             })
@@ -793,7 +910,7 @@ impl RichOwner {
                         && self.slash_trigger.get() == SlashTrigger::DotOrBacktick
                         && &typed_projection.doc == next.doc()
                     {
-                        let caret = edited_caret(&typed_projection, &next, &input_edits);
+                        let caret = edited_caret(&typed_projection, &next, &input_edits, false);
                         after = source_selection(&typed_projection, next.selection(), |pos| {
                             caret.or_else(|| typed_projection.source_position(pos))
                         })
@@ -876,12 +993,17 @@ impl RichOwner {
                         texzi_document::InputKind::Typing,
                     ) {
                         Ok(update) => update,
-                        Err(prepared::Failure::Rejected(error)) => return Err(error),
+                        Err(prepared::Failure::NotTaken(error)) => {
+                            return Err(Unfinished::NotTaken(error));
+                        }
+                        Err(prepared::Failure::Rejected(error)) => {
+                            return Err(Unfinished::Rejected(error));
+                        }
                         Err(prepared::Failure::Accepted) => {
                             drop(p);
-                            return Err(self.recover_accepted(
+                            return Err(Unfinished::Written(self.recover_accepted(
                                 "文字输入已提交，回执与预期不符；自动格式未执行",
-                            ));
+                            )));
                         }
                     };
                     current = accepted.snapshot;
@@ -930,18 +1052,22 @@ impl RichOwner {
                 Ok(update) => update,
                 Err(prepared::Failure::Accepted) => {
                     drop(p);
-                    return Err(self.recover_accepted("正文已提交，回执与预期不符"));
+                    let error = self.recover_accepted("正文已提交，回执与预期不符");
+                    return Err(Unfinished::Written(error));
                 }
-                Err(prepared::Failure::Rejected(error)) => {
+                Err(prepared::Failure::NotTaken(error)) if typed_fallback.is_none() => {
+                    return Err(Unfinished::NotTaken(error));
+                }
+                Err(prepared::Failure::NotTaken(error) | prepared::Failure::Rejected(error)) => {
                     if let Some((typed_state, typed_applied, typed_projection)) = typed_fallback {
                         drop(p);
-                        let live = self.native.snapshot()?;
+                        let live = self.native.snapshot().map_err(Unfinished::Written)?;
                         if live.revision != current.revision
                             || live.view_epoch != current.view_epoch
                         {
-                            return Err(self.recover_accepted(&format!(
+                            return Err(Unfinished::Written(self.recover_accepted(&format!(
                                 "文字输入已提交，原文或选区随后已变化；自动格式未执行：{error}"
-                            )));
+                            ))));
                         }
                         self.publish_edit(
                             session,
@@ -951,9 +1077,11 @@ impl RichOwner {
                             &typed_applied,
                             None,
                         );
-                        return Err(format!("已保留文字输入；自动格式未执行：{error}"));
+                        return Err(Unfinished::Written(format!(
+                            "已保留文字输入；自动格式未执行：{error}"
+                        )));
                     }
-                    return Err(error);
+                    return Err(Unfinished::Rejected(error));
                 }
             };
             if let Some((token, witness)) = previous_selection {
@@ -1052,27 +1180,15 @@ impl RichOwner {
             && let Some(at) = arm
             && let Some(tr) = equations::typed::finish(self, &session.state(), at)
         {
-            return self.dispatch(session, tr);
+            let end = self.dispatch_once(session, tr);
+            return end.map_err(Unfinished::after_an_edit);
         }
         Ok(())
     }
     fn history(&self, undo: bool) {
         self.reset_slash();
-        let state = self.session.state();
-        let p = self.projection.borrow();
-        let current = match self.native.snapshot() {
-            Ok(s) => s,
-            Err(e) => {
-                self.status.set(e);
-                return;
-            }
-        };
-        if !selection_matches(&p, &state, &current.selections) {
-            self.status
-                .set("当前选区尚未同步到原文，请切换到纯文本后撤销或重做".into());
-            return;
-        }
-        drop(p);
+        // The Store keeps the text and its carets. A caret that this display
+        // can only draw nearby never holds up undo.
         match self.native.clone().request_history(
             self.revision.get_untracked(),
             self.epoch.get(),
@@ -1085,14 +1201,21 @@ impl RichOwner {
                     return;
                 }
                 let state = self.session.state();
-                match Projection::parse_session(
-                    state.schema(),
+                let steps = self
+                    .native
+                    .rewrites(self.revision.get_untracked(), u.snapshot.revision);
+                let by = steps.as_deref().map(|steps| Rewritten { steps, own: true });
+                let followed = self.projection.borrow().follow(
                     u.snapshot.rope.to_string(),
                     self.history_literal_notes(),
                     self.native.pending_break(u.snapshot.revision),
-                )
-                .and_then(|mut p| {
+                );
+                match followed.and_then(|mut p| {
+                    p.keep_places(&self.projection.borrow(), by);
                     p.generated_spaces = self.native.generated_heading_spaces(u.snapshot.revision);
+                    if let &[(anchor, head)] = u.snapshot.selections.ranges.as_slice() {
+                        self.place(&mut p, anchor, head, &self.recorded_rows());
+                    }
                     let mut config = EditorStateConfig::new(state.schema().clone())
                         .doc(p.doc.clone())
                         .plugins(state.plugins().to_vec());
@@ -1124,22 +1247,15 @@ impl RichOwner {
                         // Source history can restore a fence-syntax position.
                         // Also synchronize this logical view to the nearest
                         // visible position already chosen for its projection.
-                        let selection = if selection_matches(
-                            &self.projection.borrow(),
-                            &self.session.state(),
-                            &u.snapshot.selections,
-                        ) {
-                            Ok(())
-                        } else {
-                            self.activate()
-                        };
-                        self.native.notify();
-                        match selection {
-                            Ok(()) => self.status.set(String::new()),
-                            Err(error) => self.status.set(format!(
-                                "撤销/重做已完成；无法恢复视图位置，请在纯文本视图继续编辑：{error}"
-                            )),
+                        // Without one the Store keeps its caret, and the visible
+                        // one stands for it.
+                        if !self.shows(&self.session.state(), &u.snapshot.selections)
+                            && self.activate().is_err()
+                        {
+                            self.lend_caret(&self.session.state(), &u.snapshot.selections);
                         }
+                        self.native.notify();
+                        self.status.set(String::new());
                     }),
                     Err(e) => {
                         self.status.set(e.clone());
@@ -1266,13 +1382,20 @@ fn edited_caret(
     p: &Projection,
     state: &EditorState,
     edits: &[(std::ops::Range<usize>, String)],
+    engaged: bool,
 ) -> Option<usize> {
     let [(range, text)] = edits else { return None };
     if state.selection().anchor() != state.selection().head() {
         return None;
     }
     let at = range.start.checked_add(text.len())?;
-    (p.rich_position(at) == Some(state.selection().head())).then_some(at)
+    let line = line_start(&p.source, at)..line_end(&p.source, at);
+    // An emptied line keeps its blanks, and the caret its place among them.
+    let emptied = engaged
+        && text.is_empty()
+        && state.selection().resolved_head().parent().content().size() == 0
+        && p.source[line].trim_matches([' ', '\t']).is_empty();
+    (emptied || p.rich_position(at) == Some(state.selection().head())).then_some(at)
 }
 // Whole-block NodeSelection owns the authored extent, including delimiters.
 fn block_node_range(p: &Projection, selection: &Selection) -> Option<ExternalSelections> {
@@ -1348,9 +1471,22 @@ pub(crate) fn source_selection(
     {
         return crate::rich_projection::table_alignment::source_selection(p, selection);
     }
+    let (anchor, head) = (selection.anchor(), selection.head());
+    let mut range = (point(anchor)?, point(head)?);
+    // Selected text ends with its last character. The marks, link targets
+    // and delimiters behind it are not selected.
+    if anchor != head
+        && let Some(end) = p.source_end(anchor.max(head))
+    {
+        if anchor < head {
+            range.1 = end;
+        } else {
+            range.0 = end;
+        }
+    }
     Some(ExternalSelections {
         primary: 0,
-        ranges: vec![(point(selection.anchor())?, point(selection.head())?)],
+        ranges: vec![range],
     })
 }
 
@@ -1500,6 +1636,9 @@ pub struct ModeGate {
     reactive_owner: Owner,
     wiki_images: RefCell<Arc<crate::rich_projection::wiki_images::Scope>>,
     auto_cjk_spacing: Cell<bool>,
+    tab_width: Cell<usize>,
+    live_source: Cell<bool>,
+    diagrams: Cell<bool>,
     slash_trigger: Cell<SlashTrigger>,
     pdf_document_path: Cell<Option<Signal<Option<std::path::PathBuf>>>>,
     source: Rc<NativeView>,
@@ -1509,6 +1648,13 @@ pub struct ModeGate {
     implicit_table_roundtrip: RefCell<Option<ImplicitTableRoundtrip>>,
     pub rich_mode: Signal<bool>,
     pub status: Signal<String>,
+}
+impl RichOwner {
+    /// The revision, for readers of positions in the current display.
+    fn track(&self) -> u64 {
+        self.display.get();
+        self.revision.get()
+    }
 }
 impl ModeGate {
     pub(crate) fn bind_pdf_document_path(&self, path: Signal<Option<std::path::PathBuf>>) {
@@ -1522,6 +1668,16 @@ impl ModeGate {
         self.auto_cjk_spacing.set(enabled);
         if let Some(owner) = self.active.borrow().as_ref() {
             owner.auto_cjk_spacing.set(enabled);
+        }
+    }
+
+    /// The width that new list nesting uses from now on. Existing text and
+    /// its history stay as they are.
+    #[allow(dead_code)]
+    pub(crate) fn set_tab_width(&self, width: usize) {
+        self.tab_width.set(width);
+        if let Some(owner) = self.active.borrow().as_ref() {
+            owner.tab_width.set(width);
         }
     }
 
@@ -1568,6 +1724,9 @@ impl ModeGate {
             wiki_images: RefCell::default(),
             pdf_document_path: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
+            tab_width: Cell::new(2),
+            live_source: Cell::new(false),
+            diagrams: Cell::new(false),
             slash_trigger: Cell::new(SlashTrigger::default()),
             source,
             rich,
@@ -1643,7 +1802,7 @@ impl ModeGate {
         &self,
         revision: u64,
     ) -> Option<nsh_base::rich_editor::model::Node> {
-        self.with_visible_projection(revision, |projection| projection.doc.clone())
+        self.with_visible_projection(revision, |projection| projection.plain_doc().clone())
     }
     pub(crate) fn with_visible_projection<T>(
         &self,
@@ -1652,7 +1811,7 @@ impl ModeGate {
     ) -> Option<T> {
         let active = self.active.borrow();
         let owner = active.as_ref()?;
-        (owner.revision.get() == revision).then(|| inspect(&owner.projection.borrow()))
+        (owner.track() == revision).then(|| inspect(&owner.projection.borrow()))
     }
     pub(crate) fn selection_view(&self) -> &NativeView {
         if self.rich_mode.get() {
@@ -1931,55 +2090,51 @@ impl ModeGate {
         }
     }
     pub fn edit_raw_block(&self, action: &RawBlockAction) -> Result<(), String> {
-        self.edit_source_range(action.revision, action.source.clone(), |b| {
-            b.has_source_action()
-        })
+        self.view_of_block(action.revision, &action.source, |b| b.has_source_action())?;
+        self.edit_block_in_source(action.revision, action.source.clone())
     }
-    pub(crate) fn edit_mermaid_block(
+    /// The view that shows this very block, and where the block begins in it.
+    /// Refused for a control that is older than the text or for another block.
+    fn view_of_block(
         &self,
         revision: u64,
-        range: std::ops::Range<usize>,
-    ) -> Result<(), String> {
-        self.edit_source_range(revision, range, |b| {
-            !b.opaque
-                && b.node.ty().name() == "codeBlock"
-                && b.node
-                    .attrs()
-                    .get("language")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| s.split_ascii_whitespace().next())
-                    .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
-        })
-    }
-    fn edit_source_range(
-        &self,
-        revision: u64,
-        range: std::ops::Range<usize>,
+        range: &std::ops::Range<usize>,
         permitted: impl Fn(&crate::rich_projection::Block) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(Rc<RichOwner>, usize), String> {
         if self.busy() {
             return Err("请先完成或取消中文组合，再编辑此块源码".into());
         }
         if !self.rich_mode.get() {
             return Err("该原样块入口已过期，请重新打开富文本".into());
         }
-        let active = self.active.borrow();
-        let owner = active.as_ref().ok_or("正文视图尚未准备完成")?;
+        let owner = self.active.borrow().as_ref().cloned();
+        let owner = owner.ok_or("正文视图尚未准备完成")?;
         let rich = self.rich.snapshot()?;
         let source = self.source.snapshot()?;
-        if revision != owner.revision.get_untracked()
-            || revision != rich.revision
-            || revision != source.revision
-            || !owner
-                .projection
-                .borrow()
-                .blocks
-                .iter()
-                .any(|block| block.source == range && permitted(block))
-        {
+        let mut at = 0;
+        let found = owner.projection.borrow().blocks.iter().find_map(|block| {
+            let start = at;
+            at += block.node.node_size();
+            (block.source == *range && permitted(block)).then_some(start)
+        });
+        let current = revision == owner.revision.get_untracked()
+            && revision == rich.revision
+            && revision == source.revision;
+        match found.filter(|_| current) {
+            Some(at) => Ok((owner, at)),
+            None => Err("该原样块入口已过期，请使用更新后的“编辑源码”".into()),
+        }
+    }
+    /// The whole view changes to the source, with this block selected.
+    fn edit_block_in_source(
+        &self,
+        revision: u64,
+        range: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        let source = self.source.snapshot()?;
+        if source.revision != revision {
             return Err("该原样块入口已过期，请使用更新后的“编辑源码”".into());
         }
-        drop(active);
         self.source.select(
             source.revision,
             source.view_epoch,
@@ -2009,6 +2164,9 @@ impl ModeGate {
         let next = self.reactive_owner.run(prepare)?;
         next.pdf_document_path.set(self.pdf_document_path.get());
         next.auto_cjk_spacing.set(self.auto_cjk_spacing.get());
+        next.tab_width.set(self.tab_width.get());
+        next.set_live_source(self.live_source.get());
+        next.diagrams.set(self.diagrams.get());
         next.slash_trigger.set(self.slash_trigger.get());
         let origin = self.source.snapshot()?;
         let state = next.session.state();
@@ -2058,6 +2216,9 @@ impl ModeGate {
         }
         next.session.update_state(restored);
         next.activate()?;
+        if !origin.rectangular {
+            next.adopt(&origin.selections)?;
+        }
         self.source.fence();
         self.source.trace_state("mode_rich");
         // Revision equality is necessary but not sufficient: real navigation

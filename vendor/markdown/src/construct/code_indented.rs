@@ -93,6 +93,10 @@ pub fn at_break(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None => State::Retry(StateName::CodeIndentedAfter),
         Some(b'\n') => {
+            // These are about this line, which is code already. A next line
+            // sets them again.
+            tokenizer.lazy = false;
+            tokenizer.pierce = false;
             tokenizer.attempt(
                 State::Next(StateName::CodeIndentedAtBreak),
                 State::Next(StateName::CodeIndentedAfter),

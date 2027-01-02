@@ -5,6 +5,17 @@ use serde_json::{Value, json};
 use std::{env, fs};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// The workbench shows the block at the caret as source. The recorded results
+/// are from the ordinary display, so this one is asked for.
+fn in_display(case: &Value) -> Value {
+    let mut case = case.clone();
+    if env::var_os("TEXZI_PARITY_LIVE").is_some() {
+        case["live"] = json!(true);
+        case["switchFromSource"] = json!(true);
+    }
+    case
+}
+
 /// Replay a caller-supplied synthetic action sequence without changing product sources.
 #[test]
 #[ignore = "set TEXZI_PARITY_INPUT, TEXZI_PARITY_ID and TEXZI_PARITY_EOL"]
@@ -35,7 +46,7 @@ fn sequence() {
         "mixed" if case["originalDisk"].is_string() => "mixed",
         _ => panic!("unsupported line ending"),
     };
-    run_case(case, eol);
+    run_case(&in_display(case), eol);
 }
 
 #[test]
@@ -117,5 +128,5 @@ fn replay() {
         "CRLF" => "\r\n",
         _ => panic!("unsupported line ending"),
     };
-    run_case(&case, eol);
+    run_case(&in_display(&case), eol);
 }

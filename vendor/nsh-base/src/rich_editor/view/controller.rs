@@ -14,6 +14,7 @@ use std::{
 };
 
 use nsh_core::{
+    element::Answer,
     input::PRESS_SLOP,
     keymap::{Keystroke, Modifiers, When},
     platform::Os,
@@ -29,7 +30,8 @@ use super::{
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
     session::{
-        EditorSession, NodeViews, ViewGeometry, ViewRequest, parse_paste, paste_transaction,
+        EditorSession, InputEvent, NodeViews, ViewGeometry, ViewRequest, parse_paste,
+        paste_transaction,
     },
     table::{TableGesture, TablePreview},
 };
@@ -204,6 +206,33 @@ impl Tree {
     pub(crate) fn id_at(&self, pos: usize) -> Option<u64> {
         self.by_pos.get(&pos).copied()
     }
+}
+
+/// What the decorations say about one block.
+#[derive(Default, PartialEq)]
+pub(crate) struct BlockMarks {
+    /// The attributes of its node decorations.
+    pub(crate) node: Vec<crate::rich_editor::model::Attrs>,
+    /// The decorations of its text, whose content starts at position 1 here.
+    pub(crate) text: Vec<Decoration>,
+}
+
+impl BlockMarks {
+    /// A text attribute of a node decoration.
+    pub(crate) fn attr(&self, key: &str) -> Option<String> {
+        let found = self.node.iter().find_map(|attrs| attrs.get(key)?.as_str());
+        found.map(str::to_owned)
+    }
+}
+
+/// Tells each block of its own decorations only. A long table has one block
+/// per cell, and a key usually changes the decorations of one.
+#[derive(Default)]
+pub(crate) struct Marked {
+    /// Each mounted view has a signal of its own, and a number.
+    signals: rustc_hash::FxHashMap<u64, Vec<(u64, Signal<Option<Rc<BlockMarks>>>)>>,
+    views: u64,
+    now: rustc_hash::FxHashMap<u64, Rc<BlockMarks>>,
 }
 
 type BlockActive = (bool, bool);
@@ -394,6 +423,7 @@ pub(crate) struct Rv {
     pub(crate) geo: Rc<RefCell<Geometry>>,
     pub(crate) decorations: Rc<RefCell<Vec<Decoration>>>,
     pub(super) external_decorations: Rc<RefCell<Vec<Decoration>>>,
+    marked: Rc<RefCell<Marked>>,
     pub(super) external_outline: Signal<Option<(std::ops::Range<usize>, Hsla)>>,
     pub(super) external_points: Signal<Rc<[(usize, Hsla)]>>,
     /// The document changed: the blocks.
@@ -424,6 +454,8 @@ pub(crate) struct Rv {
     pastes: Rc<RefCell<VecDeque<(String, String)>>>,
     /// A task is pasting the waiting pastes.
     pasting: Rc<Cell<bool>>,
+    /// The number of the last cut. Only that one still deletes.
+    cuts: Rc<Cell<u64>>,
     /// The content point less the page point of the last pointer over the
     /// content, and the scroll offset then: how a drag the app starts
     /// from a page point (a drag handle's) maps into the content.
@@ -513,6 +545,7 @@ impl Rv {
             geo: Rc::default(),
             decorations: Rc::default(),
             external_decorations: Rc::default(),
+            marked: Rc::default(),
             external_outline: signal(None),
             external_points: signal(Rc::from([])),
             doc_rev: signal(0),
@@ -537,6 +570,7 @@ impl Rv {
             completed_click: Rc::default(),
             pastes: Rc::default(),
             pasting: Rc::default(),
+            cuts: Rc::default(),
             pointer: Rc::default(),
             link_point: Rc::default(),
             link_cursor: signal(false),
@@ -578,6 +612,7 @@ impl Rv {
         rv.sync_tree(&state);
         rv.restore_collapsed_blocks(&state);
         rv.sync_decorations(&state);
+        rv.sync_marks();
         rv.sync_active_blocks();
         rv.connect();
         rv
@@ -818,7 +853,11 @@ impl Rv {
             self.sync_tree(&state);
             self.doc_rev.update(|r| *r += 1);
         }
-        if self.sync_decorations(&state) {
+        let decorated = self.sync_decorations(&state);
+        if doc_changed || decorated {
+            self.sync_marks();
+        }
+        if decorated {
             self.deco_rev.update(|r| *r += 1);
         }
         let selection_changed = doc_changed
@@ -937,6 +976,7 @@ impl Rv {
             .retain(|id, _| *id == DOC || alive.contains(id));
         if self.props.outline_folding.get_untracked() {
             super::folding::filter_tree(&mut tree, state);
+            self.session.set_folded(tree.folds.hidden());
         }
         if !tree.folds.is_open() {
             let visible = |pos| tree.folds.covering(pos).is_none();
@@ -971,6 +1011,75 @@ impl Rv {
 
     pub(crate) fn block_pos(&self, id: u64) -> Option<usize> {
         self.tree.borrow().pos(id)
+    }
+
+    /// The decorations of one block, as long as it is mounted.
+    pub(crate) fn watch_marks(&self, id: u64) -> ReadSignal<Option<Rc<BlockMarks>>> {
+        let mut marked = self.marked.borrow_mut();
+        let sig = signal(marked.now.get(&id).cloned());
+        marked.views += 1;
+        let view = marked.views;
+        marked.signals.entry(id).or_default().push((view, sig));
+        let marked = self.marked.clone();
+        cleanup(move || {
+            let signals = &mut marked.borrow_mut().signals;
+            if let Some(views) = signals.get_mut(&id) {
+                views.retain(|&(other, _)| other != view);
+                if views.is_empty() {
+                    signals.remove(&id);
+                }
+            }
+        });
+        sig.read_only()
+    }
+
+    /// Hands the decorations out to their blocks.
+    pub(super) fn sync_marks(&self) {
+        let mut next: rustc_hash::FxHashMap<u64, BlockMarks> = Default::default();
+        {
+            let decorations = self.decorations.borrow();
+            let (tree, geo, state) = (self.tree.borrow(), self.geo.borrow(), self.st.borrow());
+            for d in decorations.iter() {
+                if let crate::rich_editor::state::DecorationKind::Node { attrs } = &d.kind {
+                    let node = state.doc().node_at(d.from);
+                    if node.is_some_and(|node| d.from + node.node_size() == d.to)
+                        && let Some(id) = tree.id_at(d.from)
+                    {
+                        next.entry(id).or_default().node.push(attrs.clone());
+                    }
+                    continue;
+                }
+                let texts = &geo.text_order;
+                let first = texts.partition_point(|&(start, _)| start <= d.from);
+                let texts = texts[first.saturating_sub(1)..].iter();
+                for &(start, id) in texts.take_while(|&&(start, _)| start <= d.to) {
+                    let mut own = d.clone();
+                    own.from = d.from.max(start) - start + 1;
+                    own.to = d.to - start + 1;
+                    next.entry(id).or_default().text.push(own);
+                }
+            }
+        }
+        let mut changed = Vec::new();
+        {
+            let mut marked = self.marked.borrow_mut();
+            let next: rustc_hash::FxHashMap<_, _> = next
+                .into_iter()
+                .map(|(id, marks)| (id, Rc::new(marks)))
+                .collect();
+            for id in marked.now.keys().chain(next.keys()) {
+                if marked.now.get(id) != next.get(id)
+                    && let Some(views) = marked.signals.get(id)
+                {
+                    let marks = next.get(id);
+                    changed.extend(views.iter().map(|&(_, sig)| (sig, marks.cloned())));
+                }
+            }
+            marked.now = next;
+        }
+        for (sig, marks) in changed {
+            sig.set(marks);
+        }
     }
 
     pub(crate) fn watch_block(&self, id: u64) -> ReadSignal<(bool, bool)> {
@@ -1324,6 +1433,13 @@ impl Rv {
         if text.is_empty() || !self.editable() {
             return;
         }
+        if !self.session.guard(InputEvent::Text { text, composed }) {
+            self.insert_typed(text, composed);
+        }
+        self.session.guard(InputEvent::Done);
+    }
+
+    fn insert_typed(&self, text: &str, composed: bool) {
         let state = self.session.state();
         // At a gap cursor, the default textblock comes first (as
         // prosemirror-gapcursor's `beforeinput`), then the text.
@@ -1561,6 +1677,9 @@ impl Rv {
     pub(crate) fn composition_changed(&self, composing: bool, text: &str) {
         if composing {
             self.cancel_completed_click();
+            self.cancel_handle_drag();
+            self.cancel_table_drag();
+            self.touch_down();
         }
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
@@ -1625,6 +1744,15 @@ impl Rv {
         if self.sink.borrow().composing {
             return;
         }
+        if self.editable() && self.session.guard(InputEvent::Key(event)) {
+            self.after_key(event);
+        } else {
+            self.handle_key(event);
+        }
+        self.session.guard(InputEvent::Done);
+    }
+
+    fn handle_key(&self, event: &KeyEvent) {
         let state = self.session.state();
         if let Some(node) = state.selection().as_node()
             && let Some(view) = self.node_view(node.node().ty().name())
@@ -1699,14 +1827,11 @@ impl Rv {
         }
         if event.mod_key && !event.alt && !event.shift {
             match event.key.as_str() {
-                "c" => return self.copy(),
-                "x" => {
+                "c" => {
                     self.copy();
-                    if editable {
-                        self.delete_copied_selection();
-                    }
                     return;
                 }
+                "x" => return self.cut(),
                 "a" => return self.select_all(),
                 _ => {}
             }
@@ -2245,17 +2370,48 @@ impl Rv {
     /// `clipboard_text_serializer`'s, else the slice's text) and, in the
     /// same write, as HTML (the schema's `to_dom`), marked with the
     /// slice's open depths so a paste into an editor gets the same nodes
-    /// back.
-    pub(crate) fn copy(&self) {
+    /// back. The answer says whether the clipboard took it.
+    pub(crate) fn copy(&self) -> Option<Answer<ClipboardWrite>> {
         let state = self.session.state();
         if state.selection().empty() {
+            return None;
+        }
+        let slice = self.visible_clipboard_slice(&state)?;
+        let item = super::clipboard_item_for_slice(&state, slice);
+        Some(set_clipboard_item(item))
+    }
+
+    /// A copy of a selection that goes once the clipboard has it. Another
+    /// program can hold the clipboard, which then refuses the text, and that
+    /// stays where it is. So does everything if something else is selected by
+    /// then. A platform that cannot tell counts as one that took it.
+    pub(crate) fn cut(&self) {
+        let Some(written) = self.copy() else { return };
+        if !self.editable() {
             return;
         }
-        if let Some(slice) = self.visible_clipboard_slice(&state) {
-            drop(set_clipboard_item(super::clipboard_item_for_slice(
-                &state, slice,
-            )));
-        }
+        let cut = self.cuts.get() + 1;
+        self.cuts.set(cut);
+        let hosted = self.session.guard(InputEvent::Cut);
+        let before = self.session.state();
+        let rv = self.clone();
+        spawn(async move {
+            let written = written.await != ClipboardWrite::Failed;
+            if rv.cuts.get() != cut || rv.sink.borrow().composing || !rv.editable() {
+                return;
+            }
+            let goes = if hosted {
+                rv.session.guard(InputEvent::CutWritten(written))
+            } else {
+                let now = rv.session.state();
+                let same = now.doc().ptr_eq(before.doc()) && now.selection() == before.selection();
+                written && same
+            };
+            if goes {
+                rv.delete_copied_selection();
+            }
+            rv.session.guard(InputEvent::Done);
+        });
     }
 
     /// A paste of `text` and, when the clipboard had it, the same content as
@@ -2303,6 +2459,15 @@ impl Rv {
         if !self.editable() || (text.is_empty() && html.is_empty()) {
             return;
         }
+        if self.session.guard(InputEvent::Paste { text, html }) {
+            self.empty_sink();
+        } else {
+            self.handle_paste(text, html);
+        }
+        self.session.guard(InputEvent::Done);
+    }
+
+    fn handle_paste(&self, text: &str, html: &str) {
         let state = self.session.state();
         if let Some(slice) =
             state.some_prop(|p| p.clipboard_content_parser(&state, text, html, false))
@@ -2341,7 +2506,7 @@ impl Rv {
     /// of it would (the paste hooks see it), one undo step, as editors such
     /// as ProseMirror insert dropped text.
     pub(crate) fn drop_text(&self, text: &str, html: &str, page: Point<Points>) {
-        if !self.editable() || (text.is_empty() && html.is_empty()) {
+        if !self.editable() || self.pointer_rests() || (text.is_empty() && html.is_empty()) {
             return;
         }
         let state = self.session.state();
@@ -2462,6 +2627,12 @@ impl Rv {
 
     // Presses.
 
+    /// What an input method composes goes where it was begun. Until it is done
+    /// the pointer changes neither the selection nor the document.
+    pub(super) fn pointer_rests(&self) -> bool {
+        self.session.composing()
+    }
+
     /// A press at `at` in the content box.
     pub(crate) fn press(
         &self,
@@ -2472,6 +2643,10 @@ impl Rv {
         await_mouse_release: bool,
     ) {
         self.cancel_completed_click();
+        if self.pointer_rests() {
+            return self.focus();
+        }
+        let kept = self.session.guard(InputEvent::PointerDown { clicks });
         self.focus();
         self.goal_x.set(None);
         // A table's handle or grip: resizing, or selecting and moving a
@@ -2484,6 +2659,11 @@ impl Rv {
             return;
         }
         let Some(hit) = self.hit(at) else { return };
+        // The first click can change what is drawn under a resting pointer.
+        let hit = match (hit, self.session.state().selection().cursor()) {
+            (Hit::Text(_, side), Some(caret)) if kept => Hit::Text(caret.pos, side),
+            _ => hit,
+        };
         let mod_key = if apple_keys() {
             modifiers.cmd
         } else {
@@ -2996,7 +3176,7 @@ impl Rv {
     /// block is selected and carried; a release that never moves it keeps
     /// it selected.
     pub(crate) fn drag_block(&self, pos: usize, page: Point<Points>) -> bool {
-        if !self.editable() {
+        if !self.editable() || self.pointer_rests() {
             return false;
         }
         let Some((shift, scroll)) = self.pointer.get() else {
@@ -3029,7 +3209,7 @@ impl Rv {
         };
         // The handle owns the pointer: a table's grip under it (a row's,
         // on the table's left border) does not drag along.
-        self.table_gesture.borrow_mut().take();
+        self.cancel_table_drag();
         self.set_pointer_selection(selection.clone(), false);
         // The press is where the pointer is now; the scroll since the
         // offset was noted moves the content under it.
@@ -3284,6 +3464,11 @@ impl Rv {
     /// The press ended: a drag that moves the selection drops it where
     /// the drop cursor is, or selects as a press when it never moved.
     pub(crate) fn release(&self) {
+        self.end_pointer_gesture();
+        self.session.guard(InputEvent::PointerUp);
+    }
+
+    fn end_pointer_gesture(&self) {
         self.cancel_completed_click();
         if self.table_dragging() {
             return self.table_release();

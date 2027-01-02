@@ -67,29 +67,25 @@
     ]
   },
   {
-    "id": "V060-list-join-lazy-fence-protected",
+    "id": "V060-list-join-lazy-fence",
     "source": "-  Item 1|\n- Item 1.1\nlazy continuation\n\n  ```txt\n  author\n  ```\n- Item 2\n\nTail __keep__\n",
-    "requiresEdit": false,
-    "final": "-  Item 1\n- Item 1.1\nlazy continuation\n\n  ```txt\n  author\n  ```\n- Item 2\n\nTail __keep__\n",
+    "final": "-  Item 1Item 1.1\nlazy continuation\n\n   ```txt\n   author\n   ```\n- Item 2\n\nTail __keep__\n",
     "steps": [
       {
         "key": "delete",
-        "statusContains": "不能保真",
-        "preserveEditorState": true,
+        "ownUndo": true,
         "save": true
       }
     ]
   },
   {
-    "id": "V060-list-join-lazy-quote-protected",
+    "id": "V060-list-join-lazy-quote",
     "source": "-  Item 1|\n- Item 1.1\nlazy continuation\n\n  > author &amp;\n- Item 2\n\nTail __keep__\n",
-    "requiresEdit": false,
-    "final": "-  Item 1\n- Item 1.1\nlazy continuation\n\n  > author &amp;\n- Item 2\n\nTail __keep__\n",
+    "final": "-  Item 1Item 1.1\nlazy continuation\n\n   > author &amp;\n- Item 2\n\nTail __keep__\n",
     "steps": [
       {
         "key": "delete",
-        "statusContains": "不能保真",
-        "preserveEditorState": true,
+        "ownUndo": true,
         "save": true
       }
     ]

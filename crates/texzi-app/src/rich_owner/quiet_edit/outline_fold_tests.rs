@@ -27,11 +27,15 @@ use std::{
     sync::Arc,
 };
 
+mod composing;
 mod drag_readonly;
 mod multi_input;
 mod table_group_move;
 mod wiki_picture_tests;
 mod wiki_transfer;
+
+/// The line that shows where a dragged row or column goes.
+const DROP_INK: nsh_core::Color = nsh_core::Color(0x13abcdff);
 
 type Sources = (Rc<NativeView>, [Rc<ModeGate>; 2]);
 type Action = Box<dyn FnOnce(&Sources)>;
@@ -78,6 +82,10 @@ fn FoldWorkbench() -> impl IntoElement {
             )])
             .into(),
         );
+        let ink = nsh_core::PropertyValue::Color(Some(DROP_INK));
+        let ink =
+            nsh_core::element::Style::default().with(nsh_core::StyleKey::BackgroundColor, ink);
+        styles.table_drop_indicator = Some(ink.into());
         view().label(label).flex_1().min_w(px(0.)).child(
             rich_editor()
                 .classes(|| {
@@ -136,6 +144,7 @@ struct Mounted {
     live_text: BTreeSet<u32>,
     peak_text: usize,
     multi_boxes: BTreeMap<u32, String>,
+    drop_lines: BTreeSet<u32>,
     parents: BTreeMap<u32, u32>,
     inputs: Vec<u32>,
     content: BTreeSet<u32>,
@@ -224,6 +233,7 @@ impl Mounted {
             live_text: Default::default(),
             peak_text: 0,
             multi_boxes: Default::default(),
+            drop_lines: Default::default(),
             parents: Default::default(),
             inputs: vec![],
             content: BTreeSet::new(),
@@ -287,6 +297,7 @@ impl Mounted {
                         }
                         MountItem::Remove { id } => {
                             self.parents.remove(&id);
+                            self.drop_lines.remove(&id);
                         }
                         MountItem::Delete { id } => {
                             self.parents.remove(&id);
@@ -294,6 +305,7 @@ impl Mounted {
                             self.cursors.remove(&id);
                             self.live_text.remove(&id);
                             self.multi_boxes.remove(&id);
+                            self.drop_lines.remove(&id);
                             self.content.remove(&id);
                         }
                         MountItem::Create {
@@ -313,6 +325,9 @@ impl Mounted {
                         } => self.last_clip = Some((item.text, item.html.unwrap_or_default())),
                         MountItem::ViewStyle { id, style } => {
                             self.cursors.insert(id, style.cursor);
+                            if style.background_color == DROP_INK {
+                                self.drop_lines.insert(id);
+                            }
                         }
                         MountItem::Command {
                             id,
@@ -404,6 +419,30 @@ impl Mounted {
             EventKind::KeyCommand,
             EventPayload::Value(PayloadValue::Number(command as f64)),
         );
+    }
+    /// What Windows says after a copy or a cut.
+    fn clipboard_answers(&mut self, written: bool) {
+        let answer = vec![("written", PayloadValue::Bool(written))];
+        self.event(
+            ROOT_ID,
+            EventKind::ClipboardWrite,
+            EventPayload::Map(answer),
+        );
+    }
+    /// Selects a part of the source in the first view.
+    fn select_source(&mut self, live: bool, from: usize, to: usize) {
+        self.action(move |(_, gates)| {
+            gates[0].set_live_source(live);
+            let owner = gates[0].active.borrow().as_ref().unwrap().clone();
+            owner.engage();
+            // The caret first, so that the source there shows.
+            for anchor in [to, from] {
+                let current = owner.current().unwrap();
+                let caret = texzi_markdown::edit::Caret { anchor, head: to };
+                owner.select_source(&current, caret).unwrap();
+                owner.settle();
+            }
+        });
     }
     fn place(&mut self, a: usize, h: usize) {
         self.action(move |(_, g)| {
@@ -868,7 +907,7 @@ fn outline_fold_progressive_select_all_preserves_whole_document_ownership() {
 }
 
 #[test]
-fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
+fn outline_fold_tells_emoji_callouts_from_regular_quotes() {
     let cases = [
         ("✅", "Check", false),
         ("🌙", "Moon", false),
@@ -880,24 +919,13 @@ fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
         raw.push_str(&format!("> {prefix} Note\n>\n> ## {title}\n>\n> body\n\n"));
     }
     raw.push_str("# End\n");
-    let oracle = quiet_core::editor::core::Core::new(quiet_core::markdown::parse_file(
-        &raw, "fixture", None,
-    ));
     with_doc(&raw, |w| {
         for (prefix, title, foldable) in cases {
-            let inside = quiet_core::editor::core::units(&oracle.doc)
-                .into_iter()
-                .find(|u| oracle.text_of(u.id).is_some_and(|t| t.text == title))
-                .unwrap();
-            assert_eq!(oracle.can_fold(inside.id), foldable, "Quiet {prefix}");
             let count = w.named(&format!("折叠正文 · {title}")).len();
             assert_eq!(
                 count,
                 if foldable { 2 } else { 0 },
-                "{prefix} {title}: Quiet foldable={foldable}"
-            );
-            eprintln!(
-                "Markdown {prefix:?}: Quiet can_fold={foldable}; two mounted Texzi panes expose {count} disclosures"
+                "{prefix} {title}: foldable={foldable}"
             );
         }
         assert_eq!(w.named("折叠正文 · End").len(), 2);
@@ -909,7 +937,7 @@ fn outline_fold_matches_quiet_custom_emoji_callouts_and_regular_quotes() {
 fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
     let long = "例文".repeat(55);
     let start = format!("\u{feff}## 示例标题\r\n\r\n- Next {long} End\r\n- More\r\n");
-    let edited = start.replacen("\r\n", "\r\n\r\n\r\n\r\n- \r\n", 1);
+    let edited = start.replacen("\r\n", "\r\n\r\n\r\n- \r\n", 1);
     with_doc(&start, |w| {
         let first = w.position("示例标题") + 4;
         w.place(first, first);
@@ -943,7 +971,7 @@ fn h2_bullet_space_keeps_wrapped_tail_on_one_physical_source_line() {
         // ordinal). Both ends of the wrapped line belong to the same item.
         let next = u32::try_from(a - 2).unwrap();
         let more = u32::try_from(w.position("More") - 2).unwrap();
-        assert_eq!(marks, [(0, 1), (6, 3), (9, 5), (next, 7), (more, 8)]);
+        assert_eq!(marks, [(0, 1), (6, 2), (9, 4), (next, 6), (more, 7)]);
         assert!((next..more).contains(&u32::try_from(b).unwrap()));
         assert_eq!(w.save(), edited.as_bytes());
     });
@@ -975,4 +1003,206 @@ fn wrapped_paragraph_has_one_physical_marker_in_both_panes() {
         assert_eq!(marks, [vec![1, 4, 8], vec![1, 4, 8]]);
         assert_eq!(w.save(), raw.as_bytes());
     });
+}
+
+/// N01. A paragraph of many lines has the signs of its line ends around the caret.
+/// They come along with a click when that is done. While the button is down
+/// nothing moves below the pointer.
+#[test]
+fn the_signs_of_a_long_paragraph_follow_a_click_when_it_is_done() {
+    let raw = ["words"; 600].join("\n");
+    with_doc(&raw, |w| {
+        w.action(|(_, gates)| gates[0].set_live_source(true));
+        w.place(3, 3);
+        let sink = w.left_sink();
+        w.event(sink, EventKind::Focus, EventPayload::None);
+        w.key("right");
+        let session = w.sessions()[0].clone();
+        // Where a line ends, behind its sign if it has one.
+        let end = |line: usize| session.coords_at_pos(line * 6 + 6).unwrap();
+        let signs = || [0, 500].map(|line| end(line).origin.x);
+        let [sign, bare] = signs();
+        assert!(sign.0 > bare.0 + 5., "{sign:?} {bare:?}");
+        let (content, line) = (*w.content.iter().find(|&&id| w.left(id)).unwrap(), end(500));
+        let at = Point::new(px(bare.0 - 2.), line.origin.y + line.size.height * 0.5);
+        let press = PressEvent {
+            position: at,
+            page_position: at,
+            clicks: 1,
+            ..Default::default()
+        };
+        w.event(content, EventKind::PressDown, EventPayload::Press(press));
+        assert_eq!(session.state().selection().head(), 500 * 6 + 6);
+        assert_eq!(signs(), [sign, bare]);
+        session.end_drag();
+        w.settle();
+        assert_eq!(signs(), [bare, sign]);
+        assert_eq!(session.state().selection().head(), 500 * 6 + 6);
+    });
+}
+
+/// N04. What is cut goes when the clipboard has it, and only from where it was
+/// selected. Until then, and if another program holds the clipboard, the text
+/// stays and nothing happens to the selection.
+#[test]
+fn a_cut_deletes_nothing_until_the_clipboard_has_it() {
+    const TEXT: &str = "甲 **乙丙** 丁 [戊](http://x.y) 己\n\n- 庚\n- 辛\n\n| a | b |\n|---|---|\n| c | d |\n\n末段";
+    let at = |text: &str| TEXT.find(text).unwrap();
+    for (what, from, to, left) in [
+        ("a word", at("丁"), at("丁") + 3, TEXT.replace(" 丁 ", "  ")),
+        ("marked", at("乙"), at("丙"), TEXT.replace("乙", "")),
+        // Only the source at the caret can express these.
+        (
+            "an address",
+            at("http"),
+            at(") 己"),
+            TEXT.replace("http://x.y", ""),
+        ),
+        ("a marker", at("**"), at("乙"), TEXT.replacen("**", "", 1)),
+        (
+            "in a cell",
+            at("c |"),
+            at("c |") + 1,
+            TEXT.replace("| c |", "|  |"),
+        ),
+        (
+            "blocks",
+            at("丁"),
+            at("末") + 3,
+            TEXT.replace(&TEXT[at("丁")..at("段")], ""),
+        ),
+        ("a list", at("- 庚"), at("辛") + 3, String::new()),
+    ] {
+        for live in [true, false] {
+            if !live && matches!(what, "an address" | "a marker") {
+                continue;
+            }
+            with_doc(TEXT, |w| {
+                // The text, the selection and what the view says.
+                let look = |w: &mut Mounted| {
+                    w.action(|(source, gates)| {
+                        let rich = gates[0].selection_view().snapshot().unwrap();
+                        let text = source.snapshot().unwrap().rope.to_string();
+                        (text, rich.selections, gates[0].status.get_untracked())
+                    })
+                };
+                w.select_source(live, from, to);
+                let before = look(w);
+                assert_eq!(before.1.ranges, [(from, to)], "{what} {live}");
+                w.key("ctrl+x");
+                assert_eq!(look(w), before, "{what} {live}");
+                w.clipboard_answers(false);
+                let now = look(w);
+                assert_eq!((now.0, now.1), (before.0.clone(), before.1.clone()));
+                assert!(now.2.contains("剪贴板没有接收"), "{what} {}", now.2);
+                // An answer that comes too late is for a selection of the past.
+                w.key("ctrl+x");
+                w.place(1, 1);
+                w.clipboard_answers(true);
+                assert_eq!(look(w).0, TEXT, "{what} {live}");
+                // Of two cuts the last one counts, and it deletes once.
+                w.select_source(live, from, to);
+                w.key("ctrl+x");
+                w.key("ctrl+x");
+                w.clipboard_answers(true);
+                assert_eq!(look(w).0, TEXT, "{what} {live}");
+                w.clipboard_answers(true);
+                let after = look(w);
+                if !left.is_empty() {
+                    assert_eq!(after.0, left, "{what} {live}");
+                }
+                assert_ne!(after.0, TEXT, "{what} {live}");
+                assert_eq!(after.2, "", "{what} {live}");
+                w.clipboard_answers(true);
+                assert_eq!(look(w).0, after.0);
+                w.undo();
+                assert_eq!(look(w).0, TEXT, "{what} {live}: one step");
+            });
+        }
+    }
+}
+
+/// N04. What only the shown source has is cut in another way than the rest. The
+/// clipboard can take one of them and refuse the next, which then stays.
+#[test]
+fn a_cut_never_goes_by_the_answer_to_another_one() {
+    const TEXT: &str = "甲 丁 [戊](http://x.y) 己";
+    let at = |text: &str| TEXT.find(text).unwrap();
+    let (word, address) = ((at("丁"), at(" [")), (at("http"), at(") 己")));
+    for (first, second) in [(word, address), (address, word)] {
+        for (written, left) in [
+            (false, TEXT.to_owned()),
+            (true, {
+                let mut left = TEXT.to_owned();
+                left.replace_range(second.0..second.1, "");
+                left
+            }),
+        ] {
+            with_doc(TEXT, |w| {
+                let text = |w: &mut Mounted| {
+                    w.action(|(source, _)| source.snapshot().unwrap().rope.to_string())
+                };
+                for (from, to) in [first, second] {
+                    w.select_source(true, from, to);
+                    w.key("ctrl+x");
+                }
+                w.clipboard_answers(true);
+                assert_eq!(text(w), TEXT, "{first:?}, {second:?}");
+                w.clipboard_answers(written);
+                assert_eq!(text(w), left, "{first:?}, {second:?}");
+            });
+        }
+    }
+}
+
+/// Edits of the source go past the view that has the folds. What is folded must
+/// neither vanish with them nor change unseen.
+#[test]
+fn an_edit_of_the_source_never_takes_folded_text_along() {
+    let section = "# One\n\nprivate words\n\n# Two\n\n- item text\n- more\n\nend\n";
+    let branch = "- parent\n  - private words\n- sibling\n\nend\n";
+    for (raw, fold, from, to) in [
+        // From the heading over its folded text into a list below.
+        (section, "One", ("One", 2), ("item", 2)),
+        (branch, "parent", ("parent", 2), ("end", 1)),
+        // One key beside the folded text.
+        (section, "One", ("One", 3), ("One", 3)),
+        (section, "One", ("Two", 0), ("Two", 0)),
+        (branch, "parent", ("parent", 6), ("parent", 6)),
+        (branch, "parent", ("sibling", 0), ("sibling", 0)),
+    ] {
+        for live in [false, true] {
+            for act in ["type", "delete", "backspace", "enter", "ctrl+x"] {
+                with_doc(raw, |w| {
+                    w.action(move |(_, gates)| {
+                        for gate in gates {
+                            gate.set_live_source(live);
+                        }
+                    });
+                    let (a, b) = (w.position(from.0) + from.1, w.position(to.0) + to.1);
+                    let hidden = w.position("private") + 1;
+                    w.click(&format!("折叠正文 · {fold}"));
+                    assert_eq!(w.geometry(hidden), [false, true]);
+                    w.place(a, b);
+                    match act {
+                        "type" => w.type_q(),
+                        key => w.key(key),
+                    }
+                    if act == "ctrl+x" {
+                        w.clipboard_answers(true);
+                    }
+                    let place = w.position("private") + 1;
+                    let shown = w.geometry(place)[0];
+                    let disk = String::from_utf8(w.save()).unwrap();
+                    let what = format!("{act} live={live} at {from:?} {to:?}: {disk:?}");
+                    assert!(disk.contains("private words"), "{what}");
+                    let line = disk.lines().find(|line| line.contains("private")).unwrap();
+                    assert!(
+                        shown || matches!(line, "private words" | "  - private words"),
+                        "{what}"
+                    );
+                });
+            }
+        }
+    }
 }

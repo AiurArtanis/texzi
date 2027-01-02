@@ -322,6 +322,17 @@ impl Center {
             .unwrap_or_default()
     }
 
+    /// A press on the card of `key` that is under way, whatever happens to the
+    /// card before it arrives.
+    #[cfg(test)]
+    pub(super) fn press_under_way(&self, key: &str) -> Option<Rc<dyn Fn()>> {
+        let queue = self.queue.borrow();
+        let card = queue.entries.iter().rev().find(|e| e.notice.key == key)?;
+        let notice = card.notice.clone();
+        notice.action.as_ref()?;
+        Some(Rc::new(move || (notice.action.as_ref().unwrap().run)()))
+    }
+
     pub(super) fn file_error(self: &Rc<Self>, title: &str, message: &str) {
         self.log_error(title);
         self.post(FILE_ERROR, Severity::Error, title, message, None);

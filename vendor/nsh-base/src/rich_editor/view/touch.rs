@@ -325,6 +325,9 @@ impl Rv {
     pub(crate) fn long_press(&self, at: Point<Points>, page: Point<Points>) {
         self.touch.forget_tap();
         self.focus();
+        if self.pointer_rests() {
+            return;
+        }
         self.note_pointer(at, page);
         let Some(hit) = self.hit(at) else { return };
         let state = self.session.state();
@@ -675,13 +678,10 @@ impl Rv {
         // The platform closed its menu as the action was chosen.
         self.touch.inner.borrow_mut().menu = Menu::Closed;
         match action {
-            Some(EditAction::Copy) => self.copy(),
-            Some(EditAction::Cut) => {
+            Some(EditAction::Copy) => {
                 self.copy();
-                if self.editable() {
-                    self.delete_copied_selection();
-                }
             }
+            Some(EditAction::Cut) => self.cut(),
             Some(EditAction::SelectAll) => {
                 self.select_all();
                 self.take_touch_selection();

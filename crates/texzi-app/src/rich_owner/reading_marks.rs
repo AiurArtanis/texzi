@@ -9,7 +9,7 @@ impl ModeGate {
         let Some(owner) = self.active.borrow().clone() else {
             return (0, Vec::new());
         };
-        owner.revision.get();
+        owner.track();
         let projection = owner.projection.borrow();
         marks(&projection)
     }

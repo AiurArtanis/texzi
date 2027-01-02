@@ -90,6 +90,41 @@ fn first_text_start(node: &Node, position: usize) -> Option<usize> {
     first
 }
 
+/// Finds the nodes at ascending positions without starting at the top for each.
+struct Walk<'a> {
+    children: std::slice::Iter<'a, Node>,
+    /// The child that was reached, and where it begins.
+    child: Option<&'a Node>,
+    start: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(doc: &'a Node) -> Self {
+        let mut children = doc.content().children().iter();
+        Self {
+            child: children.next(),
+            children,
+            start: 0,
+        }
+    }
+
+    /// [`Node::node_at`] for a position that is not in front of the last one.
+    fn node_at(&mut self, position: usize) -> Option<Node> {
+        while let Some(child) = self.child
+            && self.start + child.node_size() <= position
+        {
+            self.start += child.node_size();
+            self.child = self.children.next();
+        }
+        let child = self.child?;
+        match position.checked_sub(self.start)? {
+            0 => Some(child.clone()),
+            _ if child.is_text() => Some(child.clone()),
+            inner => child.node_at(inner - 1),
+        }
+    }
+}
+
 struct MarkerNode {
     node: Node,
     text_start: usize,
@@ -200,6 +235,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
             measured.sort_by_key(|&(_, position)| position);
             (inset.x, measured)
         };
+        let mut walk = Walk::new(state.doc());
         geometry.props.source_line_numbers.with(|numbers| {
             measured
                 .into_iter()
@@ -225,9 +261,22 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                 return Some(node);
                             }
                         }
-                        state.doc().node_at(position)
+                        walk.node_at(position)
                     })?;
-                    let fold = matches!(node.ty().name(), "heading" | "listItem" | "taskItem")
+                    let folds = matches!(node.ty().name(), "heading" | "listItem" | "taskItem");
+                    if number.is_none() && !folds {
+                        return None;
+                    }
+                    let row = geometry.session.coords_at_pos(*text_start)?;
+                    let top = row.origin.y + (row.size.height - px(ROW_HEIGHT)) * 0.5;
+                    if row.bottom() <= visible_top
+                        || row.origin.y >= visible_top + viewport.height
+                        || (inset > px(0.0) && top + px(ROW_HEIGHT) <= visible_top)
+                    {
+                        return None;
+                    }
+                    // Only a row in view needs its button.
+                    let fold = folds
                         .then(|| geometry.fold_button(id))
                         .flatten()
                         .map(|closed| {
@@ -237,14 +286,6 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                             )
                         });
                     if number.is_none() && fold.is_none() {
-                        return None;
-                    }
-                    let row = geometry.session.coords_at_pos(*text_start)?;
-                    let top = row.origin.y + (row.size.height - px(ROW_HEIGHT)) * 0.5;
-                    if row.bottom() <= visible_top
-                        || row.origin.y >= visible_top + viewport.height
-                        || (inset > px(0.0) && top + px(ROW_HEIGHT) <= visible_top)
-                    {
                         return None;
                     }
                     Some(Marker {
@@ -360,6 +401,23 @@ mod tests {
         formats::{DocFormat, MarkdownFormat},
     };
     use std::cell::Cell;
+
+    #[test]
+    fn a_walk_finds_the_node_at_each_position() {
+        let markdown = "# Heading\n\nSoft\nline ![i](p.png) x\n\n---\n\n- Item\n  - Nested\n\n\
+            | A | B |\n| - | - |\n| X |  |\n\n```\ncode\n```\n\nEnd";
+        let schema = starter::schema();
+        let doc = MarkdownFormat::default().parse(&schema, markdown).unwrap();
+        for step in 1..5 {
+            let mut walk = Walk::new(&doc);
+            for position in (0..=doc.content().size() + 1).step_by(step) {
+                let found = walk.node_at(position);
+                assert_eq!(found, doc.node_at(position), "{position}");
+                // The same position again is no way back.
+                assert_eq!(walk.node_at(position), found);
+            }
+        }
+    }
 
     #[test]
     fn marker_nodes_match_uncached_positions_and_only_lookup_measured_blocks() {

@@ -1,4 +1,4 @@
-//! Quiet's uniform mark toggle for non-empty text selections.
+//! One mark toggle for all of a non-empty text selection.
 use crate::rich_projection::Projection;
 use markdown::mdast;
 use nsh_base::rich_editor::{
@@ -6,27 +6,11 @@ use nsh_base::rich_editor::{
     model::{MarkType, Node},
     state::{EditorState, KeyEvent, Transaction, TransactionOrigin},
 };
-use quiet_core::{
-    editor::core::{Core, Pos, Selection},
-    model::{Block, BlockKind, Document, Marks, RichText},
-};
 use std::ops::Range;
 
 const META: &str = "texziQuietSelectionMark";
 const PROTECTED: &str = "该格式不能保留当前 Markdown 拼写与相邻内容，原文未变";
 type Edits = Vec<(Range<usize>, String)>;
-type Getter = fn(&Marks) -> bool;
-type Setter = fn(&mut Marks, bool);
-
-fn accessors(name: &str) -> Option<(Getter, Setter)> {
-    match name {
-        "bold" => Some((|m| m.bold, |m, v| m.bold = v)),
-        "italic" => Some((|m| m.italic, |m, v| m.italic = v)),
-        "strike" => Some((|m| m.strike, |m, v| m.strike = v)),
-        "code" => Some((|m| m.code, |m, v| m.code = v)),
-        _ => None,
-    }
-}
 
 fn eligible(node: &Node, parent: Option<&Node>, ty: &MarkType) -> bool {
     node.is_text()
@@ -54,9 +38,10 @@ pub(super) fn available(state: &EditorState, ty: &MarkType) -> bool {
 pub(crate) fn transaction(state: &EditorState, name: &str) -> Result<Transaction, String> {
     let ty = state.schema().mark_type(name).ok_or("此格式尚未安装")?;
     let mark = state.schema().mark(name, None).map_err(|e| e.to_string())?;
-    let (get, set) = accessors(name).ok_or("此选区格式尚未接入")?;
+    if !matches!(name, "bold" | "italic" | "strike" | "code") {
+        return Err("此选区格式尚未接入".into());
+    }
     let sel = state.selection();
-    let mut text = RichText::default();
     let mut ranges = Vec::new();
     state
         .doc()
@@ -66,10 +51,6 @@ pub(crate) fn transaction(state: &EditorState, name: &str) -> Result<Transaction
                 let to = (at + node.node_size()).min(sel.to());
                 if from < to {
                     let active = ty.is_in_set(node.marks()).is_some();
-                    let mut on = Marks::default();
-                    set(&mut on, active);
-                    let slice = node.cut(from - at, to - at);
-                    text.push(slice.text().unwrap(), on);
                     ranges.push((from..to, active, node.marks().to_vec()));
                 }
             }
@@ -78,21 +59,9 @@ pub(crate) fn transaction(state: &EditorState, name: &str) -> Result<Transaction
     if ranges.is_empty() {
         return Err("选区内没有可设置此格式的正文文字".into());
     }
-    // The host supplies the selected UTF-16 ranges. Quiet decides one add/remove
-    // polarity over their actual text, including mixed styles and reversed ranges.
-    let end = text.len();
-    let block = Block::new(BlockKind::Text, text);
-    let id = block.id;
-    let mut core = Core::new(Document {
-        blocks: vec![block],
-        ..Default::default()
-    });
-    core.sel = Selection {
-        anchor: Pos::new(id, 0),
-        head: Pos::new(id, end),
-    };
-    core.toggle_mark(get, set);
-    let add = core.doc.blocks[0].text.all_marks(0..end, get);
+    // Mixed text takes the mark everywhere. Only when all of it has the mark
+    // does the toggle remove it.
+    let add = !ranges.iter().all(|(_, active, _)| *active);
     let mut tr = state.tr();
     for (r, active, previous) in ranges {
         if active == add {

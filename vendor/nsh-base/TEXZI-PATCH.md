@@ -208,6 +208,10 @@ the document root. Actual markers still compute their label, numbering,
 depth and terminal width through the existing live selection-independent
 path. See marker_presence_matches_document_parents_including_flattened_rows.
 
+After an edit all of them are looked up again. The positions ascend, so one
+walk over the document finds them, and only a row in view asks for its folding
+button. Check `a_walk_finds_the_node_at_each_position`.
+
 ### Large table layout notifications (#129)
 
 For large tables without saved column widths, the view can use the
@@ -247,6 +251,17 @@ On Windows the synthetic wheel sink can arm one bound scroll node. The source pa
 ## Markdown source delimiters
 
 The source editor extends an adjacent backtick run without auto-inserting another closer. The mounted markdown_source_double_ticks tests cover typing, caret positions, history and persisted bytes. Selection wrapping and stepping over an existing closer retain precedence.
+
+### Heading levels (#338)
+
+`Token::Heading(level)` marks the text of a Markdown heading with its level,
+1 to 6. Its color is `editor-syntax-heading-{level}`; a theme without it keeps
+the keyword color, as before. Seven hashes, hashes without a blank behind
+them, escaped hashes and code never get this token. The bundled grammar calls
+heading text a keyword or knows the first two levels only, so the level comes
+from the marker, also while the block context is not known yet. Selected
+headings still use `editor-syntax-selected-keyword`. Check
+`editor::highlight::markdown_source_tests`.
 
 ## Flat paragraph position updates (#129)
 
@@ -354,3 +369,94 @@ scroll offset after the pointer geometry was measured (#309).
 
 Measure the pending rich reading destination in the existing secondary block
 window or a single offscreen text scope without moving the caret (#310).
+
+## Rich editor input guard (#149, #330)
+
+`EditorSession::set_input_guard` lets the application see each key, committed
+text, paste, press and release before the mounted view reads the state for
+it, and `Done` when the input is complete. The guard may change that state or
+take the input. Without a guard nothing changes. A taken second click keeps
+the caret of the first, because the first may have changed what is drawn
+below the pointer. Texzi writes structural keys, text and pastes to its one
+Markdown source there, so no rich document is built and mapped back. Exercise
+`quiet_input_tests` on changes to `Rv::key`, `Rv::text`, `Rv::paste` and
+`Rv::release`.
+
+`PluginSpec::transform_copied_html` runs after the clipboard HTML of a copied
+slice is written. Texzi adds the authored Markdown of the selection, so that
+a paste into another draft keeps its spelling (#326, #328, #334, #335).
+
+## Import of parsed Markdown (#129, #149)
+
+`MarkdownFormat::import_mdast` reads blocks that the application parsed
+already, with the same reader as `parse`. Each block is no longer written out
+and parsed again, which lost the context that decides tab-indented items.
+
+## Checks of a changed document (#129, #226)
+
+`EditorState` checks a new document against the schema for every transaction.
+Nodes never change, so `Node::check_since` takes the ones that the document
+before has as well and checks only the new ones, with everything above them.
+Before, each key read all nodes of the document, and once more where the
+application makes a state of its own beside the one in the view: that one can
+say with `EditorStateConfig::doc_like` where its nodes come from. Check
+`a_check_beside_a_valid_document_finds_what_a_complete_one_finds`.
+
+## Source shown at the caret (#330)
+
+Decorations can draw what a Markdown source shows around the caret without
+changing the document: `data-draw` on an inline decoration draws one UTF-16
+unit in place of each character, a widget's spec may have a `text`, and a
+node decoration may carry `data-marker` for a list item and `data-bar`,
+`data-bar-gap` and `data-label` for a textblock. Bar and label are absolute
+and take no pointer events, so the text keeps its place. Offsets in the
+shaped text are mapped by the existing runs. Check
+`quiet_input_tests::live_blocks` and `reading_column_tests::mark_reach`.
+
+The pieces of a text are cut in one pass. Before, each one was counted from the
+start of the text, which is the square of a long text with many decorations.
+Check `many_cuts_give_the_same_pieces_as_one_at_a_time`.
+
+Each mounted block hears of its own decorations only (`Rv::watch_marks`), and
+the decorations of its text count from its own start. Before, a single
+decoration made every block look at all of them after every edit, which is one
+view per cell in a table. A composition still uses document positions. The
+decorations are handed out when the view is made, after each change and when a
+fold opens, because folded text has no place until then. Check
+`reading_column_tests::mark_reach`.
+
+`EditorSession::folded` tells the application what the view has folded, as
+positions of the current document. The view keeps folded text out of the edits
+that it makes, or unfolds first. An application that writes an edit itself has
+to look here before. Check
+`outline_fold_tests::an_edit_of_the_source_never_takes_folded_text_along`.
+
+`EditorSession::set_block_footer` gives the application the value of a node
+decoration's `data-footer` and draws what it returns below the block's text.
+It takes room in the block and passes pointers through. The view stays while
+the value does, so typing beside it does not load a picture again. Without the
+attribute nothing changes. Check
+`a_picture_stays_in_view_below_its_open_source`.
+
+## Pointer during a composition (#330)
+
+What an input method composes goes where it was begun. Until it is done, a
+press, a drag, a long press, dropped text, a block handle and a check box
+change neither the selection nor the document (`Rv::pointer_rests`), and a
+gesture that was under way when it began is dropped, with the line that showed
+where a dragged row or column would go. The press still keeps the focus. Before,
+a press in another paragraph moved the caret, and the committed text went there.
+Check `composing::a_press_while_an_input_method_composes_moves_nothing` and
+`composing::a_table_drag_that_an_input_method_ends_leaves_no_line_behind`.
+
+## A cut waits for the clipboard (#330)
+
+Another program can hold the clipboard, which then refuses a text. `Rv::cut`
+deletes the selection when the clipboard answered that it has it, as the source
+editor does on Windows. A platform that cannot tell counts as one that took it.
+`InputEvent::Cut` and `InputEvent::CutWritten` let the host say whether the same
+is still selected, because it can show that place in another way by then. Without
+a host the document and the selection are compared. Before, the text was deleted
+at once. A host that also cuts by itself has to tell its own answers from these.
+Check `outline_fold_tests::a_cut_deletes_nothing_until_the_clipboard_has_it` and
+`a_cut_never_goes_by_the_answer_to_another_one`.

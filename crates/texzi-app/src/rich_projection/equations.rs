@@ -10,13 +10,9 @@ use nsh_base::rich_editor::{
     },
     state::{EditorState, NodeSelection, Transaction, TransactionOrigin},
 };
-use quiet_core::{
-    docxml::to_inline,
-    editor::core::{Core, EQUATION, Pos},
-    model::{Block, BlockKind, Document, InlineKind, Marks, RichText},
-};
 use serde_json::{Value, json};
 use std::ops::Range;
+use texzi_markdown::formula;
 
 #[cfg(test)]
 mod display_tests;
@@ -112,7 +108,7 @@ pub(crate) fn node(
 }
 
 pub(super) fn display(schema: &Schema, raw: &str, math: &mdast::Math) -> Option<Node> {
-    let latex = quiet_core::paste::markdown_equation_source(&math.value);
+    let latex = formula::tex(&math.value);
     if math.meta.is_some() || body_range(raw, &latex, true).is_none() {
         return None;
     }
@@ -123,13 +119,20 @@ pub(super) fn standalone_display(schema: &Schema, raw: &str, ast: &mdast::Node) 
     let mdast::Node::Paragraph(p) = ast else {
         return None;
     };
-    let [mdast::Node::InlineMath(math)] = p.children.as_slice() else {
+    let (mdast::Node::InlineMath(math), rest) = p.children.split_first()? else {
         return None;
     };
+    // Blanks behind the closing pair are the line's, not the formula's.
+    if !rest.iter().all(
+        |node| matches!(node, mdast::Node::Text(text) if text.value.trim_matches([' ', '\t']).is_empty()),
+    ) {
+        return None;
+    }
+    let raw = raw.trim_end_matches([' ', '\t']);
     if !raw.starts_with("$$") || raw.starts_with("$$$") || !raw.ends_with("$$") {
         return None;
     }
-    let latex = quiet_core::paste::markdown_equation_source(&math.value);
+    let latex = formula::tex(&math.value);
     body_range(raw, &latex, true)?;
     display_node(schema, raw, &latex)
 }
@@ -149,37 +152,26 @@ fn display_node(schema: &Schema, raw: &str, latex: &str) -> Option<Node> {
 pub(super) fn inline_latex(source: &str, math: &mdast::InlineMath) -> Option<String> {
     let pos = math.position.as_ref()?;
     let raw = source.get(pos.start.offset..pos.end.offset)?;
-    // One surrounding scalar on either side is sufficient for Quiet's
-    // Markdown word/currency boundaries. Never parse another paragraph.
+    // One character on either side decides whether the pair stands free.
+    let in_line = |ch: &char| *ch != '\n';
     let left = source[..pos.start.offset]
         .chars()
         .next_back()
-        .filter(|c| *c != '\n');
-    let right = source[pos.end.offset..]
-        .chars()
-        .next()
-        .filter(|c| *c != '\n');
-    let probe = left
-        .into_iter()
-        .chain(raw.chars())
-        .chain(right)
-        .collect::<String>();
-    let parsed = quiet_core::paste::md_inline(&probe);
-    if let Some(latex) = parsed
-        .runs
-        .iter()
-        .find_map(|r| r.marks.inline.as_ref()?.equation())
+        .filter(in_line);
+    let right = source[pos.end.offset..].chars().next().filter(in_line);
+    let end = pos.end.offset + right.map_or(0, char::len_utf8);
+    if let Some(pair) = formula::starts_with(&source[pos.start.offset..end], left)
+        && pair.range.end == raw.len()
     {
-        return Some(latex.to_owned());
+        return Some(formula::tex(&raw[pair.body]));
     }
     // Keep GFM's explicitly space-padded double-dollar spelling roundtrippable.
     (raw.starts_with("$$ ") && raw.ends_with(" $$") && !math.value.trim().is_empty())
-        .then(|| quiet_core::paste::markdown_equation_source(&math.value))
+        .then(|| formula::tex(&math.value))
 }
 
 fn body_range(raw: &str, old: &str, display: bool) -> Option<Range<usize>> {
-    let matches =
-        |body: &str| body == old || quiet_core::paste::markdown_equation_source(body) == old;
+    let matches = |body: &str| body == old || formula::tex(body) == old;
     if display && raw.contains('\n') {
         let first = raw.find('\n')?;
         let last = raw.rfind('\n')?;
@@ -209,8 +201,8 @@ fn body_range(raw: &str, old: &str, display: bool) -> Option<Range<usize>> {
     matches(middle).then_some(n + 1..stop - 1)
 }
 
-/// Quiet accepts a doubled backslash before an ASCII command. Preserve the
-/// author's spelling of all unchanged characters in a field update.
+/// A command may have its backslash doubled. Preserve the author's spelling of
+/// all unchanged characters in a field update.
 fn source_offset(raw: &str, old: &str, semantic: usize) -> Option<usize> {
     if raw == old {
         return old.is_char_boundary(semantic).then_some(semantic);
@@ -274,25 +266,6 @@ impl Projection {
     }
 }
 
-fn updated_tex(old: &str, requested: &str) -> Option<String> {
-    let mut rich = RichText::default();
-    rich.push(
-        EQUATION,
-        Marks {
-            inline: Some(to_inline(InlineKind::Equation(old.into()))),
-            ..Default::default()
-        },
-    );
-    let block = Block::new(BlockKind::Text, rich);
-    let p = Pos::new(block.id, 0);
-    let mut core = Core::new(Document {
-        blocks: vec![block],
-        ..Default::default()
-    });
-    core.set_equation_source(p, requested);
-    core.equation_source(p)
-}
-
 fn owned_edit(
     p: &Projection,
     target: &Target,
@@ -350,16 +323,15 @@ pub(crate) fn transaction(
     state: &EditorState,
     p: &Projection,
     target: &Target,
-    requested: &str,
+    latex: &str,
 ) -> Result<Transaction, String> {
-    let latex = updated_tex(&target.latex, requested).ok_or(UNSAFE)?;
     let mut tr = state.tr();
     if latex == target.latex {
         return Ok(tr);
     }
-    let (_, raw) = owned_edit(p, target, &latex)?;
+    let (_, raw) = owned_edit(p, target, latex)?;
     let old = p.doc.node_at(target.pos).ok_or(UNSAFE)?;
-    let new = node(state.schema(), &raw, &latex, target.display, old.marks()).ok_or(UNSAFE)?;
+    let new = node(state.schema(), &raw, latex, target.display, old.marks()).ok_or(UNSAFE)?;
     tr.replace_with(target.pos, target.pos + 1, Fragment::from(vec![new]))
         .map_err(super::message)?;
     tr.set_selection(NodeSelection::create(tr.doc(), target.pos));

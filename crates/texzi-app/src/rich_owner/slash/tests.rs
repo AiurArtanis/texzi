@@ -191,7 +191,9 @@ fn windows_ime_cancel_without_sink_change_leaves_later_typing_in_its_ordinary_un
         }
         steps.extend([
             json!({"slash": {"closed": true}}),
-            json!({"undo": true, "textContent": "A tail"}),
+            // #330: the blank began this group, and the cancelled composition
+            // did not end it.
+            json!({"undo": true, "textContent": "A Qtail"}),
             json!({"undo": false, "textContent": format!("A Q {typed}tail")}),
         ]);
         check(json!({

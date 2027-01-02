@@ -1088,6 +1088,21 @@ mod tests {
                     // Core rounds each end of the gap to a device pixel. At 120 DPI
                     // a 6 DIP gap is 7.5 pixels, so either adjacent integer is valid.
                     // Plain Markdown has a fixed mode slot with a gap on each side.
+                    let views = mounted
+                        .anchors
+                        .get(side_by_side::BUTTON_ID)
+                        .and_then(|&id| core.measure(id));
+                    assert_eq!(views.is_some(), path.is_some(), "{case}");
+                    let path_right = views.map_or(path_right, |views| {
+                        let size = views.frame.size;
+                        for side in [size.width.0, size.height.0] {
+                            let expected = side_by_side::BUTTON_SIZE;
+                            assert!((side - expected).abs() * pixel_ratio <= 1.0, "{case}");
+                        }
+                        let gap = (views.page.x.0 - path_right - 6.0) * pixel_ratio;
+                        assert!(gap.abs() <= 1.0, "{case} gap={gap}");
+                        views.page.x.0 + size.width.0
+                    });
                     let mode = mounted
                         .anchors
                         .get("texzi.path.mode-slot")

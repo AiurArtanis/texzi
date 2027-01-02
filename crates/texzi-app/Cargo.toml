@@ -17,7 +17,6 @@ path = "src/bin/texzi.rs"
 
 [dependencies]
 texzi-markdown = { path = "../texzi-markdown" }
-quiet_core.workspace = true
 log.workspace = true
 texzi-document = { path = "../texzi-document" }
 texzi-search = { path = "../texzi-search" }

@@ -1062,6 +1062,7 @@ fn mouse_selection(editors: &[bool], refocus: bool) {
         mounted.settle(&mut core);
 
         let word = point(&mut core, pointer.path[0], offset(22, 6));
+        pointer.click(&mut core, &mut mounted, word, 1);
         pointer.click(&mut core, &mut mounted, word, 2);
         let doubled = observe(&mut core);
         assert_eq!(doubled.1, revision);

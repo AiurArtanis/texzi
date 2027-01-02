@@ -142,13 +142,8 @@ fn open(shell: &Rc<Shell>, mark: &Mark) -> Result<(), &'static str> {
         .ok_or_else(stale)?;
     let revision = snapshot.revision.0;
     if doc.displayed_rich() {
-        let p = doc
-            .gate
-            .with_visible_projection(revision, |p| p.nearest_rich_position(byte))
-            .flatten()
-            .ok_or_else(stale)?;
         doc.gate
-            .find_rich_select(revision, p..p)
+            .go_to_source(revision, byte, true)
             .map_err(|_| stale())?;
     } else {
         doc.source

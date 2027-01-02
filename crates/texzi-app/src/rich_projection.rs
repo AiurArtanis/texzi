@@ -19,6 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod authored_gap_tests;
 mod block_deletion;
 mod block_handles;
+mod block_links;
 mod block_styles;
 mod code_actions;
 mod comparison;
@@ -30,17 +31,20 @@ mod core_contract_tests;
 mod dependency_invalidation_tests;
 pub(crate) mod equations;
 mod fenced_input;
+pub(crate) mod focus;
 mod folded_edits;
 pub(crate) mod footnotes;
 mod frontmatter;
 mod heading_gaps;
 mod heading_import;
 mod heading_spaces;
+mod identity;
 mod input_markers;
 mod quote_edges;
 pub(crate) use heading_spaces::GeneratedSpaces;
 pub(crate) mod image_width;
 mod list_items;
+pub(crate) mod local_parse;
 mod local_patch;
 #[path = "markdown_wiki.rs"]
 pub(crate) mod markdown_wiki;
@@ -110,6 +114,7 @@ pub struct Block {
     list_item_offsets: ListItemOffsetCache,
     list_empty_offsets: Option<Arc<[(usize, usize)]>>,
     table_cells: OnceLock<Arc<[table_rows::EmptyCell]>>,
+    links: block_links::Cache,
 }
 impl Block {
     pub(crate) fn unique_text_source(&self, relative: usize) -> Option<usize> {
@@ -175,12 +180,17 @@ pub struct Projection {
     footnote_index: OnceCell<texzi_markdown::references::FootnoteIndex>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
     authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
+    link_names: block_links::LinkNames,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
     // Only while verifying a transaction which still contains note atoms
     // after their definition disappeared. Never part of published state.
     pub(crate) unbound_atoms: Vec<usize>,
     pub(crate) pending_break: Option<PendingBreak>,
+    // The one place whose display is its own source, with what it replaced.
+    focus: Option<Box<focus::Focus>>,
+    pub(crate) opened: focus::Opened,
+    identities: identity::Identities,
 }
 pub(crate) use resources::new_image_source;
 
@@ -212,7 +222,13 @@ fn source_action_target<'a>(
 pub(crate) fn headerless_table_marker() -> &'static str {
     table_header::MARKER
 }
-use texzi_markdown::change::SourceEdit;
+use texzi_markdown::{
+    change::SourceEdit,
+    edit::{
+        blank_rows,
+        tree::{line_end, line_start},
+    },
+};
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -226,6 +242,22 @@ fn parse_options() -> ParseOptions {
 
 fn import_format() -> MarkdownFormat {
     MarkdownFormat::default().keep_bare_web_urls_as_text()
+}
+
+/// GFM shows no more cells in a row than the header has. The rest of the row
+/// stays in the source, without a place in the view.
+fn keep_shown_cells(node: &mut mdast::Node) {
+    if let mdast::Node::Table(table) = node {
+        let header = table.children.first().and_then(mdast::Node::children);
+        let columns = header.map_or(0, Vec::len);
+        for row in &mut table.children {
+            if let Some(cells) = row.children_mut() {
+                cells.truncate(columns);
+            }
+        }
+    } else if let Some(children) = node.children_mut() {
+        children.iter_mut().for_each(keep_shown_cells);
+    }
 }
 
 fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Message> {
@@ -421,6 +453,50 @@ impl Projection {
         }
         None
     }
+    /// Whether a range has a complete raw block, and more than that.
+    pub(crate) fn takes_raw_block(&self, range: &Range<usize>) -> bool {
+        // Typed text takes nothing.
+        !range.is_empty()
+            && self.blocks.iter().any(|block| {
+                block.opaque
+                    && range.start <= block.source.start
+                    && block.source.end <= range.end
+                    && block.source != *range
+            })
+    }
+
+    /// Whether a source range touches a block or text at these positions.
+    pub(crate) fn reaches(&self, range: &Range<usize>, positions: &[Range<usize>]) -> bool {
+        if positions.is_empty() {
+            return false;
+        }
+        let touches =
+            |source: &Range<usize>| source.start <= range.end && range.start <= source.end;
+        let mut base = 0;
+        self.blocks.iter().any(|block| {
+            let start = base;
+            base += block.node.node_size();
+            if block.source.is_empty() || !touches(&block.source) {
+                return false;
+            }
+            let inside = |rich: &Range<usize>| {
+                positions
+                    .iter()
+                    .any(|r| r.start <= rich.start && rich.end <= r.end)
+            };
+            let empties = block.list_empty_offsets.as_deref().unwrap_or_default();
+            inside(&(start..base))
+                || block.text_map.units.iter().any(|unit| {
+                    touches(&unit.source)
+                        && inside(&(start + unit.rich.start..start + unit.rich.end))
+                })
+                || empties.iter().any(|&(rich, byte)| {
+                    let at = block.source.start + byte;
+                    touches(&(at..at)) && inside(&(start + rich..start + rich))
+                })
+        })
+    }
+
     /// Syntax delimiters and expanded entities may have no exact visible
     /// boundary. A mode switch stays in the same source block, choosing its
     /// closest editable text boundary without changing any document bytes.
@@ -428,9 +504,26 @@ impl Projection {
         if let Some(exact) = self.rich_position(byte) {
             return Some(exact);
         }
+        // Text on the same line, or in the same cell, however long the markup
+        // is that stands between.
+        let near = |block: &Block| {
+            let line = line_start(&self.source, byte)..line_end(&self.source, byte);
+            if block.node.ty().name() != "table" {
+                return line.start..=line.end;
+            }
+            let bar = |at: usize| {
+                let bytes = self.source.as_bytes();
+                let slashes = bytes[..at].iter().rev().take_while(|&&b| b == b'\\');
+                bytes[at] == b'|' && slashes.count() % 2 == 0
+            };
+            let start = (line.start..byte).rev().find(|&at| bar(at));
+            let end = (byte..line.end).find(|&at| bar(at));
+            start.map_or(line.start, |at| at + 1)..=end.unwrap_or(line.end)
+        };
         let mut base = 0;
         for block in &self.blocks {
             if byte >= block.source.start && byte <= block.source.end {
+                let near = near(block);
                 let nearest = block
                     .text_map
                     .units
@@ -440,7 +533,7 @@ impl Projection {
                             .chain(table_rows::empty_positions(block, &self.source))
                             .map(|(pos, byte)| (byte, pos)),
                     )
-                    .min_by_key(|(at, _)| at.abs_diff(byte));
+                    .min_by_key(|(at, _)| (!near.contains(at), at.abs_diff(byte)));
                 return nearest
                     .map(|(_, pos)| base + pos)
                     .or_else(|| (block.node.is_textblock()).then_some(base + 1));
@@ -990,7 +1083,7 @@ impl Projection {
         literal_footnotes: Vec<usize>,
         pending: Option<PendingBreak>,
     ) -> Result<Self, String> {
-        Self::parse_notes(schema, source, literal_footnotes, false, pending)
+        Self::parse_notes(schema, source, literal_footnotes, false, pending, true)
     }
     fn parse_notes(
         schema: &Schema,
@@ -998,6 +1091,7 @@ impl Projection {
         mut literal_footnotes: Vec<usize>,
         verify_transaction: bool,
         pending_break: Option<PendingBreak>,
+        from_start: bool,
     ) -> Result<Self, String> {
         let trace =
             std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -1007,6 +1101,7 @@ impl Projection {
         let ast_started = trace.then(std::time::Instant::now);
         let mut header = schema
             .node_type(FRONTMATTER_NODE)
+            .filter(|_| from_start)
             .and_then(|_| frontmatter::read(&source));
         let mut options = parse_options();
         options.constructs.frontmatter = header.is_some();
@@ -1014,6 +1109,7 @@ impl Projection {
             .parse_mdast(&source, &options)
             .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
+        keep_shown_cells(&mut tree);
         list_items::align_list_families(&mut tree, &source);
         let mut unbound_atoms = Vec::new();
         if source.contains("[^") {
@@ -1054,6 +1150,7 @@ impl Projection {
                     list_item_offsets: Default::default(),
                     list_empty_offsets: None,
                     table_cells: Default::default(),
+                    links: Default::default(),
                 });
                 continue;
             }
@@ -1114,11 +1211,6 @@ impl Projection {
                 table_inline::import(schema, child, &source, &definitions, &table_inline_spans)
             } else if let Some(heading) = heading.as_ref() {
                 heading.import(schema, &source, &definitions)
-            } else if list_items::needs_empty_import(child) {
-                // An authored empty item import must remove every owned
-                // placeholder by AST identity. Failure stays a complete raw
-                // block, with its original source map and local source entry.
-                list_items::import_empty_paragraphs(schema, child, &source, &definitions)
             } else if children.len() == 1
                 && let Some(doc) = table_import::from_ast(schema, child, &source)
             {
@@ -1128,8 +1220,11 @@ impl Projection {
                 TABLE_AST_REUSES.set(TABLE_AST_REUSES.get() + 1);
                 Some(doc)
             } else {
-                references::import_source(child, &source, &definitions)
-                    .and_then(|input| import_format().parse(schema, &input).ok())
+                references::resolved(child, &source, &definitions).and_then(|block| {
+                    import_format()
+                        .import_mdast(schema, std::slice::from_ref(block.as_ref()))
+                        .ok()
+                })
             };
             let mut node = match parsed.filter(|d| d.child_count() == 1) {
                 Some(d) => d.child(0).clone(),
@@ -1181,6 +1276,7 @@ impl Projection {
                 list_item_offsets: Default::default(),
                 list_empty_offsets: None,
                 table_cells: Default::default(),
+                links: Default::default(),
                 node,
                 opaque,
                 frontmatter: None,
@@ -1192,44 +1288,52 @@ impl Projection {
             edge.bind(schema, &source, &mut blocks)
                 .ok_or("该富文本操作不能保真往返；请在纯文本视图编辑此结构")?;
         }
-        // Markdown discards blank paragraphs. Project pairs of otherwise unused
-        // LF separators as empty top-level paragraphs without changing source.
-        // A normal single terminal LF remains trivia, not an extra paragraph.
+        // Markdown discards blank paragraphs. Project otherwise unused blank
+        // lines as empty top-level paragraphs without changing source. The
+        // engine that edits them knows the same rows. A normal single
+        // terminal LF remains trivia, not an extra paragraph.
         let mut spaced: Vec<Block> = Vec::new();
         let mut previous_end = 0;
         for block in blocks {
             let gap = &source[previous_end..block.source.start];
-            let reserved = if gap.bytes().all(|b| b == b'\n') {
-                if spaced.is_empty() { 0 } else { 2 }
+            let above = !spaced.is_empty();
+            if gap.bytes().all(|b| b == b'\n') {
+                // The LF of the text above is not a line of its own.
+                let own = usize::from(above);
+                for row in blank_rows(gap.len().saturating_sub(own), above, true) {
+                    spaced.push(empty_block(schema, previous_end + own + row)?);
+                }
             } else if let Some((anchor, end)) =
                 block_deletion::padded_blank(gap, spaced.last(), Some(&block))
             {
                 spaced.push(empty_block(schema, previous_end + anchor)?);
-                end
+                for i in 0..(gap.len() - end) / 2 {
+                    spaced.push(empty_block(schema, previous_end + end + 2 * i)?);
+                }
             } else if spaced
                 .last()
                 .is_some_and(|b| b.node.ty().name() == "heading")
+                && let Some(end) = heading_gaps::separator_end(gap)
             {
-                heading_gaps::separator_end(gap).unwrap_or(gap.len())
-            } else {
-                gap.len()
-            };
-            let count = gap.len().saturating_sub(reserved) / 2;
-            for i in 0..count {
-                let at = previous_end + reserved + 2 * i;
-                spaced.push(empty_block(schema, at)?);
+                // The padded lines count as the separator above the rows.
+                for row in blank_rows(1 + gap.len() - end, true, true) {
+                    let at = previous_end + end + row.saturating_sub(1);
+                    spaced.push(empty_block(schema, at)?);
+                }
             }
             previous_end = block.source.end;
             spaced.push(block);
         }
         let tail = &source[previous_end..];
-        if spaced.is_empty() {
-            spaced.push(empty_block(schema, 0)?);
-        }
+        let blank = spaced.is_empty();
         if tail.bytes().all(|b| b == b'\n') {
-            for i in 0..tail.len() / 2 {
-                spaced.push(empty_block(schema, previous_end + 2 * (i + 1))?);
+            let lines = tail.len() + usize::from(blank);
+            for row in blank_rows(lines, !blank, false) {
+                let at = previous_end + usize::from(!blank) + row;
+                spaced.push(empty_block(schema, at)?);
             }
+        } else if blank {
+            spaced.push(empty_block(schema, 0)?);
         } else if previous_end != 0
             && let Some((anchor, _)) = block_deletion::padded_blank(tail, spaced.last(), None)
         {
@@ -1249,9 +1353,10 @@ impl Projection {
                 list_item_offsets: Default::default(),
                 list_empty_offsets: None,
                 table_cells: Default::default(),
+                links: Default::default(),
             });
         }
-        list_items::index_empty_items(&mut blocks, &source, &tree, options.constructs.frontmatter);
+        list_items::index_empty_items(&mut blocks, &source, &tree);
         let doc = root(schema, blocks.iter().map(|b| b.node.clone()).collect())?;
         doc.check().map_err(message)?;
         if let (Some(ast), Some(import)) = (ast_started, import_started) {
@@ -1290,9 +1395,13 @@ impl Projection {
             footnote_index: Default::default(),
             resources: OnceCell::new(),
             authored_resources: Default::default(),
+            link_names: Default::default(),
             literal_footnotes,
             unbound_atoms,
             pending_break,
+            focus: None,
+            opened: Default::default(),
+            identities: Default::default(),
             generated_spaces: Default::default(),
         })
     }
@@ -1303,6 +1412,20 @@ impl Projection {
             let size = b.node.node_size();
             if pos <= base + size {
                 return b.source_byte(self, pos - base);
+            }
+            base += size;
+        }
+        None
+    }
+    /// Where the source of the character or object before a position ends.
+    pub(crate) fn source_end(&self, pos: usize) -> Option<usize> {
+        let mut base = 0;
+        for block in &self.blocks {
+            let size = block.node.node_size();
+            if pos <= base + size {
+                let last = pos.checked_sub(base + 1)?;
+                let unit = block.text_map.unit_at(last)?;
+                return (unit.rich.end == last + 1).then_some(unit.source.end);
             }
             base += size;
         }
@@ -1391,6 +1514,9 @@ impl Projection {
             let gap = &self.source.as_bytes()[previous.source.end..start];
             if gap.ends_with(b"\n\n") {
                 start -= 2;
+            } else if gap == b"\n" && self.source[end..].starts_with("\n\n") {
+                // One spare line between two others is a row as well.
+                end += 1;
             }
         }
         if new_end == first && old_end > first && start == end && first == 0 {
@@ -1463,6 +1589,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
         list_item_offsets: Default::default(),
         list_empty_offsets: None,
         table_cells: Default::default(),
+        links: Default::default(),
     })
 }
 

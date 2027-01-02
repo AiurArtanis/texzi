@@ -588,6 +588,40 @@ impl Node {
     /// Checks the node and its descendants against the schema: content,
     /// attributes, marks; and no empty texts.
     pub fn check(&self) -> Result<(), SchemaError> {
+        self.check_itself()?;
+        for child in self.0.content.iter() {
+            child.check()?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::check`] of a node that was made from `valid`, which passed it.
+    /// Nodes do not change, so the ones that both have are not checked again.
+    pub fn check_since(&self, valid: &Node) -> Result<(), SchemaError> {
+        if self.ptr_eq(valid) {
+            return Ok(());
+        }
+        self.check_itself()?;
+        let (new, old) = (self.0.content.iter(), valid.0.content.iter());
+        let same = |(new, old): &(&Node, &Node)| new.ptr_eq(old);
+        let count = self.child_count().min(valid.child_count());
+        let before = new.zip(old).take_while(same).count();
+        let after = (1..=count - before)
+            .take_while(|i| {
+                let (new, old) = (self.child_count() - i, valid.child_count() - i);
+                self.child(new).ptr_eq(valid.child(old))
+            })
+            .count();
+        for i in before..self.child_count() - after {
+            match valid.maybe_child(i).filter(|_| i < count - after) {
+                Some(old) => self.child(i).check_since(old)?,
+                None => self.child(i).check()?,
+            }
+        }
+        Ok(())
+    }
+
+    fn check_itself(&self) -> Result<(), SchemaError> {
         if let Some((_, 0)) = &self.0.text {
             return Err(SchemaError::InvalidContent(
                 "Empty text nodes are not allowed".into(),
@@ -609,9 +643,6 @@ impl Node {
                 self.ty().name(),
                 names.join(", ")
             )));
-        }
-        for child in self.0.content.iter() {
-            child.check()?;
         }
         Ok(())
     }
@@ -1071,6 +1102,54 @@ mod tests {
         );
         assert!(s.text("", vec![]).check().is_err());
         assert!(!d.range_has_mark(0, 3, &s.mark_type("em").unwrap()));
+    }
+
+    #[test]
+    fn a_check_beside_a_valid_document_finds_what_a_complete_one_finds() {
+        let s = schema();
+        let plain = |text: &str| p(&s, vec![t(&s, text)]);
+        let bad = || n(&s, "code_block", vec![tm(&s, "x", &["em"])]);
+        let quotes: Vec<_> = (0..3)
+            .map(|i| bq(&s, vec![plain("a"), plain(&format!("b{i}")), plain("c")]))
+            .collect();
+        let old = doc(&s, [vec![plain("x"), plain("y")], quotes].concat());
+        old.check().unwrap();
+        let mut found = [0, 0];
+        let mut compare = |new: Node| {
+            let complete = new.check().is_ok();
+            assert_eq!(new.check_since(&old).is_ok(), complete, "{new}");
+            found[usize::from(complete)] += 1;
+        };
+        compare(old.clone());
+        let children: Vec<_> = old.content().iter().cloned().collect();
+        let changes = [
+            vec![],
+            vec![plain("new")],
+            vec![bad()],
+            vec![bad(), plain("z")],
+        ];
+        for (from, new) in (0..=children.len()).flat_map(|i| changes.iter().map(move |c| (i, c))) {
+            for to in from..=children.len() {
+                compare(doc(&s, [&children[..from], new, &children[to..]].concat()));
+            }
+            // The same in one of the quotes.
+            for at in 0..3 {
+                if from < 2 || from == children.len() {
+                    continue;
+                }
+                let inner: Vec<_> = children[from].content().iter().cloned().collect();
+                let mut children = children.clone();
+                children[from] = bq(&s, [&inner[..at], new, &inner[at + 1..]].concat());
+                compare(doc(&s, children));
+            }
+        }
+        assert!(found.iter().all(|&count| count > 40), "{found:?}");
+        // The nodes that both have are taken as they are.
+        let shared = doc(&s, vec![plain("x"), bad()]);
+        let child = shared.child(1).clone();
+        assert!(shared.check().is_err());
+        let new = doc(&s, vec![plain("y"), child]);
+        assert!(new.check_since(&shared).is_ok());
     }
 
     #[test]

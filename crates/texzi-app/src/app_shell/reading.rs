@@ -156,7 +156,7 @@ fn model_byte(doc: &Document, anchor: &Anchor) -> Option<usize> {
         }
         Anchor::Rich { position, .. } => doc
             .gate
-            .with_visible_projection(snap.revision, |p| p.source_position(position))
+            .with_plain_projection(snap.revision, |p| p.source_position(position))
             .flatten(),
     }
 }
@@ -166,7 +166,7 @@ fn project(doc: &Document, byte: usize, offset: f32) -> Option<Anchor> {
     if doc.displayed_rich() {
         let position = doc
             .gate
-            .with_visible_projection(snap.revision, |p| p.nearest_rich_position(byte))
+            .with_plain_projection(snap.revision, |p| p.nearest_rich_position(byte))
             .flatten()?;
         Some(Anchor::Rich {
             position,
@@ -406,6 +406,8 @@ struct Frame {
     top: f32,
     revision: u64,
     epoch: u64,
+    /// The anchor counts in this display.
+    display: u64,
     tracked: Option<Rc<RefCell<crate::editor_owner::SearchScope>>>,
 }
 fn track(doc: &Document, anchor: &Anchor) -> Option<Rc<RefCell<crate::editor_owner::SearchScope>>> {
@@ -486,10 +488,11 @@ pub(super) fn resume(shell: &Shell, doc: &Document) -> bool {
             ..
         } = &anchor
             && let Some(api) = doc.rich_reference.api::<RichEditorApi>()
+            && let Some(position) = doc.gate.shown_position(*position)
             && api
                 .selection_state()
                 .doc()
-                .resolve(*position)
+                .resolve(position)
                 .is_ok_and(|p| p.parent().is_textblock())
         {
             return Err(Failure::InvalidPosition);
@@ -755,7 +758,9 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
                     let pending = doc.reading.pending.borrow();
                     api.prepare_reading_layout(pending.as_ref().and_then(|request| {
                         match request.anchor {
-                            Anchor::Rich { position, .. } if request.resolved => Some(position),
+                            Anchor::Rich { position, .. } if request.resolved => {
+                                doc.gate.shown_position(position)
+                            }
                             _ => None,
                         }
                     }));
@@ -772,10 +777,11 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
                     return;
                 };
                 let revision = snap.revision.0;
+                let display = doc.gate.display_stamp();
                 if let Some(mut old) = previous.take()
                     && (old.top - top).abs() < 0.5
                 {
-                    if old.revision == revision && old.epoch == epoch {
+                    if old.revision == revision && old.epoch == epoch && old.display == display {
                         if old.anchor != visible && api.restore_reading_anchor(old.anchor) {
                             old.top = api.scroll_top();
                         }
@@ -799,19 +805,25 @@ pub(super) fn bind(shell: &Rc<Shell>, doc: &Rc<Document>) {
                 } else {
                     return;
                 };
-                let tracked = track(
-                    &doc,
-                    &Anchor::Rich {
-                        position: anchor.position(),
-                        downstream: Some(true),
-                        offset: anchor.viewport_offset(),
-                    },
-                );
+                let tracked = doc
+                    .gate
+                    .plain_position(anchor.position())
+                    .and_then(|position| {
+                        track(
+                            &doc,
+                            &Anchor::Rich {
+                                position,
+                                downstream: Some(true),
+                                offset: anchor.viewport_offset(),
+                            },
+                        )
+                    });
                 previous.replace(Some(Frame {
                     anchor,
                     top: api.scroll_top(),
                     revision,
                     epoch,
+                    display,
                     tracked,
                 }));
             })

@@ -33,7 +33,11 @@ pub(in crate::app_shell) fn overlay(
             && let Some(api) = rich_doc.rich_reference.api::<RichEditorApi>()
             && let Some(range) = api.visible_document_range()
         {
-            untracked(|| viewport_changed(&observer, &rich_doc, range));
+            untracked(|| {
+                if let Some(range) = rich_doc.gate.plain_range(range) {
+                    viewport_changed(&observer, &rich_doc, range);
+                }
+            });
         }
     });
     let observer = s.clone();
@@ -58,13 +62,16 @@ pub(in crate::app_shell) fn overlay(
             let point_outline = outline.opacity(0.72);
             let mut marks = Vec::new();
             let mut points = Vec::new();
-            for range in st
-                .visible
-                .borrow()
-                .iter()
-                .filter(|r| Some(*r) != current.as_ref())
-                .chain(current.iter())
-            {
+            // The matches count in the ordinary display. The place at the
+            // caret can show its source, which moves what follows it.
+            let mut spans = st.visible.borrow().clone();
+            spans.retain(|range| Some(range) != current.as_ref());
+            spans.extend(current.clone());
+            let Some(shown) = rich_doc.gate.shown_ranges(&spans) else {
+                return;
+            };
+            let current = current.and_then(|_| shown.last().cloned().flatten());
+            for range in shown.iter().flatten() {
                 if !range.is_empty() {
                     let style = highlight_class(Some(range) == current.as_ref());
                     marks.push(Decoration::inline(
@@ -737,10 +744,8 @@ pub(in crate::app_shell) fn position(rope: &Rope, byte: usize) -> EditorPosition
 }
 pub(super) fn visible_band(doc: &Document, snap: &Snapshot) -> Option<Range<usize>> {
     if doc.displayed_rich() {
-        return doc
-            .rich_reference
-            .api::<RichEditorApi>()?
-            .visible_document_range();
+        let api = doc.rich_reference.api::<RichEditorApi>()?;
+        return doc.gate.plain_range(api.visible_document_range()?);
     }
     let range = doc.reference.api::<EditorApi>()?.visible_range();
     Some(byte(snap.body.source(), range.start)..byte(snap.body.source(), range.end))

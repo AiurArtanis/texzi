@@ -1,4 +1,4 @@
-use super::{FULL_PARSE_COUNT, Projection};
+use super::{FULL_PARSE_COUNT, Projection, local_parse::FOLLOWED};
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, table_controls::cell_position};
 use nsh_base::{
     editor::{ExternalDocument, ExternalEditKind, ExternalSelections},
@@ -106,6 +106,7 @@ fn source_definition_edit_and_rich_list_indent_invalidate_their_dependents() {
     // Use the actual list keymap. Count only the command, which goes through
     // parse_live; the sibling's parse_with_literal_notes above is not counted
     // by FULL_PARSE_COUNT. Neither independent reconstruction is in this span.
+    // Reading only the changed blocks again validates the command as well.
     let session = gate.session();
     let state = session.state();
     let caret = gate
@@ -118,13 +119,14 @@ fn source_definition_edit_and_rich_list_indent_invalidate_their_dependents() {
     select.set_selection(TextSelection::create(state.doc(), caret, None));
     session.dispatch(select).unwrap();
     let state = session.state();
-    let count_before = FULL_PARSE_COUNT.get();
+    let count = || FULL_PARSE_COUNT.get() + FOLLOWED.get().0;
+    let count_before = count();
     assert!(state.plugins().iter().any(|plugin| {
         plugin.handle_key_down(&state, &KeyEvent::new("Tab"), &mut |tr| {
             session.dispatch(tr).unwrap()
         })
     }));
-    let list_parses = FULL_PARSE_COUNT.get() - count_before;
+    let list_parses = count() - count_before;
     assert!(
         list_parses > 0,
         "list indentation must validate its structural projection"
@@ -133,7 +135,7 @@ fn source_definition_edit_and_rich_list_indent_invalidate_their_dependents() {
     let indented = updated.replacen("+ two", "  + two", 1);
     verify(&source, &gate, &indented, "./guiXde.md", true);
     eprintln!(
-        "DEPENDENCY_WORK source_definition_edits=1 updated_reference_marks=3 list_tab_commands=1 list_full_parse_calls={list_parses}"
+        "DEPENDENCY_WORK source_definition_edits=1 updated_reference_marks=3 list_tab_commands=1 list_parse_calls={list_parses}"
     );
 
     gate.shell_history(true).unwrap();

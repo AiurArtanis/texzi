@@ -3,7 +3,10 @@ use super::{
     EditorSession, EditorState, ExternalDocument, ModeGate, RichOwner, Transaction, owner,
 };
 use crate::settings::DOT_OR_BACKTICK;
-use nsh_base::rich_editor::state::{KeyEvent, Plugin, PluginSpec, TransactionOrigin};
+use nsh_base::rich_editor::{
+    model::ResolvedPos,
+    state::{KeyEvent, Plugin, PluginSpec, TransactionOrigin},
+};
 use std::sync::Arc;
 mod catalog;
 mod insert;
@@ -132,6 +135,26 @@ fn open(
         return false;
     }
     let at = state.selection().resolved_head();
+    let marks = at.marks();
+    if !starts_word(&o, at)
+        || state
+            .stored_marks()
+            .unwrap_or(&marks)
+            .iter()
+            .any(|m| matches!(m.ty().name(), "code" | "link"))
+    {
+        return false;
+    }
+    let mut tr = state.tr();
+    tr.insert_text(text, Some(from), Some(to));
+    tr.set_meta(START, from.into())
+        .set_origin(TransactionOrigin::Input);
+    dispatch(tr);
+    true
+}
+
+/// A command name can start in ordinary text, at its start or behind a space.
+fn starts_word(o: &RichOwner, at: &ResolvedPos) -> bool {
     if !matches!(at.parent().ty().name(), "paragraph" | "heading")
         || o.projection
             .borrow()
@@ -142,30 +165,36 @@ fn open(
         return false;
     }
     let before = at.parent_offset;
-    if before > 0
-        && !at
+    before == 0
+        || at
             .parent()
             .text_between(before - 1, before, None, Some("▫"))
             .chars()
             .all(char::is_whitespace)
-    {
-        return false;
-    }
-    let marks = at.marks();
-    if state
-        .stored_marks()
-        .unwrap_or(&marks)
-        .iter()
-        .any(|m| matches!(m.ty().name(), "code" | "link"))
-    {
-        return false;
-    }
+}
+
+/// Opens, updates or closes the menu for text the source engine committed.
+pub(super) fn follow_typed(o: &RichOwner, text: &str) {
+    let state = o.session.state();
     let mut tr = state.tr();
-    tr.insert_text(text, Some(from), Some(to));
-    tr.set_meta(START, from.into())
-        .set_origin(TransactionOrigin::Input);
-    dispatch(tr);
-    true
+    let mut typed = text.chars();
+    let head = state.selection().head();
+    if let (Some(ch), None) = (typed.next(), typed.next())
+        && o.slash_trigger.get().accepts(ch)
+        && state.selection().empty()
+        && let Some(from) = head.checked_sub(ch.len_utf16())
+        && let Ok(at) = state.doc().resolve(from)
+        && at.start(at.depth) <= from
+        && starts_word(o, &at)
+        && !at
+            .marks()
+            .iter()
+            .any(|m| matches!(m.ty().name(), "code" | "link"))
+    {
+        tr.set_meta(START, from.into());
+    }
+    tr.set_origin(TransactionOrigin::Input);
+    o.update_slash(&o.session, &[tr]);
 }
 
 impl PluginSpec for Input {
@@ -377,7 +406,7 @@ impl ModeGate {
         {
             return Err(STALE.into());
         }
-        insert::accept(&o, menu, kind)
+        o.finishing(|| insert::accept(&o, menu, kind))
     }
     fn checked_slash_target(&self, target: &SlashTarget) -> Result<std::rc::Rc<RichOwner>, String> {
         if !self.rich_mode.get_untracked() || self.busy() {
@@ -396,7 +425,7 @@ impl ModeGate {
         columns: usize,
     ) -> Result<(), String> {
         let o = self.checked_slash_target(target)?;
-        insert::table(&o, rows, columns)
+        o.finishing(|| insert::table(&o, rows, columns))
     }
 
     pub(crate) fn insert_toolbox_table(&self) -> Result<(), String> {
@@ -410,7 +439,7 @@ impl ModeGate {
         if nsh_base::rich_editor::tables::selected_rect(&owner.session.state()).is_some() {
             return Err("请先将光标移出当前表格".into());
         }
-        insert::insert_table(&owner, 3, 3, true)
+        owner.finishing(|| insert::insert_table(&owner, 3, 3, true))
     }
     pub(crate) fn insert_slash_image(
         &self,
@@ -420,6 +449,6 @@ impl ModeGate {
         title: Option<&str>,
     ) -> Result<(), String> {
         let o = self.checked_slash_target(target)?;
-        insert::image(&o, url, alt, title)
+        o.finishing(|| insert::image(&o, url, alt, title))
     }
 }

@@ -22,7 +22,7 @@
 | url 2.5.8、ureq 3.5.2（Windows） | URL 解析、网络请求与更新下载 | 本地路径、协议限制、超时、代理与证书链 |
 | semver 1.0.28、sha2 0.10.9、zip 9.6.0（Windows） | 版本、摘要及压缩包处理。zip 只声明 deflate | 版本排序、篡改拒绝、解包范围和失败恢复 |
 
-图表、图片、Markdown 解析与 Quiet.md 见[编辑与图表](#editing)。平台框架及下列关键传递包按同一提交联动维护。
+图表、图片与 Markdown 解析见[编辑与图表](#editing)。平台框架及下列关键传递包按同一提交联动维护。
 
 ### NSH 与传递组件
 
@@ -44,18 +44,18 @@
 <a id="editing"></a>
 ## 编辑与图表
 
-[texzi-markdown](../crates/texzi-markdown/Cargo.toml) 使用 ropey 1.6.1（关闭默认特性）、markdown 1.0.0、roxmltree 0.21.2 和 limu 0.2.2。应用还直接依赖 markdown、quiet_core、roxmltree 和 Windows 的 image。
+[texzi-markdown](../crates/texzi-markdown/Cargo.toml) 使用 ropey 1.6.1（关闭默认特性）、markdown 1.0.0、html5ever 0.27.0、markup5ever_rcdom 0.3.0、roxmltree 0.21.2 和 limu 0.2.2。应用还直接依赖 markdown、roxmltree 和 Windows 的 image。
 
 | 组件 | 采用范围及来源 | 变更必须核对 |
 |---|---|---|
 | markdown 1.0.0 | [markdown-rs](https://github.com/wooorm/markdown-rs) 发布包的[本地补丁](../vendor/markdown/TEXZI-PATCH.md)，MIT。根 `patch.crates-io` 统一替换 | 源位置与编辑映射、#256 的空子项仅按选项启用、默认 GFM 与 Setext 邻例 |
-| quiet_core → fdl_core 0.2.1 | [Quiet.md 固定修订](https://github.com/s1dashu/quiet-md/tree/a3a866c4aa0c1e43437369b64827ec8c6ae1c52e/crates/core) 的[仓内子集](../vendor/quiet-core/NOTICE)，MIT。[清单](../vendor/quiet-core/Cargo.toml) 记录别名对应的原包 | [输入](../crates/texzi-app/src/rich_owner/quiet_edit.rs)、[粘贴](../crates/texzi-app/src/rich_owner/quiet_clipboard.rs)、[标记](../crates/texzi-app/src/rich_commands/marks.rs)、[Wiki 目标](../crates/texzi-app/src/markdown_wiki.rs) 都仍有调用。HTML 路径含 html5ever 0.27.0 与 markup5ever_rcdom 0.3.0，XML 用 quick-xml 0.37.5。核嵌套、原样块、整笔写回和历史 |
+| html5ever 0.27.0、markup5ever_rcdom 0.3.0 | [servo/html5ever](https://github.com/servo/html5ever)，MIT 或 Apache-2.0。仅用于[读取剪贴板 HTML](../crates/texzi-markdown/src/html.rs)，与 nsh-base 富文本底座锁定同一版本 | 两处版本一致，避免重复编译。复核嵌套上限、Word 与 Google 文档的列表、任务项、代码语言，以及读回后与原片段相同 |
 | limu、limu-scene 0.2.2 | [firede/limu-rs](https://github.com/firede/limu-rs/tree/62dec0109df66aa43c5c6ff23c31d83bb3fa8166) 同一 Git 修订、MIT。前者直接引入，后者经前者。正式预览启用 flowchart、sequence、mindmap、gantt、class、state、pie、journey、c4。可选 `texzi-markdown/mermaid-offline` 提供后六类的[计数报告](../crates/texzi-markdown/src/mermaid/offline.rs)，不改变准入范围 | [围栏识别、诊断、修订及静态 SVG](../crates/texzi-markdown/src/mermaid.rs)。版本或目录变化需同步修改[打包时的许可核对](../scripts/package-licenses.ps1) |
 | resvg、usvg 0.49.0 | nsh-core 本地补丁固定 resvg，传递到 usvg。[应用静态入口](../crates/texzi-app/src/static_svg.rs) 先验证，再在后台栅格化 | 复核 text、system-fonts、memmap-fonts、raster-images 和 `PlusLighter` 合成，验证中文标签、图层与尺寸上限、主动内容和外部引用拒绝 |
 | tiny-skia 0.12.0、fontdb 0.24.0、harfrust 0.12.0、skrifa 0.44.0 | 渲染链中的绘制、字体发现、整形与字形读取 | 系统字体可用性、中英混排、多倍率像素与回退 |
 | image 0.25.10 | 应用关闭默认特性，主动选择 PNG 和 JPEG。Windows 树合并后含 gif、jpeg、png、webp，JPEG 到 zune-jpeg 0.5.15 | 按查看器允许的格式测试，检查解码限额和损坏输入。图中启用特性不等于所有入口开放该格式 |
 
-[富文插件注册](../crates/texzi-app/src/rich_owner.rs) 使用仓内 Rust 和 NSH 的同一编辑状态。内建插件包含链接、键位、斜杠及反引号、公式、多选区、脚注、Wiki、标签、Quiet 输入和粘贴、语法高亮与外部历史桥。升级时核注册顺序、事件归属以及单次撤销。这里没有独立下载的用户插件版本。Quiet 的 GPUI 窗口、存储、同步客户端未引入，移除核心调用仍待单项迁移。
+[富文插件注册](../crates/texzi-app/src/rich_owner.rs) 使用仓内 Rust 和 NSH 的同一编辑状态。内建插件包含链接、键位、斜杠及反引号、公式、多选区、脚注、Wiki、标签、键入与粘贴规则、光标处原文标记、语法高亮与外部历史桥。升级时核注册顺序、事件归属以及单次撤销。这里没有独立下载的用户插件版本。编辑、粘贴与语义查询的规则由 `texzi-markdown` 自行维护。Quiet.md 的编辑核心已随 [#250](https://github.com/AiurArtanis/texzi/issues/250) 移除，只剩斜杠菜单的检索词取自该项目，许可见[补充来源](../docs/tx00/licenses/SOURCES.md)。[历史对照脚本](../experiments/quiet-input/README.md)仍可针对外部检出运行，不参与构建。
 
 <a id="text"></a>
 ## 文档和搜索
@@ -77,9 +77,8 @@
 |---|---|---|
 | [Origami Icon](../crates/texzi-app/assets/origami-icons/README.md) | Windows 内建图标，MIT | 保留原批次 `50e3bf0` 和后续 `ba8dc4b4bda0e05071c911e5caf05e5dcd0c60fe` 的适用范围。按[导入脚本](../scripts/import-origami-icons.mjs)检查 Git、许可、线型、动效及映射 |
 | [Satin Z 1.0](../crates/texzi-app/assets/README.md)、主题与徽标 | 应用 ICO、origami-tokens.json、v050-palettes.json、主题 RGBA 内建 | 交付图源及 ICO 摘要见资源说明。项目设计素材，独立再分发授权待核。图标和主题数据摘要见 `inputs` |
-| [Emoji Mart v5](../vendor/quiet-core/LICENSE-Emoji-Mart) | Quiet 输入、HTML 粘贴与表情检索共用 `vendor/quiet-core/src/emoji.tsv` | MIT，许可 blob `a82512e9801fc52264be325de678c6cf692a6abc` 见 NOTICE。[只读数据声明](../vendor/quiet-core/TEXZI-PATCH.md)与表内容分开跟踪，核名字、标识符和顺序 |
 | [KaTeX 字体](../vendor/nsh-base/fonts/katex.LICENSE.txt) | 仓内 zstd 字体包，许可随分发材料携带 | SIL OFL 1.1，包摘要见 `inputs`。实际嵌入另查字体加载路径 |
-| [emojibase-data 与 CLDR](../vendor/nsh-base/src/emoji_picker/emoji.LICENSE.txt) | NSH 资源留在源码，应用未开 emoji-picker | MIT 与 Unicode 许可，和 Quiet 的 Emoji Mart 数据分开 |
+| [emojibase-data 与 CLDR](../vendor/nsh-base/src/emoji_picker/emoji.LICENSE.txt) | NSH 资源留在源码，应用未开 emoji-picker | MIT 与 Unicode 许可 |
 | [marked 17.0.5](../docs/design-v1/tools/vendor/marked-LICENSE.md) | [设计文档工具](../docs/design-v1/tools/vendor/marked.mjs)专用，MIT | 复核同步源码和许可。未进入 Windows Rust 生产图 |
 
 <a id="tools"></a>

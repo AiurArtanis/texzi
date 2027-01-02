@@ -49,6 +49,7 @@ jobs:
           ./scripts/test-cli-powershell.ps1 -PackageDir dist/unpacked
           python scripts/test_windows_installer.py -v
           python scripts/test_windows_performance.py -v
+          python scripts/test_markdown_editing_work.py -v
           rustc --edition 2024 --test vendor/nsh-platform-windows/src/performance/recorder.rs -o "$env:RUNNER_TEMP/recorder.exe"
           & "$env:RUNNER_TEMP/recorder.exe" --nocapture
           $sha = ((Get-Content -LiteralPath dist/SHA256SUMS.txt -First 1) -split '\s+')[0]

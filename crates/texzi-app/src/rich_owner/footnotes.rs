@@ -80,7 +80,7 @@ pub(super) fn complete_reference(
         .checked_sub(1)?;
     let start = typed.literal_footnotes[i];
     let token = typed.source.get(start..end)?;
-    let (id, len) = quiet_core::paste::footnote_ref(token)?;
+    let (id, len) = texzi_markdown::footnote::reference(token)?;
     if len != token.len() {
         return None;
     }
@@ -115,8 +115,8 @@ fn complete_definition(
     }
     let block = typed.blocks.get(caret.index(0))?;
     let raw = typed.source.get(block.source.clone())?;
-    let id = quiet_core::paste::footnote_def(raw)?;
-    let (_, label) = quiet_core::paste::footnote_ref(raw)?;
+    let id = texzi_markdown::footnote::definition(raw)?;
+    let (_, label) = texzi_markdown::footnote::reference(raw)?;
     if block.opaque
         || old.start < block.source.start
         || old.start > block.source.start + label

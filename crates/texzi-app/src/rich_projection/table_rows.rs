@@ -2,18 +2,24 @@
 use super::{Block, Projection, SourceEdit, local_patch, table_structures::SourceRow};
 use markdown::mdast;
 use nsh_base::rich_editor::{model::Node, transform::ReplaceStep};
-use std::{borrow::Cow, ops::Range};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 #[cfg(test)]
 thread_local! {
-    static TABLE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static TABLE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static APPEND_DIFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_table_input(raw: &str) -> Option<mdast::Node> {
     #[cfg(test)]
     TABLE_PARSES.set(TABLE_PARSES.get() + 1);
-    super::parse_import_gfm(raw).ok()
+    let mut ast = super::parse_import_gfm(raw).ok()?;
+    super::keep_shown_cells(&mut ast);
+    Some(ast)
 }
 
 struct CellSource {
@@ -165,6 +171,7 @@ fn bind_rows(
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct EmptyCell {
     rich: usize,
     source: usize,
@@ -172,6 +179,7 @@ pub(super) struct EmptyCell {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct OmittedCell {
     skip: usize,
     trailing_pipe: bool,
@@ -224,7 +232,67 @@ fn empty_cells<'a>(block: &'a Block, source: &'a str) -> impl Iterator<Item = Em
     })
 }
 
+/// The empty cells of a block after the positions in `old` were replaced by
+/// `added` new ones, which have positions of their own.
+pub(super) fn moved_cells(
+    block: &Block,
+    source: &str,
+    old: &Range<usize>,
+    added: usize,
+) -> OnceLock<Arc<[EmptyCell]>> {
+    let cells = empty_cells(block, source)
+        .filter(|cell| !(old.start..=old.end).contains(&cell.rich))
+        .map(|mut cell| {
+            if cell.rich > old.end {
+                cell.rich = cell.rich - old.len() + added;
+            }
+            cell.source -= block.source.start;
+            cell
+        })
+        .collect::<Vec<_>>();
+    OnceLock::from(Arc::from(cells))
+}
+
+/// The empty cells of a table after one of its rows was read again, if those
+/// of the others are known. All places count from the start of the table.
+/// `read` is a table of the new row alone, with where that begins in it.
+pub(super) fn with_row(
+    block: &Block,
+    (old, new): (Range<usize>, usize),
+    (line, bytes): (Range<usize>, usize),
+    read: (&Block, &str, usize, usize),
+) -> OnceLock<Arc<[EmptyCell]>> {
+    let Some(known) = block.table_cells.get() else {
+        return OnceLock::new();
+    };
+    let (row, text, rich, start) = read;
+    let above = known.iter().filter(|cell| cell.rich < old.start).copied();
+    let own = empty_cells(row, text)
+        .filter(|cell| cell.rich >= rich)
+        .map(|cell| EmptyCell {
+            rich: cell.rich - rich + old.start,
+            source: cell.source - start + line.start,
+            ..cell
+        });
+    let below = known.iter().filter(|cell| cell.rich >= old.end);
+    let below = below.map(|cell| EmptyCell {
+        rich: cell.rich - old.len() + new,
+        source: cell.source - line.len() + bytes,
+        ..*cell
+    });
+    OnceLock::from(above.chain(own).chain(below).collect::<Arc<[_]>>())
+}
+
 fn collect_empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {
+    // Without an empty paragraph there is no such cell, and nothing to read.
+    let mut empty = false;
+    block.node.descendants(&mut |node, _, _, _| {
+        empty |= node.ty().name() == "paragraph" && node.content().size() == 0;
+        !empty
+    });
+    if !empty {
+        return Vec::new();
+    }
     if block.node.ty().name() == "table" {
         return table_source(block, source)
             .map_or_else(Vec::new, |table| table_cells(&block.node, table, source, 0));

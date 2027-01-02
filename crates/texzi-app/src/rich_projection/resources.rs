@@ -74,7 +74,10 @@ fn key(value: &str) -> String {
         .join(" ")
         .to_lowercase()
 }
-fn definitions<'a>(node: &'a mdast::Node, out: &mut HashMap<String, &'a mdast::Definition>) {
+pub(super) fn definitions<'a>(
+    node: &'a mdast::Node,
+    out: &mut HashMap<String, &'a mdast::Definition>,
+) {
     if let mdast::Node::Definition(definition) = node {
         out.entry(key(&definition.identifier)).or_insert(definition);
     }
@@ -360,7 +363,7 @@ fn creation_edits(
         ),
     ])
 }
-fn targets(
+pub(super) fn targets(
     node: &mdast::Node,
     defs: &HashMap<String, &mdast::Definition>,
     out: &mut Vec<ResourceTarget>,
@@ -800,7 +803,7 @@ impl Projection {
         tr.set_meta(META,json!({"kind":"insertLink","from":target.source.start,"to":target.source.end,"richFrom":selection.start,"richTo":selection.end,"url":values.url,"title":values.title,"alt":"","text":text}));
         Ok(tr)
     }
-    fn resource_entries(&self) -> Result<&[ResourceTarget], String> {
+    pub(super) fn resource_entries(&self) -> Result<&[ResourceTarget], String> {
         // The source is immutable within a projection. Multiple link hints
         // and property lookups share a single parse of its resource spans.
         self.resources
@@ -819,6 +822,14 @@ impl Projection {
             .as_ref()
             .map(Vec::as_slice)
             .map_err(Clone::clone)
+    }
+
+    #[cfg(test)]
+    pub(super) fn uncounted_resource_entries(&self) -> &[ResourceTarget] {
+        let count = RESOURCE_PARSES.get();
+        let entries = self.resource_entries().unwrap();
+        RESOURCE_PARSES.set(count);
+        entries
     }
 
     /// A shortcut reference shares its label with the identifier, and
@@ -1002,26 +1013,31 @@ impl Projection {
         }
         let base = at.before(1);
         let unit = block.text_map.unit_at(pos - base)?;
-        let resources = self.resource_entries().ok()?;
-        let first =
-            resources.partition_point(|resource| resource.source.start < block.source.start);
-        let resource = resources[first..]
+        let own = self.block_links(block);
+        let (start, resources) = match &own {
+            Some((start, links)) => (*start, &links.targets[..]),
+            None => (0, self.resource_entries().ok()?),
+        };
+        let first = resources
+            .partition_point(|resource| start + resource.source.start < block.source.start);
+        let source = resources[first..]
             .iter()
-            .take_while(|resource| resource.source.start <= unit.source.start)
+            .take_while(|resource| start + resource.source.start <= unit.source.start)
             .filter(|resource| {
                 resource.kind == ResourceKind::Link
-                    && resource.source.end >= unit.source.end
-                    && resource.source.end <= block.source.end
+                    && start + resource.source.end >= unit.source.end
+                    && start + resource.source.end <= block.source.end
                     && resource.values.url == marked.href
             })
-            .min_by_key(|resource| resource.source.len())?;
-        let visible = block.text_map.rich_span_of_source(&resource.source)?;
+            .min_by_key(|resource| resource.source.len())
+            .map(|resource| start + resource.source.start..start + resource.source.end)?;
+        let visible = block.text_map.rich_span_of_source(&source)?;
         let range = base + visible.start..base + visible.end;
         if !range.contains(&pos) || range.start < marked.range.start || range.end > marked.range.end
         {
             return None;
         }
-        let raw = self.source.get(resource.source.clone())?;
+        let raw = self.source.get(source)?;
         marked.missing_protocol = raw
             .as_bytes()
             .get(..4)

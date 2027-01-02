@@ -441,6 +441,7 @@ impl TableControls {
         if !self.gate.rich_mode.get() {
             return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
+        self.gate.show_plain()?;
         let state = self.gate.session().state();
         let snapshot = self.source.snapshot()?;
         let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
@@ -614,6 +615,13 @@ impl TableControls {
         self.cancel();
         Ok(())
     }
+    /// Closes the panel and opens the current row as source.
+    pub(crate) fn edit_row_source(&self) -> Result<(), String> {
+        self.gate.edit_row_source()?;
+        self.cancel();
+        Ok(())
+    }
+
     pub(crate) fn report(&self, result: Result<(), String>) {
         if let Err(error) = result {
             self.gate.status.set(error);
@@ -685,6 +693,20 @@ pub fn dialog(
                     }),
             );
         }
+        let open = controls.clone();
+        let focus = return_focus.clone();
+        body = body.child(
+            center_action(nsh_base::button())
+                .child(text(crate::i18n::text("table.editRowSource")))
+                .on_press(move |_: &()| {
+                    let result = open.edit_row_source();
+                    let done = result.is_ok();
+                    open.report(result);
+                    if done {
+                        focus();
+                    }
+                }),
+        );
         Some(
             nsh_base::dialog()
                 .label(crate::i18n::text("shell.tableActions"))

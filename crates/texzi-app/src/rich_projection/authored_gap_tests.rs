@@ -49,7 +49,7 @@ fn three_enters_and_typing_restore_each_source_and_selection() {
     for (name, gap) in [("clean", ""), ("spaces", "  "), ("tab", "\t")] {
         let mut steps = vec![enter(5), enter(7), enter(9)];
         steps.push(json!({"text":"续Q", "ownUndo":true, "path":"doc/paragraph",
-            "offset":2, "selection":[11,11], "textContent":"续Q", "save":true}));
+            "offset":2, "selection":[9,9], "textContent":"续Q", "save":true}));
         for position in [9, 7, 5] {
             steps.push(history(true, "doc/paragraph", 0, position));
         }
@@ -57,13 +57,14 @@ fn three_enters_and_typing_restore_each_source_and_selection() {
         for position in [5, 7, 9] {
             steps.push(history(false, "doc/paragraph", 0, position));
         }
-        steps.push(history(false, "doc/paragraph", 2, 11));
+        steps.push(history(false, "doc/paragraph", 2, 9));
         check_disk(
             &format!("setext-{name}-three-then-type"),
             gap,
             NEIGHBOR,
             steps,
-            "\n\n\n\n续Q\n\n",
+            // #256: each further Enter added a single line.
+            "\n\n续Q\n\n",
         );
     }
 }
@@ -132,8 +133,9 @@ fn deleting_padded_text_leaves_the_empty_paragraph_editable() {
     ] {
         let cleared = source.replace("‹AB›", "");
         let at = source.find("  ‹AB›").unwrap();
-        let mut resumed = cleared.clone();
-        resumed.insert(at, 'Ω');
+        // The blanks around the text stay where they are.
+        let resumed = source.replace("‹AB›", "Ω");
+        let line = cleared[at..].lines().next().unwrap();
         for eol in ["\n", "\r\n"] {
             run_case(
                 &json!({
@@ -141,7 +143,7 @@ fn deleting_padded_text_leaves_the_empty_paragraph_editable() {
                     "exactKeySequence":true, "reverseSelection":eol == "\r\n",
                     "steps":[
                         {"key":"delete","ownUndo":true,"save":true,"raw":cleared,
-                         "path":"doc/paragraph","offset":0,"textContent":""},
+                         "path":"doc/paragraph","offset":2,"textContent":line},
                         {"text":"Ω","ownUndo":true,"save":true,"raw":resumed,
                          "path":"doc/paragraph","offset":1,"textContent":"Ω"}
                     ],
@@ -182,14 +184,7 @@ fn selected_first_line_keeps_the_two_original_different_line_endings() {
 fn layout_only_separators_preserve_the_two_real_blocks() {
     let editor = manager();
     for (before, kind) in [(HEADING, "heading"), ("普通正文", "paragraph")] {
-        for gap in [
-            "\n",
-            "\n\n",
-            "\n\n\n",
-            "\n  \n",
-            "\n  \n\t\n",
-            "\n\t\n  \n\t\n",
-        ] {
+        for gap in ["\n", "\n\n", "\n  \n", "\n  \n\t\n", "\n\t\n  \n\t\n"] {
             let raw = format!("{before}{gap}   # 邻标题 ###");
             let projection = Projection::parse(editor.schema(), raw.clone()).unwrap();
             let [first, next] = projection.blocks.as_slice() else {
@@ -207,12 +202,31 @@ fn layout_only_separators_preserve_the_two_real_blocks() {
 }
 
 #[test]
+fn one_spare_line_between_two_blocks_is_a_row_with_its_own_byte() {
+    let editor = manager();
+    for before in [HEADING, "普通正文"] {
+        let raw = format!("{before}\n\n\n   # 邻标题 ###");
+        let projection = Projection::parse(editor.schema(), raw).unwrap();
+        let [_, row, _] = projection.blocks.as_slice() else {
+            panic!("{before:?}");
+        };
+        let byte = before.len() + 1;
+        assert_eq!(row.source, byte..byte);
+        let rich = projection.rich_position(byte).unwrap();
+        assert_eq!(projection.source_position(rich), Some(byte));
+    }
+}
+
+#[test]
 fn mixed_eol_keeps_every_physical_checkpoint_through_enter_undo_and_redo() {
     // CRLF is dominant for inserted line endings. The untouched neighbor also
     // contains LF and CR, and has no terminal newline.
     const PREFIX: &str = "\u{feff}标题\r\n====\r\n  \r\n";
     const NEIGHBOR_DISK: &str = "   # 邻标题 ###\n\n邻文 __guard__ &amp;\r[keep]: ./guard.md";
-    let disk = |depth: usize| format!("{PREFIX}{}{NEIGHBOR_DISK}", "\r\n\r\n".repeat(depth));
+    let disk = |depth: usize| {
+        let lines = if depth == 0 { 0 } else { depth + 1 };
+        format!("{PREFIX}{}{NEIGHBOR_DISK}", "\r\n".repeat(lines))
+    };
     let original = disk(0);
     let source = original
         .strip_prefix('\u{feff}')
@@ -316,7 +330,9 @@ fn editing_one_empty_paragraph_preserves_other_line_ending_origins() {
             };
             assert_eq!(projection.rich_position(byte), Some(pos));
             assert_eq!(projection.source_position(pos), Some(byte));
-            let split = format!("{HEAD}\r\n\r\n{existing}{TAIL}");
+            // On a row that exists already, Enter adds one more line.
+            let lines = if pos == 3 { "\r\n\r\n" } else { "\r\n" };
+            let split = format!("{HEAD}{lines}{existing}{TAIL}");
             let steps = json!([enter(pos + 2), {"key":"backspace","ownUndo":true,"save":true,
                 "path":path,"offset":offset,"selection":[pos,pos]}, history(true,"doc/paragraph",0,pos+2),
                 history(false,path,offset,pos)]);

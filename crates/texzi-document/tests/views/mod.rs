@@ -116,14 +116,14 @@ fn ex02_cross_view_and_logical_mode_shared_history() {
 fn merged_typing_save_fence_keeps_intermediate_token_reachable() {
     let (mut st, s, a, _) = setup("");
     let one = type_text(&mut st, a.id, "a", 0).snapshot;
-    let saved = type_text(&mut st, a.id, "b", 749).snapshot;
+    let saved = type_text(&mut st, a.id, "b", 899).snapshot;
     assert_eq!(st.history_depth(s.doc).unwrap(), (1, 0));
     assert_ne!(one.token, saved.token);
     let capture = st
         .begin_save(s.doc, TargetKey("logical-fixture".into()), "guard".into())
         .unwrap();
-    type_text(&mut st, a.id, "c", 750);
-    type_text(&mut st, a.id, "d", 751);
+    type_text(&mut st, a.id, "c", 900);
+    type_text(&mut st, a.id, "d", 901);
     assert_eq!(st.history_depth(s.doc).unwrap(), (2, 0));
     complete(&mut st, &capture);
     assert!(st.dirty(s.doc).unwrap());
@@ -148,9 +148,9 @@ fn merged_typing_save_fence_keeps_intermediate_token_reachable() {
 fn navigation_cross_view_paste_ime_and_time_fences() {
     let (mut st, s, a, b) = setup("");
     type_text(&mut st, a.id, "a", 0);
-    type_text(&mut st, a.id, "b", 750);
+    type_text(&mut st, a.id, "b", 899);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 1);
-    type_text(&mut st, a.id, "c", 1501);
+    type_text(&mut st, a.id, "c", 1799);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 2);
     type_text(&mut st, a.id, "d", 100);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 3); // backwards clock cannot merge
@@ -173,6 +173,36 @@ fn navigation_cross_view_paste_ime_and_time_fences() {
     type_text(&mut st, a.id, "y", 105);
     assert_eq!(st.history_depth(s.doc).unwrap().0, 10);
 }
+/// #330. A blank begins a step of its own, and the next word goes along with it.
+#[test]
+fn undo_takes_back_word_by_word_what_was_typed_without_a_pause() {
+    for (typed, steps) in [
+        ("ab cd", vec!["ab", ""]),
+        ("a  b", vec!["a ", "a", ""]),
+        ("中文\u{3000}字\u{a0}x", vec!["中文\u{3000}字", "中文", ""]),
+        ("a\tb", vec!["a", ""]),
+        (" a", vec![""]),
+    ] {
+        let (mut st, s, a, _) = setup("");
+        for (i, ch) in typed.chars().enumerate() {
+            type_text(&mut st, a.id, &ch.to_string(), i as u64);
+        }
+        let text = |st: &Store| st.snapshot(s.doc).unwrap().body.source().to_string();
+        assert_eq!(text(&st), typed);
+        for step in &steps {
+            let a = st.view(a.id).unwrap();
+            st.undo_view(a.id, a.epoch).unwrap();
+            assert_eq!(&text(&st), step, "{typed:?}");
+        }
+        assert_eq!(st.history_depth(s.doc).unwrap().0, 0);
+        for step in steps.iter().rev().skip(1).copied().chain([typed]) {
+            let a = st.view(a.id).unwrap();
+            st.redo_view(a.id, a.epoch).unwrap();
+            assert_eq!(text(&st), step, "{typed:?}");
+        }
+    }
+}
+
 #[test]
 fn illegal_selection_after_origin_or_stale_epoch_does_not_publish() {
     let (mut st, s, a, b) = setup("猫😀");
@@ -297,4 +327,54 @@ fn passive_selection_snap_is_explicit_and_noop_mode_is_not_content() {
     assert_eq!(st.snapshot(s.doc).unwrap().token, token);
     assert_eq!(st.snapshot(s.doc).unwrap().revision, revision);
     assert_eq!(st.history_depth(s.doc).unwrap(), depth);
+}
+
+/// An edit can name only what differs. Whoever follows the text has to hear that
+/// all of the selection was written over, and the same when that is taken back.
+#[test]
+fn a_receipt_names_what_was_selected_where_the_edit_was_made() {
+    let (mut st, s, a, b) = setup("甲 |a|b| 乙");
+    let select = |st: &mut Store, view: ViewId, from: usize, to: usize| {
+        let epoch = st.view(view).unwrap().epoch;
+        let now = st.snapshot(s.doc).unwrap();
+        let mut set = SelectionSet::caret(&now, from);
+        set.selections[0].head.position = SourceByte::at(&now, to);
+        st.set_selection(view, epoch, set).unwrap()
+    };
+    let row = select(&mut st, a.id, 9, 4);
+    let only = vec![(5..8, "xx|y".to_owned())];
+    let plan = st
+        .plan_view_edits(
+            a.id,
+            s.revision,
+            row.epoch,
+            only,
+            vec![(10, 10)],
+            0,
+            InputKind::Paste,
+            0,
+        )
+        .unwrap();
+    let done = st.submit_view(plan).unwrap();
+    assert_eq!(done.snapshot.body.source().to_string(), "甲 |xx|y| 乙");
+    assert_eq!(
+        (done.forward[0].range.clone(), done.selected),
+        (5..8, vec![4..9])
+    );
+    // Undo and Redo from the other view, with another selection by then.
+    let other = select(&mut st, b.id, 0, 3);
+    let undone = st.undo_view(b.id, other.epoch).unwrap();
+    assert_eq!(
+        (undone.forward[0].range.clone(), undone.selected),
+        (5..9, vec![4..10])
+    );
+    let other = select(&mut st, b.id, 0, 3);
+    let again = st.redo_view(b.id, other.epoch).unwrap();
+    assert_eq!(
+        (again.forward[0].range.clone(), again.selected),
+        (5..8, vec![4..9])
+    );
+    // A caret covers nothing.
+    let plain = type_text(&mut st, a.id, "z", 0);
+    assert!(plain.changed && plain.selected.is_empty());
 }

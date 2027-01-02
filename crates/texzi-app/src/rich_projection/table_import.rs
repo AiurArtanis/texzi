@@ -32,7 +32,13 @@ pub(super) fn from_ast(schema: &Schema, ast: &mdast::Node, source: &str) -> Opti
         let mdast::Node::TableRow(row) = row else {
             return None;
         };
-        if row.children.len() != width {
+        // A row that goes on behind its last cell has more cells than the view
+        // shows. The reader owns that.
+        let ends = |pos: Option<&markdown::unist::Position>| pos.map(|p| p.end.offset);
+        if row.children.len() != width
+            || ends(row.position.as_ref())
+                != ends(row.children.last().and_then(mdast::Node::position))
+        {
             return None;
         }
         let ty = if i == 0 {

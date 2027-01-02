@@ -37,10 +37,16 @@ pub(super) enum Command<'a> {
     Text(&'a str),
     Key(&'a str),
     CutCells(&'a str),
+    /// A key, and the plain text that it puts on the clipboard.
+    Clip(&'a str, &'a str),
+    /// Ctrl+Shift+V, and the text that the clipboard answers with.
+    PlainPaste(&'a str),
     MatrixPaste(&'a Value),
     Composition(bool, &'a str),
     Sink(&'a str),
     History(bool),
+    /// A command of the toolbar or the palette.
+    Run(&'a str),
     Save,
 }
 
@@ -60,16 +66,18 @@ pub(super) fn observe(source: &NativeView, gate: &ModeGate) -> Value {
     json!({
         "cellRectangle":cells,
         "sourceRanges":cell_ranges.map(|s| json!({"primary":s.primary,"ranges":s.ranges})),
-        "raw": snap.rope.to_string(), "model":state.doc().to_json(), "path":path.join("/"),
+        "raw": snap.rope.to_string(), "model":gate.plain_model().to_json(), "path":path.join("/"),
         "textContent":at.parent().text_content(), "offset":at.parent_offset,
         "selection":[state.selection().anchor(),state.selection().head()], "revision":snap.revision,
-        "status":gate.status.get(),"dirty":dirty,"undos":history.0,"redos":history.1
+        "status":gate.status.get(),"dirty":dirty,"undos":history.0,"redos":history.1,
+        "offersRow":gate.take_row_offer().is_some()
     })
 }
 
 pub(super) fn observe_for_replay(source: &NativeView, gate: &ModeGate, exact_keys: bool) -> Value {
     let mut state = observe(source, gate);
-    if exact_keys {
+    // A replayed fixture also reports where the caret is in the source.
+    if exact_keys || std::env::var_os("TEXZI_PARITY_INPUT").is_some() {
         let selection = gate.selection_view().snapshot().unwrap().selections;
         state["keySourceSelection"] =
             json!({"primary":selection.primary, "ranges":selection.ranges});
@@ -176,6 +184,10 @@ pub(super) fn replay(
         let stage = format!("step-{}", i + 1);
         let dirty_before = prior["dirty"].clone();
         let before_depth = prior["undos"].as_u64().unwrap();
+        if step["loseReceipt"] == true {
+            crate::rich_owner::LOSE_RECEIPT.set(true);
+        }
+        super::clipboard::HELD.set(step["clipboardHeld"] == true);
         let now = if let Some(args) = step.get("equation") {
             act(Command::Equation(args.clone()))
         } else if let Some(args) = step.get("slash") {
@@ -194,6 +206,12 @@ pub(super) fn replay(
             act(Command::Sink(input))
         } else if let Some(undo) = step["undo"].as_bool() {
             act(Command::History(undo))
+        } else if let Some(id) = step["command"].as_str() {
+            act(Command::Run(id))
+        } else if let Some(text) = step["plainPaste"].as_str() {
+            act(Command::PlainPaste(text))
+        } else if let Some(text) = step["clipboard"].as_str() {
+            act(Command::Clip(step["key"].as_str().unwrap(), text))
         } else {
             act(Command::Key(step["key"].as_str().unwrap()))
         };
@@ -230,6 +248,8 @@ pub(super) fn replay(
             "sourceRanges",
             "raw",
             "cellRectangle",
+            "undos",
+            "offersRow",
         ] {
             if let Some(expected) = step.get(field)
                 && &now[field] != expected
@@ -237,6 +257,20 @@ pub(super) fn replay(
                 faults.push(format!(
                     "{stage}: {field} expected {expected}, got {}",
                     now[field]
+                ));
+            }
+        }
+        if let Some(marked) = step["source"].as_str() {
+            let (raw, (start, end)) = super::marked(marked);
+            let mut range: (usize, usize) =
+                serde_json::from_value(now["keySourceSelection"]["ranges"][0].clone()).unwrap();
+            if range.0 > range.1 {
+                range = (range.1, range.0);
+            }
+            if now["raw"] != raw || range != (start, end) {
+                faults.push(format!(
+                    "{stage}: expected {marked:?}, got {} with {range:?}",
+                    now["raw"]
                 ));
             }
         }

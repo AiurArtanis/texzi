@@ -6,12 +6,63 @@ use texzi_document::{DocId, InputKind, ViewId};
 use texzi_markdown::change::{ChangeBase, PreparedChange, SourceEdit};
 
 pub(super) enum Failure {
+    /// This way of writing the edit does not hold what was meant. The Store was
+    /// not asked.
+    NotTaken(String),
     Rejected(String),
     /// Store has already committed. Never replay this input.
     Accepted,
 }
 
+/// How an edit ended that did not end well. Only the first of these leaves the
+/// input to somebody else.
+#[derive(Debug)]
+pub(super) enum Unfinished {
+    /// This way does not know how. The Store was not asked.
+    NotTaken(String),
+    /// The Store refused, or its text is no longer the one that this was made
+    /// for. It is unchanged.
+    Rejected(String),
+    /// The Store has the edit, and only the view may have to catch up. The same
+    /// input once more would be a second edit.
+    Written(String),
+}
+
+impl Unfinished {
+    /// The same after an edit that the Store took before.
+    pub(super) fn after_an_edit(self) -> Self {
+        Self::Written(self.into())
+    }
+}
+
+impl From<Unfinished> for String {
+    fn from(end: Unfinished) -> Self {
+        let (Unfinished::NotTaken(reason)
+        | Unfinished::Rejected(reason)
+        | Unfinished::Written(reason)) = end;
+        reason
+    }
+}
+
+impl From<String> for Unfinished {
+    fn from(reason: String) -> Self {
+        Self::NotTaken(reason)
+    }
+}
+
+impl From<&str> for Unfinished {
+    fn from(reason: &str) -> Self {
+        Self::NotTaken(reason.into())
+    }
+}
+
 pub(super) type Binding = (u64, DocId, ViewId);
+
+#[cfg(test)]
+thread_local! {
+    /// The receipt of the next accepted edit does not fit it.
+    pub(crate) static LOSE_RECEIPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 impl RichOwner {
     pub(super) fn change_base(
@@ -40,15 +91,20 @@ impl RichOwner {
         kind: InputKind,
     ) -> Result<ExternalUpdate, Failure> {
         let Some(mut scope) = scope else {
-            return self
+            let update = self
                 .native
                 .edit_scoped(base.revision, base.view_epoch, edits, after, kind)
-                .map_err(Failure::Rejected);
+                .map_err(Failure::Rejected)?;
+            #[cfg(test)]
+            if LOSE_RECEIPT.take() {
+                return Err(Failure::Accepted);
+            }
+            return Ok(update);
         };
         old.generated_spaces
             .allow_literal_spaces(&mut scope, &edits);
         let prepared = PreparedChange::prepare(binding, &old.source, &new.source, &scope, edits)
-            .map_err(|e| Failure::Rejected(format!("无法验证本次 Markdown 编辑范围：{e:?}")))?;
+            .map_err(|e| Failure::NotTaken(format!("无法验证本次 Markdown 编辑范围：{e:?}")))?;
         let (edits, expected) = self
             .native
             .inspect(|store, id| {
@@ -75,6 +131,10 @@ impl RichOwner {
             .native
             .edit_scoped(base.revision, base.view_epoch, edits, after.clone(), kind)
             .map_err(Failure::Rejected)?;
+        #[cfg(test)]
+        if LOSE_RECEIPT.take() {
+            return Err(Failure::Accepted);
+        }
         let Some(deltas) = &update.edits else {
             return Err(Failure::Accepted);
         };

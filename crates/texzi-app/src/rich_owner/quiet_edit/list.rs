@@ -1,6 +1,5 @@
-//! Mirror the active list item's real ancestry and previous sibling. Quiet
-//! decides whether the key splits, exits, nests, or outdents the item. NSH
-//! supplies a structural step for the matching item in the source projection.
+//! Keys inside a list item, and deletions that take whole items. NSH supplies
+//! the structural step for the matching item in the source projection.
 use nsh_base::rich_editor::{
     commands::{BoxCommand, Dispatch, lift_list_item, sink_list_item, split_list_item},
     extensions::input_rules::undo_input_rule,
@@ -59,7 +58,7 @@ pub(super) fn delete_items(state: &EditorState) -> Option<Transaction> {
         || a.parent_offset != 0
         || a.parent().ty().name() != "paragraph"
         || b.parent().ty().name() != "paragraph"
-        || kind(a.node(1), a.node(2)).is_none()
+        || !is_list(a.node(1), a.node(2))
     {
         return None;
     }
@@ -126,7 +125,7 @@ fn list_at(at: &ResolvedPos) -> Option<(usize, NodeType)> {
         let node = at.node(depth);
         match node.ty().name() {
             "table" | "codeBlock" => return None,
-            "listItem" | "taskItem" if kind(at.node(depth - 1), node).is_some() => {
+            "listItem" | "taskItem" if is_list(at.node(depth - 1), node) => {
                 return Some((at.start(depth - 1), node.ty().clone()));
             }
             _ => {}
@@ -157,72 +156,32 @@ pub(crate) fn list_indentation(
         Err("当前列表项没有可缩进的前一项".into())
     }
 }
-use quiet_core::{
-    editor::core::{Core, Pos, Selection},
-    model::{Block, BlockKind, Document, RichText},
-};
 
-fn kind(list: &Node, item: &Node) -> Option<BlockKind> {
-    Some(match list.ty().name() {
-        "bulletList" => BlockKind::Bullet,
-        "orderedList" => BlockKind::Ordered { seq: None },
-        "taskList" => BlockKind::Todo {
-            done: item.attrs().get("checked")?.as_bool()?,
-        },
-        _ => return None,
-    })
+fn is_list(list: &Node, item: &Node) -> bool {
+    match list.ty().name() {
+        "bulletList" | "orderedList" => true,
+        "taskList" => item.attrs().get("checked").is_some_and(|v| v.is_boolean()),
+        _ => false,
+    }
 }
 
-fn context(at: &ResolvedPos) -> Option<Core> {
-    let depth = at.depth;
-    if depth < 3
-        || at.parent().ty().name() != "paragraph"
-        || at.index(depth - 1) != 0
-        || at.parent().content().size() > 8192
-    {
-        return None;
-    }
-    let item = at.node(depth - 1);
-    // Splitting an item with existing nested blocks requires their actual
-    // ancestry and position. Keep the host's existing subtree-aware handler.
-    if item.child_count() != 1 {
-        return None;
-    }
-    let text = at.parent().text_content();
-    if (0..at.parent().child_count()).any(|i| !at.parent().child(i).is_text()) {
-        return None;
-    }
-    let byte = super::inline::byte_offset(&text, at.parent_offset)?;
-    let mut current = Block::new(kind(at.node(depth - 2), item)?, RichText::plain(text));
-    let pos = Pos::new(current.id, byte);
-    let mut level = depth - 2;
-    let blocks = loop {
-        let mut siblings = Vec::new();
-        if let Some(i) = at.index(level).checked_sub(1) {
-            let prev = at.node(level).maybe_child(i)?;
-            siblings.push(Block::new(kind(at.node(level), prev)?, RichText::default()));
-        }
-        siblings.push(current);
-        if level < 3 {
-            break siblings;
-        }
-        let outer_item = at.node(level - 1);
-        let outer_list = at.node(level - 2);
-        let Some(parent_kind) = kind(outer_list, outer_item) else {
-            break siblings;
-        };
-        current = Block::new(parent_kind, RichText::default());
-        current.children = siblings;
-        level -= 2;
-    };
-    let mut core = Core::new(Document {
-        blocks,
-        ..Default::default()
-    });
-    core.sel = Selection::caret(pos);
-    Some(core)
+/// The depth of an item that a paragraph has for itself. An item with nested
+/// blocks keeps the host's handler, which knows the subtree.
+fn own_item(at: &ResolvedPos) -> Option<usize> {
+    let depth = at.depth.checked_sub(1).filter(|&depth| depth >= 2)?;
+    let (item, list) = (at.node(depth), at.node(depth - 1));
+    let text = at.parent();
+    (text.ty().name() == "paragraph"
+        && at.index(depth) == 0
+        && text.content().size() <= 8192
+        && text.content().iter().all(Node::is_text)
+        && item.child_count() == 1
+        && is_list(list, item))
+    .then_some(depth)
 }
 
+/// Enter splits an item or leaves it when it is empty. Tab needs an item in
+/// front to go below, and Shift+Tab one around to come out of.
 pub(super) fn command(
     state: &EditorState,
     key: &KeyEvent,
@@ -238,29 +197,24 @@ pub(super) fn command(
         return false;
     }
     let at = state.selection().resolved_head();
-    let Some(mut core) = context(at) else {
+    let Some(depth) = own_item(at) else {
         return false;
     };
-    let id = core.sel.head.block;
-    let ty = at.node(at.depth - 1).ty().clone();
+    let ty = at.node(depth).ty().clone();
     let run = if key.key == "Tab" {
-        let can_shift = if key.shift {
-            core.can_outdent(id)
+        let movable = if key.shift {
+            depth >= 4 && is_list(at.node(depth - 3), at.node(depth - 2))
         } else {
-            core.can_indent(id)
+            at.index(depth - 1) > 0
         };
-        if !can_shift {
+        if !movable {
             return false;
         }
         shift_item(ty, key.shift)
+    } else if at.parent().content().size() == 0 {
+        lift_list_item(ty)
     } else {
-        let empty = at.parent().content().size() == 0;
-        core.enter();
-        if empty && core.sel.head.block == id {
-            lift_list_item(ty)
-        } else {
-            split_list_item(ty, None)
-        }
+        split_list_item(ty, None)
     };
     run(state, Some(dispatch))
 }

@@ -14,7 +14,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes},
+    element::{AnyElement, JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes},
     prelude::*,
 };
 use serde_json::{Value, json};
@@ -284,6 +284,9 @@ struct Inner {
     node_views: NodeViews,
     dispatch: Option<DispatchTransaction>,
     composition_listener: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    input_guard: Option<InputGuard>,
+    block_footer: Option<BlockFooter>,
+    folded: Arc<[std::ops::Range<usize>]>,
     subscribers: Vec<(SubscriptionId, Subscriber)>,
     views: Vec<(SubscriptionId, ViewHook)>,
     listeners: Vec<(SubscriptionId, SessionEventKind, EventListener)>,
@@ -297,6 +300,43 @@ struct Shared {
     focused: AtomicBool,
     editable: AtomicBool,
 }
+
+/// An input the view is about to handle, or has handled.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum InputEvent<'a> {
+    Key(&'a crate::rich_editor::state::KeyEvent),
+    /// Typed text; `composed` if an input method committed it.
+    Text {
+        text: &'a str,
+        composed: bool,
+    },
+    Paste {
+        text: &'a str,
+        html: &'a str,
+    },
+    /// The pointer went down in the content, with its click count. Taking
+    /// the second click keeps it at the caret of the first.
+    PointerDown {
+        clicks: u32,
+    },
+    PointerUp,
+    /// The selection is on its way to the clipboard, to be cut. Taking this, the
+    /// host says itself whether the same is selected when the clipboard answers.
+    Cut,
+    /// Whether the clipboard took the last cut. Only if the host takes this, the
+    /// selection goes.
+    CutWritten(bool),
+    /// The input is complete, whoever handled it.
+    Done,
+}
+
+/// Sees each input before the view reads the state for it, and may change
+/// that state or take the input (`true`).
+pub type InputGuard = Arc<dyn Fn(&EditorSession, InputEvent<'_>) -> bool + Send + Sync>;
+
+/// Draws what a node decoration's `data-footer` stands for.
+pub type BlockFooter = Arc<dyn Fn(&str) -> AnyElement + Send + Sync>;
 
 /// The one live editor a `RichEditor` view and the app's code share:
 /// cheap to clone (a handle), `Send` and `Sync`. Every change goes through
@@ -328,6 +368,9 @@ impl EditorSession {
                 node_views,
                 dispatch: None,
                 composition_listener: None,
+                input_guard: None,
+                block_footer: None,
+                folded: Arc::default(),
                 subscribers: Vec::new(),
                 views: Vec::new(),
                 listeners: Vec::new(),
@@ -738,6 +781,36 @@ impl EditorSession {
     /// Transient composition state for an external owner/mode guard. No text.
     pub fn set_composition_listener(&self, listener: Option<Arc<dyn Fn(bool) + Send + Sync>>) {
         self.lock().composition_listener = listener;
+    }
+
+    /// Lets the app prepare or take each input of the view.
+    pub fn set_input_guard(&self, guard: Option<InputGuard>) {
+        self.lock().input_guard = guard;
+    }
+
+    /// Lets the app draw below the text of a block that has a node decoration
+    /// with `data-footer`. It gets the attribute's value.
+    pub fn set_block_footer(&self, footer: Option<BlockFooter>) {
+        self.lock().block_footer = footer;
+    }
+
+    pub(crate) fn block_footer(&self) -> Option<BlockFooter> {
+        self.lock().block_footer.clone()
+    }
+
+    /// What the view has folded, as positions of the current document. An app
+    /// that writes an edit itself has to leave these to the view.
+    pub fn folded(&self) -> Arc<[std::ops::Range<usize>]> {
+        self.lock().folded.clone()
+    }
+
+    pub(crate) fn set_folded(&self, folded: Vec<std::ops::Range<usize>>) {
+        self.lock().folded = folded.into();
+    }
+
+    pub(crate) fn guard(&self, event: InputEvent<'_>) -> bool {
+        let guard = self.lock().input_guard.clone();
+        guard.is_some_and(|guard| guard(self, event))
     }
 
     /// Registers a view's handler of requests.

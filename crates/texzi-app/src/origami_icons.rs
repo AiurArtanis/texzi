@@ -13,6 +13,9 @@ mod commands;
 mod fluid;
 
 pub(crate) fn command_icon(id: &str) -> Option<&'static str> {
+    if id == "texzi.markdown.toggleSideBySide" {
+        return Some("split-view");
+    }
     let items = commands::COMMANDS;
     items
         .binary_search_by_key(&id, |entry| entry.0)

@@ -77,6 +77,7 @@ impl ResourceControls {
         if !self.gate.rich_mode.get() {
             return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
+        self.gate.show_plain()?;
         let snapshot = self.source.snapshot()?;
         let state = self.gate.session().state();
         let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
@@ -135,6 +136,9 @@ impl ResourceControls {
         if !self.gate.rich_mode.get() {
             return Err(crate::i18n::text("resource.modeChangedReopenProperties").into());
         }
+        self.gate.command(|| self.apply_plain())
+    }
+    fn apply_plain(&self) -> Result<(), String> {
         let snapshot = self.source.snapshot()?;
         let session = self.gate.session();
         let state = session.state();

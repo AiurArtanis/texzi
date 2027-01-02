@@ -75,6 +75,7 @@ impl BlockControls {
         Ok((snapshot.revision, p, state, position))
     }
     pub fn begin(&self) -> Result<(), String> {
+        self.gate.show_plain()?;
         let (revision, p, state, position) = self.ready()?;
         let node = state
             .doc()

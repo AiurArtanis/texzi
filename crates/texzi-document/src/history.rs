@@ -80,6 +80,15 @@ pub struct Receipt {
     /// Bulk changes install the snapshot root and keep the exact anchor map here.
     pub bulk: Option<BulkMap>,
     pub changed: bool,
+    /// What the view that made this edit had selected, as ranges of the previous
+    /// text. All of it was written over, also where `forward` only names what
+    /// differs. Undo and Redo have the ranges of the edit that they move.
+    pub selected: Vec<Range<usize>>,
+}
+/// The selections with text in them.
+fn covered(set: &SelectionSet) -> impl Iterator<Item = Range<usize>> + '_ {
+    let ranges = set.selections.iter().map(crate::Selection::range);
+    ranges.filter(|range| !range.is_empty())
 }
 impl Receipt {
     pub fn is_bulk(&self) -> bool {
@@ -989,6 +998,7 @@ impl Store {
                 inverse,
                 bulk: None,
                 changed: false,
+                selected: vec![],
             };
             let views =
                 self.prepare_views(&receipt, context.map(|v| (v.view, &v.selection_after)))?;
@@ -1043,6 +1053,7 @@ impl Store {
                 inverse: vec![],
                 bulk: None,
                 changed: false,
+                selected: vec![],
             });
         }
         let mut body = (*s.body).clone();
@@ -1134,6 +1145,7 @@ impl Store {
                     inverse: vec![],
                     bulk: None,
                     changed: false,
+                    selected: vec![],
                 });
             };
             store.commit_with_selection(
@@ -1184,6 +1196,7 @@ impl Store {
                 inverse: vec![],
                 bulk: None,
                 changed: false,
+                selected: vec![],
             });
         };
         self.commit_prepared(
@@ -1250,9 +1263,14 @@ impl Store {
             inverse: inverse.clone(),
             bulk: map.clone(),
             changed: true,
+            selected: vec![],
         };
         let views = self.prepare_views(&preview, selection)?;
         let before_selection = selection.map(|(id, _)| d.views[&id].selection.clone());
+        let selected = match &before_selection {
+            Some(set) if map.is_none() => covered(set).collect(),
+            _ => vec![],
+        };
         let field = merged_field(d, &s, &body, &forward, context).filter(|(_, _, extra)| {
             *extra <= self.budget.document.saturating_sub(doc_charge + charge)
                 && *extra <= self.budget.process.saturating_sub(process_charge + charge)
@@ -1330,6 +1348,7 @@ impl Store {
             inverse,
             bulk: map,
             changed: true,
+            selected,
         };
         self.observer.pending_content = Some(receipt.clone());
         Ok(receipt)
@@ -1380,6 +1399,21 @@ impl Store {
             token,
             body,
         };
+        let selected = match &entry.selection_before {
+            Some(set) if entry.bulk.is_none() && redo => covered(set).collect(),
+            Some(set) if entry.bulk.is_none() => {
+                // Where those ranges are in the text that the edit made. Both are
+                // in order, so each side takes one pass.
+                let side = |affinity| crate::anchors::Mapper::new(&entry.forward, affinity);
+                let mut start = side(crate::Affinity::Before);
+                let mut end = side(crate::Affinity::After);
+                let there =
+                    covered(set).map(|range| Some(start.at(range.start)?..end.at(range.end)?));
+                let there = there.collect::<Option<_>>();
+                there.ok_or(Error::InvalidBoundary)?
+            }
+            _ => vec![],
+        };
         let receipt = Receipt {
             history_group: Some(entry.group),
             snapshot: next.clone(),
@@ -1392,6 +1426,7 @@ impl Store {
                 .as_ref()
                 .map(|m| if redo { m.clone() } else { m.inverse() }),
             changed: true,
+            selected,
         };
         // Bulk history uses its own map. Serialization-only history keeps every
         // current position because it has no edits in logical source coordinates.
@@ -1451,7 +1486,9 @@ pub(crate) struct MergeState {
     end: usize,
     token: StateToken,
 }
-pub const INPUT_MERGE_WINDOW_MS: u64 = 750;
+/// What is typed with a shorter pause than this is one step of the history,
+/// word by word.
+pub const INPUT_MERGE_WINDOW_MS: u64 = 900;
 pub const INPUT_MERGE_MAX_BYTES: usize = 64 * 1024;
 fn typing_cursor(
     _s: &Snapshot,
@@ -1518,7 +1555,9 @@ fn merge_candidate(
         && last.new == s.token
         && d.redo.is_empty()
         && v.tick_ms >= previous.tick_ms
-        && v.tick_ms - previous.tick_ms <= INPUT_MERGE_WINDOW_MS
+        && v.tick_ms - previous.tick_ms < INPUT_MERGE_WINDOW_MS
+        // A blank begins the step of the word behind it.
+        && !forward[0].text.contains(char::is_whitespace)
         && forward[0].range.start == previous.end
         && before.selections.len() == 1
         && before.selections[0].range() == (previous.end..previous.end)
