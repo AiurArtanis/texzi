@@ -803,6 +803,8 @@ struct Shell {
     reopening: Cell<Option<usize>>,
     #[cfg(test)]
     disk_probe: RefCell<Option<reopen_tab::Probe>>,
+    #[cfg(test)]
+    read_probe: RefCell<Option<external_change::Probe>>,
     // The window is going away. Nothing may enter its tabs or record any more.
     leaving: Cell<bool>,
     writing_modes: writing_modes::State,
@@ -1384,6 +1386,8 @@ impl Shell {
             reopening: Cell::new(None),
             #[cfg(test)]
             disk_probe: RefCell::default(),
+            #[cfg(test)]
+            read_probe: RefCell::default(),
             leaving: Cell::new(false),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
@@ -2035,7 +2039,8 @@ impl Shell {
                     remembered.insert(*id, entry.pinned.remember(&entry.path, generation));
                 }
                 let pinned = entry.pinned.clone();
-                self.releases.close(&entry.path, move || pinned.close());
+                let place = pinned.place(&entry.path);
+                self.releases.close(&place, move || pinned.close());
                 false
             });
         remembered.retain(|id, _| reopenable(id));
@@ -2073,6 +2078,17 @@ impl Shell {
             .save_baseline_identity()
             .is_none_or(|saved| pin.is(saved))
             .then_some(pin)
+    }
+
+    /// Where the file of a tab is, to be compared with folders that are moved.
+    /// The pin knows the real name, also of a file that was saved through a
+    /// short one. Asks no disk.
+    fn place_of(&self, id: u64, path: &Path) -> PathBuf {
+        self.tracked_file_locations
+            .borrow()
+            .get(&id)
+            .filter(|entry| entry.path == path)
+            .map_or_else(|| path.to_owned(), |entry| entry.pinned.place(path))
     }
 
     fn track_file_location(&self, id: u64, path: &Path, pin: Option<file_location::FileLocation>) {

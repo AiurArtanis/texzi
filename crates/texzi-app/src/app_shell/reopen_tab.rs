@@ -109,6 +109,14 @@ impl Text {
 }
 
 impl Known {
+    /// What the ticket of a check is for, comparable with any folder.
+    fn place(&self) -> &Path {
+        self.text
+            .as_ref()
+            .and_then(|text| text.location.as_ref())
+            .map_or(&self.path, |location| &location.place)
+    }
+
     fn check(&self, held: file_release::Held, stop: &AtomicBool) -> Checked {
         let found = self.find(&held, stop).unwrap_or_else(|halt| {
             let error = match halt {
@@ -146,7 +154,7 @@ impl Known {
         };
         // The link count that permits following a rename comes from the release.
         // An earlier check of this file that is still stuck ends this one too.
-        if !held.alone(&self.path, file_release::LIMIT) {
+        if !held.alone(self.place(), file_release::LIMIT) {
             return Err(Halt::Failed(self.late()));
         }
         next()?;
@@ -294,7 +302,7 @@ impl Shell {
         };
         let known = Arc::new(known);
         // The ticket comes before the thread, so no folder move slips between.
-        let Some(held) = self.releases.check(&known.path) else {
+        let Some(held) = self.releases.check(known.place()) else {
             self.keep_closed(closed, &known);
             nsh_core::element::timer(RETRY).await;
             return false;

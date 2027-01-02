@@ -1,11 +1,11 @@
 //! Observe the location of an already-open Windows file through its own handle.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, ErrorKind},
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
@@ -23,7 +23,8 @@ use windows_sys::Win32::{
         FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_NAME_NORMALIZED,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
         FileIdType, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OpenFileById, VOLUME_NAME_DOS,
+        GetFinalPathNameByHandleW, GetLongPathNameW, GetVolumeInformationByHandleW, OpenFileById,
+        VOLUME_NAME_DOS,
     },
 };
 
@@ -246,12 +247,25 @@ impl FileLocation {
         })
     }
 
+    /// Where this file is, in the one spelling that folders are compared by. The
+    /// user can name it through a short name, a link or a mapped drive. Windows
+    /// told the real name when the file was opened, so this asks no disk.
+    pub(super) fn place(&self, path: &Path) -> PathBuf {
+        if same_path(path, &self.opened_as) {
+            self.opened_at.clone()
+        } else {
+            // It has moved since, and a move is always told as the real name.
+            path.to_owned()
+        }
+    }
+
     /// What can recognize the file again without holding its folder. This does
     /// no I/O: [`Self::close`] fills in the link count when it runs.
     /// `generation` tells Texzi's later writes from the earlier ones.
     pub(super) fn remember(&self, path: &Path, generation: u64) -> ClosedLocation {
         ClosedLocation {
             path: path.to_owned(),
+            place: self.place(path),
             generation,
             identity: self.identity,
             sole_name: self.sole_name.clone(),
@@ -369,6 +383,9 @@ pub(super) enum Refused {
 /// place before anything there is opened. Windows would follow them silently,
 /// into a folder that nobody knows this check is using.
 ///
+/// Short names are links in this respect: nothing in `RUNNER~1` tells which
+/// folder it is. Until they are spelled out, `held` covers the whole volume.
+///
 /// Only a place that `held` covers and that has no further link is returned.
 pub(super) fn approach(
     path: &Path,
@@ -381,11 +398,11 @@ pub(super) fn approach(
         if !held.settle(&path) {
             return Err(Refused::Occupied);
         }
-        if let Some(root) = unnamed_root(&path) {
+        if let Some(root) = incomparable_root(&path) {
             if !go() {
                 return Err(Refused::Stopped);
             }
-            // The folders of this volume can have a drive letter as well, and
+            // A folder of this volume can be known by another name as well, and
             // the two names do not compare. So cover the whole volume.
             let volume = volume_at(&root).map_err(Refused::Unresolved)?;
             if !held.follow(volume) {
@@ -403,17 +420,62 @@ pub(super) fn approach(
     )))
 }
 
-/// The root of a path that names its volume by an ID, as a volume mounted in a
-/// folder does.
-fn unnamed_root(path: &Path) -> Option<PathBuf> {
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
+/// The root of a path that does not compare with the real names of folders. It
+/// names its volume by an ID, as a volume mounted in a folder does, or has a
+/// short name in it.
+fn incomparable_root(path: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
         return None;
     };
-    matches!(prefix.kind(), Prefix::Verbatim(_)).then(|| {
+    let unknown = matches!(prefix.kind(), Prefix::Verbatim(_))
+        || parts.any(|part| matches!(part, Component::Normal(name) if may_be_short(name)));
+    unknown.then(|| {
         let mut root = prefix.as_os_str().to_owned();
         root.push(r"\");
         root.into()
     })
+}
+
+/// Whether Windows can have made this name up for a longer one: eight
+/// characters with a number at the end, and three more. A file can also really
+/// be called that, which only the disk knows.
+fn may_be_short(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+    let number = stem.rsplit_once('~').map_or("", |(_, number)| number);
+    stem.chars().count() <= 8
+        && extension.chars().count() <= 3
+        && !extension.contains('.')
+        && !number.is_empty()
+        && number.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+/// The real name of the last part of `path`. None if it has no other one, or
+/// if Windows does not tell.
+fn long_name(path: &Path) -> Option<OsString> {
+    asks_the_disk();
+    let asked: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut name = vec![0u16; 512];
+    for _ in 0..2 {
+        // SAFETY: asked ends with a zero, and the buffer exposes exactly
+        // name.len() writable UTF-16 units. Both live across the call.
+        let count =
+            unsafe { GetLongPathNameW(asked.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
+        let count = count as usize;
+        if count == 0 || count > MAX_PATH_UNITS {
+            return None;
+        }
+        if count < name.len() {
+            let long = PathBuf::from(OsString::from_wide(&name[..count]));
+            let long = long.file_name()?;
+            return (Some(long) != path.file_name()).then(|| long.to_owned());
+        }
+        name.resize(count, 0);
+    }
+    None
 }
 
 /// The volume of a root. No folder move can be in the way of a root.
@@ -425,22 +487,36 @@ fn volume_at(root: &Path) -> io::Result<Volume> {
     Ok(FileIdentity::of(&root)?.volume())
 }
 
-/// `path` with its first link replaced by the target. The link itself is read,
-/// never followed.
+/// `path` with its first link replaced by the target, or its first short name by
+/// the real one. The link itself is read, never followed.
 fn first_link(path: &Path, go: &dyn Fn() -> bool) -> Result<Option<PathBuf>, Refused> {
     let mut at = PathBuf::new();
     let mut rest = path.components();
     while let Some(part) = rest.next() {
         at.push(part);
-        if !matches!(part, Component::Normal(_)) {
+        let Component::Normal(name) = part else {
             continue;
-        }
+        };
         if !go() {
             return Err(Refused::Stopped);
         }
         match std::fs::symlink_metadata(&at) {
             Ok(entry) if entry.file_type().is_symlink() => {}
-            Ok(_) => continue,
+            Ok(_) => {
+                if !may_be_short(name) {
+                    continue;
+                }
+                if !go() {
+                    return Err(Refused::Stopped);
+                }
+                // Without an answer the ticket still covers the whole volume.
+                let Some(long) = long_name(&at) else {
+                    continue;
+                };
+                let mut next = at.with_file_name(long);
+                next.extend(rest);
+                return Ok(Some(next));
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             // This may be a link, so nobody knows what opening it would open.
             Err(error) => return Err(Refused::Unresolved(error)),
@@ -460,6 +536,8 @@ fn first_link(path: &Path, go: &dyn Fn() -> bool) -> Result<Option<PathBuf>, Ref
 #[derive(Clone)]
 pub(super) struct ClosedLocation {
     pub(super) path: PathBuf,
+    /// The same, as [`FileLocation::place`] gives it.
+    pub(super) place: PathBuf,
     /// The last replacement Texzi had published when the tab closed.
     pub(super) generation: u64,
     identity: FileIdentity,
@@ -637,6 +715,17 @@ impl Target {
     }
 }
 
+/// Open `path` and tell `held` which folder Windows really opened. None also if
+/// that one is being moved: nothing stays open there.
+pub(super) fn open_covered(path: &Path, held: &file_release::Held) -> Option<FileSource> {
+    asks_the_disk();
+    let open = File::open(path).ok()?;
+    if final_path(&open).is_ok_and(|at| !held.settle(&at)) {
+        return None;
+    }
+    FileSource::from_file(open).ok()
+}
+
 fn link_count(file: &File) -> io::Result<u32> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the open file owns the handle and info is a live out-parameter.
@@ -709,6 +798,20 @@ fn fixture_directory(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("texzi-{label}-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     directory
+}
+
+/// The short name that Windows made for `path`. None if the volume has none, as
+/// most volumes but the system's do now.
+#[cfg(test)]
+fn short_name(path: &Path) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let asked: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut name = vec![0u16; MAX_PATH_UNITS];
+    // SAFETY: asked ends with a zero, and the buffer exposes exactly name.len()
+    // writable UTF-16 units. Both live across the call.
+    let count = unsafe { GetShortPathNameW(asked.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
+    let short = PathBuf::from(OsString::from_wide(&name[..count as usize]));
+    (count != 0 && short.file_name() != path.file_name()).then_some(short)
 }
 
 #[cfg(test)]
@@ -863,6 +966,64 @@ mod tests {
         assert!(releases.claim(&target, volume, now).is_none());
         drop(held);
         fs::remove_dir(link).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_names_that_windows_can_have_made_up_are_looked_up() {
+        for name in ["RUNNER~1", "a~12", "稿件~1", "LONGNA~1.MD", "AB12C~3.TXT"] {
+            assert!(may_be_short(name.as_ref()), "{name}");
+        }
+        for name in [
+            "runneradmin",
+            "一.md",
+            "backup~",
+            "~",
+            "a~b",
+            "a~1b",
+            "LONGERNAME~1",
+            "a~1.html",
+            "a~1.b.c",
+        ] {
+            assert!(!may_be_short(name.as_ref()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_short_name_is_spelled_out_before_anything_there_opens() {
+        let root = fixture_directory("short-name").canonicalize().unwrap();
+        let target = root.join("a folder with a long name");
+        let other = root.join("别处");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(target.join("一.md"), b"body").unwrap();
+        let at = {
+            let pin = FileLocation::pin(&target.join("一.md")).unwrap();
+            pin.identity().volume()
+        };
+        if let Some(short) = short_name(&target) {
+            let path = plain(&short).join("一.md");
+            let releases = file_release::Releases::default();
+            let now = std::time::Duration::ZERO;
+            let held = releases.check(&path).unwrap();
+            // The names do not tell that this is the folder being moved.
+            let moving = releases.claim(&target, at, now).unwrap();
+            let found = approach(&path, &held, &|| true);
+            assert!(matches!(found, Err(Refused::Occupied)), "{found:?}");
+            drop(moving);
+            let found = approach(&path, &held, &|| true).unwrap();
+            assert!(same_path(&found, &target.join("一.md")), "{found:?}");
+            assert!(releases.claim(&target, at, now).is_none());
+            assert!(releases.claim(&other, at, now).is_some());
+            // The pin knows the real name as well, and needs no disk for it.
+            let pin = FileLocation::pin(&path).unwrap();
+            let opened = OPENED_HERE.get();
+            assert!(same_path(&pin.place(&path), &target.join("一.md")));
+            assert_eq!(pin.place(&other), other);
+            assert_eq!(OPENED_HERE.get(), opened);
+        } else {
+            eprintln!("this volume has no short names");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

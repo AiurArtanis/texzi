@@ -35,6 +35,8 @@ struct Entry {
     since: Option<Instant>,
     // Windows refused the thread that should close it.
     stalled: bool,
+    // An open tab is being compared with its file. A slow disk is no news then.
+    quiet: bool,
     reported: bool,
 }
 
@@ -77,6 +79,7 @@ impl Board {
             following: None,
             since,
             stalled: false,
+            quiet: false,
             reported: false,
         };
         self.entries.insert(id, entry);
@@ -404,6 +407,16 @@ impl Held {
         true
     }
 
+    /// Nobody needs the handles any more. From now on a delay is reported.
+    pub(super) fn closing(&self) {
+        if let Some(shared) = self.shared.upgrade()
+            && let Some(entry) = shared.board().entries.get_mut(&self.id)
+        {
+            entry.quiet = false;
+            entry.since = Some(Instant::now());
+        }
+    }
+
     /// Wait until every other holder of `path` has let go of it. Somebody who
     /// follows another file is no reason to doubt this one.
     pub(super) fn alone(&self, path: &Path, limit: Duration) -> bool {
@@ -477,6 +490,15 @@ impl Releases {
         check(&self.0, path, None)
     }
 
+    /// Like [`Self::check`], for the regular look at the file of an open tab.
+    pub(super) fn compare(&self, path: &Path) -> Option<Held> {
+        let held = self.check(path)?;
+        if let Some(entry) = self.0.board().entries.get_mut(&held.id) {
+            entry.quiet = true;
+        }
+        Some(held)
+    }
+
     /// Whether the device of `path` keeps as many tickets past `limit` as it
     /// may have closing threads. One more question would only wait with them.
     pub(super) fn stuck(&self, path: &Path, limit: Duration) -> bool {
@@ -521,6 +543,19 @@ impl Releases {
         pending(&self.0, limit, |_, entry| entry.holds(folder)).is_some()
     }
 
+    /// Why [`Self::wait`] answers as it does, without naming any path: whether
+    /// there is a ticket, one that counts, and one at or below `folder`.
+    #[cfg(test)]
+    pub(super) fn tickets(&self, folder: &Path) -> [bool; 3] {
+        let board = self.0.board();
+        let any = |is: &dyn Fn(&Entry) -> bool| board.entries.values().any(is);
+        [
+            any(&|_| true),
+            any(&|entry| entry.since.is_some()),
+            any(&|entry| below(&entry.path, folder)),
+        ]
+    }
+
     /// Wait until nothing at or below `folder` is still closing and no check
     /// may yet be led there, then keep checks out of it. Blocks, so never on
     /// the UI thread.
@@ -546,7 +581,7 @@ impl Releases {
             .entries
             .values_mut()
             .filter(|entry| {
-                !entry.reported
+                !(entry.reported || entry.quiet)
                     && (entry.stalled || entry.since.is_some_and(|at| at.elapsed() >= limit))
             })
             .map(|entry| {
@@ -714,6 +749,56 @@ mod tests {
         releases.0.dispatch();
         assert!(releases.wait(folder, Duration::from_secs(10)));
         assert!(closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn folders_compare_by_their_real_names_in_any_case_and_prefix() {
+        let releases = Releases::default();
+        let held = |at: &str, folder: &str| {
+            let ticket = releases.check(Path::new(at)).unwrap();
+            let held = !releases.wait(Path::new(folder), Duration::ZERO);
+            drop(ticket);
+            held
+        };
+        for (at, folder) in [
+            (
+                r"\\?\C:\Users\RunnerAdmin\稿件\一.md",
+                r"c:\users\runneradmin",
+            ),
+            (r"C:\稿件\一.md", r"\\?\C:\稿件"),
+            (r"\\?\UNC\Nas\稿件\一.md", r"\\nas\稿件"),
+            (r"\\nas\稿件\一.md", r"\\?\UNC\NAS\稿件"),
+        ] {
+            assert!(held(at, folder), "{at} is in {folder}");
+        }
+        for (at, folder) in [
+            // Other volumes, and a name that only begins the same.
+            (r"D:\稿件\一.md", r"C:\稿件"),
+            (r"\\nas\稿件\一.md", r"\\nas\图片"),
+            (r"\\nas\稿件\一.md", r"\\别的\稿件"),
+            (r"C:\稿件二\一.md", r"C:\稿件"),
+            // Nothing in a short name tells this. Tickets are taken out for the
+            // real name, see `FileLocation::place` and `approach`.
+            (r"C:\Users\RUNNER~1\一.md", r"C:\Users\runneradmin"),
+        ] {
+            assert!(!held(at, folder), "{at} is not known to be in {folder}");
+        }
+    }
+
+    #[test]
+    fn a_slow_comparison_is_news_only_after_its_tab_closed() {
+        let releases = Releases::default();
+        let (folder, file) = (Path::new(r"C:\稿件"), Path::new(r"C:\稿件\一.md"));
+        let held = releases.compare(file).unwrap();
+        assert!(!releases.wait(folder, Duration::ZERO));
+        assert!(releases.claim(folder, HERE, Duration::ZERO).is_none());
+        assert!(releases.overdue(Duration::ZERO).is_empty());
+        held.closing();
+        assert_eq!(releases.overdue(Duration::ZERO), [(file.to_owned(), false)]);
+        drop(held);
+        let moving = releases.claim(folder, HERE, Duration::ZERO).unwrap();
+        assert!(releases.compare(file).is_none());
+        drop(moving);
     }
 
     /// `count` releases below `root` that wait until the answer is dropped.

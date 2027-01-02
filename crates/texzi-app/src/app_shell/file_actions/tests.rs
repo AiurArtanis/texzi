@@ -557,6 +557,8 @@ fn moving_a_folder_or_a_file_never_asks_the_disk_on_the_ui_thread() {
     fs::remove_dir_all(root).unwrap();
 }
 
+mod external_change_tests;
+
 /// A folder with two open tabs, and a disk that can be made to stop answering.
 struct Bench {
     core: Core<ApproxTextEngine>,

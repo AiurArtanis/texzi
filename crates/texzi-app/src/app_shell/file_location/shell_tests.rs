@@ -1,5 +1,5 @@
 use super::super::{ClosedTab, Document, Shell, render_shell, reopen_tab::Stage, save_status};
-use super::{FileLocation, OPENED_HERE, Volume, fixture_directory};
+use super::{FileLocation, OPENED_HERE, Volume, fixture_directory, short_name};
 use nsh_base::editor::{EditorApi, ExternalDocument};
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Op, PayloadValue, ROOT_ID, Size,
@@ -450,13 +450,18 @@ struct Bench {
     shell: Rc<Shell>,
     keys: Option<Arc<Keymap>>,
     base: std::path::PathBuf,
+    // The same folder as TEMP names it, only to tell why a test failed.
+    named: std::path::PathBuf,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Bench {
     /// `base/上级/工作区` is the folder a test opens files in.
     fn new(label: &str) -> Self {
-        let base = fixture_directory(label);
+        // TEMP can be a short name or lead through a link, while tabs and
+        // tickets know the real folder. Every use here has to mean that one.
+        let named = fixture_directory(label);
+        let base = named.canonicalize().unwrap();
         fs::create_dir_all(base.join("上级").join("工作区")).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -478,16 +483,13 @@ impl Bench {
             shell,
             keys,
             base,
+            named,
             _runtime: runtime,
         }
     }
 
     fn folder(&self) -> std::path::PathBuf {
-        self.base
-            .join("上级")
-            .join("工作区")
-            .canonicalize()
-            .unwrap()
+        self.base.join("上级").join("工作区")
     }
 
     fn act<T: 'static>(&mut self, action: impl FnOnce(&Rc<Shell>) -> T + 'static) -> T {
@@ -520,6 +522,19 @@ impl Bench {
                 .releases
                 .wait(&self.base, Duration::from_secs(10))
         );
+    }
+
+    /// Something below the folder is known to be held. If not, the message
+    /// tells a ticket that was lost from one under a name that does not match.
+    fn assert_held(&self, limit: Duration) {
+        let [ticket, counts, here] = self.shell.releases.tickets(&self.base);
+        let [_, _, as_named] = self.shell.releases.tickets(&self.named);
+        assert!(
+            ticket && counts && here,
+            "ticket: {ticket}, counts: {counts}, in the real folder: {here}, \
+             in the folder as TEMP names it: {as_named}"
+        );
+        assert!(!self.shell.releases.wait(&self.base, limit));
     }
 
     fn reopen(&mut self) {
@@ -647,7 +662,7 @@ fn reopening_after_a_folder_rename_follows_the_file_and_never_its_old_path() {
     bench.reopen();
     let reopened = bench.act(|shell| shell.current().unwrap().path.get());
     let moved = bench.base.join("改名").join("工作区").join("正文.txt");
-    assert_eq!(reopened, Some(moved.canonicalize().unwrap()));
+    assert_eq!(reopened, Some(moved));
     assert!(!old.exists() && !bench.base.join("上级").exists());
     // The reopened tab holds the file again and lets go of it again.
     assert!(fs::rename(bench.base.join("改名"), bench.base.join("再改")).is_err());
@@ -759,32 +774,118 @@ fn several_reopen_requests_restore_as_many_tabs() {
     bench.finish();
 }
 
+/// A worker that holds something until the test lets it go on. A test that
+/// fails drops this, which also ends the worker and waits for it.
+struct Stuck {
+    go: Option<Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Stuck {
+    fn finish(&mut self) -> std::thread::Result<()> {
+        drop(self.go.take());
+        self.worker.take().map_or(Ok(()), |worker| worker.join())
+    }
+}
+
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
 #[test]
 fn closing_a_tab_does_not_wait_for_a_check_that_holds_its_file() {
     let mut bench = Bench::new("close-during-io");
     let doc = bench.open("正文.txt", "原文");
-    let base = bench.base.clone();
     let pinned = bench.shell.tracked_file_locations.borrow()[&doc.id]
         .pinned
         .clone();
     // A worker asks the device for a name and gets no answer yet.
-    let (locked, ready) = std::sync::mpsc::channel();
-    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    let (locked, ready) = channel();
+    let (go, wait) = channel::<()>();
     let worker = std::thread::spawn(move || {
         let _open = pinned.open.lock().unwrap();
         locked.send(()).unwrap();
-        answered.recv().unwrap();
+        let _ = wait.recv();
     });
-    ready.recv().unwrap();
+    let mut stuck = Stuck {
+        go: Some(go),
+        worker: Some(worker),
+    };
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
     let asked = Instant::now();
     bench.act(move |shell| shell.close_tab(doc.id));
     assert!(asked.elapsed() < Duration::from_secs(2));
-    assert!(!bench.shell.releases.wait(&base, Duration::from_millis(50)));
+    bench.assert_held(Duration::from_millis(50));
     assert!(bench.rename_parent().is_err(), "no report, no promise");
-    answer.send(()).unwrap();
-    worker.join().unwrap();
+    stuck.finish().unwrap();
     bench.released();
     bench.assert_parent_is_free();
+    bench.finish();
+}
+
+#[test]
+fn a_file_opened_under_another_name_is_released_and_checked_in_its_real_folder() {
+    let mut bench = Bench::new("other-names");
+    let real = bench.folder().join("正文 with a long name.txt");
+    fs::write(&real, "原文").unwrap();
+    // Beside the folder that is renamed, so the link itself is not in the way.
+    let link = bench.base.join("别名");
+    let plain = |path: &Path| path.to_string_lossy().replacen(r"\\?\", "", 1);
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([plain(&link), plain(&bench.folder())])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let mut names = vec![link.join(real.file_name().unwrap())];
+    // Not every volume has short names.
+    names.extend(short_name(&real));
+    for name in names {
+        let path = name.clone();
+        let doc = bench.act(move |shell| shell.open_canonical_with_view(path, None).unwrap());
+        bench.pump();
+        let place = bench.shell.place_of(doc.id, &name);
+        assert!(save_status::same_path(&place, &real));
+        bench.poll();
+        let pinned = bench.shell.tracked_file_locations.borrow()[&doc.id]
+            .pinned
+            .clone();
+        let (locked, ready) = channel();
+        let (go, wait) = channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _open = pinned.open.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        let mut stuck = Stuck {
+            go: Some(go),
+            worker: Some(worker),
+        };
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        let id = doc.id;
+        bench.act(move |shell| shell.close_tab(id));
+        bench.assert_held(Duration::from_millis(50));
+        stuck.finish().unwrap();
+        bench.released();
+        bench.assert_parent_is_free();
+
+        let mut check = hold_check(&mut bench);
+        bench.act(|shell| shell.reopen_closed_tab());
+        bench.pump();
+        check.started();
+        bench.assert_held(Duration::ZERO);
+        check.finish();
+        let (core, keys) = (&mut bench.core, &mut bench.keys);
+        wait_for_reopening(core, &bench.shell, keys);
+        let shown = bench.act(|shell| shell.current().unwrap().path.get());
+        assert_eq!(shown, Some(name));
+        bench.close(id);
+        bench.assert_parent_is_free();
+        bench.act(|shell| drop(shell.closed.borrow_mut().pop()));
+    }
+    fs::remove_dir(link).unwrap();
     bench.finish();
 }
 
@@ -941,7 +1042,7 @@ fn a_tab_waits_for_the_folder_that_its_file_has_moved_into() {
         .identity()
         .volume();
     bench.close(doc.id);
-    let target = bench.base.canonicalize().unwrap().join("目标");
+    let target = bench.base.join("目标");
     fs::create_dir(&target).unwrap();
     fs::rename(&old, target.join("正文.txt")).unwrap();
     // This window is already moving that folder when the tab comes back.
@@ -1046,19 +1147,51 @@ fn an_imported_large_file_is_the_one_the_worker_checked() {
     bench.finish();
 }
 
-/// Let the test decide when the worker may start its check.
-fn hold_check(bench: &mut Bench) -> (Receiver<()>, Sender<()>) {
+/// A check that waits for the test before it asks the disk. A test that fails
+/// drops this, which also ends the check and waits for its worker.
+struct HeldCheck {
+    ready: Receiver<()>,
+    go: Option<Sender<()>>,
+    // Nothing is ever sent. It closes when the worker is through.
+    done: Receiver<()>,
+}
+
+impl HeldCheck {
+    fn started(&self) {
+        self.ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    fn finish(&mut self) {
+        if self.go.take().is_some() {
+            let _ = self.done.recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
+impl Drop for HeldCheck {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn hold_check(bench: &mut Bench) -> HeldCheck {
     let (started, ready) = channel();
     let (go, wait) = channel::<()>();
+    let (working, done) = channel::<()>();
     bench.act(move |shell| {
         shell.disk_probe.replace(Some(Box::new(move |stage| {
+            let _working = &working;
             if stage == Stage::Before {
                 started.send(()).unwrap();
                 let _ = wait.recv();
             }
         })));
     });
-    (ready, go)
+    HeldCheck {
+        ready,
+        go: Some(go),
+        done,
+    }
 }
 
 #[test]
@@ -1066,19 +1199,18 @@ fn a_check_past_its_limit_holds_the_folder_and_never_publishes() {
     let mut bench = Bench::new("reopen-late");
     let doc = bench.open("正文.txt", "原文");
     bench.close(doc.id);
-    let (ready, go) = hold_check(&mut bench);
+    let mut check = hold_check(&mut bench);
     bench.act(|shell| shell.reopen_closed_tab());
     bench.pump();
-    ready.recv_timeout(Duration::from_secs(10)).unwrap();
-    let base = bench.base.clone();
-    assert!(!bench.shell.releases.wait(&base, Duration::ZERO));
+    check.started();
+    bench.assert_held(Duration::ZERO);
     let (core, keys) = (&mut bench.core, &mut bench.keys);
     wait_for_reopening(core, &bench.shell, keys);
     bench.assert_detached("原文");
     // The user has the text. The worker still counts, for as long as it runs.
-    assert!(!bench.shell.releases.wait(&base, Duration::from_millis(50)));
+    bench.assert_held(Duration::from_millis(50));
     let count = bench.act(|shell| shell.docs.with(Vec::len));
-    go.send(()).unwrap();
+    check.finish();
     bench.released();
     for _ in 0..5 {
         bench.pump();
@@ -1096,13 +1228,13 @@ fn reopening_waits_for_an_open_question_and_ends_with_the_window() {
         let doc = bench.open("正文.txt", "原文");
         let id = doc.id;
         bench.close(id);
-        let (ready, go) = hold_check(&mut bench);
+        let mut check = hold_check(&mut bench);
         bench.act(|shell| shell.reopen_closed_tab());
         bench.pump();
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        check.started();
         // A question about the present tabs opens during the check.
         bench.act(|shell| shell.modal.set(true));
-        go.send(()).unwrap();
+        check.finish();
         let until = Instant::now() + Duration::from_millis(300);
         while Instant::now() < until {
             bench.pump();

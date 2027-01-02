@@ -1067,6 +1067,7 @@ fn update_paths(
             && let Some(suffix) = inside.suffix(&location.path)
         {
             location.path = beneath(target, &suffix);
+            location.place = location.path.clone();
             doc.path.set(Some(location.path.clone()));
         }
     }
